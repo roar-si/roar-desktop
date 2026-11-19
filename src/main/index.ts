@@ -181,7 +181,12 @@ async function bootstrap(): Promise<void> {
 
   // Chromium's network stack honours the system proxy and certificate store.
   const fetchImpl: typeof fetch = (input, init) => net.fetch(input as Request, init as RequestInit)
-  const runtime = new AgentRuntime(log, fetchImpl)
+  const runtime = new AgentRuntime(log, fetchImpl, undefined, {
+    settings: () => ({
+      searxngUrl: store.getSettings().searxngUrl || process.env['ROAR_SEARXNG_URL'] || '',
+      githubToken: process.env['GITHUB_TOKEN'] || process.env['GH_TOKEN'] || undefined
+    })
+  })
   agent = runtime
   // Shell discovery (vswhere, PATH lookups) runs ahead of the first agent request.
   void runtime.shells.shells().catch((error) => log.warn('Shell discovery failed', error))

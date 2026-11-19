@@ -300,6 +300,31 @@ async function main() {
     assert(roundsSaved, 'agent steps were saved with the chat')
     log('agent mode read, wrote and ran commands from the chat; steps were shown and saved')
 
+    // ── Agent web tools, through Chromium's network stack in the main process ──
+    await page.getByTestId('new-chat').click()
+    await chooseModel(page, 'mock-gpt')
+    const webCalls = [
+      { name: 'web_fetch', input: { url: `${mock.urls.web}/article` } },
+      { name: 'web_fetch', input: { url: `${mock.urls.web}/paper.pdf` } },
+      { name: 'web_scrape', input: { url: `${mock.urls.web}/list`, selector: 'li.item', fields: { title: 'a', link: 'a@href' } } }
+    ]
+    await send(page, `agent: ${JSON.stringify(webCalls)}`)
+    await waitForText(page, 'Tool said:', 30_000)
+    const webCards = page.getByTestId('message-list').locator('[data-tool^="web_"]')
+    assert((await webCards.count()) === 3, `three web tool cards rendered (got ${await webCards.count()})`)
+    const webFollowUp = mock.log.find(
+      (entry) => entry.protocol === 'openai' && entry.body.messages.some((message) => message.role === 'tool' && String(message.content).includes('Web fixture article'))
+    )
+    assert(webFollowUp, 'web tool results were sent back to the model')
+    const webResults = webFollowUp.body.messages.filter((message) => message.role === 'tool').map((message) => String(message.content))
+    const [article, pdf, scraped] = webResults
+    assert(article.includes('Title: Web fixture article') && article.includes('| Item | Price |') && article.includes(`[a relative link](${mock.urls.web}/next)`), `web_fetch returned Markdown: ${article.slice(0, 400)}`)
+    assert(!article.includes('NAV-LINKS'), 'web_fetch extracted the main content')
+    assert(pdf.includes('--- Page 1 of 2 ---') && pdf.includes('PDF page two from the web'), `web_fetch extracted PDF text: ${pdf.slice(0, 400)}`)
+    assert(scraped.includes(`"link": "${mock.urls.web}/2"`) && scraped.includes('"title": "Second item"'), `web_scrape returned fields: ${scraped.slice(0, 400)}`)
+    await page.getByTestId('send-button').waitFor({ timeout: 20_000 })
+    log('agent web tools fetched a page as Markdown, read a PDF and scraped a list in the main process')
+
     await page.getByTestId('agent-toggle').click()
     assert((await page.getByTestId('agent-toggle').getAttribute('aria-pressed')) === 'false', 'agent mode can be switched off per chat')
     await send(page, 'plain after toggle')

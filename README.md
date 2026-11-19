@@ -41,6 +41,10 @@ With **Agent** switched on (the button in the message box; new chats start with 
 | `list_directory`, `glob`, `grep` | Browse and search anywhere on disk. |
 | `run_command` | Runs any command or multi-line script in a chosen shell, with a timeout, or in the background. |
 | `command_output`, `stop_command` | Read output from and stop background commands (servers, watchers). |
+| `web_search` | Searches the web, news, Wikipedia, GitHub, Stack Overflow, Hacker News or arXiv, with domain, recency and language filters and paging. |
+| `web_fetch` | Fetches any URL: pages as clean Markdown of the main content, PDFs as text page by page, JSON pretty-printed, binaries saved to disk. Any method, headers and body; long content is paged with `offset`; `save_to` downloads any file. |
+| `web_scrape` | Extracts structured JSON from a page or feed with CSS selectors and per-field sub-selectors, or its metadata, links, headings, images, tables and feeds. |
+| `web_crawl` | Crawls a site breadth-first (by host, domain or path, with include/exclude patterns and optional sitemap seeding) and can save every page as Markdown with an index. |
 
 Tool calls work over all three protocols (OpenAI `tool_calls`, Anthropic `tool_use`, Gemini `functionCall`). Each step appears in the chat as an expandable card and is saved with the conversation. Relative paths and commands start in the chat's project folder, or in your home folder for chats outside a project. Paths can be written Windows-style, `~/…`, or as `/c/…` (Git Bash) and `/mnt/c/…` (WSL).
 
@@ -63,6 +67,35 @@ Shells are detected at startup, and only the ones installed are offered to the m
 - `cmd` built-ins print in the system OEM code page when no console is attached, so characters outside that code page show as `?`. Program output (git, node, …) is decoded as UTF-8. Use PowerShell for full Unicode.
 - **Azure Cloud Shell** connects with your existing Azure sign-in on this computer (`az login` or `Connect-AzAccount`). It keeps one session open, so the working directory and variables persist between commands. Cloud Shell must have been opened once at [shell.azure.com](https://shell.azure.com) to choose its settings.
 - Stopping a reply ends the running command and every process it started. Background commands end when Roar quits.
+
+## Web search and research
+
+The web tools run in the main process over Chromium's network stack, so they use the system proxy and certificate store. Everything is free and needs no API key.
+
+| `web_search` source | Backend |
+|---|---|
+| `web` (default) | Your SearXNG instance when one is configured; otherwise [Mwmbl](https://mwmbl.org), a free, open-source, non-commercial web index. DuckDuckGo instant answers are added on the first page. |
+| `news` | Your SearXNG instance's news category when configured; otherwise Bing News RSS |
+| `wikipedia` | The MediaWiki search API of the chosen language's Wikipedia |
+| `github` | GitHub repository search (set `GITHUB_TOKEN` or `GH_TOKEN` for a higher rate limit) |
+| `stackoverflow` | Stack Exchange API |
+| `hackernews` | Hacker News search (Algolia) |
+| `arxiv` | arXiv API (requests are spaced three seconds apart, as arXiv asks) |
+
+Domain filters, recency and paging are passed to each backend where it supports them, and applied to the results afterwards in every case. If SearXNG fails or finds nothing, the search falls back to the built-in source and says so.
+
+**SearXNG (local metasearch).** For results aggregated from many engines, run your own [SearXNG](https://docs.searxng.org) and enter its address in **Settings → General → SearXNG address** (or set `ROAR_SEARXNG_URL`). Its JSON output must be enabled in `settings.yml`:
+
+```yaml
+search:
+  formats:
+    - html
+    - json
+```
+
+For example, with Docker: `docker run -d -p 8888:8080 -v ./searxng:/etc/searxng searxng/searxng`. Add `json` to the generated `searxng/settings.yml`, restart the container, and use `http://localhost:8888`.
+
+Page content is processed with [Readability](https://github.com/mozilla/readability) (Firefox Reader View) for the main text, [Turndown](https://github.com/mixmark-io/turndown) with GFM tables for Markdown, [cheerio](https://cheerio.js.org) for parsing, charset detection and CSS selectors, and [unpdf](https://github.com/unjs/unpdf) (pdf.js) for PDFs. Fetched pages are cached for 15 minutes, so paging through a long page or reading a crawled page makes no new request. Binary responses fetched without `save_to` are written to the system temp folder under `roar-downloads`.
 
 ## Static analysis (reverse engineering)
 

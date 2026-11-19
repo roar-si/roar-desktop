@@ -1,4 +1,4 @@
-import { ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, LoaderCircle, Search, SquareTerminal, Terminal, Wrench } from 'lucide-react'
+import { ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, LoaderCircle, Network, Scan, Search, SquareTerminal, Terminal, Wrench } from 'lucide-react'
 import { memo, useState, type ReactNode } from 'react'
 import type { ToolCall } from '@shared/schemas'
 import { cn } from '@/lib/utils'
@@ -12,7 +12,11 @@ const ICONS: Record<string, typeof Terminal> = {
   edit_file: FilePen,
   list_directory: FolderOpen,
   glob: Search,
-  grep: Search
+  grep: Search,
+  web_search: Search,
+  web_fetch: Globe,
+  web_scrape: Scan,
+  web_crawl: Network
 }
 
 const LABELS: Record<string, string> = {
@@ -24,7 +28,11 @@ const LABELS: Record<string, string> = {
   edit_file: 'Edit',
   list_directory: 'List',
   glob: 'Find',
-  grep: 'Search'
+  grep: 'Search',
+  web_search: 'Web search',
+  web_fetch: 'Fetch',
+  web_scrape: 'Scrape',
+  web_crawl: 'Crawl'
 }
 
 function str(value: unknown): string {
@@ -53,6 +61,16 @@ function summary(call: ToolCall): string {
     case 'command_output':
     case 'stop_command':
       return str(input['id'])
+    case 'web_search': {
+      const source = str(input['source'])
+      return `${str(input['query'])}${source && source !== 'web' ? `  (${source})` : ''}`
+    }
+    case 'web_fetch':
+      return `${str(input['method']) && str(input['method']).toUpperCase() !== 'GET' ? `${str(input['method']).toUpperCase()} ` : ''}${str(input['url'])}${input['save_to'] ? `  → ${str(input['save_to'])}` : ''}`
+    case 'web_scrape':
+      return `${str(input['url'])}${input['selector'] ? `  ${str(input['selector'])}` : ''}`
+    case 'web_crawl':
+      return `${str(input['url'])}${typeof input['max_pages'] === 'number' ? `  (≤ ${input['max_pages']} pages)` : ''}`
     default:
       return JSON.stringify(input)
   }

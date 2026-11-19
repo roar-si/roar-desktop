@@ -226,7 +226,12 @@ export const settingsSchema = z.object({
   defaultSystemPrompt: z.string().max(200_000),
   sidebarOpen: z.boolean(),
   /** New chats start in agent mode. */
-  agentByDefault: z.boolean()
+  agentByDefault: z.boolean(),
+  /** A SearXNG instance (with JSON output enabled) that web_search uses for web and news results; empty uses the built-in sources. */
+  searxngUrl: z
+    .string()
+    .max(2048)
+    .refine((value) => value === '' || /^https?:\/\/[^\s/]+/i.test(value), 'Enter an http:// or https:// address, or leave it empty.')
 })
 export type AppSettings = z.infer<typeof settingsSchema>
 export const settingsPatchSchema = settingsSchema.partial()
@@ -240,7 +245,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultModel: null,
   defaultSystemPrompt: '',
   sidebarOpen: true,
-  agentByDefault: true
+  agentByDefault: true,
+  searxngUrl: ''
 }
 
 export const chatRequestMessageSchema = z.object({

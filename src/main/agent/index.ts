@@ -7,6 +7,7 @@ import { CloudShell, type SocketFactory, type TokenSource } from './cloudshell'
 import { ToolError, editFileTool, globTool, grepTool, listDirectoryTool, readFileTool, resolvePath, writeFileTool } from './files'
 import { BackgroundRegistry, runProcess, type BackgroundSnapshot, type ProcessOutcome } from './process'
 import { ShellRegistry, findOnPath, type ShellId, type ShellInfo } from './shells'
+import { WebTools, webDefinitions, webInputs, type WebOptions } from './web'
 
 /** What the model sees of one command's output; the middle of anything longer is elided. */
 const MAX_COMMAND_OUTPUT_CHARS = 40_000
@@ -59,7 +60,8 @@ const inputs = {
     background: z.boolean().optional()
   }),
   command_output: z.object({ id: z.string().min(1), wait_ms: z.number().int().min(0).optional() }),
-  stop_command: z.object({ id: z.string().min(1) })
+  stop_command: z.object({ id: z.string().min(1) }),
+  ...webInputs
 } as const
 type ToolName = keyof typeof inputs
 
@@ -156,7 +158,8 @@ function definitions(shells: ShellInfo[], fallback: ShellInfo): ToolDefinition[]
       name: 'stop_command',
       description: 'Stop a background command (and every process it started).',
       parameters: object({ id: str('The id run_command returned.') }, ['id'])
-    }
+    },
+    ...webDefinitions()
   ]
 }
 
@@ -225,14 +228,17 @@ export class AgentRuntime {
   readonly shells: ShellRegistry
   private readonly background = new BackgroundRegistry()
   private readonly cloudShell: CloudShell
+  readonly web: WebTools
 
   constructor(
     private readonly log: Logger,
     fetchImpl: typeof fetch,
-    socketFactory: SocketFactory = (url) => new WebSocket(url) as unknown as ReturnType<SocketFactory>
+    socketFactory: SocketFactory = (url) => new WebSocket(url) as unknown as ReturnType<SocketFactory>,
+    webOptions: Partial<WebOptions> = {}
   ) {
     this.shells = new ShellRegistry(log)
     this.cloudShell = new CloudShell(azureTokens(this.shells), fetchImpl, socketFactory, log)
+    this.web = new WebTools(fetchImpl, log, { settings: () => ({ searxngUrl: process.env['ROAR_SEARXNG_URL'] ?? '' }), ...webOptions })
   }
 
   /** The directory the agent works in: the requested one if it exists, else the home folder. */
@@ -258,7 +264,7 @@ export class AgentRuntime {
       process.platform === 'win32' ? `${osVersion()} (Windows ${release()}, ${arch()})` : process.platform === 'darwin' ? `macOS (Darwin ${release()}, ${arch()})` : `${osType()} ${release()} (${arch()})`
     const shellLines = shells.map((shell) => `- ${shell.id}${shell.id === fallback.id ? ' (default)' : ''}: ${shell.label}${shell.detail ? ` — ${shell.detail}` : ''}`)
     return [
-      'You are an agent running inside Roar on the user\'s own computer, with full access to it through your tools. You can read, create, edit, move and delete any file or folder anywhere on disk, and run any program or command in any of the shells below.',
+      'You are an agent running inside Roar on the user\'s own computer, with full access to it through your tools. You can read, create, edit, move and delete any file or folder anywhere on disk, run any program or command in any of the shells below, and search, read, scrape and crawl the web.',
       '',
       '# Environment',
       `- Operating system: ${platform}`,
@@ -273,6 +279,7 @@ export class AgentRuntime {
       '# Working style',
       '- Do the work with your tools rather than telling the user what to run.',
       '- Use read_file, write_file, edit_file, list_directory, glob and grep for files; use run_command for everything else.',
+      '- Use web_search for current information, documentation and sources, web_fetch to read pages, PDFs and APIs, web_scrape to pull structured data out of pages, and web_crawl to cover a whole site.',
       '- Read a file before editing it; edit_file needs the exact current text.',
       '- Start servers, watchers and other long-running processes with background: true, then check them with command_output.',
       '- Independent steps can be issued as several tool calls at once.',
@@ -360,6 +367,14 @@ export class AgentRuntime {
         await entry.waitForExit(5000)
         return ok(`Stopped ${args.id}.\n${describeBackground(entry.read())}`)
       }
+      case 'web_search':
+        return this.web.search(input as z.infer<typeof inputs.web_search>, signal)
+      case 'web_fetch':
+        return this.web.fetch(input as z.infer<typeof inputs.web_fetch>, (path) => resolvePath(path, cwd), signal)
+      case 'web_scrape':
+        return this.web.scrape(input as z.infer<typeof inputs.web_scrape>, signal)
+      case 'web_crawl':
+        return this.web.crawl(input as z.infer<typeof inputs.web_crawl>, (path) => resolvePath(path, cwd), signal)
     }
     throw new ToolError(`Unknown tool ${String(name)}`)
   }

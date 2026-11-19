@@ -308,6 +308,49 @@ async function handleGemini(request, response, url, log) {
   return json(response, 404, { error: { code: 404, message: 'Not found', status: 'NOT_FOUND' } })
 }
 
+/** A two-page PDF with real text, its xref offsets computed. */
+function makePdf() {
+  const page = (contents) => `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents ${contents} 0 R >>`
+  const stream = (text) => {
+    const body = `BT /F1 12 Tf 20 150 Td (${text}) Tj ET`
+    return `<< /Length ${body.length} >>\nstream\n${body}\nendstream`
+  }
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    page(6),
+    page(7),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    stream('PDF page one from the web'),
+    stream('PDF page two from the web')
+  ]
+  let pdf = '%PDF-1.4\n'
+  const offsets = []
+  objects.forEach((object, index) => {
+    offsets.push(pdf.length)
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Buffer.from(pdf, 'latin1')
+}
+
+const WEB_ARTICLE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Web fixture article</title></head>
+<body><nav>NAV-LINKS</nav><article><h1>Web fixture article</h1>
+<p>This article is served by the mock server so the agent's web tools can be driven end to end. It is long enough for Reader View to pick it as the main content of the page.</p>
+<h2>Prices</h2><table><thead><tr><th>Item</th><th>Price</th></tr></thead><tbody><tr><td>Widget</td><td>5</td></tr></tbody></table>
+<p>A closing paragraph with <a href="/web/next">a relative link</a> and more words for the readability score.</p></article></body></html>`
+
+const WEB_LIST = '<html><body><ul><li class="item"><a href="/web/1">First item</a></li><li class="item"><a href="/web/2">Second item</a></li></ul></body></html>'
+
+function handleWeb(request, response, url) {
+  if (url.pathname === '/web/article') return void response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(WEB_ARTICLE)
+  if (url.pathname === '/web/list') return void response.writeHead(200, { 'content-type': 'text/html' }).end(WEB_LIST)
+  if (url.pathname === '/web/paper.pdf') return void response.writeHead(200, { 'content-type': 'application/pdf' }).end(makePdf())
+  return json(response, 404, { error: 'unknown web fixture' })
+}
+
 /** Starts the mock on a random local port. `log` collects every chat request body. */
 export async function startMockServer() {
   const log = []
@@ -319,7 +362,9 @@ export async function startMockServer() {
         ? handleAnthropic
         : url.pathname.startsWith('/gemini/')
           ? handleGemini
-          : null
+          : url.pathname.startsWith('/web/')
+            ? handleWeb
+            : null
     if (!route) return json(response, 404, { error: 'unknown route' })
     Promise.resolve(route(request, response, url, log)).catch((error) => {
       if (!response.headersSent) json(response, 500, { error: { message: String(error) } })
@@ -331,7 +376,7 @@ export async function startMockServer() {
   const base = `http://127.0.0.1:${address.port}`
   return {
     log,
-    urls: { openai: `${base}/openai/v1`, anthropic: `${base}/anthropic`, gemini: `${base}/gemini/v1beta` },
+    urls: { openai: `${base}/openai/v1`, anthropic: `${base}/anthropic`, gemini: `${base}/gemini/v1beta`, web: `${base}/web` },
     close: () =>
       new Promise((resolve) => {
         server.closeAllConnections()

@@ -9,7 +9,7 @@ export interface LoggedRequest {
 
 export interface MockServer {
   log: LoggedRequest[]
-  urls: { openai: string; anthropic: string; gemini: string }
+  urls: { openai: string; anthropic: string; gemini: string; web: string }
   close(): Promise<void>
 }
 

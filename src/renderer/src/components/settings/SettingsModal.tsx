@@ -40,6 +40,22 @@ function GeneralTab() {
   const settings = useApp((state) => state.settings)
   const update = useApp((state) => state.updateSettings)
   const [systemPrompt, setSystemPrompt] = useState(settings.defaultSystemPrompt)
+  const [searxngUrl, setSearxngUrl] = useState(settings.searxngUrl)
+  const toast = useApp((state) => state.toast)
+
+  const saveSearxng = async (): Promise<void> => {
+    const value = searxngUrl.trim()
+    if (value === settings.searxngUrl) return
+    if (value !== '' && !/^https?:\/\/[^\s/]+/i.test(value)) {
+      toast('error', 'Enter an http:// or https:// address for SearXNG, or leave it empty.')
+      return
+    }
+    try {
+      await update({ searxngUrl: value })
+    } catch (error) {
+      toast('error', errorMessage(error))
+    }
+  }
 
   return (
     <div className="p-6">
@@ -96,6 +112,20 @@ function GeneralTab() {
       <Row title="Agent mode for new chats" description="The model can read and write files anywhere and run commands in any installed shell. Switch it per chat from the composer.">
         <Toggle label="Agent mode for new chats" checked={settings.agentByDefault} onChange={(agentByDefault) => void update({ agentByDefault })} />
       </Row>
+      <div className="pt-4">
+        <Field
+          label="SearXNG address for web search"
+          hint="Optional. Your own SearXNG instance (for example http://localhost:8888) with the json format enabled; the agent's web and news searches then go through it. Empty uses the built-in free sources. Saved when you leave the field."
+        >
+          <TextInput
+            value={searxngUrl}
+            onChange={(event) => setSearxngUrl(event.target.value)}
+            onBlur={() => void saveSearxng()}
+            placeholder="http://localhost:8888"
+            spellCheck={false}
+          />
+        </Field>
+      </div>
       <div className="pt-4">
         <Field label="Default system prompt" hint="Applied to new chats that don't use a persona. Saved when you leave the field.">
           <TextArea
