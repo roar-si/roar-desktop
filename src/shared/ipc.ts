@@ -29,6 +29,10 @@ export const IPC = {
   appLog: 'app:log',
   stateLoad: 'state:load',
   settingsUpdate: 'settings:update',
+  searchStatus: 'search:status',
+  searchRestart: 'search:restart',
+  searchTest: 'search:test',
+  searchEvent: 'search:event',
   providersSave: 'providers:save',
   providersRemove: 'providers:remove',
   providersFetchModels: 'providers:fetch-models',
@@ -89,6 +93,27 @@ export interface TestResult {
   provider?: ProviderConfig
 }
 
+/** Lifecycle of the SearXNG service that Roar supervises itself. */
+export type SearchServiceState = 'stopped' | 'starting' | 'running' | 'failed'
+
+export interface SearchServiceStatus {
+  state: SearchServiceState
+  /** Loopback base URL while running. */
+  url: string | null
+  pid: number | null
+  startedAt: number | null
+  /** How many times the service has been restarted automatically or on request. */
+  restarts: number
+  error: string | null
+}
+
+export interface SearchTestResult {
+  ok: boolean
+  message: string
+  latencyMs: number
+  results: number
+}
+
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 
 /** The surface exposed to the renderer as `window.roar`. */
@@ -106,6 +131,16 @@ export interface RoarApi {
   }
   settings: {
     update(patch: Partial<AppSettings>): Promise<AppSettings>
+  }
+  search: {
+    /** The current state of the built-in search service. */
+    status(): Promise<SearchServiceStatus>
+    /** Stops and starts the built-in service, resetting its restart backoff. */
+    restart(): Promise<SearchServiceStatus>
+    /** Runs a real query and reports whether results came back. */
+    test(): Promise<SearchTestResult>
+    /** Subscribes to service state changes. */
+    onStatus(listener: (status: SearchServiceStatus) => void): () => void
   }
   providers: {
     save(input: ProviderInput): Promise<ProviderConfig>

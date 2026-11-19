@@ -2,6 +2,7 @@ import { gfm } from '@joplin/turndown-plugin-gfm'
 import { Readability } from '@mozilla/readability'
 import { load, loadBuffer, type CheerioAPI } from 'cheerio'
 import { parseHTML } from 'linkedom'
+import type { AnyNode } from 'domhandler'
 import TurndownService from 'turndown'
 import { ToolError } from '../files'
 import type { HttpResponse } from './http'
@@ -135,28 +136,303 @@ function absolutize($: CheerioAPI, url: string): void {
 const NON_CONTENT = 'script, style, noscript, template, svg, canvas, iframe, object, embed, link, meta'
 
 /**
- * Markdown tables hold only inline content. Cells with lists, paragraphs or
- * code would otherwise be kept as raw HTML by the GFM plugin, so their block
- * structure is flattened to inline text first.
+ * Tables need more than the GFM plugin gives: it copies cells one-to-one, so
+ * rowspans and colspans silently shift every later value into the wrong
+ * column, and block content in a cell makes it fall back to raw HTML. These
+ * helpers build the real grid first, then render it.
  */
-function flattenTableCells($: CheerioAPI): void {
-  $('td, th').each((_, cell) => {
-    const node = $(cell)
-    // Elements are unwrapped in place (their children moved, not re-parsed), so nested matches stay attached.
-    node.find('br').replaceWith(' ')
-    node.find('pre, code').each((__, item) => {
-      $(item).replaceWith($('<span></span>').text($(item).text()))
-    })
-    node.find('li').each((__, item) => {
-      $(item).append('; ')
-    })
-    node.find('ul, ol, li, p, div, section, h1, h2, h3, h4, h5, h6, blockquote, dl, dt, dd, figure, figcaption').each((__, item) => {
-      const element = $(item)
-      element.after(' ')
-      element.replaceWith(element.contents())
-    })
-    node.find('hr, style').remove()
+type Align = 'left' | 'center' | 'right' | undefined
+
+interface TableCell {
+  /** Plain text, with nested tables flattened to a readable line. */
+  text: string
+  /** Inline Markdown for the cell (links, emphasis, code preserved). */
+  markdown: string
+  header: boolean
+  colspan: number
+  rowspan: number
+  align: Align
+}
+
+interface TableSlot {
+  cell: TableCell
+  /** False for the slots a spanning cell covers beyond its top-left one. */
+  origin: boolean
+}
+
+export interface ParsedTable {
+  caption: string
+  columns: number
+  /** Slot matrix; every row has `columns` entries. */
+  rows: Array<Array<TableSlot | null>>
+  /** Number of leading rows that form the table's header. */
+  headerRows: number
+  aligns: Align[]
+  /** True when the grid exceeded the safety budget and was cut short. */
+  truncated: boolean
+}
+
+/** A marker that survives Turndown so a <br> can become an explicit <br> inside a cell. */
+const BREAK_TOKEN = 'ROARBRK7Q'
+/**
+ * A single colspan is capped separately, but rows × cells × colspan can still
+ * describe millions of slots. The whole grid is bounded as well: a table
+ * beyond this is flattened to plain text instead of exhausting memory.
+ */
+const MAX_TABLE_COLUMNS = 512
+const MAX_TABLE_CELLS = 50_000
+
+function parseSpan(value: string | undefined, fallback: number, max: number): number {
+  if (value === undefined) return fallback
+  const number = Number.parseInt(value.trim(), 10)
+  if (!Number.isFinite(number) || number < 1) return fallback
+  return Math.min(number, max)
+}
+
+function alignmentOf($: CheerioAPI, cell: AnyNode): Align {
+  const node = $(cell)
+  const declared = (node.attr('align') ?? '').trim().toLowerCase()
+  if (declared === 'left' || declared === 'center' || declared === 'right') return declared
+  const style = node.attr('style') ?? ''
+  const match = /text-align\s*:\s*(left|center|right)/i.exec(style)
+  return match?.[1] ? (match[1].toLowerCase() as 'left' | 'center' | 'right') : undefined
+}
+
+function directRows($: CheerioAPI, table: AnyNode): AnyNode[] {
+  const self = $(table)[0]
+  return $(table)
+    .find('tr')
+    .toArray()
+    .filter((row) => $(row).closest('table')[0] === self)
+}
+
+function captionOf($: CheerioAPI, table: AnyNode): string {
+  return $(table).children('caption').first().text().replace(/\s+/g, ' ').trim()
+}
+
+/** A nested table cannot be a Markdown table inside a Markdown cell, so it becomes a compact line. */
+function nestedTableText($: CheerioAPI, table: AnyNode, depth: number): string {
+  if (depth > 6) return ''
+  const parsed = parseTable($, table, 'text', depth + 1)
+  return parsed.rows
+    .map((row) => row.map((slot) => (slot?.origin ? slot.cell.text : '')).filter(Boolean).join(' · '))
+    .filter(Boolean)
+    .join(' / ')
+}
+
+function cellPlainText($: CheerioAPI, cell: AnyNode, depth: number): string {
+  const clone = $(cell).clone()
+  clone.find('table').each((_, nested) => {
+    $(nested).replaceWith($('<span></span>').text(` ${nestedTableText($, nested, depth)} `))
   })
+  clone.find(NON_CONTENT).remove()
+  clone.find('br').replaceWith(' ')
+  // Lists and blocks are separated so their words cannot run together.
+  clone.find('li').each((_, item) => {
+    $(item).append('; ')
+  })
+  clone.find('p, div, section, article, aside, header, footer, h1, h2, h3, h4, h5, h6, blockquote, dl, dt, dd, figcaption, caption, pre').each((_, block) => {
+    $(block).before(' ').after(' ')
+  })
+  return clone
+    .text()
+    .replace(/\s+/g, ' ')
+    .replace(/(?:;\s*)+$/, ';')
+    .replace(/;\s*;/g, ';')
+    .trim()
+}
+
+function cellMarkdown($: CheerioAPI, cell: AnyNode, depth: number): string {
+  const clone = $(cell).clone()
+  clone.find('table').each((_, nested) => {
+    $(nested).replaceWith($('<span></span>').text(` [${nestedTableText($, nested, depth)}] `))
+  })
+  clone.find(NON_CONTENT).remove()
+  clone.find('hr, style').remove()
+  // A fenced block cannot live in a GFM table cell: its lines would be read as
+  // table rows and the fence would show literally. Each pre block becomes
+  // inline code, one span per line, joined by <br>, so the code and its line
+  // structure survive inside the cell.
+  let blockPrefix = 'ROARPRB'
+  while (($(cell).html() ?? '').includes(blockPrefix)) blockPrefix += 'X'
+  const blocks: string[] = []
+  clone.find('pre').each((_, pre) => {
+    const block = $(pre).clone()
+    block.find('br').replaceWith($('<span></span>').text('\n'))
+    const text = block.text().replace(/\r/g, '').replace(/\n+$/, '')
+    // The fence must be longer than any backtick run in the content.
+    const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length))
+    const fence = '`'.repeat(longest + 1)
+    const code = text
+      .split('\n')
+      .map((line) => `${fence}${line.trim() === '' ? ' ' : line}${fence}`)
+      .join(BREAK_TOKEN)
+    blocks.push(code)
+    $(pre).replaceWith($('<span></span>').text(` ${blockPrefix}${blocks.length - 1}Q `))
+  })
+  clone.find('br').replaceWith($('<span></span>').text(BREAK_TOKEN))
+  const html = clone.html() ?? ''
+  let markdown = markdownConverter()
+    .turndown(html)
+    .replace(/\r/g, '')
+  blocks.forEach((code, index) => {
+    markdown = markdown.split(`${blockPrefix}${index}Q`).join(code)
+  })
+  markdown = markdown
+    // Turndown pads list markers to the width of the marker; inside one cell
+    // the extra spaces only add noise.
+    .replace(/^(\s*)[-*+]\s{2,}/gm, '$1- ')
+    .replace(/^(\s*)(\d+)\.\s{2,}/gm, '$1$2. ')
+    .replace(new RegExp(`\\s*${BREAK_TOKEN}\\s*`, 'g'), '<br>')
+    .replace(/^\s+|\s+$/g, '')
+  return markdown
+}
+
+function parseTable($: CheerioAPI, table: AnyNode, mode: 'text' | 'markdown', depth = 0): ParsedTable {
+  const rows = directRows($, table)
+  const matrix: Array<Array<TableSlot | null>> = rows.map(() => [])
+  let headerRows = 0
+  let leading = true
+  let cellsUsed = 0
+  let truncated = false
+
+  rows.forEach((row, rowIndex) => {
+    const cells = $(row).children('th, td').toArray()
+    const inHead = $(row).closest('thead').length > 0
+    const allHeader = cells.length > 0 && cells.every((cell) => $(cell).is('th'))
+    if (leading && (inHead || allHeader)) headerRows = rowIndex + 1
+    else leading = false
+
+    let column = 0
+    for (const element of cells) {
+      while (matrix[rowIndex]?.[column]) column++
+      if (column >= MAX_TABLE_COLUMNS || cellsUsed >= MAX_TABLE_CELLS) {
+        truncated = true
+        break
+      }
+      const node = $(element)
+      const cell: TableCell = {
+        text: cellPlainText($, element, depth),
+        markdown: mode === 'markdown' ? cellMarkdown($, element, depth) : '',
+        header: node.is('th'),
+        colspan: parseSpan(node.attr('colspan'), 1, Math.min(100, MAX_TABLE_COLUMNS - column)),
+        rowspan: parseSpan(node.attr('rowspan'), 1, Math.max(1, rows.length - rowIndex)),
+        align: alignmentOf($, element)
+      }
+      // Never let a span push the grid past the budget.
+      const span = Math.min(cell.colspan, MAX_TABLE_COLUMNS - column)
+      const rowspan = Math.min(cell.rowspan, Math.max(1, Math.floor((MAX_TABLE_CELLS - cellsUsed) / span)))
+      cell.colspan = span
+      cell.rowspan = rowspan
+      cellsUsed += span * Math.min(rowspan, rows.length - rowIndex)
+      for (let dr = 0; dr < rowspan && rowIndex + dr < rows.length; dr++) {
+        for (let dc = 0; dc < span; dc++) {
+          matrix[rowIndex + dr] ??= []
+          const target = matrix[rowIndex + dr]!
+          if (!target[column + dc]) target[column + dc] = { cell, origin: dr === 0 && dc === 0 }
+        }
+      }
+      column += span
+    }
+  })
+
+  const columns = Math.min(MAX_TABLE_COLUMNS, matrix.reduce((max, row) => Math.max(max, row.length), 0))
+  for (const row of matrix) {
+    for (let column = 0; column < columns; column++) row[column] ??= null
+  }
+  const aligns: Align[] = Array.from({ length: columns }, (_, column) => {
+    for (const row of matrix) {
+      const align = row[column]?.cell.align
+      if (align) return align
+    }
+    return undefined
+  })
+  return { caption: captionOf($, table), columns, rows: matrix, headerRows, aligns, truncated }
+}
+
+function escapeCell(text: string): string {
+  return text.replace(/\|/g, '\\|').replace(/\r?\n+/g, '<br>').trim()
+}
+
+function tableRow(cells: string[]): string {
+  return `| ${cells.map(escapeCell).join(' | ')} |`
+}
+
+function separator(aligns: Align[]): string {
+  return `| ${aligns.map((align) => (align === 'left' ? ':---' : align === 'center' ? ':---:' : align === 'right' ? '---:' : '---')).join(' | ')} |`
+}
+
+/** A table flattened to "row / row" text, for a grid too large to render as pipes. */
+function flattenedTable(parsed: ParsedTable): string {
+  return parsed.rows
+    .map((row) => row.map((slot) => (slot?.origin ? slot.cell.text : '')).filter(Boolean).join(' · '))
+    .filter(Boolean)
+    .join(' / ')
+}
+
+/** Renders a table as a GFM pipe table, expanding spanning cells across the grid. */
+export function tableToMarkdown($: CheerioAPI, table: AnyNode): string {
+  const parsed = parseTable($, table, 'markdown')
+  if (parsed.columns === 0) return ''
+  if (parsed.truncated) return flattenedTable(parsed)
+
+  const header = Array.from({ length: parsed.columns }, (_, column) => {
+    if (parsed.headerRows === 0) return ''
+    const labels: string[] = []
+    for (let row = 0; row < parsed.headerRows; row++) {
+      const slot = parsed.rows[row]?.[column]
+      const value = slot?.cell.markdown.trim() ?? ''
+      if (value && !labels.includes(value)) labels.push(value)
+    }
+    return labels.join(' / ')
+  })
+
+  const body = parsed.rows.slice(parsed.headerRows).filter((row) => row.some((slot) => slot?.origin))
+  const lines: string[] = []
+  if (parsed.caption) lines.push(`*${parsed.caption}*`, '')
+  lines.push(tableRow(header), separator(parsed.aligns))
+  for (const row of body) {
+    lines.push(tableRow(row.map((slot) => (slot?.origin ? slot.cell.markdown : ''))))
+  }
+  return lines.join('\n')
+}
+
+/** A table as plain rows of tab-separated cells, for the text format. */
+export function tableToText($: CheerioAPI, table: AnyNode): string {
+  const parsed = parseTable($, table, 'text')
+  if (parsed.columns === 0) return ''
+  if (parsed.truncated) return flattenedTable(parsed)
+  const lines: string[] = []
+  if (parsed.caption) lines.push(parsed.caption)
+  for (const row of parsed.rows) {
+    lines.push(row.map((slot) => (slot?.origin ? slot.cell.text : '')).join('\t'))
+  }
+  return lines.join('\n')
+}
+
+/** The structured form returned by web_scrape's tables extraction. */
+export function tableData($: CheerioAPI, table: AnyNode): { caption?: string; headers: string[]; rows: string[][]; align?: string[] } {
+  const parsed = parseTable($, table, 'text')
+  const headers = Array.from({ length: parsed.columns }, (_, column) => {
+    if (parsed.headerRows === 0) return ''
+    const labels: string[] = []
+    for (let row = 0; row < parsed.headerRows; row++) {
+      const value = parsed.rows[row]?.[column]?.cell.text ?? ''
+      if (value && !labels.includes(value)) labels.push(value)
+    }
+    return labels.join(' / ')
+  })
+  const rows = parsed.rows
+    .slice(parsed.headerRows)
+    .filter((row) => row.some((slot) => slot?.origin))
+    .map((row) => row.map((slot) => (slot?.origin ? slot.cell.text : '')))
+  const result: { caption?: string; headers: string[]; rows: string[][]; align?: string[] } = {
+    ...(parsed.caption ? { caption: parsed.caption } : {}),
+    headers,
+    rows
+  }
+  if (parsed.aligns.some((align) => align !== undefined)) result.align = parsed.aligns.map((align) => align ?? '')
+  return result
 }
 
 let turndown: TurndownService | null = null
@@ -186,12 +462,79 @@ function markdownConverter(): TurndownService {
   return service
 }
 
+/**
+ * The prefix a continued line needs to stay inside the same container as the
+ * line a table was found on: blockquote markers are kept, and a list marker or
+ * indentation becomes spaces of the same width.
+ */
+function continuationPrefix(before: string): string {
+  let out = ''
+  let index = 0
+  while (index < before.length) {
+    const char = before[index] ?? ''
+    if (char === '>') {
+      out += '> '
+      index += 1
+      if (before[index] === ' ') index += 1
+      continue
+    }
+    if (char === ' ' || char === '\t') {
+      out += ' '
+      index += 1
+      continue
+    }
+    const marker = /^(?:[-*+]|\d+[.)])/.exec(before.slice(index))
+    out += ' '.repeat(marker ? marker[0].length : 1)
+    index += marker ? marker[0].length : 1
+  }
+  return out
+}
+
+/**
+ * Puts a rendered table where its placeholder is, keeping it inside the list
+ * item or blockquote the source table belonged to. (Replacing the placeholder
+ * with a bare multi-line string would break the table out of that container.)
+ */
+function insertTable(markdown: string, token: string, table: string): string {
+  return markdown
+    .split('\n')
+    .flatMap((line) => {
+      const at = line.indexOf(token)
+      if (at === -1) return [line]
+      const lines = table.split('\n')
+      const prefix = continuationPrefix(line.slice(0, at))
+      return [
+        line.slice(0, at) + (lines[0] ?? ''),
+        ...lines.slice(1).map((entry) => `${prefix}${entry}`),
+        line.slice(at + token.length)
+      ]
+    })
+    .join('\n')
+}
+
 /** Converts an HTML fragment to GitHub-flavoured Markdown; with baseUrl, relative links become absolute. */
 export function htmlToMarkdown(html: string, baseUrl?: string): string {
   const $ = load(html)
   if (baseUrl) absolutize($, baseUrl)
-  flattenTableCells($)
-  const markdown = markdownConverter().turndown($.html())
+
+  // Tables are rendered independently so spans can be expanded and inline
+  // formatting kept. Placeholders survive Turndown untouched and are swapped
+  // for the finished table afterwards.
+  const tables = $('table')
+    .toArray()
+    .filter((table) => $(table).parents('table').length === 0)
+  let prefix = 'ROARTBLX'
+  while ($.html().includes(prefix)) prefix += 'X'
+  const tokens = tables.map((_, index) => `${prefix}${index}QZ`)
+  const rendered = tables.map((table) => tableToMarkdown($, table))
+  tables.forEach((table, index) => {
+    $(table).replaceWith($('<p></p>').text(tokens[index] ?? ''))
+  })
+
+  let markdown = markdownConverter().turndown($.html())
+  tokens.forEach((token, index) => {
+    markdown = insertTable(markdown, token, rendered[index] ?? '')
+  })
   return markdown.replace(/\n{3,}/g, '\n\n').trim()
 }
 
@@ -200,10 +543,20 @@ const BLOCK_TAGS = new Set([
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre', 'section', 'table', 'tr', 'ul'
 ])
 
-/** Plain text with line breaks where the blocks of the page break. */
+/** Plain text with line breaks where the blocks of the page break, and tables as tab-separated rows. */
 export function htmlToText(html: string): string {
   const $ = load(html)
   $(NON_CONTENT).remove()
+  // Replace tables with text lines first; the walker tree below is plain nodes.
+  $('table').each((_, table) => {
+    const lines = tableToText($, table).split('\n')
+    const replacement = $('<div></div>')
+    lines.forEach((line, index) => {
+      if (index > 0) replacement.append('<br>')
+      replacement.append($('<span></span>').text(line))
+    })
+    $(table).replaceWith(replacement)
+  })
   const parts: string[] = []
   interface Node {
     type: string
@@ -213,24 +566,32 @@ export function htmlToText(html: string): string {
   }
   const walk = (nodes: Node[]): void => {
     for (const node of nodes) {
-      if (node.type === 'text') parts.push((node.data ?? '').replace(/\s+/g, ' '))
+      if (node.type === 'text') parts.push((node.data ?? '').replace(/[^\S\t\n]+/g, ' '))
       else if (node.type === 'tag' || node.type === 'root') {
+        // <br> is a line break inside the block, not a block of its own.
+        if (node.name === 'br') {
+          parts.push('\n')
+          continue
+        }
         const block = node.name !== undefined && BLOCK_TAGS.has(node.name)
         if (block) parts.push('\n')
-        if (node.name === 'td' || node.name === 'th') parts.push('\t')
         walk(node.children ?? [])
         if (block) parts.push('\n')
       }
     }
   }
   walk($.root().toArray() as unknown as Node[])
-  return parts
+  const lines = parts
     .join('')
     .split('\n')
-    .map((line) => line.replace(/[ \t]+/g, (run) => (run.includes('\t') ? '\t' : ' ')).trim())
+    // Collapse runs of spaces (HTML layout whitespace) and trim them from the
+    // line edges, but keep tabs: they separate table cells, and an empty cell
+    // at either end of a row ("a\t\tc", "\tb\t") must not disappear.
+    .map((line) => line.replace(/ {2,}/g, ' ').replace(/^ +| +$/g, ''))
+  return lines
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
-    .trim()
+    .replace(/^\n+|\n+$/g, '')
 }
 
 /* ───────────── Metadata and links ───────────── */

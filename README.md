@@ -74,8 +74,8 @@ The web tools run in the main process over Chromium's network stack, so they use
 
 | `web_search` source | Backend |
 |---|---|
-| `web` (default) | Your SearXNG instance when one is configured; otherwise [Mwmbl](https://mwmbl.org), a free, open-source, non-commercial web index. DuckDuckGo instant answers are added on the first page. |
-| `news` | Your SearXNG instance's news category when configured; otherwise Bing News RSS |
+| `web` (default) | The built-in SearXNG service (see below); otherwise [Mwmbl](https://mwmbl.org), a free, open-source, non-commercial web index. DuckDuckGo instant answers are added on the first page. |
+| `news` | The SearXNG news category; otherwise Bing News RSS |
 | `wikipedia` | The MediaWiki search API of the chosen language's Wikipedia |
 | `github` | GitHub repository search (set `GITHUB_TOKEN` or `GH_TOKEN` for a higher rate limit) |
 | `stackoverflow` | Stack Exchange API |
@@ -84,7 +84,21 @@ The web tools run in the main process over Chromium's network stack, so they use
 
 Domain filters, recency and paging are passed to each backend where it supports them, and applied to the results afterwards in every case. If SearXNG fails or finds nothing, the search falls back to the built-in source and says so.
 
-**SearXNG (local metasearch).** For results aggregated from many engines, run your own [SearXNG](https://docs.searxng.org) and enter its address in **Settings → General → SearXNG address** (or set `ROAR_SEARXNG_URL`). Its JSON output must be enabled in `settings.yml`:
+### Built-in search service
+
+Roar ships its own [SearXNG](https://github.com/searxng/searxng) instance, so aggregated results from dozens of engines work out of the box — no Docker, no Python install, no account. It is the default (`Settings → General → Web search results → Built-in`).
+
+- **Self-contained bundle**: a pinned SearXNG commit (`resources/searxng/app`), a pinned CPython runtime (`resources/searxng/python`) and hash-locked Python wheels (`resources/searxng/site`). Nothing is downloaded or installed on the customer's machine. The unpacked bundle is about 165 MB; the installer compresses it.
+- **Private by construction**: the service binds to `127.0.0.1` on a fresh ephemeral port each launch, with the rate limiter, metrics and public-instance features off, image proxying off, and a generated HMAC secret. The secret (`search/secret.key`) and the generated `settings.yml` that embeds it are written owner-only, and their folder is owner-only as well. Only Roar talks to it.
+- **Supervised lifecycle**: the app starts it in the background and the agent picks it up as soon as it is ready; if it is still starting (or unavailable) the agent uses the fallback sources and tells the model why. A runner protocol reports real readiness (not a guessed timeout), `/healthz` is polled every 15 s (three misses restart it), and crashes restart with exponential backoff capped at 30 s. The child exits on its own if the parent dies (stdin EOF watchdog), so no orphaned servers survive a crash or an update.
+- **One instance**: a single-instance lock means one service per user session. Restart it from **Settings → General → Built-in search service → Restart**, and verify it with **Test** (a real query against real engines).
+- **Platforms**: Windows x64, macOS (Apple silicon and Intel) and Linux (x64 and arm64) are supported. The bundle is prepared on the platform it ships for, because pip resolves environment markers against the running interpreter.
+- **Mutable state** lives with the rest of your data in the app data folder under `search/`: generated `settings.yml`, the secret, `limiter.toml`, and the SQLite caches. It is recreated if deleted.
+- **Licensing**: SearXNG is AGPL-3.0. Its complete corresponding source and license are shipped in `resources/searxng/app`; `resources/searxng/NOTICE.md` lists every bundled component and its license. SearXNG runs as a separate process, not linked into Roar.
+
+**Building from source.** The bundle is generated, not checked in. Run `npm run search:prepare` once (the `dist` scripts do it automatically); it downloads only checksum-pinned artifacts and installs them into `resources/searxng`. The bundle records the SearXNG commit, Python runtime and `requirements.lock` hash in `manifest.json`, and is rebuilt automatically when any of them changes (`--force` rebuilds regardless). `npm run search:check` validates an existing bundle. Requires Node 22+ and a system `tar`.
+
+**Using an external instance instead.** Choose **External** and enter the address of a SearXNG you run yourself. Its JSON output must be enabled in `settings.yml`:
 
 ```yaml
 search:
@@ -95,7 +109,15 @@ search:
 
 For example, with Docker: `docker run -d -p 8888:8080 -v ./searxng:/etc/searxng searxng/searxng`. Add `json` to the generated `searxng/settings.yml`, restart the container, and use `http://localhost:8888`.
 
+**Overrides** (tests, portable installs, deployments): `ROAR_SEARXNG_URL` points every search at an explicit instance and keeps the built-in process stopped; it wins over the setting. `ROAR_SEARXNG_HOME` points the service at a bundle outside the app.
+
+**Troubleshooting.** Status and error text are shown in **Settings → General**. If it says the bundle is missing, run `npm run search:prepare`. If it is running but **Test** reports no results, the machine's network or a filtering proxy is likely blocking the engines; searching still works through the built-in fallback sources.
+
 Page content is processed with [Readability](https://github.com/mozilla/readability) (Firefox Reader View) for the main text, [Turndown](https://github.com/mixmark-io/turndown) with GFM tables for Markdown, [cheerio](https://cheerio.js.org) for parsing, charset detection and CSS selectors, and [unpdf](https://github.com/unjs/unpdf) (pdf.js) for PDFs. Fetched pages are cached for 15 minutes, so paging through a long page or reading a crawled page makes no new request. Binary responses fetched without `save_to` are written to the system temp folder under `roar-downloads`.
+
+Tables survive the conversion even when they are irregular: merged cells (`rowspan`/`colspan`) are expanded so their content stays in every cell they cover, a cell's paragraphs, lists, line breaks and code are preserved (a code block becomes inline code, one span per line, since a fence cannot survive a pipe-table cell), a table nested in a cell is folded into that cell as compact text, and a table inside a list item or blockquote stays inside it instead of breaking out to the left margin. The plain-text format keeps tabs and empty cells. Absurd spans and pathologically wide grids are bounded, degrading to flattened text rather than exhausting memory.
+
+The tools talk to the network through Electron's `net.request`, not `net.fetch`: both share Chromium's proxy, certificate and cookie handling, but only `net.request` reports each redirect hop and the final URL (and `net.fetch` with `redirect: "manual"` throws in Electron).
 
 ## Static analysis (reverse engineering)
 
@@ -132,12 +154,17 @@ Requires Node.js 22.12 or later.
 
 ```sh
 npm install
-npm run dev          # run with hot reload
+npm run search:prepare   # assemble the bundled SearXNG service (once; also run by the dist scripts)
+npm run dev              # run with hot reload
 npm run typecheck
-npm test             # unit tests (adapters run against a local mock of all three APIs)
-npm run test:e2e     # builds, then drives the real app end to end
-npm run dist         # Windows installer in dist/ (dist:mac, dist:linux for other platforms)
+npm test                 # unit tests (adapters run against a local mock of all three APIs)
+npm run test:e2e         # builds, then drives the real app end to end
+npm run test:network     # drives Electron's real network stack against public endpoints
+npm run search:check     # validate the assembled search bundle
+npm run dist             # Windows installer in dist/ (dist:mac, dist:linux for other platforms)
 ```
+
+`npm test` includes integration tests that start the bundled SearXNG service and run real searches against its engines; they are skipped when the bundle has not been prepared. `npm run test:e2e` also waits for the service to start, restarts it from the settings screen, and asserts the whole app produces no errors in the main-process log. `npm run test:network` exercises Chromium's transport for real — redirect chains (same- and cross-origin), TLS trust and rejection of expired and self-signed certificates, every supported HTTP method, gzip decoding, status passthrough, a streaming download to disk, timeouts, refused connections, DNS failures, and a `web_fetch` redirect through the same client the agent uses.
 
 To run the end-to-end suite against a packaged build, set `ROAR_E2E_EXE`, for example `ROAR_E2E_EXE=dist/win-unpacked/Roar.exe`.
 
@@ -149,6 +176,7 @@ Everything is stored locally in the app data folder (shown in **Settings → Dat
 - `secrets.json`: encrypted keys and headers.
 - `conversations/`: one file per chat.
 - `attachments/`
+- `search/`: the built-in search service's generated settings, secret and caches. Deleting it resets the service; it is recreated on the next launch.
 - `logs/`
 
 To relocate the data folder, set `ROAR_USER_DATA`.

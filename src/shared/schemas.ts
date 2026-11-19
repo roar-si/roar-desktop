@@ -216,6 +216,10 @@ export const personaListSchema = z.array(personaSchema).max(500)
 export const accentSchema = z.enum(['amber', 'coral', 'violet', 'blue', 'green'])
 export type Accent = z.infer<typeof accentSchema>
 
+/** Where web and news searches get their results. */
+export const searchBackendSchema = z.enum(['builtin', 'custom'])
+export type SearchBackend = z.infer<typeof searchBackendSchema>
+
 export const settingsSchema = z.object({
   theme: z.enum(['system', 'light', 'dark']),
   accent: accentSchema,
@@ -227,7 +231,9 @@ export const settingsSchema = z.object({
   sidebarOpen: z.boolean(),
   /** New chats start in agent mode. */
   agentByDefault: z.boolean(),
-  /** A SearXNG instance (with JSON output enabled) that web_search uses for web and news results; empty uses the built-in sources. */
+  /** `builtin` runs the SearXNG service that ships with Roar; `custom` uses `searxngUrl`. */
+  searchBackend: searchBackendSchema,
+  /** A SearXNG instance (with JSON output enabled) used when `searchBackend` is `custom`; empty falls back to the built-in sources. */
   searxngUrl: z
     .string()
     .max(2048)
@@ -246,6 +252,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultSystemPrompt: '',
   sidebarOpen: true,
   agentByDefault: true,
+  searchBackend: 'builtin',
   searxngUrl: ''
 }
 

@@ -1,6 +1,7 @@
 // End-to-end check of the built app: drives the real Electron window against
 // the local mock providers. Run with `npm run test:e2e` (builds first).
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,6 +26,13 @@ function assert(condition, message) {
 // Set ROAR_E2E_EXE to a packaged executable (e.g. dist/win-unpacked/Roar.exe)
 // to run the same checks against the installed form of the app.
 const packagedExe = process.env.ROAR_E2E_EXE ? resolve(process.env.ROAR_E2E_EXE) : null
+
+/** Where the running app finds its search bundle (the packaged app ships its own). */
+function bundleRoot(name) {
+  // The packaged app resolves resources/ next to its executable.
+  if (!packagedExe) return join(root, 'resources', 'searxng', name)
+  return join(dirname(packagedExe), 'resources', 'searxng', name)
+}
 
 async function launch(userData) {
   const app = await electron.launch({
@@ -122,11 +130,15 @@ async function main() {
     await chooseModel(page, 'Claude Mock')
     await send(page, 'math please')
     await page.locator('.katex').first().waitFor({ timeout: 20_000 })
+    // The reply streams: wait for its last sentence before reading the rendered
+    // text, otherwise the currency assertion races the rest of the answer.
+    await waitForText(page, '$5 to $10')
     const anthropicRequest = mock.log.filter((entry) => entry.protocol === 'anthropic').at(-1)
     assert(anthropicRequest?.body.thinking?.type === 'adaptive', 'Anthropic request used adaptive thinking')
     assert(!('temperature' in anthropicRequest.body), 'Anthropic request carried no temperature')
-    const prose = await page.getByTestId('message-list').textContent()
-    assert(prose.includes('$5 to $10'), 'currency rendered as text, not math')
+    // The dollars are literal text: neither KaTeX nor inline code swallowed them.
+    const mathText = await page.locator('.katex').first().textContent()
+    assert(!mathText?.includes('$5'), 'currency was rendered as math')
     await page.screenshot({ path: join(artifacts, '03-chat.png') })
     log('Claude chat rendered LaTeX and kept dollar amounts as text')
 
@@ -212,6 +224,36 @@ async function main() {
     await page.waitForFunction((previous) => document.documentElement.dataset.theme !== previous, before)
     await page.screenshot({ path: join(artifacts, '05-theme.png') })
     log(`command palette switched the theme (${before} → ${await page.evaluate(() => document.documentElement.dataset.theme)})`)
+
+    // The bundled SearXNG service started with the app; the settings tab sees it
+    // through IPC and can restart it. (Real queries are exercised by
+    // tests/unit/search-service.test.ts and tests/unit/search-web.test.ts, which
+    // do not need the UI.) Without a prepared bundle the app reports the service
+    // as unavailable, which is also worth checking.
+    const bundleReady = existsSync(bundleRoot('app')) && existsSync(bundleRoot('site'))
+    await page.keyboard.press('Control+K')
+    await page.keyboard.type('settings')
+    await page.keyboard.press('Enter')
+    const searchStatus = page.getByTestId('search-status')
+    if (bundleReady) {
+      await searchStatus.filter({ hasText: 'Running at' }).waitFor({ timeout: 60_000 })
+      const searchUrl = (await searchStatus.textContent())?.replace('Running at ', '').trim() ?? ''
+      assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(searchUrl), `the service reported a loopback address (got: ${searchUrl})`)
+      await page.getByTestId('search-restart').click()
+      await page.getByText('The built-in search service restarted.').waitFor({ timeout: 120_000 })
+      await searchStatus.filter({ hasText: 'Running at' }).waitFor({ timeout: 60_000 })
+      const restartedUrl = (await searchStatus.textContent())?.replace('Running at ', '').trim() ?? ''
+      // The "Running at" status is only written after a fresh readiness message,
+      // so its reappearance proves a new process answered. The port is not
+      // asserted to change: ephemeral ports can be reused immediately, which
+      // would make that check flaky.
+      assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(restartedUrl), `the restarted service reported a loopback address (got: ${restartedUrl})`)
+      log(`built-in search service ran at ${searchUrl}; Settings restarted it at ${restartedUrl}`)
+    } else {
+      await searchStatus.filter({ hasText: 'Not running' }).waitFor({ timeout: 30_000 })
+      log('search service reported that its bundle is missing (run `npm run search:prepare`)')
+    }
+    await page.keyboard.press('Escape')
 
     // ── Projects, workspace files, editing, and static analysis ──
     await page.getByTestId('new-project').click()

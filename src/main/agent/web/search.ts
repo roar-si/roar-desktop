@@ -1,6 +1,6 @@
 import { load } from 'cheerio'
 import { ToolError } from '../files'
-import { requestJson, requestText } from './http'
+import { requestJson, requestText, type HttpClient } from './http'
 
 export const SEARCH_SOURCES = ['web', 'news', 'wikipedia', 'github', 'stackoverflow', 'hackernews', 'arxiv'] as const
 export type SearchSource = (typeof SEARCH_SOURCES)[number]
@@ -66,6 +66,8 @@ export const DEFAULT_ENDPOINTS: SearchEndpoints = {
 export interface SearchSettings {
   /** A SearXNG instance with the JSON format enabled; used for web and news when set. */
   searxngUrl: string
+  /** Explains a selected-but-unavailable SearXNG service, shown with fallback results. */
+  searxngHint?: string
   /** Raises GitHub's rate limit when present. */
   githubToken?: string
 }
@@ -113,7 +115,7 @@ function siteOperators(domains: string[]): string {
 /* ───────────── Engines ───────────── */
 
 interface EngineContext {
-  fetch: typeof fetch
+  client: HttpClient
   signal: AbortSignal
   endpoints: SearchEndpoints
   settings: SearchSettings
@@ -131,7 +133,7 @@ async function searxng(base: string, query: SearchQuery, context: EngineContext,
   if (query.language) url.searchParams.set('language', query.language)
   let data: Record<string, unknown>
   try {
-    data = await requestJson<Record<string, unknown>>(context.fetch, { url: url.toString() }, context.signal)
+    data = await requestJson<Record<string, unknown>>(context.client, { url: url.toString() }, context.signal)
   } catch (error) {
     if (error instanceof ToolError && / 403 /.test(error.message)) {
       throw new ToolError(`${error.message}\nThe SearXNG instance refuses JSON. Add "json" to search.formats in its settings.yml and restart it.`)
@@ -180,7 +182,7 @@ async function searxng(base: string, query: SearchQuery, context: EngineContext,
 async function mwmbl(query: SearchQuery, context: EngineContext): Promise<EngineResult> {
   const url = new URL(context.endpoints.mwmbl)
   url.searchParams.set('s', query.query)
-  const data = await requestJson<unknown>(context.fetch, { url: url.toString() }, context.signal)
+  const data = await requestJson<unknown>(context.client, { url: url.toString() }, context.signal)
   const joined = (value: unknown): string =>
     (Array.isArray(value) ? value : [])
       .map((part) => (part && typeof part === 'object' ? String((part as Record<string, unknown>)['value'] ?? '') : ''))
@@ -203,7 +205,7 @@ async function instantAnswer(query: string, context: EngineContext): Promise<Sea
   url.searchParams.set('no_html', '1')
   url.searchParams.set('skip_disambig', '1')
   url.searchParams.set('no_redirect', '1')
-  const data = await requestJson<Record<string, unknown>>(context.fetch, { url: url.toString() }, context.signal)
+  const data = await requestJson<Record<string, unknown>>(context.client, { url: url.toString() }, context.signal)
   const answers: SearchAnswer[] = []
   const text = (key: string): string => (typeof data[key] === 'string' ? (data[key] as string).trim() : '')
   if (text('Answer')) answers.push({ title: `Answer${text('AnswerType') ? ` (${text('AnswerType')})` : ''}`, text: text('Answer') })
@@ -225,7 +227,7 @@ async function bingNews(query: SearchQuery, context: EngineContext): Promise<Eng
   if (query.page > 1) url.searchParams.set('first', String((query.page - 1) * 10 + 1))
   const interval = { day: '7', week: '8', month: '9' } as const
   if (query.recency && query.recency !== 'year') url.searchParams.set('qft', `interval="${interval[query.recency]}"`)
-  const xml = await requestText(context.fetch, { url: url.toString() }, context.signal)
+  const xml = await requestText(context.client, { url: url.toString() }, context.signal)
   const $ = load(xml, { xml: true })
   const results: SearchResult[] = $('item')
     .toArray()
@@ -259,7 +261,7 @@ async function wikipedia(query: SearchQuery, context: EngineContext): Promise<En
   url.searchParams.set('srlimit', String(Math.min(query.maxResults, 500)))
   url.searchParams.set('sroffset', String((query.page - 1) * query.maxResults))
   url.searchParams.set('srprop', 'snippet|timestamp|wordcount')
-  const data = await requestJson<{ query?: { search?: Array<Record<string, unknown>>; searchinfo?: { suggestion?: string } } }>(context.fetch, { url: url.toString() }, context.signal)
+  const data = await requestJson<{ query?: { search?: Array<Record<string, unknown>>; searchinfo?: { suggestion?: string } } }>(context.client, { url: url.toString() }, context.signal)
   const site = `https://${language}.wikipedia.org/wiki/`
   return {
     engine: `wikipedia (${language})`,
@@ -283,7 +285,7 @@ async function github(query: SearchQuery, context: EngineContext): Promise<Engin
   url.searchParams.set('page', String(query.page))
   const headers: Record<string, string> = { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' }
   if (context.settings.githubToken) headers['authorization'] = `Bearer ${context.settings.githubToken}`
-  const data = await requestJson<{ total_count?: number; items?: Array<Record<string, unknown>> }>(context.fetch, { url: url.toString(), headers }, context.signal)
+  const data = await requestJson<{ total_count?: number; items?: Array<Record<string, unknown>> }>(context.client, { url: url.toString(), headers }, context.signal)
   return {
     engine: 'github',
     results: (data.items ?? []).map((item) => ({
@@ -310,7 +312,7 @@ async function stackoverflow(query: SearchQuery, context: EngineContext): Promis
   url.searchParams.set('filter', 'withbody')
   const after = since(query.recency)
   if (after) url.searchParams.set('fromdate', String(Math.floor(after.getTime() / 1000)))
-  const data = await requestJson<{ items?: Array<Record<string, unknown>>; quota_remaining?: number }>(context.fetch, { url: url.toString() }, context.signal)
+  const data = await requestJson<{ items?: Array<Record<string, unknown>>; quota_remaining?: number }>(context.client, { url: url.toString() }, context.signal)
   return {
     engine: 'stackoverflow',
     results: (data.items ?? []).map((item) => ({
@@ -341,7 +343,7 @@ async function hackernews(query: SearchQuery, context: EngineContext): Promise<E
   url.searchParams.set('page', String(query.page - 1))
   const after = since(query.recency)
   if (after) url.searchParams.set('numericFilters', `created_at_i>${Math.floor(after.getTime() / 1000)}`)
-  const data = await requestJson<{ hits?: Array<Record<string, unknown>> }>(context.fetch, { url: url.toString() }, context.signal)
+  const data = await requestJson<{ hits?: Array<Record<string, unknown>> }>(context.client, { url: url.toString() }, context.signal)
   return {
     engine: 'hackernews',
     results: (data.hits ?? []).map((hit) => {
@@ -394,7 +396,7 @@ async function arxiv(query: SearchQuery, context: EngineContext): Promise<Engine
   for (let attempt = 0; xml === undefined; attempt++) {
     await arxivTurn(context.signal)
     try {
-      xml = await requestText(context.fetch, { url: url.toString(), timeoutMs: 60_000 }, context.signal)
+      xml = await requestText(context.client, { url: url.toString(), timeoutMs: 60_000 }, context.signal)
     } catch (error) {
       if (attempt >= 2 || !(error instanceof ToolError) || !/ (429|503) /.test(error.message)) throw error
     }
@@ -467,6 +469,7 @@ export async function search(query: SearchQuery, context: EngineContext): Promis
         outcome = await fallback()
       }
     } else {
+      if (context.settings.searxngHint) notes.push(context.settings.searxngHint)
       outcome = await fallback()
     }
     outcome = { ...outcome, answers: [...(await answers), ...outcome.answers] }

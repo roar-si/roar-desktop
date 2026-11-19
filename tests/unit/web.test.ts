@@ -388,7 +388,7 @@ describe('web_fetch', () => {
     expect(output).toContain('Description: How search engines rank pages.')
     expect(output).toContain(`[many signals](${base}/ranking?x=1)`)
     expect(output).toContain('## Comparison')
-    expect(output).toMatch(/\| Engine \| Features \|\n\| --- \| --- \|\n\| Alpha \| fast; free; \|/)
+    expect(output).toMatch(/\| Engine \| Features \|\n\| --- \| --- \|\n\| Alpha \| - fast<br>- free \|/)
     expect(output).toContain('beta()')
     expect(output).not.toContain('joplin-table-wrapper')
     expect(output).toContain(`![Diagram](${base}/img/diagram.png)`)

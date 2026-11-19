@@ -1,0 +1,5 @@
+export { SearchController, type SearchSettings } from './controller'
+export { bundleIsInstalled, resolveBundleRoot, searchPaths, type SearchPaths } from './paths'
+export { probeSearch, SEARCH_USER_AGENT } from './probe'
+export { SearchService, SearchServiceError, type SearchServiceOptions } from './service'
+export { ensureSearchData, renderSettings } from './settings'

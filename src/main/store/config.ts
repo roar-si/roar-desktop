@@ -109,10 +109,17 @@ export class ConfigStore {
       this.personas = DEFAULT_PERSONAS.map((persona) => ({ ...persona }))
     } else {
       const record = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
-      const settings = settingsSchema.safeParse({
-        ...DEFAULT_SETTINGS,
-        ...(typeof record.settings === 'object' && record.settings !== null ? record.settings : {})
-      })
+      const stored =
+        typeof record.settings === 'object' && record.settings !== null
+          ? (record.settings as Record<string, unknown>)
+          : {}
+      const merged: Record<string, unknown> = { ...DEFAULT_SETTINGS, ...stored }
+      // Versions before the built-in service only knew `searxngUrl`. A user who
+      // entered an address clearly chose an external server; keep that choice.
+      if (stored['searchBackend'] === undefined && typeof merged['searxngUrl'] === 'string' && merged['searxngUrl'].trim() !== '') {
+        merged['searchBackend'] = 'custom'
+      }
+      const settings = settingsSchema.safeParse(merged)
       this.settings = settings.success ? settings.data : { ...DEFAULT_SETTINGS }
       if (!settings.success) this.log.warn('Stored settings were invalid; defaults restored')
 

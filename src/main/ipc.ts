@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { BrowserWindow, app, clipboard, dialog, ipcMain, nativeTheme, safeStorage, shell } from 'electron'
 import type { IpcMainInvokeEvent } from 'electron'
 import { z } from 'zod'
-import { IPC, type AppInfo } from '@shared/ipc'
+import { IPC, type AppInfo, type SearchServiceStatus, type SearchTestResult } from '@shared/ipc'
 import {
   chatRequestSchema,
   conversationSchema,
@@ -12,6 +12,7 @@ import {
   projectSchema,
   providerInputSchema,
   settingsPatchSchema,
+  type AppSettings,
   type Attachment,
   type ChatEvent
 } from '@shared/schemas'
@@ -26,6 +27,7 @@ import {
 } from './export'
 import { log } from './logger'
 import type { PreviewRegistry } from './preview'
+import { SearchServiceError } from './search/service'
 import { AttachmentError, type AttachmentStore } from './store/attachments'
 import type { ConfigStore } from './store/config'
 import type { ConversationStore } from './store/conversations'
@@ -33,7 +35,19 @@ import { WorkspaceError, type WorkspaceManager } from './workspace'
 
 /** Errors whose message is meant for the user and should not be logged as a fault. */
 function isExpected(error: unknown): boolean {
-  return error instanceof AttachmentError || error instanceof WorkspaceError || error instanceof AnalysisError
+  return (
+    error instanceof AttachmentError ||
+    error instanceof WorkspaceError ||
+    error instanceof AnalysisError ||
+    error instanceof SearchServiceError
+  )
+}
+
+/** The built-in search service, as the settings screen sees it. */
+export interface SearchDependency {
+  status(): SearchServiceStatus
+  restart(): Promise<SearchServiceStatus>
+  test(): Promise<SearchTestResult>
 }
 
 export interface IpcDependencies {
@@ -43,6 +57,9 @@ export interface IpcDependencies {
   chat: ChatManager
   workspace: WorkspaceManager
   previews: PreviewRegistry
+  search: SearchDependency
+  /** Called after settings are saved so dependent services can react. */
+  onSettingsChanged?: (settings: AppSettings, patch: Partial<AppSettings>) => void
   getWindow: () => BrowserWindow | null
   applyTheme: (theme: 'light' | 'dark', source: 'system' | 'light' | 'dark') => void
 }
@@ -123,7 +140,14 @@ export function registerIpc(deps: IpcDependencies): void {
   })
 
   handle(IPC.stateLoad, none, () => config.getState())
-  handle(IPC.settingsUpdate, z.tuple([settingsPatchSchema]), ([patch]) => config.updateSettings(patch))
+  handle(IPC.settingsUpdate, z.tuple([settingsPatchSchema]), async ([patch]) => {
+    const settings = await config.updateSettings(patch)
+    deps.onSettingsChanged?.(settings, patch)
+    return settings
+  })
+  handle(IPC.searchStatus, none, () => deps.search.status())
+  handle(IPC.searchRestart, none, () => deps.search.restart())
+  handle(IPC.searchTest, none, () => deps.search.test())
 
   handle(IPC.providersSave, z.tuple([providerInputSchema]), ([input]) => config.saveProvider(input))
   handle(IPC.providersRemove, oneId, ([id]) => config.removeProvider(id))

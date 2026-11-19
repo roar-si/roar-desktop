@@ -119,6 +119,33 @@ describe('ConfigStore', () => {
     expect(store.getSettings().defaultModel).toBeNull()
     expect(store.resolveProvider('prov1')).toBeNull()
   })
+
+  it('migrates a legacy SearXNG address to the external backend', async () => {
+    // Pre-existing installs only stored `searxngUrl`; a non-empty value means
+    // the user deliberately pointed Roar at their own server.
+    await writeFile(join(dir, 'config.json'), JSON.stringify({ settings: { searxngUrl: 'http://localhost:8888' } }), 'utf8')
+    const store = new ConfigStore(dir, vault, silent)
+    await store.load()
+    expect(store.getSettings()).toMatchObject({ searchBackend: 'custom', searxngUrl: 'http://localhost:8888' })
+  })
+
+  it('keeps the built-in backend when it was stored explicitly', async () => {
+    await writeFile(
+      join(dir, 'config.json'),
+      JSON.stringify({ settings: { searchBackend: 'builtin', searxngUrl: 'http://localhost:8888' } }),
+      'utf8'
+    )
+    const store = new ConfigStore(dir, vault, silent)
+    await store.load()
+    expect(store.getSettings().searchBackend).toBe('builtin')
+  })
+
+  it('defaults new installs to the built-in search service', async () => {
+    const store = new ConfigStore(dir, vault, silent)
+    await store.load()
+    expect(store.getSettings().searchBackend).toBe('builtin')
+    expect(store.getSettings().searxngUrl).toBe('')
+  })
 })
 
 describe('AttachmentStore', () => {

@@ -18,11 +18,12 @@ import {
   extractMetadata,
   htmlToMarkdown,
   loadHtml,
+  tableData,
   type ConvertedPage,
   type OutputFormat,
   type PageMetadata
 } from './content'
-import { DEFAULT_TIMEOUT_MS, TtlCache, download, parseUrl, request, type HttpResponse } from './http'
+import { DEFAULT_TIMEOUT_MS, TtlCache, createFetchClient, parseUrl, type HttpClient, type HttpResponse } from './http'
 import { DEFAULT_ENDPOINTS, SEARCH_SOURCES, formatSearch, search, type SearchEndpoints, type SearchSettings } from './search'
 
 export interface WebOutcome {
@@ -36,6 +37,8 @@ export interface WebOptions {
   endpoints?: Partial<SearchEndpoints>
   /** Where binary responses fetched without save_to are written. */
   downloadDir?: string
+  /** The HTTP transport. Defaults to a fetch client built from the runtime's fetch. */
+  client?: HttpClient
 }
 
 const DEFAULT_MAX_CHARS = 50_000
@@ -323,14 +326,16 @@ export class WebTools {
   private readonly conversions = new TtlCache<ConvertedPage>(CACHE_TTL_MS, 200)
   private readonly endpoints: SearchEndpoints
   private readonly downloadDir: string
+  private readonly client: HttpClient
 
   constructor(
-    private readonly fetchImpl: typeof fetch,
+    fetchImpl: typeof fetch,
     private readonly log: Logger,
     private readonly options: WebOptions
   ) {
     this.endpoints = { ...DEFAULT_ENDPOINTS, ...options.endpoints }
     this.downloadDir = options.downloadDir ?? join(tmpdir(), 'roar-downloads')
+    this.client = options.client ?? createFetchClient(fetchImpl)
   }
 
   async search(input: z.infer<typeof webInputs.web_search>, signal: AbortSignal): Promise<WebOutcome> {
@@ -344,7 +349,7 @@ export class WebTools {
       recency: input.recency,
       language: input.language
     }
-    const response = await search(query, { fetch: this.fetchImpl, signal, endpoints: this.endpoints, settings: this.options.settings() })
+    const response = await search(query, { client: this.client, signal, endpoints: this.endpoints, settings: this.options.settings() })
     this.log.debug(`web_search ${query.source} via ${response.engine}: ${response.results.length} results`)
     return { output: clip(formatSearch(query, response)), isError: false }
   }
@@ -358,7 +363,7 @@ export class WebTools {
       const cached = this.responses.get(key)
       if (cached) return cached
     }
-    const response = await request(this.fetchImpl, { url, method, headers: init.headers, body: init.body, timeoutMs: init.timeoutMs }, signal)
+    const response = await this.client.request({ url, method, headers: init.headers, body: init.body, timeoutMs: init.timeoutMs }, signal)
     if (cacheable && response.status < 400) {
       this.responses.set(key, response)
       // A redirected URL is also reachable under its final address.
@@ -409,7 +414,7 @@ export class WebTools {
     const init = { method: input.method, headers: input.headers, body: input.body, timeoutMs: input.timeout_ms }
     if (input.save_to) {
       const path = resolvePath(input.save_to)
-      const result = await download(this.fetchImpl, { url: input.url, ...init }, path, signal)
+      const result = await this.client.download({ url: input.url, ...init }, path, signal)
       const failed = result.status >= 400
       return {
         output: `${failed ? 'The server answered with an error; its response body' : 'Downloaded'} ${formatBytes(result.bytes)} (${result.contentType || 'unknown type'}, HTTP ${result.status}) from ${result.url} ${failed ? 'was saved' : ''} to ${path}`.replace(/\s+/g, ' '),
@@ -420,6 +425,11 @@ export class WebTools {
     const response = await this.load(input.url, init, signal)
     const header: string[] = [`URL: ${response.url}`]
     if (response.url !== parseUrl(input.url).toString()) header.push(`Redirected from: ${input.url}`)
+    if (response.redirects.length > 0) {
+      const shown = response.redirects.slice(0, 5).map((hop) => `${hop.status} ${hop.from} → ${hop.to}`)
+      if (response.redirects.length > 5) shown.push(`… ${response.redirects.length - 5} more`)
+      header.push(`Redirect chain: ${shown.join('; ')}`)
+    }
     header.push(`Status: ${`${response.status} ${response.statusText}`.trim()} · ${response.contentType || 'no content type'} · ${formatBytes(response.body.length)}${response.truncated ? ' (cut at 50 MB; use save_to for the whole file)' : ''}`)
 
     const format = input.format ?? 'markdown'
@@ -742,26 +752,4 @@ function pickFields($: CheerioAPI, element: Element, fields: Record<string, stri
     item[name] = many ? values : (values[0] ?? null)
   }
   return item
-}
-
-function tableData($: CheerioAPI, table: Element): Record<string, unknown> {
-  const node = $(table)
-  const rows = node
-    .find('tr')
-    .toArray()
-    .filter((row) => $(row).closest('table').is(node))
-    .map((row) =>
-      $(row)
-        .children('th, td')
-        .toArray()
-        .map((cell) => $(cell).text().replace(/\s+/g, ' ').trim())
-    )
-  const headerRow = node.find('thead tr').first()
-  const firstRowIsHeader = headerRow.length > 0 || (node.find('tr').first().children('th').length > 0 && node.find('tr').first().children('td').length === 0)
-  const caption = node.children('caption').text().replace(/\s+/g, ' ').trim()
-  return {
-    ...(caption ? { caption } : {}),
-    headers: firstRowIsHeader ? (rows[0] ?? []) : [],
-    rows: firstRowIsHeader ? rows.slice(1) : rows
-  }
 }

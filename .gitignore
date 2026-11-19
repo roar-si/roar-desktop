@@ -4,3 +4,12 @@ dist/
 *.log
 .DS_Store
 tests/e2e/artifacts/
+
+# Assembled SearXNG service (built by `npm run search:prepare`)
+resources/searxng/app/
+resources/searxng/python/
+resources/searxng/site/
+resources/searxng/.prepare/
+resources/searxng/.cache/
+resources/searxng/manifest.json
+resources/searxng/LICENSE

@@ -1,5 +1,6 @@
-import { Database, FolderOpen, Info, Palette, Plug, Plus, Trash, Upload, UserRound, X, Download } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { Database, FolderOpen, Info, Palette, Plug, Plus, RefreshCw, Search, Trash, Upload, UserRound, X, Download } from 'lucide-react'
+import { useEffect, useState, type ReactNode } from 'react'
+import type { SearchServiceStatus } from '@shared/ipc'
 import type { Accent, Persona } from '@shared/schemas'
 import { personaSchema } from '@shared/schemas'
 import { api, cn, errorMessage, logError, uid } from '@/lib/utils'
@@ -36,12 +37,43 @@ function Row({ title, description, children }: { title: string; description?: st
   )
 }
 
+function searchStateLabel(status: SearchServiceStatus | null): { text: string; tone: string } {
+  if (!status) return { text: 'Checking…', tone: 'text-subtle' }
+  switch (status.state) {
+    case 'running':
+      return { text: `Running at ${status.url ?? 'a local port'}`, tone: 'text-ok' }
+    case 'starting':
+      return { text: 'Starting…', tone: 'text-muted' }
+    case 'failed':
+      return { text: 'Not running', tone: 'text-danger' }
+    default:
+      return { text: 'Stopped', tone: 'text-muted' }
+  }
+}
+
 function GeneralTab() {
   const settings = useApp((state) => state.settings)
   const update = useApp((state) => state.updateSettings)
   const [systemPrompt, setSystemPrompt] = useState(settings.defaultSystemPrompt)
   const [searxngUrl, setSearxngUrl] = useState(settings.searxngUrl)
+  const [status, setStatus] = useState<SearchServiceStatus | null>(null)
+  const [busy, setBusy] = useState<'restart' | 'test' | null>(null)
   const toast = useApp((state) => state.toast)
+
+  useEffect(() => {
+    let active = true
+    void api.search
+      .status()
+      .then((next) => {
+        if (active) setStatus(next)
+      })
+      .catch((error) => logError('search.status', error))
+    const unsubscribe = api.search.onStatus((next) => setStatus(next))
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [])
 
   const saveSearxng = async (): Promise<void> => {
     const value = searxngUrl.trim()
@@ -56,6 +88,37 @@ function GeneralTab() {
       toast('error', errorMessage(error))
     }
   }
+
+  const restartSearch = async (): Promise<void> => {
+    setBusy('restart')
+    try {
+      const next = await api.search.restart()
+      setStatus(next)
+      toast('success', 'The built-in search service restarted.')
+    } catch (error) {
+      toast('error', errorMessage(error))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const testSearch = async (): Promise<void> => {
+    setBusy('test')
+    try {
+      // The address is saved on blur; persist a fresh value before testing it.
+      if (settings.searchBackend === 'custom') await saveSearxng()
+      const result = await api.search.test()
+      toast(result.ok ? 'success' : 'error', result.message)
+    } catch (error) {
+      toast('error', errorMessage(error))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const builtin = settings.searchBackend === 'builtin'
+  const state = searchStateLabel(status)
+  const canTest = builtin ? status?.state === 'running' : searxngUrl.trim() !== ''
 
   return (
     <div className="p-6">
@@ -112,20 +175,80 @@ function GeneralTab() {
       <Row title="Agent mode for new chats" description="The model can read and write files anywhere and run commands in any installed shell. Switch it per chat from the composer.">
         <Toggle label="Agent mode for new chats" checked={settings.agentByDefault} onChange={(agentByDefault) => void update({ agentByDefault })} />
       </Row>
-      <div className="pt-4">
-        <Field
-          label="SearXNG address for web search"
-          hint="Optional. Your own SearXNG instance (for example http://localhost:8888) with the json format enabled; the agent's web and news searches then go through it. Empty uses the built-in free sources. Saved when you leave the field."
-        >
-          <TextInput
-            value={searxngUrl}
-            onChange={(event) => setSearxngUrl(event.target.value)}
-            onBlur={() => void saveSearxng()}
-            placeholder="http://localhost:8888"
-            spellCheck={false}
-          />
-        </Field>
-      </div>
+      <Row
+        title="Web search results"
+        description="The built-in service runs SearXNG privately on this computer. Choose an external server if you already run one."
+      >
+        <Segmented
+          value={settings.searchBackend}
+          onChange={(searchBackend) => void update({ searchBackend })}
+          options={[
+            { value: 'builtin', label: 'Built-in' },
+            { value: 'custom', label: 'External' }
+          ]}
+        />
+      </Row>
+      {builtin ? (
+        <>
+          <Row title="Built-in search service" description="Starts with the app and restarts itself if it stops.">
+            <div className="flex items-center gap-3">
+              <span data-testid="search-status" data-state={status?.state ?? 'unknown'} className={cn('text-[12.5px]', state.tone)}>
+                {state.text}
+              </span>
+              <Button
+                size="sm"
+                data-testid="search-restart"
+                icon={<RefreshCw className="size-3.5" />}
+                loading={busy === 'restart'}
+                disabled={busy !== null}
+                onClick={() => void restartSearch()}
+              >
+                Restart
+              </Button>
+              <Button
+                size="sm"
+                data-testid="search-test"
+                icon={<Search className="size-3.5" />}
+                loading={busy === 'test'}
+                disabled={busy !== null || !canTest}
+                onClick={() => void testSearch()}
+              >
+                Test
+              </Button>
+            </div>
+          </Row>
+          {status?.error ? (
+            <p className="selectable border-b border-line py-3 text-[12px] leading-relaxed text-danger">{status.error}</p>
+          ) : null}
+        </>
+      ) : (
+        <div className="border-b border-line py-4">
+          <Field
+            label="SearXNG address"
+            hint="Your own SearXNG instance with the json format enabled (search.formats in its settings.yml). Saved when you leave the field."
+          >
+            <div className="flex items-center gap-2">
+              <TextInput
+                value={searxngUrl}
+                onChange={(event) => setSearxngUrl(event.target.value)}
+                onBlur={() => void saveSearxng()}
+                placeholder="http://localhost:8888"
+                spellCheck={false}
+              />
+              <Button
+                size="sm"
+                data-testid="search-test"
+                icon={<Search className="size-3.5" />}
+                loading={busy === 'test'}
+                disabled={busy !== null || !canTest}
+                onClick={() => void testSearch()}
+              >
+                Test
+              </Button>
+            </div>
+          </Field>
+        </div>
+      )}
       <div className="pt-4">
         <Field label="Default system prompt" hint="Applied to new chats that don't use a persona. Saved when you leave the field.">
           <TextArea

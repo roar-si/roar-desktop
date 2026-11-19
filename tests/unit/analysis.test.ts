@@ -174,7 +174,9 @@ describe('analyzeBinary (end to end)', () => {
     const libraries = report.imports.map((i) => i.library.toLowerCase())
     expect(libraries.some((lib) => lib.includes('kernel32'))).toBe(true)
     expect(report.strings.length).toBeGreaterThan(0)
-  })
+    // Reads and hashes a ~200 MB file; under the full suite's parallel load
+    // that can exceed the 5 s default.
+  }, 60_000)
 
   it('also parses a raw PE buffer directly', () => {
     // A hand-built PE with a DOS stub, PE header, one section and no imports.

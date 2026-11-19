@@ -3,16 +3,21 @@ import { BrowserWindow, Menu, app, nativeTheme, net, protocol, safeStorage, scre
 import type { MenuItemConstructorOptions } from 'electron'
 import { IPC } from '@shared/ipc'
 import { AgentRuntime } from './agent'
+import { ElectronHttpClient } from './agent/web/electron'
+import { runNetworkSelfCheck } from './agent/web/selfcheck'
 import { ChatManager } from './chat'
 import { openExternalSafely, registerIpc } from './ipc'
 import { log } from './logger'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
+import { SearchController, SearchService, resolveBundleRoot, searchPaths } from './search'
 import { AttachmentStore } from './store/attachments'
 import { ConfigStore, type Vault, type WindowState } from './store/config'
 import { ConversationStore } from './store/conversations'
 import { WorkspaceManager } from './workspace'
 
 const isDev = !app.isPackaged && process.env['ELECTRON_RENDERER_URL'] !== undefined
+/** Test-only entry point: exercise the network stack, print a report, exit. */
+const NETWORK_SELFCHECK = process.env['ROAR_NETWORK_SELFCHECK'] === '1'
 const TITLE_BAR_HEIGHT = 48
 const BACKGROUND = { dark: '#0f0f11', light: '#faf9f6' }
 const SYMBOL = { dark: '#d6d6dc', light: '#3a3a40' }
@@ -29,6 +34,7 @@ let mainWindow: BrowserWindow | null = null
 let config: ConfigStore | null = null
 let chat: ChatManager | null = null
 let agent: AgentRuntime | null = null
+let search: SearchController | null = null
 
 const vault: Vault = {
   get available() {
@@ -172,6 +178,19 @@ async function bootstrap(): Promise<void> {
   log.configure(join(dataDir, 'logs'), { minLevel: isDev ? 'debug' : 'info', mirrorToConsole: isDev })
   log.info(`Roar ${app.getVersion()} starting (electron ${process.versions.electron}, ${process.platform})`)
 
+  if (NETWORK_SELFCHECK) {
+    // `npm run test:network`: run the real transport checks, print the report,
+    // exit. No window, no user data beyond the log folder.
+    const report = await runNetworkSelfCheck(log)
+    const line = `ROAR-NETWORK-REPORT ${JSON.stringify(report)}\n`
+    // A GUI-subsystem Electron process has no console attached on Windows, so
+    // wait for the pipe to accept the whole report before exiting.
+    await new Promise<void>((resolve) => process.stdout.write(line, () => resolve()))
+    await log.flush()
+    app.exit(report.ok ? 0 : 1)
+    return
+  }
+
   const store = new ConfigStore(dataDir, vault, log)
   await store.load()
   config = store
@@ -181,9 +200,46 @@ async function bootstrap(): Promise<void> {
 
   // Chromium's network stack honours the system proxy and certificate store.
   const fetchImpl: typeof fetch = (input, init) => net.fetch(input as Request, init as RequestInit)
+  // The web tools use `net.request` rather than `net.fetch`: it shares the same
+  // Chromium stack and, unlike `net.fetch` with redirect "manual" (which throws
+  // in Electron), reports every redirect hop and the final URL.
+  const webClient = new ElectronHttpClient(log)
+
+  // The bundled SearXNG service. It starts in the background for the default
+  // backend; if it is still starting (or fails) the agent falls back to the
+  // built-in sources and says so.
+  const service = new SearchService({
+    log,
+    fetchImpl,
+    paths: searchPaths(
+      resolveBundleRoot({
+        appPath: app.getAppPath(),
+        resourcesPath: process.resourcesPath,
+        isPackaged: app.isPackaged,
+        env: process.env
+      }),
+      dataDir
+    ),
+    onStatus: (status) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.searchEvent, status)
+    }
+  })
+  const searchController = new SearchController({
+    service,
+    log,
+    fetchImpl,
+    settings: () => {
+      const current = store.getSettings()
+      return { searchBackend: current.searchBackend, searxngUrl: current.searxngUrl }
+    }
+  })
+  search = searchController
+
   const runtime = new AgentRuntime(log, fetchImpl, undefined, {
+    client: webClient,
     settings: () => ({
-      searxngUrl: store.getSettings().searxngUrl || process.env['ROAR_SEARXNG_URL'] || '',
+      searxngUrl: searchController.url(),
+      searxngHint: searchController.hint(),
       githubToken: process.env['GITHUB_TOKEN'] || process.env['GH_TOKEN'] || undefined
     })
   })
@@ -213,12 +269,21 @@ async function bootstrap(): Promise<void> {
     chat: manager,
     workspace,
     previews,
+    search: {
+      status: () => searchController.status(),
+      restart: () => searchController.restart(),
+      test: () => searchController.test()
+    },
+    onSettingsChanged: (_settings, patch) => {
+      if ('searchBackend' in patch || 'searxngUrl' in patch) void searchController.sync()
+    },
     getWindow: () => mainWindow,
     applyTheme: (theme) => applyTheme(theme)
   })
 
   buildMenu()
   createWindow(store)
+  void searchController.sync()
 }
 
 process.on('uncaughtException', (error) => log.error('Uncaught exception in main process', error))
@@ -240,6 +305,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', () => {
     chat?.stopAll()
     agent?.dispose()
+    search?.dispose()
   })
 
   app.on('activate', () => {

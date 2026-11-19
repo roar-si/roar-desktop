@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
-import { IPC, type RoarApi } from '@shared/ipc'
+import { IPC, type RoarApi, type SearchServiceStatus } from '@shared/ipc'
 import type { ChatEvent } from '@shared/schemas'
 
 /**
@@ -22,6 +22,16 @@ const api: RoarApi = {
   },
   settings: {
     update: (patch) => ipcRenderer.invoke(IPC.settingsUpdate, patch)
+  },
+  search: {
+    status: () => ipcRenderer.invoke(IPC.searchStatus),
+    restart: () => ipcRenderer.invoke(IPC.searchRestart),
+    test: () => ipcRenderer.invoke(IPC.searchTest),
+    onStatus: (listener) => {
+      const handler = (_event: IpcRendererEvent, status: SearchServiceStatus): void => listener(status)
+      ipcRenderer.on(IPC.searchEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.searchEvent, handler)
+    }
   },
   providers: {
     save: (input) => ipcRenderer.invoke(IPC.providersSave, input),
