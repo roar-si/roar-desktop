@@ -29,6 +29,41 @@ Each provider is configured in **Settings → Providers & models**:
 - **Apply model edits**: when a reply contains a code block tagged with a path (```` ```ts path=src/app.ts ````), an **Apply** button opens a diff and writes it to the file after approval.
 - **Attach files to chats** from the tree, or upload by drag-and-drop and paste.
 
+## Agent mode
+
+With **Agent** switched on (the button in the message box; new chats start with it on, see **Settings → General**), the model works directly on your computer through tools. It runs with your user account's full permissions, across the whole disk, with no confirmation steps.
+
+| Tool | What it does |
+|---|---|
+| `read_file` | Reads any file by absolute or relative path (line-numbered, paged with `offset`/`limit`). |
+| `write_file` | Creates or overwrites a file anywhere; parent folders are created. |
+| `edit_file` | Exact-text replacement (unique match or `replace_all`; CRLF files handled). |
+| `list_directory`, `glob`, `grep` | Browse and search anywhere on disk. |
+| `run_command` | Runs any command or multi-line script in a chosen shell, with a timeout, or in the background. |
+| `command_output`, `stop_command` | Read output from and stop background commands (servers, watchers). |
+
+Tool calls work over all three protocols (OpenAI `tool_calls`, Anthropic `tool_use`, Gemini `functionCall`). Each step appears in the chat as an expandable card and is saved with the conversation. Relative paths and commands start in the chat's project folder, or in your home folder for chats outside a project. Paths can be written Windows-style, `~/…`, or as `/c/…` (Git Bash) and `/mnt/c/…` (WSL).
+
+Shells are detected at startup, and only the ones installed are offered to the model:
+
+| Shell id | Windows | macOS / Linux |
+|---|---|---|
+| `powershell` | Windows PowerShell 5.1 | PowerShell 7 (`pwsh`), if installed |
+| `pwsh` | PowerShell 7, if installed | PowerShell 7, if installed |
+| `cmd` | Command Prompt | — |
+| `vs-dev-cmd` | Developer Command Prompt for VS 2022 (found with `vswhere`; any edition, including Build Tools) | — |
+| `vs-dev-powershell` | Developer PowerShell for VS 2022 | — |
+| `bash` | Git Bash (or WSL bash when Git is absent; set `ROAR_BASH_PATH` to choose) | `/bin/bash` |
+| `zsh`, `sh` | — | system shells |
+| `azure-cloud-shell` | Azure Cloud Shell | Azure Cloud Shell |
+
+- Commands run non-interactively with UTF-8 output. Exit codes are the command's own (in PowerShell, from its last statement).
+- On macOS and Linux, commands get your login shell's environment (Homebrew and version managers on `PATH`), not the minimal environment GUI apps start with.
+- The developer shells capture the VS 2022 environment once (`VsDevCmd.bat`) and reuse it, so `cl`, `msbuild` and the SDKs are on `PATH` without the startup delay on every command.
+- `cmd` built-ins print in the system OEM code page when no console is attached, so characters outside that code page show as `?`. Program output (git, node, …) is decoded as UTF-8. Use PowerShell for full Unicode.
+- **Azure Cloud Shell** connects with your existing Azure sign-in on this computer (`az login` or `Connect-AzAccount`). It keeps one session open, so the working directory and variables persist between commands. Cloud Shell must have been opened once at [shell.azure.com](https://shell.azure.com) to choose its settings.
+- Stopping a reply ends the running command and every process it started. Background commands end when Roar quits.
+
 ## Static analysis (reverse engineering)
 
 The **Analyze** button runs purely static analysis — it reads a file's structure and never executes it. It is for legitimate uses: understanding your own or open-source code, compatibility work, debugging, defensive malware triage, and CTF practice.

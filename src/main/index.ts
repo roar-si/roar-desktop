@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { BrowserWindow, Menu, app, nativeTheme, net, protocol, safeStorage, screen, session } from 'electron'
 import type { MenuItemConstructorOptions } from 'electron'
 import { IPC } from '@shared/ipc'
+import { AgentRuntime } from './agent'
 import { ChatManager } from './chat'
 import { openExternalSafely, registerIpc } from './ipc'
 import { log } from './logger'
@@ -27,6 +28,7 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow: BrowserWindow | null = null
 let config: ConfigStore | null = null
 let chat: ChatManager | null = null
+let agent: AgentRuntime | null = null
 
 const vault: Vault = {
   get available() {
@@ -179,7 +181,11 @@ async function bootstrap(): Promise<void> {
 
   // Chromium's network stack honours the system proxy and certificate store.
   const fetchImpl: typeof fetch = (input, init) => net.fetch(input as Request, init as RequestInit)
-  const manager = new ChatManager(store, attachments, fetchImpl, log)
+  const runtime = new AgentRuntime(log, fetchImpl)
+  agent = runtime
+  // Shell discovery (vswhere, PATH lookups) runs ahead of the first agent request.
+  void runtime.shells.shells().catch((error) => log.warn('Shell discovery failed', error))
+  const manager = new ChatManager(store, attachments, fetchImpl, log, runtime)
   chat = manager
 
   // Re-grant access to each project's saved folder so the file panel works after a restart.
@@ -226,7 +232,10 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== 'darwin') app.quit()
   })
 
-  app.on('before-quit', () => chat?.stopAll())
+  app.on('before-quit', () => {
+    chat?.stopAll()
+    agent?.dispose()
+  })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0 && config) createWindow(config)

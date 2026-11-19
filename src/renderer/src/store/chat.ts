@@ -14,7 +14,7 @@ import {
 import { buildChildIndex, collectSubtree, deepestLeaf, pathTo, siblingsOf } from '@shared/tree'
 import { analysisChatMessage, analysisSystemPrompt } from '@/lib/analysisFormat'
 import { api, errorMessage, logError, uid } from '@/lib/utils'
-import { activeProject, findModel, listModelOptions, modelDisplayName, useApp } from './app'
+import { activeProject, findModel, listModelOptions, modelDisplayName, projectById, useApp } from './app'
 
 /** Settings a chat carries; a not-yet-started chat keeps them in `draft`. */
 export interface ChatConfig {
@@ -23,6 +23,8 @@ export interface ChatConfig {
   personaId: string | null
   projectId: string | null
   params: ChatParams
+  /** The model can use tools on this computer (files and shells). */
+  agent: boolean
 }
 
 interface ActiveStream {
@@ -76,7 +78,22 @@ function defaultDraft(): ChatConfig {
     systemPrompt: project && project.instructions.trim().length > 0 ? project.instructions : settings.defaultSystemPrompt,
     personaId: null,
     projectId: project?.id ?? null,
-    params: { ...DEFAULT_PARAMS }
+    params: { ...DEFAULT_PARAMS },
+    agent: settings.agentByDefault
+  }
+}
+
+/** Recorded for a tool call that never reported a result. */
+const INTERRUPTED = 'Interrupted before it finished.'
+
+function settleCalls(message: Message): Message {
+  if (!message.rounds?.some((round) => round.calls.some((call) => call.output === undefined))) return message
+  return {
+    ...message,
+    rounds: message.rounds.map((round) => ({
+      ...round,
+      calls: round.calls.map((call) => (call.output === undefined ? { ...call, output: INTERRUPTED, isError: true } : call))
+    }))
   }
 }
 
@@ -105,12 +122,14 @@ function historyFor(conversation: Conversation, leafId: string): ChatRequestMess
   const history: ChatRequestMessage[] = []
   for (const message of pathTo(conversation, leafId)) {
     const attachments = message.role === 'user' ? (message.attachments ?? []) : []
+    const rounds = message.role === 'assistant' ? (settleCalls(message).rounds ?? []) : []
     // Failed or stopped-before-output replies carry nothing a model can use.
-    if (message.content.trim().length === 0 && attachments.length === 0) continue
+    if (message.content.trim().length === 0 && attachments.length === 0 && rounds.length === 0) continue
     history.push({
       role: message.role,
       content: message.content,
-      attachments: attachments.length > 0 ? attachments : undefined
+      attachments: attachments.length > 0 ? attachments : undefined,
+      rounds: rounds.length > 0 ? rounds : undefined
     })
   }
   return history
@@ -199,16 +218,39 @@ export const useChat = create<ChatStore>((set, get) => {
           usage: { ...message.usage, ...event.usage }
         }))
         break
+      case 'round':
+        // The text streamed so far belongs to this step; the next step starts empty.
+        if (flushHandle !== null) window.cancelAnimationFrame(flushHandle)
+        flushStreams()
+        patchMessage(stream.conversationId, stream.messageId, (message) => ({
+          ...message,
+          content: '',
+          reasoning: undefined,
+          rounds: [
+            ...(message.rounds ?? []),
+            { text: message.content, reasoning: message.reasoning || undefined, calls: event.calls.map((call) => ({ ...call })) }
+          ]
+        }))
+        break
+      case 'tool_result':
+        patchMessage(stream.conversationId, stream.messageId, (message) => ({
+          ...message,
+          rounds: message.rounds?.map((round) => ({
+            ...round,
+            calls: round.calls.map((call) => (call.id === event.id && call.output === undefined ? { ...call, output: event.output, isError: event.isError } : call))
+          }))
+        }))
+        break
       case 'done':
         finishStream(stream, (message) => ({
-          ...message,
+          ...settleCalls(message),
           status: 'complete',
           finishReason: event.finishReason,
           finishDetail: event.detail
         }))
         break
       case 'error':
-        finishStream(stream, (message) => ({ ...message, status: 'error', error: event.message }))
+        finishStream(stream, (message) => ({ ...settleCalls(message), status: 'error', error: event.message }))
         break
     }
   }
@@ -293,7 +335,8 @@ export const useChat = create<ChatStore>((set, get) => {
         modelId: option.ref.modelId,
         system: conversation.systemPrompt,
         messages: historyFor(conversation, parentId),
-        params: conversation.params
+        params: conversation.params,
+        agent: conversation.agent ? { cwd: projectById(app, conversation.projectId)?.rootPath ?? null } : undefined
       })
     } catch (error) {
       const stream = streams.get(requestId)
@@ -305,7 +348,7 @@ export const useChat = create<ChatStore>((set, get) => {
     metas: [],
     conversations: {},
     activeId: null,
-    draft: { model: null, systemPrompt: '', personaId: null, projectId: null, params: { ...DEFAULT_PARAMS } },
+    draft: { model: null, systemPrompt: '', personaId: null, projectId: null, params: { ...DEFAULT_PARAMS }, agent: false },
     streaming: {},
 
     async init() {
@@ -361,6 +404,7 @@ export const useChat = create<ChatStore>((set, get) => {
           personaId: draft.personaId,
           projectId: draft.projectId,
           params: draft.params,
+          agent: draft.agent,
           messages: {},
           leafId: null
         }
@@ -410,6 +454,7 @@ export const useChat = create<ChatStore>((set, get) => {
         personaId: null,
         projectId: activeProject(app)?.id ?? null,
         params: { ...DEFAULT_PARAMS },
+        agent: false,
         messages: {},
         leafId: null
       }

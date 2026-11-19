@@ -20,7 +20,8 @@ import {
   type ProviderAdapter,
   type StreamEmit,
   type StreamRequest,
-  type StreamResult
+  type StreamResult,
+  type ToolCallRequest
 } from './types'
 
 /** Google's Generative Language API (`models/{id}:streamGenerateContent`). */
@@ -31,15 +32,63 @@ function headers(context: AdapterContext): Record<string, string> {
   return { ...result, ...context.provider.headers }
 }
 
+/**
+ * Gemini only sometimes assigns ids to function calls. Calls without one get a
+ * local id with this prefix, which is never sent back to the API.
+ */
+const LOCAL_ID_PREFIX = 'roar-gemini-'
+
+function withCallId(record: Json, id: string): Json {
+  return id.startsWith(LOCAL_ID_PREFIX) ? record : { ...record, id }
+}
+
 function toContent(message: NormalizedMessage): Json {
+  if (message.role === 'tool') {
+    return {
+      role: 'user',
+      parts: message.results.map((result) => ({
+        functionResponse: withCallId(
+          { name: result.name, response: result.isError ? { error: result.output } : { output: result.output } },
+          result.id
+        )
+      }))
+    }
+  }
+  if (message.role === 'assistant' && message.native?.protocol === 'gemini') {
+    return { role: 'model', parts: message.native.data as Json[] }
+  }
   const parts: Json[] = []
   for (const attachment of message.attachments) {
     if (attachment.meta.kind === 'text') continue
     parts.push({ inlineData: { mimeType: attachment.meta.mimeType, data: attachment.data.toString('base64') } })
   }
   const text = textWithInlinedFiles(message)
-  if (text.length > 0 || parts.length === 0) parts.push({ text })
+  const calls = message.role === 'assistant' ? (message.toolCalls ?? []) : []
+  if (text.length > 0 || (parts.length === 0 && calls.length === 0)) parts.push({ text })
+  for (const call of calls) parts.push({ functionCall: withCallId({ name: call.name, args: call.input }, call.id) })
   return { role: message.role === 'assistant' ? 'model' : 'user', parts }
+}
+
+function hasFunctionResponse(content: Json): boolean {
+  return asArray(content.parts).some((part) => asRecord(part)?.functionResponse !== undefined)
+}
+
+/**
+ * Function responses travel as a user turn; a prompt right after them (a run
+ * that was stopped, then a new question) is merged into that turn. Other
+ * consecutive turns are sent as they are.
+ */
+function toContents(messages: NormalizedMessage[]): Json[] {
+  const merged: Json[] = []
+  for (const content of messages.map(toContent)) {
+    const previous = merged.at(-1)
+    if (previous && previous.role === content.role && (hasFunctionResponse(previous) || hasFunctionResponse(content))) {
+      previous.parts = [...asArray(previous.parts), ...asArray(content.parts)]
+    } else {
+      merged.push(content)
+    }
+  }
+  return merged
 }
 
 /** Thinking budgets in tokens; -1 lets the model decide (dynamic thinking). */
@@ -62,8 +111,19 @@ export function buildGeminiBody(context: AdapterContext, input: StreamRequest): 
       thinkingBudget: THINKING_BUDGET[input.params.reasoningEffort]
     }
   }
-  const body: Json = { contents: input.messages.map(toContent) }
+  const body: Json = { contents: toContents(input.messages) }
   if (input.system.trim().length > 0) body.systemInstruction = { parts: [{ text: input.system }] }
+  if (input.tools && input.tools.length > 0) {
+    body.tools = [
+      {
+        functionDeclarations: input.tools.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters
+        }))
+      }
+    ]
+  }
   if (Object.keys(generationConfig).length > 0) body.generationConfig = generationConfig
   return { ...body, ...parseExtraBody(context.provider) }
 }
@@ -119,6 +179,9 @@ export const geminiAdapter: ProviderAdapter = {
 
     let finish: string | undefined
     let blocked: string | undefined
+    // Every part is kept as received: thought signatures must go back verbatim.
+    const parts: Json[] = []
+    const toolCalls: ToolCallRequest[] = []
     for await (const event of parseSse(response.body)) {
       let json: Json | undefined
       try {
@@ -137,14 +200,27 @@ export const geminiAdapter: ProviderAdapter = {
       if (!candidate) continue
       for (const part of asArray(asRecord(candidate.content)?.parts)) {
         const record = asRecord(part)
-        const text = asString(record?.text)
-        if (!record || !text) continue
+        if (!record) continue
+        const call = asRecord(record.functionCall)
+        const text = asString(record.text)
+        if (call || text || record.thoughtSignature !== undefined) parts.push(record)
+        if (call) {
+          const name = asString(call.name)
+          if (!name) continue
+          const id = asString(call.id) ?? `${LOCAL_ID_PREFIX}${toolCalls.length}-${Math.random().toString(36).slice(2, 10)}`
+          toolCalls.push({ id, name, input: asRecord(call.args) ?? {} })
+          continue
+        }
+        if (!text) continue
         emit({ type: record.thought === true ? 'reasoning' : 'text', delta: text })
       }
       finish = asString(candidate.finishReason) ?? finish
     }
     if (blocked) return { finishReason: 'content_filter', detail: `The prompt was blocked (${blocked}).` }
     const finishReason = finishFrom(finish)
+    if (toolCalls.length > 0 && finishReason === 'stop') {
+      return { finishReason, toolCalls, native: { protocol: 'gemini', data: parts } }
+    }
     return finishReason === 'content_filter' || finishReason === 'other'
       ? { finishReason, detail: `Generation stopped: ${finish}.` }
       : { finishReason }

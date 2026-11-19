@@ -1,4 +1,4 @@
-import { ArrowUp, Brain, Check, ChevronDown, Paperclip, Square, UserRound, X } from 'lucide-react'
+import { ArrowUp, Brain, Check, ChevronDown, Paperclip, Square, Terminal, UserRound, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
 import type { Attachment, ReasoningEffort } from '@shared/schemas'
 import { api, cn, errorMessage, logError } from '@/lib/utils'
@@ -78,6 +78,28 @@ function EffortControl() {
         </div>
       )}
     </Popover>
+  )
+}
+
+/** Agent mode gives the model tools for this computer: files anywhere and every installed shell. */
+function AgentToggle() {
+  const config = useActiveConfig()
+  const updateConfig = useChat((state) => state.updateConfig)
+  return (
+    <button
+      type="button"
+      onClick={() => updateConfig({ agent: !config.agent })}
+      aria-pressed={config.agent}
+      data-testid="agent-toggle"
+      title={config.agent ? 'Agent mode on: the model can work with files and run commands on this computer' : 'Agent mode off: chat only'}
+      className={cn(
+        'flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12.5px] transition-colors hover:bg-hover',
+        config.agent ? 'text-accent' : 'text-muted'
+      )}
+    >
+      <Terminal className="size-4" />
+      <span className="hidden sm:inline">Agent</span>
+    </button>
   )
 }
 
@@ -276,6 +298,7 @@ export function Composer({ autoFocus }: { autoFocus?: boolean }) {
             <Paperclip className="size-4" />
           </button>
           <EffortControl />
+          <AgentToggle />
           <PersonaChip />
           <div className="flex-1" />
           {uploading > 0 ? <span className="mr-1 text-[11.5px] text-subtle">Attaching…</span> : null}

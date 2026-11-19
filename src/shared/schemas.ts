@@ -122,12 +122,37 @@ export type Usage = z.infer<typeof usageSchema>
 export const finishReasonSchema = z.enum(['stop', 'length', 'refusal', 'content_filter', 'aborted', 'other'])
 export type FinishReason = z.infer<typeof finishReasonSchema>
 
+/* ───────────── Agent tool calls ───────────── */
+
+/** One tool invocation by the model. `output` is absent while the tool is still running. */
+export const toolCallSchema = z.object({
+  id: z.string().min(1).max(256),
+  name: z.string().min(1).max(128),
+  input: z.record(z.string(), z.unknown()),
+  output: z.string().max(4_000_000).optional(),
+  isError: z.boolean().optional()
+})
+export type ToolCall = z.infer<typeof toolCallSchema>
+
+/**
+ * A step of an agent reply that ended in tool calls: the text and reasoning the
+ * model produced before calling them, then the calls with their results. The
+ * reply's own `content` holds the text of the final step.
+ */
+export const agentRoundSchema = z.object({
+  text: z.string().max(4_000_000),
+  reasoning: z.string().max(4_000_000).optional(),
+  calls: z.array(toolCallSchema).min(1).max(1000)
+})
+export type AgentRound = z.infer<typeof agentRoundSchema>
+
 export const messageSchema = z.object({
   id,
   parentId: id.nullable(),
   role: z.enum(['user', 'assistant']),
   content: z.string().max(4_000_000),
   reasoning: z.string().max(4_000_000).optional(),
+  rounds: z.array(agentRoundSchema).max(100_000).optional(),
   attachments: z.array(attachmentSchema).max(32).optional(),
   createdAt: z.number(),
   status: z.enum(['complete', 'streaming', 'error']),
@@ -155,6 +180,8 @@ export const conversationSchema = z.object({
   // Conversations written before projects existed have no field; default to none.
   projectId: id.nullable().default(null),
   params: chatParamsSchema,
+  /** Agent mode: the model can use tools on this computer. Older chats default to off. */
+  agent: z.boolean().default(false),
   messages: z.record(id, messageSchema),
   leafId: id.nullable()
 })
@@ -197,7 +224,9 @@ export const settingsSchema = z.object({
   autoTitle: z.boolean(),
   defaultModel: modelRefSchema.nullable(),
   defaultSystemPrompt: z.string().max(200_000),
-  sidebarOpen: z.boolean()
+  sidebarOpen: z.boolean(),
+  /** New chats start in agent mode. */
+  agentByDefault: z.boolean()
 })
 export type AppSettings = z.infer<typeof settingsSchema>
 export const settingsPatchSchema = settingsSchema.partial()
@@ -210,15 +239,24 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoTitle: true,
   defaultModel: null,
   defaultSystemPrompt: '',
-  sidebarOpen: true
+  sidebarOpen: true,
+  agentByDefault: true
 }
 
 export const chatRequestMessageSchema = z.object({
   role: z.enum(['user', 'assistant']),
   content: z.string().max(4_000_000),
-  attachments: z.array(attachmentSchema).max(32).optional()
+  attachments: z.array(attachmentSchema).max(32).optional(),
+  /** Assistant only: earlier agent steps, replayed to the model as tool calls and results. */
+  rounds: z.array(agentRoundSchema).max(100_000).optional()
 })
 export type ChatRequestMessage = z.infer<typeof chatRequestMessageSchema>
+
+export const agentRequestSchema = z.object({
+  /** Directory relative paths and commands resolve against; null means the home folder. */
+  cwd: z.string().max(4096).nullable()
+})
+export type AgentRequest = z.infer<typeof agentRequestSchema>
 
 export const chatRequestSchema = z.object({
   requestId: id,
@@ -226,7 +264,9 @@ export const chatRequestSchema = z.object({
   modelId: z.string().min(1).max(256),
   system: z.string().max(200_000),
   messages: z.array(chatRequestMessageSchema).min(1).max(5000),
-  params: chatParamsSchema
+  params: chatParamsSchema,
+  /** Present when the reply runs as an agent with tools. */
+  agent: agentRequestSchema.optional()
 })
 export type ChatRequest = z.infer<typeof chatRequestSchema>
 
@@ -234,6 +274,9 @@ export type ChatEvent = { requestId: string } & (
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
   | { type: 'usage'; usage: Usage }
+  /** The text streamed since the last round ended in these tool calls; they run next. */
+  | { type: 'round'; calls: Array<Pick<ToolCall, 'id' | 'name' | 'input'>> }
+  | { type: 'tool_result'; id: string; output: string; isError: boolean }
   | { type: 'done'; finishReason: FinishReason; detail?: string }
   | { type: 'error'; message: string; status?: number }
 )

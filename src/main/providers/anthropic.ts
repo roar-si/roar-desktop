@@ -66,8 +66,29 @@ export function createAnthropicClient(context: AdapterContext): Anthropic {
 }
 
 function toMessageParam(message: NormalizedMessage): Anthropic.MessageParam {
+  if (message.role === 'tool') {
+    return {
+      role: 'user',
+      content: message.results.map(
+        (result): Anthropic.ToolResultBlockParam => ({
+          type: 'tool_result',
+          tool_use_id: result.id,
+          content: result.output.length > 0 ? result.output : '(no output)',
+          ...(result.isError ? { is_error: true } : {})
+        })
+      )
+    }
+  }
   const text = textWithInlinedFiles(message)
-  if (message.role === 'assistant') return { role: 'assistant', content: text }
+  if (message.role === 'assistant') {
+    if (message.native?.protocol === 'anthropic') {
+      return { role: 'assistant', content: message.native.data as Anthropic.ContentBlockParam[] }
+    }
+    if (!message.toolCalls || message.toolCalls.length === 0) return { role: 'assistant', content: text }
+    const blocks: Anthropic.ContentBlockParam[] = text.length > 0 ? [{ type: 'text', text }] : []
+    for (const call of message.toolCalls) blocks.push({ type: 'tool_use', id: call.id, name: call.name, input: call.input })
+    return { role: 'assistant', content: blocks }
+  }
   const blocks: Anthropic.ContentBlockParam[] = []
   for (const attachment of message.attachments) {
     const data = attachment.data.toString('base64')
@@ -89,6 +110,44 @@ function toMessageParam(message: NormalizedMessage): Anthropic.MessageParam {
   return { role: 'user', content: blocks }
 }
 
+function asBlocks(content: Anthropic.MessageParam['content']): Anthropic.ContentBlockParam[] {
+  return typeof content === 'string' ? (content.length > 0 ? [{ type: 'text', text: content }] : []) : content
+}
+
+/**
+ * Tool results travel in a user turn, so a user prompt that follows them (a
+ * reply that was stopped mid-run, then a new question) would form two user
+ * turns in a row. They are merged into one, results first, as the API expects.
+ */
+function hasToolResult(message: Anthropic.MessageParam): boolean {
+  return typeof message.content !== 'string' && message.content.some((block) => block.type === 'tool_result')
+}
+
+function toMessageParams(messages: NormalizedMessage[]): Anthropic.MessageParam[] {
+  const merged: Anthropic.MessageParam[] = []
+  for (const message of messages.map(toMessageParam)) {
+    const previous = merged.at(-1)
+    if (previous && previous.role === message.role && (hasToolResult(previous) || hasToolResult(message))) {
+      previous.content = [...asBlocks(previous.content), ...asBlocks(message.content)]
+    } else {
+      merged.push(message)
+    }
+  }
+  return merged
+}
+
+/** Converts response blocks into request blocks for continuing the same turn. */
+function nativeBlocks(content: Anthropic.ContentBlock[]): Anthropic.ContentBlockParam[] {
+  const blocks: Anthropic.ContentBlockParam[] = []
+  for (const block of content) {
+    if (block.type === 'text') blocks.push({ type: 'text', text: block.text })
+    else if (block.type === 'thinking') blocks.push({ type: 'thinking', thinking: block.thinking, signature: block.signature })
+    else if (block.type === 'redacted_thinking') blocks.push({ type: 'redacted_thinking', data: block.data })
+    else if (block.type === 'tool_use') blocks.push({ type: 'tool_use', id: block.id, name: block.name, input: block.input })
+  }
+  return blocks
+}
+
 export function buildAnthropicParams(context: AdapterContext, input: StreamRequest): Anthropic.MessageStreamParams {
   const { params, model } = input
   const effort = params.reasoningEffort === 'default' ? null : params.reasoningEffort
@@ -99,9 +158,16 @@ export function buildAnthropicParams(context: AdapterContext, input: StreamReque
   const body: Anthropic.MessageStreamParams = {
     model: input.modelId,
     max_tokens: maxTokens,
-    messages: input.messages.map(toMessageParam)
+    messages: toMessageParams(input.messages)
   }
   if (input.system.trim().length > 0) body.system = input.system
+  if (input.tools && input.tools.length > 0) {
+    body.tools = input.tools.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      input_schema: tool.parameters as Anthropic.Tool.InputSchema
+    }))
+  }
 
   // Temperature and top-p are deliberately not sent: the Messages API version
   // this SDK speaks (2026-10-21) rejects sampling parameters on every model.
@@ -133,8 +199,16 @@ function finishFrom(message: Anthropic.Message): StreamResult {
       detail: details?.explanation ?? `The model declined to respond to this request${category}.`
     }
   }
+  if (reason === 'tool_use') {
+    const toolCalls = message.content
+      .filter((block): block is Anthropic.ToolUseBlock => block.type === 'tool_use')
+      .map((block) => ({ id: block.id, name: block.name, input: (block.input ?? {}) as Record<string, unknown> }))
+    if (toolCalls.length > 0) {
+      return { finishReason: 'stop', toolCalls, native: { protocol: 'anthropic', data: nativeBlocks(message.content) } }
+    }
+  }
   let finishReason: FinishReason = 'other'
-  if (reason === 'end_turn' || reason === 'stop_sequence' || reason === null) finishReason = 'stop'
+  if (reason === 'end_turn' || reason === 'stop_sequence' || reason === 'tool_use' || reason === null) finishReason = 'stop'
   else if (reason === 'max_tokens') finishReason = 'length'
   if (reason === 'model_context_window_exceeded') {
     return { finishReason: 'length', detail: "The conversation exceeded the model's context window." }

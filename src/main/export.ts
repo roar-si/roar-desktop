@@ -23,6 +23,14 @@ export function toMarkdown(conversation: Conversation): string {
       for (const attachment of message.attachments ?? []) lines.push(`_Attached: ${attachment.name}_`, '')
     } else {
       lines.push(`## Assistant${message.modelLabel ? ` (${message.modelLabel})` : ''}`, '')
+      for (const round of message.rounds ?? []) {
+        if (round.text.trim().length > 0) lines.push(round.text.trim(), '')
+        for (const call of round.calls) {
+          const fence = '````'
+          lines.push(`**Tool: ${call.name}**${call.isError ? ' (failed)' : ''}`, '', `${fence}json`, JSON.stringify(call.input, null, 2), fence, '')
+          if (call.output !== undefined) lines.push(`${fence}text`, call.output, fence, '')
+        }
+      }
     }
     if (message.content.trim().length > 0) lines.push(message.content.trim(), '')
     if (message.error) lines.push(`> Error: ${message.error}`, '')

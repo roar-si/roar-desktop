@@ -1,5 +1,6 @@
 import type { TestResult } from '@shared/ipc'
-import { DEFAULT_PARAMS, type ChatEvent, type ChatRequest, type ModelInfo, type ProviderConfig } from '@shared/schemas'
+import { DEFAULT_PARAMS, type ChatEvent, type ChatRequest, type ModelInfo, type ProviderConfig, type Usage } from '@shared/schemas'
+import type { AgentRuntime } from './agent'
 import type { Logger } from './logger'
 import { adapterFor } from './providers'
 import {
@@ -9,12 +10,40 @@ import {
   type LoadedAttachment,
   type NormalizedMessage,
   type StreamEmit,
-  type StreamRequest
+  type StreamRequest,
+  type ToolResult
 } from './providers/types'
 import { AttachmentError, type AttachmentStore } from './store/attachments'
 import type { ConfigStore, ResolvedProvider } from './store/config'
 
 const FLUSH_INTERVAL_MS = 24
+
+/** Shown to the model for a tool call that never produced a result (the run was stopped). */
+const INTERRUPTED_OUTPUT = 'The tool did not finish: the user stopped the run.'
+
+function addUsage(a: Usage, b: Usage): Usage {
+  const sum = (x: number | undefined, y: number | undefined): number | undefined => (x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0))
+  return {
+    inputTokens: sum(a.inputTokens, b.inputTokens),
+    outputTokens: sum(a.outputTokens, b.outputTokens),
+    reasoningTokens: sum(a.reasoningTokens, b.reasoningTokens),
+    cachedTokens: sum(a.cachedTokens, b.cachedTokens)
+  }
+}
+
+/**
+ * Models without tool support (common on local servers) reject any request
+ * that carries tools. Say so plainly instead of leaving a bare 400.
+ */
+function explainToolRejection(error: unknown): unknown {
+  if (!(error instanceof ProviderError)) return error
+  const rejected = (error.status === 400 || error.status === 404 || error.status === 422) && /\btools?\b|function[ _-]?call/i.test(error.message)
+  if (!rejected) return error
+  return new ProviderError(
+    `${error.message} — This model appears not to support tool calling, which agent mode needs. Turn off Agent for this chat (in the message box) or pick a model that supports tools.`,
+    error.status
+  )
+}
 
 function userMessage(error: unknown): { message: string; status?: number } {
   if (error instanceof ProviderError) return { message: error.message, status: error.status }
@@ -34,7 +63,8 @@ export class ChatManager {
     private readonly config: ConfigStore,
     private readonly attachments: AttachmentStore,
     private readonly fetchImpl: typeof fetch,
-    private readonly log: Logger
+    private readonly log: Logger,
+    private readonly agent: AgentRuntime | null = null
   ) {}
 
   private resolve(providerId: string): ResolvedProvider {
@@ -51,6 +81,25 @@ export class ChatManager {
       for (const meta of message.role === 'user' ? (message.attachments ?? []) : []) {
         loaded.push({ meta, data: await this.attachments.read(meta.id) })
       }
+      // Earlier agent steps replay as the tool calls and results the model saw then.
+      for (const round of message.role === 'assistant' ? (message.rounds ?? []) : []) {
+        messages.push({
+          role: 'assistant',
+          content: round.text,
+          attachments: [],
+          toolCalls: round.calls.map((call) => ({ id: call.id, name: call.name, input: call.input }))
+        })
+        messages.push({
+          role: 'tool',
+          results: round.calls.map((call) => ({
+            id: call.id,
+            name: call.name,
+            output: call.output ?? INTERRUPTED_OUTPUT,
+            isError: call.output === undefined || call.isError === true
+          }))
+        })
+      }
+      if (message.role === 'assistant' && message.content.length === 0 && (message.rounds ?? []).length > 0) continue
       messages.push({ role: message.role, content: message.content, attachments: loaded })
     }
     return {
@@ -72,6 +121,10 @@ export class ChatManager {
     // Token deltas are coalesced so a fast model does not flood the IPC channel.
     let text = ''
     let reasoning = ''
+    /** Text of the current model turn, kept for the agent transcript. */
+    let turnText = ''
+    let usageBefore: Usage = {}
+    let turnUsage: Usage = {}
     let timer: NodeJS.Timeout | null = null
     const flush = (): void => {
       if (timer) clearTimeout(timer)
@@ -84,14 +137,18 @@ export class ChatManager {
     const emit: StreamEmit = (event) => {
       if (event.type === 'usage') {
         flush()
-        send({ requestId, type: 'usage', usage: event.usage })
+        // Within a turn each report supersedes the last; across agent turns they add up.
+        turnUsage = { ...turnUsage, ...event.usage }
+        send({ requestId, type: 'usage', usage: addUsage(usageBefore, turnUsage) })
         return
       }
       // Preserve ordering when the stream switches between reasoning and text.
       if (event.type === 'text' && reasoning) flush()
       if (event.type === 'reasoning' && text) flush()
-      if (event.type === 'text') text += event.delta
-      else reasoning += event.delta
+      if (event.type === 'text') {
+        text += event.delta
+        turnText += event.delta
+      } else reasoning += event.delta
       timer ??= setTimeout(flush, FLUSH_INTERVAL_MS)
     }
 
@@ -101,10 +158,51 @@ export class ChatManager {
       const provider = this.resolve(request.providerId)
       protocol = provider.protocol
       const context: AdapterContext = { provider, fetch: this.fetchImpl, signal: controller.signal }
-      const result = await adapterFor(provider.protocol).stream(context, await this.normalize(provider, request), emit)
-      flush()
-      send({ requestId, type: 'done', finishReason: result.finishReason, detail: result.detail })
-      this.log.info(`chat ${requestId} done (${protocol}, ${request.modelId}, ${result.finishReason}, ${Date.now() - started}ms)`)
+      const adapter = adapterFor(provider.protocol)
+      const input = await this.normalize(provider, request)
+      const agent = request.agent ? this.agent : null
+      if (request.agent && !agent) throw new Error('Agent mode is not available in this build.')
+      const cwd = agent ? agent.workingDirectory(request.agent?.cwd ?? null) : ''
+      if (agent) {
+        input.tools = await agent.definitions()
+        const prompt = await agent.systemPrompt(cwd)
+        input.system = input.system.trim().length > 0 ? `${prompt}\n\n${input.system}` : prompt
+      }
+
+      let turns = 0
+      let toolCalls = 0
+      for (;;) {
+        turnText = ''
+        turnUsage = {}
+        const result = await adapter.stream(context, input, emit).catch((error: unknown) => {
+          throw agent ? explainToolRejection(error) : error
+        })
+        usageBefore = addUsage(usageBefore, turnUsage)
+        turns++
+        if (!agent || !result.toolCalls || result.toolCalls.length === 0) {
+          flush()
+          send({ requestId, type: 'done', finishReason: result.finishReason, detail: result.detail })
+          break
+        }
+
+        flush()
+        const calls = result.toolCalls
+        send({ requestId, type: 'round', calls: calls.map((call) => ({ id: call.id, name: call.name, input: call.input })) })
+        input.messages.push({ role: 'assistant', content: turnText, attachments: [], toolCalls: calls, native: result.native })
+        const results: ToolResult[] = []
+        for (const call of calls) {
+          if (controller.signal.aborted) break
+          const outcome = await agent.execute(call, { cwd, signal: controller.signal })
+          toolCalls++
+          results.push({ id: call.id, name: call.name, ...outcome })
+          send({ requestId, type: 'tool_result', id: call.id, output: outcome.output, isError: outcome.isError })
+        }
+        if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError')
+        input.messages.push({ role: 'tool', results })
+      }
+      this.log.info(
+        `chat ${requestId} done (${protocol}, ${request.modelId}, ${Date.now() - started}ms${agent ? `, agent: ${turns} turns, ${toolCalls} tool calls` : ''})`
+      )
     } catch (error) {
       flush()
       if (controller.signal.aborted || isAbortError(error)) {

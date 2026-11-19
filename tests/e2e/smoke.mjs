@@ -1,6 +1,6 @@
 // End-to-end check of the built app: drives the real Electron window against
 // the local mock providers. Run with `npm run test:e2e` (builds first).
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -260,6 +260,55 @@ async function main() {
       'model-proposed edit was written to disk after approval'
     )
     log('applied a model-proposed file edit to disk after reviewing the diff')
+
+    // ── Agent mode: the model works on this computer through tools ──
+    await page.getByTestId('new-chat').click()
+    await chooseModel(page, 'mock-gpt')
+    assert((await page.getByTestId('agent-toggle').getAttribute('aria-pressed')) === 'true', 'new chats start in agent mode')
+    const agentCalls = [
+      { name: 'read_file', input: { path: 'notes.txt' } },
+      { name: 'write_file', input: { path: 'made-by-agent/output.txt', content: 'written by the agent' } },
+      { name: 'run_command', input: { command: 'echo agent-shell-ok' } }
+    ]
+    await send(page, `agent: ${JSON.stringify(agentCalls)}`)
+    await waitForText(page, 'Tool said:', 30_000)
+    const cards = page.getByTestId('message-list').locator('[data-tool]')
+    assert((await cards.count()) === 3, `three tool cards rendered (got ${await cards.count()})`)
+    assert(
+      (await readFile(join(projectDir, 'made-by-agent', 'output.txt'), 'utf8')) === 'written by the agent',
+      'the agent wrote a file inside the project folder (its working directory)'
+    )
+    const finalText = await page.getByTestId('message-list').textContent()
+    assert(finalText.includes('agent-shell-ok'), 'the shell output reached the model and its reply')
+    await page.locator('[data-tool="run_command"]').last().getByRole('button').click()
+    await page.locator('[data-tool="run_command"]').last().getByText('exit code 0', { exact: false }).waitFor()
+    await page.screenshot({ path: join(artifacts, '09-agent.png') })
+    // Selected by content: the chat's title request can arrive after the agent's last turn.
+    const agentFollowUp = mock.log.find(
+      (entry) => entry.protocol === 'openai' && entry.body.messages.some((message) => message.role === 'tool' && String(message.content).includes('agent-shell-ok'))
+    )
+    assert(agentFollowUp && Array.isArray(agentFollowUp.body.tools), 'tool results were sent back to the model, with the tools still offered')
+    // The chat is written when the reply finishes; wait for that, then for the write to land.
+    await page.getByTestId('send-button').waitFor({ timeout: 20_000 })
+    let roundsSaved = false
+    for (let attempt = 0; attempt < 50 && !roundsSaved; attempt++) {
+      const saved = (await readdir(join(userData, 'conversations'))).filter((name) => name.endsWith('.json'))
+      const savedTexts = await Promise.all(saved.map((name) => readFile(join(userData, 'conversations', name), 'utf8').catch(() => '')))
+      roundsSaved = savedTexts.some((text) => text.includes('"rounds"') && text.includes('agent-shell-ok') && text.includes('"status": "complete"'))
+      if (!roundsSaved) await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+    assert(roundsSaved, 'agent steps were saved with the chat')
+    log('agent mode read, wrote and ran commands from the chat; steps were shown and saved')
+
+    await page.getByTestId('agent-toggle').click()
+    assert((await page.getByTestId('agent-toggle').getAttribute('aria-pressed')) === 'false', 'agent mode can be switched off per chat')
+    await send(page, 'plain after toggle')
+    await waitForText(page, 'Echo: plain after toggle')
+    const plainRequest = mock.log.findLast(
+      (entry) => entry.protocol === 'openai' && entry.body.messages.at(-1)?.content === 'plain after toggle'
+    )
+    assert(plainRequest && plainRequest.body.tools === undefined, 'no tools are offered with agent mode off')
+    log('switching agent mode off sends plain chat requests')
 
     assert(session.consoleErrors.length === 0, `no renderer errors (got: ${session.consoleErrors.join(' | ')})`)
     await session.app.close()

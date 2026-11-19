@@ -15,13 +15,17 @@ import { ThinkTagSplitter } from './think'
 import {
   ProviderError,
   parseExtraBody,
+  parseToolArguments,
   textWithInlinedFiles,
   type AdapterContext,
+  type ChatTurn,
+  type NativeTurn,
   type NormalizedMessage,
   type ProviderAdapter,
   type StreamEmit,
   type StreamRequest,
-  type StreamResult
+  type StreamResult,
+  type ToolCallRequest
 } from './types'
 
 /**
@@ -37,7 +41,31 @@ function headers(context: AdapterContext): Record<string, string> {
   return { ...result, ...context.provider.headers }
 }
 
-function toWireMessage(message: NormalizedMessage): Json {
+function wireToolCalls(calls: ToolCallRequest[]): Json[] {
+  return calls.map((call) => ({
+    id: call.id,
+    type: 'function',
+    function: { name: call.name, arguments: call.invalidArguments ?? JSON.stringify(call.input) }
+  }))
+}
+
+function toWireMessages(message: NormalizedMessage): Json[] {
+  if (message.role === 'tool') {
+    return message.results.map((result) => ({
+      role: 'tool',
+      tool_call_id: result.id,
+      content: result.output.length > 0 ? result.output : '(no output)'
+    }))
+  }
+  if (message.role === 'assistant' && message.native?.protocol === 'openai') return [message.native.data as Json]
+  if (message.role === 'assistant' && message.toolCalls && message.toolCalls.length > 0) {
+    const text = textWithInlinedFiles(message)
+    return [{ role: 'assistant', content: text.length > 0 ? text : null, tool_calls: wireToolCalls(message.toolCalls) }]
+  }
+  return [toWireMessage(message)]
+}
+
+function toWireMessage(message: ChatTurn): Json {
   const text = textWithInlinedFiles(message)
   const media = message.attachments.filter((attachment) => attachment.meta.kind !== 'text')
   if (message.role === 'assistant' || media.length === 0) return { role: message.role, content: text }
@@ -60,9 +88,15 @@ function wireEffort(effort: ReasoningEffort): string | undefined {
 export function buildOpenAiBody(context: AdapterContext, input: StreamRequest): Json {
   const messages: Json[] = []
   if (input.system.trim().length > 0) messages.push({ role: 'system', content: input.system })
-  for (const message of input.messages) messages.push(toWireMessage(message))
+  for (const message of input.messages) messages.push(...toWireMessages(message))
 
   const body: Json = { model: input.modelId, messages, stream: true }
+  if (input.tools && input.tools.length > 0) {
+    body.tools = input.tools.map((tool) => ({
+      type: 'function',
+      function: { name: tool.name, description: tool.description, parameters: tool.parameters }
+    }))
+  }
   if (context.provider.includeUsage) body.stream_options = { include_usage: true }
   if (input.params.temperature !== null) body.temperature = input.params.temperature
   if (input.params.topP !== null) body.top_p = input.params.topP
@@ -116,6 +150,70 @@ function reasoningText(delta: Json): string {
   return asString(delta.reasoning_content) ?? asString(delta.reasoning) ?? ''
 }
 
+/**
+ * Collects streamed tool calls. Each arrives as fragments keyed by `index`
+ * (id and name first, then the arguments string in pieces). Servers that send
+ * whole calls without an index are handled by falling back to position.
+ */
+class ToolCallAccumulator {
+  private readonly calls = new Map<number, { id: string; name: string; arguments: string }>()
+
+  private indexFor(entry: Json): number {
+    if (typeof entry.index === 'number') return entry.index
+    if (typeof entry.id === 'string' && entry.id.length > 0) {
+      for (const [index, call] of this.calls) if (call.id === entry.id) return index
+      return this.calls.size === 0 ? 0 : Math.max(...this.calls.keys()) + 1
+    }
+    // No index and no id: a continuation of the most recent call.
+    return this.calls.size === 0 ? 0 : Math.max(...this.calls.keys())
+  }
+
+  push(raw: unknown): void {
+    for (const item of asArray(raw)) {
+      const entry = asRecord(item)
+      if (!entry) continue
+      const index = this.indexFor(entry)
+      const fn = asRecord(entry.function)
+      const current = this.calls.get(index) ?? { id: '', name: '', arguments: '' }
+      if (typeof entry.id === 'string' && entry.id.length > 0) current.id = entry.id
+      if (typeof fn?.name === 'string' && fn.name.length > 0) {
+        // Names normally arrive once; tolerate servers that repeat them in every fragment.
+        current.name = current.name.length === 0 || current.name === fn.name ? fn.name : current.name + fn.name
+      }
+      if (typeof fn?.arguments === 'string') current.arguments += fn.arguments
+      // Some servers send the arguments as an object rather than a JSON string.
+      else if (asRecord(fn?.arguments)) current.arguments = JSON.stringify(fn?.arguments)
+      this.calls.set(index, current)
+    }
+  }
+
+  finish(): ToolCallRequest[] {
+    return [...this.calls.entries()]
+      .sort(([a], [b]) => a - b)
+      .filter(([, call]) => call.name.length > 0)
+      .map(([index, call]) => ({
+        id: call.id || `call_${index}_${Math.random().toString(36).slice(2, 10)}`,
+        name: call.name,
+        ...parseToolArguments(call.arguments)
+      }))
+  }
+}
+
+/** The turn as the server produced it; `reasoning_content` is echoed for servers that require it. */
+function nativeAssistant(text: string, calls: ToolCallRequest[], reasoning: string, reasoningField: boolean): NativeTurn {
+  const message: Json = { role: 'assistant', content: text.length > 0 ? text : null, tool_calls: wireToolCalls(calls) }
+  if (reasoningField && reasoning.length > 0) message.reasoning_content = reasoning
+  return { protocol: 'openai', data: message }
+}
+
+function toolResult(finish: string | undefined, calls: ToolCallRequest[], native: (calls: ToolCallRequest[]) => NativeTurn): StreamResult {
+  // A reply cut off by the token limit may carry a half-written call; it is not run.
+  if (calls.length > 0 && finish !== 'length' && finish !== 'max_tokens') {
+    return { finishReason: 'stop', toolCalls: calls, native: native(calls) }
+  }
+  return { finishReason: finishFrom(finish) }
+}
+
 export const openAiAdapter: ProviderAdapter = {
   async stream(context: AdapterContext, input: StreamRequest, emit: StreamEmit): Promise<StreamResult> {
     const url = endpoint(context.provider.baseUrl, 'chat/completions')
@@ -126,17 +224,29 @@ export const openAiAdapter: ProviderAdapter = {
     })
 
     const splitter = new ThinkTagSplitter()
-    const emitContent = (chunk: string): void => {
-      if (chunk.length === 0) return
-      const split = splitter.push(chunk)
+    const toolCalls = new ToolCallAccumulator()
+    let visibleText = ''
+    let reasoningSoFar = ''
+    let reasoningField = false
+    const emitReasoning = (delta: Json): void => {
+      const reasoning = reasoningText(delta)
+      if (!reasoning) return
+      if (typeof delta.reasoning_content === 'string') reasoningField = true
+      reasoningSoFar += reasoning
+      emit({ type: 'reasoning', delta: reasoning })
+    }
+    const emitSplit = (split: { text: string; reasoning: string }): void => {
       if (split.reasoning) emit({ type: 'reasoning', delta: split.reasoning })
-      if (split.text) emit({ type: 'text', delta: split.text })
+      if (split.text) {
+        visibleText += split.text
+        emit({ type: 'text', delta: split.text })
+      }
     }
-    const finishContent = (): void => {
-      const rest = splitter.flush()
-      if (rest.reasoning) emit({ type: 'reasoning', delta: rest.reasoning })
-      if (rest.text) emit({ type: 'text', delta: rest.text })
+    const emitContent = (chunk: string): void => {
+      if (chunk.length > 0) emitSplit(splitter.push(chunk))
     }
+    const finishContent = (): void => emitSplit(splitter.flush())
+    const native = (calls: ToolCallRequest[]): NativeTurn => nativeAssistant(visibleText, calls, reasoningSoFar, reasoningField)
 
     const contentType = response.headers.get('content-type') ?? ''
     if (!contentType.includes('event-stream') && contentType.includes('json')) {
@@ -145,13 +255,13 @@ export const openAiAdapter: ProviderAdapter = {
       if (json.error !== undefined) throw new ProviderError(extractErrorMessage(json) ?? 'The provider returned an error.')
       const choice = asRecord(asArray(json.choices)[0])
       const message = asRecord(choice?.message) ?? {}
-      const reasoning = reasoningText(message)
-      if (reasoning) emit({ type: 'reasoning', delta: reasoning })
+      emitReasoning(message)
       emitContent(contentText(message.content))
       finishContent()
+      toolCalls.push(message.tool_calls)
       const usage = usageFrom(json.usage)
       if (usage) emit({ type: 'usage', usage })
-      return { finishReason: finishFrom(asString(choice?.finish_reason)) }
+      return toolResult(asString(choice?.finish_reason), toolCalls.finish(), native)
     }
 
     if (!response.body) throw new ProviderError('The provider returned an empty response.')
@@ -174,14 +284,14 @@ export const openAiAdapter: ProviderAdapter = {
       if (!choice) continue
       const delta = asRecord(choice.delta) ?? asRecord(choice.message)
       if (delta) {
-        const reasoning = reasoningText(delta)
-        if (reasoning) emit({ type: 'reasoning', delta: reasoning })
+        emitReasoning(delta)
         emitContent(contentText(delta.content))
+        toolCalls.push(delta.tool_calls)
       }
       finish = asString(choice.finish_reason) ?? finish
     }
     finishContent()
-    return { finishReason: finishFrom(finish) }
+    return toolResult(finish, toolCalls.finish(), native)
   },
 
   async listModels(context: AdapterContext): Promise<ModelInfo[]> {

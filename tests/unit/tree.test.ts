@@ -32,6 +32,7 @@ function sample(): Conversation {
     systemPrompt: '',
     personaId: null,
     projectId: null,
+    agent: false,
     params: { ...DEFAULT_PARAMS },
     messages: Object.fromEntries(messages.map((item) => [item.id, item])),
     leafId: 'a2'

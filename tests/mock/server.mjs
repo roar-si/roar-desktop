@@ -27,6 +27,16 @@ function replyFor(prompt, isTitle) {
   return `Echo: ${prompt.slice(0, 200)}`
 }
 
+/**
+ * Agent prompts look like `agent: [{"name":"read_file","input":{...}}]`: the
+ * mock answers with those tool calls when the request offers tools.
+ */
+function agentCalls(prompt, body) {
+  const marker = prompt.indexOf('agent: ')
+  if (marker === -1 || !Array.isArray(body.tools) || body.tools.length === 0) return null
+  return JSON.parse(prompt.slice(marker + 'agent: '.length))
+}
+
 function chunk(text, size = 7) {
   const parts = []
   for (let index = 0; index < text.length; index += size) parts.push(text.slice(index, index + size))
@@ -90,9 +100,34 @@ async function handleOpenAi(request, response, url, log) {
       typeof message.content === 'string' ? message.content : message.content.filter((part) => part.type === 'text').map((part) => part.text).join(' ')
     )
     if (prompt.includes('trigger server error')) return json(response, 400, { error: { message: 'Mock rejected this request.' } })
-    const reply = replyFor(prompt, system.startsWith('You write titles'))
+    // Ollama's answer for a model without tool support.
+    if (prompt.includes('no tool support') && body.tools) return json(response, 400, { error: `${body.model} does not support tools` })
     const base = { id: 'chatcmpl-mock', object: 'chat.completion.chunk', model: body.model }
     const events = []
+    const last = body.messages.at(-1)
+    const calls = last.role === 'tool' ? null : agentCalls(prompt, body)
+    if (last.role === 'tool' || calls) {
+      let reply = ''
+      if (last.role === 'tool') {
+        const results = []
+        for (let index = body.messages.length - 1; index >= 0 && body.messages[index].role === 'tool'; index--) results.unshift(body.messages[index].content)
+        reply = `Tool said: ${results.join(' | ')}`
+      }
+      for (const piece of chunk(reply)) events.push(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { content: piece } }] })}\n\n`)
+      for (const [index, call] of (calls ?? []).entries()) {
+        const args = JSON.stringify(call.input)
+        // As OpenAI streams them: id and name first, then the arguments in fragments.
+        events.push(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index, id: `call_${index}`, type: 'function', function: { name: call.name, arguments: '' } }] } }] })}\n\n`)
+        for (const piece of chunk(args, 5)) {
+          events.push(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index, function: { arguments: piece } }] } }] })}\n\n`)
+        }
+      }
+      events.push(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: calls ? 'tool_calls' : 'stop' }] })}\n\n`)
+      events.push('data: [DONE]\n\n')
+      sse(response)
+      return stream(response, request, events, 2)
+    }
+    const reply = replyFor(prompt, system.startsWith('You write titles'))
     if (body.model === 'mock-reasoner') {
       for (const piece of chunk('Let me think about this carefully. ', 6)) {
         events.push(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { reasoning_content: piece } }] })}\n\n`)
@@ -150,8 +185,14 @@ async function handleAnthropic(request, response, url, log) {
       typeof message.content === 'string' ? message.content : message.content.filter((block) => block.type === 'text').map((block) => block.text).join(' ')
     )
     const system = typeof body.system === 'string' ? body.system : ''
-    const reply = replyFor(prompt, system.startsWith('You write titles'))
-    const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+    const lastMessage = body.messages.at(-1)
+    const toolResults = Array.isArray(lastMessage.content) ? lastMessage.content.filter((block) => block.type === 'tool_result') : []
+    const calls = toolResults.length > 0 ? null : agentCalls(prompt, body)
+    const reply =
+      toolResults.length > 0
+        ? `Tool said: ${toolResults.map((block) => (typeof block.content === 'string' ? block.content : JSON.stringify(block.content))).join(' | ')}`
+        : replyFor(prompt, system.startsWith('You write titles'))
+    const event =(type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
     const events = [
       event('message_start', {
         message: {
@@ -179,6 +220,20 @@ async function handleAnthropic(request, response, url, log) {
       index++
     }
     const refuse = prompt.includes('please refuse')
+    if (calls) {
+      for (const [number, call] of calls.entries()) {
+        events.push(event('content_block_start', { index, content_block: { type: 'tool_use', id: `toolu_${number}`, name: call.name, input: {} } }))
+        for (const piece of chunk(JSON.stringify(call.input), 5)) {
+          events.push(event('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: piece } }))
+        }
+        events.push(event('content_block_stop', { index }))
+        index++
+      }
+      events.push(event('message_delta', { delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 12 } }))
+      events.push(event('message_stop', {}))
+      sse(response)
+      return stream(response, request, events, 2)
+    }
     events.push(event('content_block_start', { index, content_block: { type: 'text', text: '' } }))
     for (const piece of chunk(refuse ? 'I' : reply)) events.push(event('content_block_delta', { index, delta: { type: 'text_delta', text: piece } }))
     events.push(event('content_block_stop', { index }))
@@ -218,8 +273,23 @@ async function handleGemini(request, response, url, log) {
       (content) => content.parts.filter((part) => typeof part.text === 'string').map((part) => part.text).join(' ')
     )
     const system = body.systemInstruction?.parts?.[0]?.text ?? ''
-    const reply = replyFor(prompt, system.startsWith('You write titles'))
+    const lastContent = body.contents.at(-1)
+    const responses = lastContent.parts.filter((part) => part.functionResponse)
+    const calls = responses.length > 0 ? null : agentCalls(prompt, body)
     const events = []
+    if (calls) {
+      const parts = calls.map((call, number) => ({
+        functionCall: { name: call.name, args: call.input },
+        ...(number === 0 ? { thoughtSignature: 'Z2VtaW5pLXNpZw==' } : {})
+      }))
+      events.push(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP', index: 0 }] })}\r\n\r\n`)
+      sse(response)
+      return stream(response, request, events, 2)
+    }
+    const reply =
+      responses.length > 0
+        ? `Tool said: ${responses.map((part) => part.functionResponse.response.output ?? part.functionResponse.response.error).join(' | ')}`
+        : replyFor(prompt, system.startsWith('You write titles'))
     if (body.generationConfig?.thinkingConfig?.includeThoughts) {
       events.push(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini is thinking. ', thought: true }] }, index: 0 }] })}\r\n\r\n`)
     }

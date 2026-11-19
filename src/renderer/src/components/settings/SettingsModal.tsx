@@ -93,6 +93,9 @@ function GeneralTab() {
       <Row title="Name chats automatically" description="After the first reply, the same model writes a short title.">
         <Toggle label="Name chats automatically" checked={settings.autoTitle} onChange={(autoTitle) => void update({ autoTitle })} />
       </Row>
+      <Row title="Agent mode for new chats" description="The model can read and write files anywhere and run commands in any installed shell. Switch it per chat from the composer.">
+        <Toggle label="Agent mode for new chats" checked={settings.agentByDefault} onChange={(agentByDefault) => void update({ agentByDefault })} />
+      </Row>
       <div className="pt-4">
         <Field label="Default system prompt" hint="Applied to new chats that don't use a persona. Saved when you leave the field.">
           <TextArea

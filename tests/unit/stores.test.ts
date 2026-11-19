@@ -155,6 +155,7 @@ function conversation(id: string, attachmentId?: string): Conversation {
     systemPrompt: 'Be nice',
     personaId: null,
     projectId: null,
+    agent: false,
     params: { ...DEFAULT_PARAMS },
     messages: {
       u1: {

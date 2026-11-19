@@ -20,6 +20,7 @@ import { useChat } from '@/store/chat'
 import { MessageAttachments } from './Attachments'
 import { Markdown, useCopy } from './Markdown'
 import { ModelMenu } from './ModelPicker'
+import { ToolCallList } from './ToolCalls'
 import { Button, IconButton } from './ui'
 
 interface MessageItemProps {
@@ -250,6 +251,8 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
   const streaming = message.status === 'streaming'
   const hasContent = message.content.length > 0
   const reasoning = message.reasoning ?? ''
+  const rounds = message.rounds ?? []
+  const toolRunning = rounds.some((round) => round.calls.some((call) => call.output === undefined))
   const summary = usageSummary(message)
 
   return (
@@ -259,11 +262,19 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
         <span className="font-medium text-muted">{message.modelLabel ?? 'Assistant'}</span>
       </div>
 
+      {rounds.map((round, index) => (
+        <div key={index}>
+          {round.reasoning ? <Reasoning text={round.reasoning} live={false} /> : null}
+          {round.text.trim().length > 0 ? <Markdown content={round.text} /> : null}
+          <ToolCallList calls={round.calls} />
+        </div>
+      ))}
+
       {reasoning.length > 0 ? <Reasoning text={reasoning} live={streaming && !hasContent} /> : null}
 
       {hasContent ? (
         <Markdown content={message.content} streaming={streaming} />
-      ) : streaming && reasoning.length === 0 ? (
+      ) : streaming && reasoning.length === 0 && !toolRunning ? (
         <div className="flex h-7 items-center gap-1" aria-label="Waiting for the response">
           {[0, 1, 2].map((dot) => (
             <span
