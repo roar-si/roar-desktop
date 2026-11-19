@@ -1,0 +1,242 @@
+import { join } from 'node:path'
+import { BrowserWindow, Menu, app, nativeTheme, net, protocol, safeStorage, screen, session } from 'electron'
+import type { MenuItemConstructorOptions } from 'electron'
+import { IPC } from '@shared/ipc'
+import { ChatManager } from './chat'
+import { openExternalSafely, registerIpc } from './ipc'
+import { log } from './logger'
+import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
+import { AttachmentStore } from './store/attachments'
+import { ConfigStore, type Vault, type WindowState } from './store/config'
+import { ConversationStore } from './store/conversations'
+import { WorkspaceManager } from './workspace'
+
+const isDev = !app.isPackaged && process.env['ELECTRON_RENDERER_URL'] !== undefined
+const TITLE_BAR_HEIGHT = 48
+const BACKGROUND = { dark: '#0f0f11', light: '#faf9f6' }
+const SYMBOL = { dark: '#d6d6dc', light: '#3a3a40' }
+
+// Lets the data directory be relocated (portable installs, isolated test runs).
+const customDataDir = process.env['ROAR_USER_DATA']
+if (customDataDir) app.setPath('userData', customDataDir)
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: PREVIEW_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: false } }
+])
+
+let mainWindow: BrowserWindow | null = null
+let config: ConfigStore | null = null
+let chat: ChatManager | null = null
+
+const vault: Vault = {
+  get available() {
+    return safeStorage.isEncryptionAvailable()
+  },
+  encrypt: (plain) => safeStorage.encryptString(plain).toString('base64'),
+  decrypt: (cipher) => safeStorage.decryptString(Buffer.from(cipher, 'base64'))
+}
+
+/** Drops a saved position that no longer lands on any connected display. */
+function restoredBounds(state: WindowState | null): { width: number; height: number; x?: number; y?: number } {
+  const fallback = { width: 1280, height: 840 }
+  if (!state) return fallback
+  const size = { width: state.width, height: state.height }
+  if (state.x === undefined || state.y === undefined) return size
+  const visible = screen.getAllDisplays().some(({ workArea }) => {
+    return (
+      state.x! + 80 < workArea.x + workArea.width &&
+      state.x! + state.width - 80 > workArea.x &&
+      state.y! >= workArea.y - 10 &&
+      state.y! + 40 < workArea.y + workArea.height
+    )
+  })
+  return visible ? { ...size, x: state.x, y: state.y } : size
+}
+
+function applyTheme(theme: 'light' | 'dark'): void {
+  const window = mainWindow
+  if (!window || window.isDestroyed()) return
+  window.setBackgroundColor(BACKGROUND[theme])
+  if (process.platform !== 'darwin') {
+    window.setTitleBarOverlay({ color: '#00000000', symbolColor: SYMBOL[theme], height: TITLE_BAR_HEIGHT })
+  }
+}
+
+function buildMenu(): void {
+  const send = (command: string) => (): void => {
+    mainWindow?.webContents.send(IPC.menuCommand, command)
+  }
+  const template: MenuItemConstructorOptions[] = [
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu' } as MenuItemConstructorOptions] : []),
+    {
+      label: 'File',
+      submenu: [
+        { label: 'New Chat', accelerator: 'CmdOrCtrl+N', click: send('new-chat') },
+        { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: send('settings') },
+        { type: 'separator' },
+        { role: process.platform === 'darwin' ? 'close' : 'quit' }
+      ]
+    },
+    { role: 'editMenu' },
+    {
+      label: 'View',
+      submenu: [
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+        ...(isDev ? [{ role: 'reload' } as MenuItemConstructorOptions, { role: 'toggleDevTools' } as MenuItemConstructorOptions] : [])
+      ]
+    },
+    { role: 'windowMenu' }
+  ]
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
+
+function createWindow(store: ConfigStore): BrowserWindow {
+  const saved = store.getWindowState()
+  const theme = store.getSettings().theme
+  const initial: 'light' | 'dark' = theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : theme
+
+  const window = new BrowserWindow({
+    ...restoredBounds(saved),
+    minWidth: 760,
+    minHeight: 520,
+    show: false,
+    title: 'Roar',
+    backgroundColor: BACKGROUND[initial],
+    titleBarStyle: 'hidden',
+    ...(process.platform === 'darwin'
+      ? { trafficLightPosition: { x: 16, y: 16 } }
+      : { titleBarOverlay: { color: '#00000000', symbolColor: SYMBOL[initial], height: TITLE_BAR_HEIGHT } }),
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      spellcheck: true
+    }
+  })
+  mainWindow = window
+  if (saved?.maximized) window.maximize()
+
+  window.once('ready-to-show', () => window.show())
+
+  // The app is a single page: it never navigates, and links open in the browser.
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    openExternalSafely(url)
+    return { action: 'deny' }
+  })
+  window.webContents.on('will-navigate', (event, url) => {
+    if (url !== window.webContents.getURL()) {
+      event.preventDefault()
+      openExternalSafely(url)
+    }
+  })
+  window.webContents.on('render-process-gone', (_event, details) => {
+    log.error(`Renderer process gone: ${details.reason} (exit code ${details.exitCode})`)
+  })
+
+  let saveTimer: NodeJS.Timeout | null = null
+  const rememberBounds = (): void => {
+    if (saveTimer) clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => {
+      if (window.isDestroyed() || window.isMinimized() || window.isFullScreen()) return
+      const bounds = window.getNormalBounds()
+      void store.setWindowState({ ...bounds, maximized: window.isMaximized() }).catch((error) => {
+        log.warn('Could not save window state', error)
+      })
+    }, 400)
+  }
+  window.on('resize', rememberBounds)
+  window.on('move', rememberBounds)
+  window.on('maximize', rememberBounds)
+  window.on('unmaximize', rememberBounds)
+  window.on('closed', () => {
+    if (saveTimer) clearTimeout(saveTimer)
+    if (mainWindow === window) mainWindow = null
+  })
+
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (isDev && devUrl) void window.loadURL(devUrl)
+  else void window.loadFile(join(__dirname, '../renderer/index.html'))
+  return window
+}
+
+async function bootstrap(): Promise<void> {
+  const dataDir = app.getPath('userData')
+  log.configure(join(dataDir, 'logs'), { minLevel: isDev ? 'debug' : 'info', mirrorToConsole: isDev })
+  log.info(`Roar ${app.getVersion()} starting (electron ${process.versions.electron}, ${process.platform})`)
+
+  const store = new ConfigStore(dataDir, vault, log)
+  await store.load()
+  config = store
+  const attachments = new AttachmentStore(join(dataDir, 'attachments'))
+  const conversations = new ConversationStore(join(dataDir, 'conversations'), attachments, log)
+  await conversations.load()
+
+  // Chromium's network stack honours the system proxy and certificate store.
+  const fetchImpl: typeof fetch = (input, init) => net.fetch(input as Request, init as RequestInit)
+  const manager = new ChatManager(store, attachments, fetchImpl, log)
+  chat = manager
+
+  // Re-grant access to each project's saved folder so the file panel works after a restart.
+  const workspace = new WorkspaceManager(log)
+  for (const project of store.getProjects()) {
+    if (project.rootPath) await workspace.grant(project.rootPath)
+  }
+
+  const previews = new PreviewRegistry()
+  protocol.handle(PREVIEW_SCHEME, (request) => previews.respond(request.url))
+
+  // Nothing in the app needs camera, microphone, location, notifications…
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  session.defaultSession.setPermissionCheckHandler(() => false)
+
+  registerIpc({
+    config: store,
+    conversations,
+    attachments,
+    chat: manager,
+    workspace,
+    previews,
+    getWindow: () => mainWindow,
+    applyTheme: (theme) => applyTheme(theme)
+  })
+
+  buildMenu()
+  createWindow(store)
+}
+
+process.on('uncaughtException', (error) => log.error('Uncaught exception in main process', error))
+process.on('unhandledRejection', (reason) => log.error('Unhandled rejection in main process', reason))
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.focus()
+  })
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
+  })
+
+  app.on('before-quit', () => chat?.stopAll())
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0 && config) createWindow(config)
+  })
+
+  app
+    .whenReady()
+    .then(bootstrap)
+    .catch((error) => {
+      log.error('Startup failed', error)
+      void log.flush().finally(() => app.exit(1))
+    })
+}

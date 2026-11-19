@@ -1,0 +1,271 @@
+// A local stand-in for three provider APIs (OpenAI Chat Completions,
+// Anthropic Messages, Google Gemini) used by unit and end-to-end tests.
+// Responses follow each provider's documented streaming wire format.
+import { createServer } from 'node:http'
+
+export const KEYS = { openai: 'sk-test-openai', anthropic: 'sk-ant-test', gemini: 'gm-test-key' }
+
+const HTML_REPLY = 'Here is a page:\n\n```html\n<!doctype html><html><body><h1 id="hello">Hello preview</h1><script>document.getElementById("hello").textContent = "Script ran"</script></body></html>\n```\n\nDone.'
+
+function lastUserText(messages, pick) {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message.role !== 'user') continue
+    return pick(message)
+  }
+  return ''
+}
+
+function replyFor(prompt, isTitle) {
+  if (isTitle) return 'Mock Conversation Title'
+  if (prompt.includes('edit the notes file')) {
+    return 'Here is the updated file:\n\n```txt path=notes.txt\nRewritten by the assistant.\nSecond line.\n```\n\nApply it when ready.'
+  }
+  if (prompt.includes('make html')) return HTML_REPLY
+  if (prompt.includes('math please')) return 'Euler: $e^{i\\pi} + 1 = 0$ and it costs $5 to $10.\n\n$$\n\\int_0^1 x\\,dx = \\tfrac12\n$$'
+  if (prompt.includes('long reply')) return Array.from({ length: 60 }, (_, i) => `Paragraph ${i + 1} of a long streamed answer.`).join('\n\n')
+  return `Echo: ${prompt.slice(0, 200)}`
+}
+
+function chunk(text, size = 7) {
+  const parts = []
+  for (let index = 0; index < text.length; index += size) parts.push(text.slice(index, index + size))
+  return parts
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    const parts = []
+    request.on('data', (part) => parts.push(part))
+    request.on('end', () => resolve(Buffer.concat(parts).toString('utf8')))
+    request.on('error', reject)
+  })
+}
+
+function json(response, status, body) {
+  response.writeHead(status, { 'content-type': 'application/json' })
+  response.end(JSON.stringify(body))
+}
+
+function sse(response) {
+  response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+}
+
+/** Writes events, stopping early when the client disconnects (the user pressed Stop). */
+async function stream(response, request, events, delay) {
+  let closed = false
+  request.on('close', () => {
+    closed = true
+  })
+  for (const event of events) {
+    if (closed || response.destroyed) return false
+    response.write(event)
+    if (delay > 0) await sleep(delay)
+    else await new Promise((resolve) => setImmediate(resolve))
+  }
+  response.end()
+  return true
+}
+
+function delayFor(prompt) {
+  if (prompt.includes('slow reply')) return 120
+  if (prompt.includes('long reply')) return 0
+  return 4
+}
+
+async function handleOpenAi(request, response, url, log) {
+  if (request.headers.authorization !== `Bearer ${KEYS.openai}`) {
+    return json(response, 401, { error: { message: 'Incorrect API key provided.', type: 'invalid_request_error' } })
+  }
+  if (request.method === 'GET' && url.pathname === '/openai/v1/models') {
+    return json(response, 200, { object: 'list', data: [{ id: 'mock-gpt', object: 'model' }, { id: 'mock-reasoner', object: 'model' }] })
+  }
+  if (request.method === 'POST' && url.pathname === '/openai/v1/chat/completions') {
+    const body = JSON.parse(await readBody(request))
+    log.push({ protocol: 'openai', body, headers: request.headers })
+    const system = body.messages.find((message) => message.role === 'system')?.content ?? ''
+    const prompt = lastUserText(body.messages, (message) =>
+      typeof message.content === 'string' ? message.content : message.content.filter((part) => part.type === 'text').map((part) => part.text).join(' ')
+    )
+    if (prompt.includes('trigger server error')) return json(response, 400, { error: { message: 'Mock rejected this request.' } })
+    const reply = replyFor(prompt, system.startsWith('You write titles'))
+    const base = { id: 'chatcmpl-mock', object: 'chat.completion.chunk', model: body.model }
+    const events = []
+    if (body.model === 'mock-reasoner') {
+      for (const piece of chunk('Let me think about this carefully. ', 6)) {
+        events.push(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { reasoning_content: piece } }] })}\n\n`)
+      }
+    }
+    for (const piece of chunk(reply)) {
+      events.push(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { content: piece } }] })}\n\n`)
+    }
+    events.push(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: prompt.includes('cut me off') ? 'length' : 'stop' }] })}\n\n`)
+    if (body.stream_options?.include_usage) {
+      events.push(`data: ${JSON.stringify({ ...base, choices: [], usage: { prompt_tokens: 42, completion_tokens: 17, total_tokens: 59 } })}\n\n`)
+    }
+    events.push('data: [DONE]\n\n')
+    sse(response)
+    return stream(response, request, events, delayFor(prompt))
+  }
+  return json(response, 404, { error: { message: 'Not found' } })
+}
+
+async function handleAnthropic(request, response, url, log) {
+  // The official API accepts the key either as x-api-key or as a Bearer token.
+  const anthropicKey = request.headers['x-api-key'] ?? request.headers.authorization?.replace(/^Bearer /, '')
+  if (anthropicKey !== KEYS.anthropic) {
+    return json(response, 401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } })
+  }
+  if (request.method === 'GET' && url.pathname === '/anthropic/v1/models') {
+    return json(response, 200, {
+      data: [
+        {
+          type: 'model',
+          id: 'claude-mock',
+          display_name: 'Claude Mock',
+          created_at: '2026-01-01T00:00:00Z',
+          max_input_tokens: 1000000,
+          max_tokens: 128000,
+          capabilities: {
+            image_input: { supported: true },
+            thinking: { supported: true, types: { enabled: { supported: false }, adaptive: { supported: true } } },
+            effort: { supported: true, low: { supported: true }, medium: { supported: true }, high: { supported: true }, xhigh: { supported: true }, max: { supported: true } }
+          }
+        }
+      ],
+      has_more: false,
+      first_id: 'claude-mock',
+      last_id: 'claude-mock'
+    })
+  }
+  if (request.method === 'POST' && url.pathname === '/anthropic/v1/messages') {
+    const body = JSON.parse(await readBody(request))
+    log.push({ protocol: 'anthropic', body, headers: request.headers })
+    if ('temperature' in body || 'top_p' in body) {
+      return json(response, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'temperature is not supported' } })
+    }
+    const prompt = lastUserText(body.messages, (message) =>
+      typeof message.content === 'string' ? message.content : message.content.filter((block) => block.type === 'text').map((block) => block.text).join(' ')
+    )
+    const system = typeof body.system === 'string' ? body.system : ''
+    const reply = replyFor(prompt, system.startsWith('You write titles'))
+    const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+    const events = [
+      event('message_start', {
+        message: {
+          id: 'msg_mock',
+          type: 'message',
+          role: 'assistant',
+          model: body.model,
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          stop_details: null,
+          usage: { input_tokens: 30, output_tokens: 1, cache_read_input_tokens: 10, cache_creation_input_tokens: 0 }
+        }
+      }),
+      'event: ping\ndata: {"type": "ping"}\n\n'
+    ]
+    let index = 0
+    if (body.thinking?.type === 'adaptive') {
+      events.push(event('content_block_start', { index, content_block: { type: 'thinking', thinking: '', signature: '' } }))
+      for (const piece of chunk('Considering the request. ', 5)) {
+        events.push(event('content_block_delta', { index, delta: { type: 'thinking_delta', thinking: piece } }))
+      }
+      events.push(event('content_block_delta', { index, delta: { type: 'signature_delta', signature: 'c2lnbmF0dXJl' } }))
+      events.push(event('content_block_stop', { index }))
+      index++
+    }
+    const refuse = prompt.includes('please refuse')
+    events.push(event('content_block_start', { index, content_block: { type: 'text', text: '' } }))
+    for (const piece of chunk(refuse ? 'I' : reply)) events.push(event('content_block_delta', { index, delta: { type: 'text_delta', text: piece } }))
+    events.push(event('content_block_stop', { index }))
+    events.push(
+      event('message_delta', {
+        delta: refuse
+          ? { stop_reason: 'refusal', stop_sequence: null, stop_details: { type: 'refusal', category: 'cyber', explanation: 'Mock refusal explanation.' } }
+          : { stop_reason: 'end_turn', stop_sequence: null },
+        usage: { output_tokens: 25 }
+      })
+    )
+    events.push(event('message_stop', {}))
+    sse(response)
+    return stream(response, request, events, delayFor(prompt))
+  }
+  return json(response, 404, { type: 'error', error: { type: 'not_found_error', message: 'Not found' } })
+}
+
+async function handleGemini(request, response, url, log) {
+  if (request.headers['x-goog-api-key'] !== KEYS.gemini) {
+    return json(response, 400, { error: { code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT' } })
+  }
+  if (request.method === 'GET' && url.pathname === '/gemini/v1beta/models') {
+    return json(response, 200, {
+      models: [
+        { name: 'models/gemini-mock', displayName: 'Gemini Mock', inputTokenLimit: 1048576, outputTokenLimit: 65536, supportedGenerationMethods: ['generateContent', 'countTokens'] },
+        { name: 'models/embedding-mock', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] }
+      ]
+    })
+  }
+  const match = /^\/gemini\/v1beta\/models\/([^/:]+):streamGenerateContent$/.exec(url.pathname)
+  if (request.method === 'POST' && match && url.searchParams.get('alt') === 'sse') {
+    const body = JSON.parse(await readBody(request))
+    log.push({ protocol: 'gemini', body, headers: request.headers, model: match[1] })
+    const prompt = lastUserText(
+      body.contents.map((content) => ({ ...content, role: content.role === 'model' ? 'assistant' : 'user' })),
+      (content) => content.parts.filter((part) => typeof part.text === 'string').map((part) => part.text).join(' ')
+    )
+    const system = body.systemInstruction?.parts?.[0]?.text ?? ''
+    const reply = replyFor(prompt, system.startsWith('You write titles'))
+    const events = []
+    if (body.generationConfig?.thinkingConfig?.includeThoughts) {
+      events.push(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini is thinking. ', thought: true }] }, index: 0 }] })}\r\n\r\n`)
+    }
+    for (const piece of chunk(reply, 11)) {
+      events.push(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: piece }] }, index: 0 }] })}\r\n\r\n`)
+    }
+    events.push(
+      `data: ${JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: '' }] }, finishReason: 'STOP', index: 0 }],
+        usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 20, thoughtsTokenCount: 5, totalTokenCount: 37 }
+      })}\r\n\r\n`
+    )
+    sse(response)
+    return stream(response, request, events, delayFor(prompt))
+  }
+  return json(response, 404, { error: { code: 404, message: 'Not found', status: 'NOT_FOUND' } })
+}
+
+/** Starts the mock on a random local port. `log` collects every chat request body. */
+export async function startMockServer() {
+  const log = []
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://localhost')
+    const route = url.pathname.startsWith('/openai/')
+      ? handleOpenAi
+      : url.pathname.startsWith('/anthropic/')
+        ? handleAnthropic
+        : url.pathname.startsWith('/gemini/')
+          ? handleGemini
+          : null
+    if (!route) return json(response, 404, { error: 'unknown route' })
+    Promise.resolve(route(request, response, url, log)).catch((error) => {
+      if (!response.headersSent) json(response, 500, { error: { message: String(error) } })
+      else response.destroy()
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const base = `http://127.0.0.1:${address.port}`
+  return {
+    log,
+    urls: { openai: `${base}/openai/v1`, anthropic: `${base}/anthropic`, gemini: `${base}/gemini/v1beta` },
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      })
+  }
+}

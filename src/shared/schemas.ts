@@ -1,0 +1,371 @@
+import { z } from 'zod'
+
+/**
+ * Single source of truth for every structure that crosses the IPC boundary or
+ * is persisted to disk. Types are inferred from these schemas so validation
+ * and typing can never drift apart.
+ */
+
+const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/)
+
+export const protocolSchema = z.enum(['openai', 'anthropic', 'gemini'])
+export type ProviderProtocol = z.infer<typeof protocolSchema>
+
+export const effortSchema = z.enum(['default', 'low', 'medium', 'high', 'xhigh', 'max'])
+export type ReasoningEffort = z.infer<typeof effortSchema>
+
+export const modelInfoSchema = z.object({
+  id: z.string().min(1).max(256),
+  name: z.string().max(256).optional(),
+  contextWindow: z.number().int().positive().optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+  vision: z.boolean().optional(),
+  /** Anthropic protocol: model accepts `thinking: {type: "adaptive"}`. */
+  adaptiveThinking: z.boolean().optional(),
+  /** Anthropic protocol: model accepts `thinking: {type: "enabled", budget_tokens}`. */
+  budgetThinking: z.boolean().optional(),
+  /** Anthropic protocol: effort levels the model accepts in `output_config.effort`. */
+  effortLevels: z.array(z.string().max(32)).max(16).optional(),
+  /** Added by hand rather than discovered from the provider's model list. */
+  custom: z.boolean().optional()
+})
+export type ModelInfo = z.infer<typeof modelInfoSchema>
+
+const headersSchema = z.record(z.string().min(1).max(256), z.string().max(8192))
+
+const providerBase = {
+  id,
+  name: z.string().trim().min(1).max(80),
+  protocol: protocolSchema,
+  presetId: z.string().max(64).optional(),
+  baseUrl: z
+    .string()
+    .trim()
+    .max(2048)
+    .refine((value) => {
+      try {
+        const url = new URL(value)
+        return url.protocol === 'http:' || url.protocol === 'https:'
+      } catch {
+        return false
+      }
+    }, 'Base URL must be a valid http(s) URL'),
+  enabled: z.boolean(),
+  headers: headersSchema,
+  /** Raw JSON object text merged into every request body. Empty string = none. */
+  extraBody: z
+    .string()
+    .max(20000)
+    .refine((value) => {
+      if (value.trim() === '') return true
+      try {
+        const parsed: unknown = JSON.parse(value)
+        return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      } catch {
+        return false
+      }
+    }, 'Extra body must be a JSON object'),
+  /** OpenAI protocol: which field carries the output token limit. */
+  maxTokensParam: z.enum(['max_tokens', 'max_completion_tokens']),
+  /** OpenAI protocol: send `stream_options.include_usage`. */
+  includeUsage: z.boolean(),
+  models: z.array(modelInfoSchema).max(5000),
+  createdAt: z.number()
+}
+
+export const providerConfigSchema = z.object({ ...providerBase, hasApiKey: z.boolean() })
+export type ProviderConfig = z.infer<typeof providerConfigSchema>
+
+/** `apiKey`: undefined keeps the stored key, empty string clears it. */
+export const providerInputSchema = z.object({ ...providerBase, apiKey: z.string().max(8192).optional() })
+export type ProviderInput = z.infer<typeof providerInputSchema>
+
+/** What is written to config.json: no secrets (key and headers live in the vault). */
+export const storedProviderSchema = z.object(providerBase).omit({ headers: true })
+export type StoredProvider = z.infer<typeof storedProviderSchema>
+
+export const modelRefSchema = z.object({ providerId: id, modelId: z.string().min(1).max(256) })
+export type ModelRef = z.infer<typeof modelRefSchema>
+
+export const chatParamsSchema = z.object({
+  temperature: z.number().min(0).max(2).nullable(),
+  topP: z.number().min(0).max(1).nullable(),
+  maxTokens: z.number().int().min(1).max(2_000_000).nullable(),
+  reasoningEffort: effortSchema
+})
+export type ChatParams = z.infer<typeof chatParamsSchema>
+
+export const DEFAULT_PARAMS: ChatParams = {
+  temperature: null,
+  topP: null,
+  maxTokens: null,
+  reasoningEffort: 'default'
+}
+
+export const attachmentSchema = z.object({
+  id,
+  name: z.string().min(1).max(512),
+  mimeType: z.string().min(1).max(128),
+  size: z.number().int().nonnegative(),
+  kind: z.enum(['image', 'pdf', 'text'])
+})
+export type Attachment = z.infer<typeof attachmentSchema>
+
+export const usageSchema = z.object({
+  inputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+  reasoningTokens: z.number().int().nonnegative().optional(),
+  cachedTokens: z.number().int().nonnegative().optional()
+})
+export type Usage = z.infer<typeof usageSchema>
+
+export const finishReasonSchema = z.enum(['stop', 'length', 'refusal', 'content_filter', 'aborted', 'other'])
+export type FinishReason = z.infer<typeof finishReasonSchema>
+
+export const messageSchema = z.object({
+  id,
+  parentId: id.nullable(),
+  role: z.enum(['user', 'assistant']),
+  content: z.string().max(4_000_000),
+  reasoning: z.string().max(4_000_000).optional(),
+  attachments: z.array(attachmentSchema).max(32).optional(),
+  createdAt: z.number(),
+  status: z.enum(['complete', 'streaming', 'error']),
+  model: modelRefSchema.optional(),
+  modelLabel: z.string().max(256).optional(),
+  usage: usageSchema.optional(),
+  finishReason: finishReasonSchema.optional(),
+  finishDetail: z.string().max(2000).optional(),
+  error: z.string().max(4000).optional(),
+  durationMs: z.number().nonnegative().optional(),
+  firstTokenMs: z.number().nonnegative().optional()
+})
+export type Message = z.infer<typeof messageSchema>
+
+export const conversationSchema = z.object({
+  id,
+  title: z.string().max(200),
+  titleLocked: z.boolean().optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  pinned: z.boolean(),
+  model: modelRefSchema.nullable(),
+  systemPrompt: z.string().max(200_000),
+  personaId: id.nullable(),
+  // Conversations written before projects existed have no field; default to none.
+  projectId: id.nullable().default(null),
+  params: chatParamsSchema,
+  messages: z.record(id, messageSchema),
+  leafId: id.nullable()
+})
+export type Conversation = z.infer<typeof conversationSchema>
+
+export interface ConversationMeta {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  pinned: boolean
+  messageCount: number
+  projectId: string | null
+}
+
+export interface SearchHit {
+  id: string
+  title: string
+  snippet: string
+  updatedAt: number
+}
+
+export const personaSchema = z.object({
+  id,
+  name: z.string().trim().min(1).max(80),
+  description: z.string().max(300),
+  systemPrompt: z.string().max(200_000)
+})
+export type Persona = z.infer<typeof personaSchema>
+export const personaListSchema = z.array(personaSchema).max(500)
+
+export const accentSchema = z.enum(['amber', 'coral', 'violet', 'blue', 'green'])
+export type Accent = z.infer<typeof accentSchema>
+
+export const settingsSchema = z.object({
+  theme: z.enum(['system', 'light', 'dark']),
+  accent: accentSchema,
+  fontScale: z.number().min(0.85).max(1.3),
+  sendOnEnter: z.boolean(),
+  autoTitle: z.boolean(),
+  defaultModel: modelRefSchema.nullable(),
+  defaultSystemPrompt: z.string().max(200_000),
+  sidebarOpen: z.boolean()
+})
+export type AppSettings = z.infer<typeof settingsSchema>
+export const settingsPatchSchema = settingsSchema.partial()
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  theme: 'system',
+  accent: 'amber',
+  fontScale: 1,
+  sendOnEnter: true,
+  autoTitle: true,
+  defaultModel: null,
+  defaultSystemPrompt: '',
+  sidebarOpen: true
+}
+
+export const chatRequestMessageSchema = z.object({
+  role: z.enum(['user', 'assistant']),
+  content: z.string().max(4_000_000),
+  attachments: z.array(attachmentSchema).max(32).optional()
+})
+export type ChatRequestMessage = z.infer<typeof chatRequestMessageSchema>
+
+export const chatRequestSchema = z.object({
+  requestId: id,
+  providerId: id,
+  modelId: z.string().min(1).max(256),
+  system: z.string().max(200_000),
+  messages: z.array(chatRequestMessageSchema).min(1).max(5000),
+  params: chatParamsSchema
+})
+export type ChatRequest = z.infer<typeof chatRequestSchema>
+
+export type ChatEvent = { requestId: string } & (
+  | { type: 'text'; delta: string }
+  | { type: 'reasoning'; delta: string }
+  | { type: 'usage'; usage: Usage }
+  | { type: 'done'; finishReason: FinishReason; detail?: string }
+  | { type: 'error'; message: string; status?: number }
+)
+
+export const exportFormatSchema = z.enum(['markdown', 'json'])
+export type ExportFormat = z.infer<typeof exportFormatSchema>
+
+export const idSchema = id
+
+/* ───────────── Projects ───────────── */
+
+export const projectSchema = z.object({
+  id,
+  name: z.string().trim().min(1).max(100),
+  color: accentSchema,
+  /** Project-wide instructions, used as the system prompt for its new chats. */
+  instructions: z.string().max(200_000),
+  /** Absolute path to a workspace folder on disk, or null for a chat-only project. */
+  rootPath: z.string().max(4096).nullable(),
+  createdAt: z.number(),
+  updatedAt: z.number()
+})
+export type Project = z.infer<typeof projectSchema>
+export const projectListSchema = z.array(projectSchema).max(1000)
+
+/* ───────────── Workspace (file access) ───────────── */
+
+export const fileEntrySchema = z.object({
+  name: z.string(),
+  /** POSIX-style path relative to the workspace root. '' is the root itself. */
+  path: z.string(),
+  type: z.enum(['file', 'dir']),
+  size: z.number().nonnegative(),
+  /** Lowercase extension without the dot, e.g. "ts". */
+  ext: z.string()
+})
+export type FileEntry = z.infer<typeof fileEntrySchema>
+
+export interface WorkspaceRoot {
+  /** Stable id derived from the absolute path. */
+  id: string
+  path: string
+  name: string
+}
+
+export interface DirListing {
+  root: WorkspaceRoot
+  /** The directory that was listed, relative to the root. */
+  dir: string
+  entries: FileEntry[]
+}
+
+export interface FileContent {
+  path: string
+  content: string
+  /** True when the file was longer than the read limit and was cut. */
+  truncated: boolean
+  /** Bytes on disk. */
+  size: number
+  /** False for files that are not UTF-8 text (binary); content is then empty. */
+  text: boolean
+}
+
+export interface WorkspaceSearchHit {
+  path: string
+  line: number
+  preview: string
+}
+
+/* ───────────── Static analysis ───────────── */
+
+export const binaryFormatSchema = z.enum(['pe', 'elf', 'macho', 'unknown'])
+export type BinaryFormat = z.infer<typeof binaryFormatSchema>
+
+export interface BinarySection {
+  name: string
+  size: number
+  virtualAddress?: number
+  flags?: string
+}
+
+export interface BinaryImport {
+  library: string
+  symbols: string[]
+}
+
+export interface ExtractedString {
+  value: string
+  encoding: 'ascii' | 'utf16'
+}
+
+export interface BinaryReport {
+  kind: 'binary'
+  name: string
+  path: string
+  size: number
+  sha256: string
+  format: BinaryFormat
+  /** Human label, e.g. "PE32+ executable (x64)". */
+  summary: string
+  arch?: string
+  subsystem?: string
+  endianness?: 'little' | 'big'
+  /** Overall file entropy 0–8; high values suggest packing or encryption. */
+  entropy: number
+  sections: BinarySection[]
+  imports: BinaryImport[]
+  strings: ExtractedString[]
+  /** Observations worth surfacing (packing, suspicious imports, parse limits). */
+  notes: string[]
+}
+
+export interface SourceFileDigest {
+  path: string
+  size: number
+  lines: number
+  /** A short head excerpt for small, central files. */
+  excerpt?: string
+}
+
+export interface ProjectDigest {
+  kind: 'source'
+  name: string
+  root: string
+  fileCount: number
+  totalBytes: number
+  /** Count of files per language/extension, most common first. */
+  languages: Array<{ ext: string; count: number }>
+  /** An indented tree rendering of the project (bounded). */
+  tree: string
+  files: SourceFileDigest[]
+  notes: string[]
+}
+
+export type AnalysisReport = BinaryReport | ProjectDigest

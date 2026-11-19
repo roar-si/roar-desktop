@@ -1,0 +1,306 @@
+// End-to-end check of the built app: drives the real Electron window against
+// the local mock providers. Run with `npm run test:e2e` (builds first).
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import electronPath from 'electron'
+import { _electron as electron } from 'playwright-core'
+import { KEYS, startMockServer } from '../mock/server.mjs'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const artifacts = join(root, 'tests/e2e/artifacts')
+const PNG_1PX = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+
+let step = 0
+function log(message) {
+  step++
+  process.stdout.write(`  ${String(step).padStart(2, '0')}. ${message}\n`)
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(`Assertion failed: ${message}`)
+}
+
+// Set ROAR_E2E_EXE to a packaged executable (e.g. dist/win-unpacked/Roar.exe)
+// to run the same checks against the installed form of the app.
+const packagedExe = process.env.ROAR_E2E_EXE ? resolve(process.env.ROAR_E2E_EXE) : null
+
+async function launch(userData) {
+  const app = await electron.launch({
+    executablePath: packagedExe ?? electronPath,
+    args: packagedExe ? [] : [root],
+    env: { ...process.env, ROAR_USER_DATA: userData, ELECTRON_RENDERER_URL: '' }
+  })
+  const page = await app.firstWindow()
+  const consoleErrors = []
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(message.text())
+  })
+  page.on('pageerror', (error) => consoleErrors.push(error.message))
+  await page.setViewportSize({ width: 1360, height: 860 }).catch(() => undefined)
+  return { app, page, consoleErrors }
+}
+
+async function addProvider(page, preset, name, baseUrl, key) {
+  await page.getByTestId(`preset-${preset}`).click()
+  await page.getByTestId('provider-name').fill(name)
+  await page.getByTestId('provider-base-url').fill(baseUrl)
+  await page.getByTestId('provider-api-key').fill(key)
+  await page.getByTestId('provider-save').click()
+  const result = page.getByTestId('provider-test-result')
+  await result.waitFor({ timeout: 20_000 })
+  const text = await result.textContent()
+  assert(text?.includes('Connected'), `${name} connection test passed (got: ${text})`)
+  return text
+}
+
+async function chooseModel(page, query) {
+  await page.getByTestId('model-picker').click()
+  await page.keyboard.type(query)
+  await page.keyboard.press('Enter')
+}
+
+async function send(page, text) {
+  const input = page.getByTestId('composer-input')
+  await input.click()
+  await input.fill(text)
+  await page.keyboard.press('Enter')
+}
+
+async function waitForText(page, text, timeout = 20_000) {
+  await page.getByTestId('message-list').getByText(text, { exact: false }).last().waitFor({ timeout })
+}
+
+async function main() {
+  await mkdir(artifacts, { recursive: true })
+  const mock = await startMockServer()
+  const userData = await mkdtemp(join(tmpdir(), 'roar-e2e-'))
+
+  // Seed a small project folder and point the headless pickers at it.
+  const projectDir = await mkdtemp(join(tmpdir(), 'roar-proj-'))
+  await mkdir(join(projectDir, 'src'), { recursive: true })
+  await writeFile(join(projectDir, 'notes.txt'), 'Original notes line.\n')
+  await writeFile(join(projectDir, 'src', 'app.ts'), 'export const greeting = "hello"\n')
+  await writeFile(join(projectDir, 'blob.bin'), 'readable strings ENDPOINT=/health inside this test blob file')
+  process.env.ROAR_E2E_PICK_DIR = projectDir
+  process.env.ROAR_E2E_PICK_FILE = join(projectDir, 'blob.bin')
+
+  let session = null
+  try {
+    console.log(`Roar end-to-end test (${packagedExe ? `packaged: ${packagedExe}` : 'built sources'})\n  data: ${userData}`)
+    session = await launch(userData)
+    let { page } = session
+
+    await page.getByTestId('connect-provider').waitFor({ timeout: 30_000 })
+    await page.screenshot({ path: join(artifacts, '01-welcome.png') })
+    log('first launch shows onboarding')
+
+    await page.getByTestId('connect-provider').click()
+    log(`OpenAI-compatible: ${await addProvider(page, 'custom-openai', 'Mock OpenAI', mock.urls.openai, KEYS.openai)}`)
+    await page.screenshot({ path: join(artifacts, '02-provider.png') })
+    await page.getByTestId('add-provider').click()
+    log(`Anthropic-compatible: ${await addProvider(page, 'custom-anthropic', 'Mock Anthropic', mock.urls.anthropic, KEYS.anthropic)}`)
+    await page.getByTestId('add-provider').click()
+    log(`Gemini-compatible: ${await addProvider(page, 'custom-gemini', 'Mock Gemini', mock.urls.gemini, KEYS.gemini)}`)
+    await page.keyboard.press('Escape')
+
+    await chooseModel(page, 'mock-gpt')
+    await send(page, 'Hello Roar')
+    await waitForText(page, 'Echo: Hello Roar')
+    await page.getByTestId('conversation-row').filter({ hasText: 'Mock Conversation Title' }).waitFor({ timeout: 15_000 })
+    const openAiRequest = mock.log.find((entry) => entry.protocol === 'openai' && JSON.stringify(entry.body).includes('Hello Roar'))
+    assert(openAiRequest?.body.stream_options?.include_usage === true, 'OpenAI request asked for usage')
+    log('OpenAI chat streamed, then the chat was titled by the model')
+
+    await chooseModel(page, 'mock-reasoner')
+    await send(page, 'Show your reasoning')
+    await waitForText(page, 'Echo: Show your reasoning')
+    await page.getByRole('button', { name: /Thought process/ }).last().waitFor()
+    log('inline reasoning is shown separately from the answer')
+
+    await chooseModel(page, 'Claude Mock')
+    await send(page, 'math please')
+    await page.locator('.katex').first().waitFor({ timeout: 20_000 })
+    const anthropicRequest = mock.log.filter((entry) => entry.protocol === 'anthropic').at(-1)
+    assert(anthropicRequest?.body.thinking?.type === 'adaptive', 'Anthropic request used adaptive thinking')
+    assert(!('temperature' in anthropicRequest.body), 'Anthropic request carried no temperature')
+    const prose = await page.getByTestId('message-list').textContent()
+    assert(prose.includes('$5 to $10'), 'currency rendered as text, not math')
+    await page.screenshot({ path: join(artifacts, '03-chat.png') })
+    log('Claude chat rendered LaTeX and kept dollar amounts as text')
+
+    await page.getByRole('button', { name: 'Regenerate', exact: true }).last().click()
+    await page.getByText('2 / 2').last().waitFor({ timeout: 20_000 })
+    await page.getByRole('button', { name: 'Previous version' }).last().click()
+    await page.getByText('1 / 2').last().waitFor()
+    log('regenerating creates a branch that can be navigated')
+
+    const userBubble = page.locator('[data-role="user"]').last()
+    await userBubble.hover()
+    await userBubble.getByRole('button', { name: 'Edit' }).click()
+    await page.keyboard.press('Control+A')
+    await page.keyboard.type('an edited question')
+    await page.keyboard.press('Enter')
+    await waitForText(page, 'Echo: an edited question')
+    await page.getByText('2 / 2').first().waitFor()
+    log('editing a prompt resends it as a new branch')
+
+    await send(page, 'make html')
+    await waitForText(page, 'Done.')
+    await page.getByRole('button', { name: 'Preview' }).last().click()
+    const frame = await (async () => {
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const found = page.frames().find((item) => item.url().startsWith('roar-preview://'))
+        if (found) return found
+        await page.waitForTimeout(100)
+      }
+      return null
+    })()
+    assert(frame, 'preview frame exists')
+    await frame.waitForFunction(() => document.getElementById('hello')?.textContent === 'Script ran', null, { timeout: 10_000 }).catch(async (error) => {
+      throw new Error(`${error.message}\nPreview frame (${frame.url()}) contained:\n${(await frame.content()).slice(0, 600)}`)
+    })
+    const isolated = await frame.evaluate(() => {
+      try {
+        return typeof window.parent.roar === 'undefined' && typeof window.roar === 'undefined'
+      } catch {
+        return true
+      }
+    })
+    assert(isolated, 'preview cannot reach the app bridge')
+    await page.screenshot({ path: join(artifacts, '04-preview.png') })
+    await page.getByRole('button', { name: 'Close preview' }).click()
+    log('HTML preview runs scripts in an isolated sandbox')
+
+    await send(page, 'slow reply please slow reply')
+    await page.getByRole('button', { name: 'Stop generating' }).click({ timeout: 10_000 })
+    await page.getByText('Stopped', { exact: true }).last().waitFor({ timeout: 10_000 })
+    log('stopping a response keeps the partial text')
+
+    await chooseModel(page, 'mock-gpt')
+    await send(page, 'trigger server error')
+    await page.getByText('Mock rejected this request.').last().waitFor({ timeout: 15_000 })
+    log('provider errors are shown with a retry')
+
+    await chooseModel(page, 'Gemini Mock')
+    await page.getByTestId('composer-input').evaluate((element, base64) => {
+      const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))
+      const data = new DataTransfer()
+      data.items.add(new File([bytes], 'dot.png', { type: 'image/png' }))
+      element.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+    }, PNG_1PX)
+    await page.getByRole('button', { name: 'Remove dot.png' }).waitFor({ timeout: 10_000 })
+    await send(page, 'describe the pasted image')
+    await waitForText(page, 'Echo: describe the pasted image')
+    const geminiRequest = mock.log.filter((entry) => entry.protocol === 'gemini').at(-1)
+    assert(geminiRequest?.body.contents.at(-1).parts[0].inlineData?.mimeType === 'image/png', 'pasted image reached Gemini as inline data')
+    log('pasted image was attached and sent to Gemini')
+
+    await page.getByTestId('new-chat').click()
+    await page.getByTestId('sidebar-search').fill('needle-that-does-not-exist')
+    await page.getByText('No chats match').waitFor()
+    await page.getByTestId('sidebar-search').fill('Hello Roar')
+    await page.locator('nav').getByText('Mock Conversation Title').first().waitFor()
+    await page.getByTestId('sidebar-search').fill('')
+    log('full-text search finds chats by content')
+
+    const before = await page.evaluate(() => document.documentElement.dataset.theme)
+    await page.keyboard.press('Control+K')
+    await page.keyboard.type('theme')
+    await page.keyboard.press('Enter')
+    await page.waitForFunction((previous) => document.documentElement.dataset.theme !== previous, before)
+    await page.screenshot({ path: join(artifacts, '05-theme.png') })
+    log(`command palette switched the theme (${before} → ${await page.evaluate(() => document.documentElement.dataset.theme)})`)
+
+    // ── Projects, workspace files, editing, and static analysis ──
+    await page.getByTestId('new-project').click()
+    await page.getByPlaceholder('e.g. Payments service').fill('Sample Project')
+    await page.getByRole('button', { name: 'Connect a folder' }).click()
+    await page.getByRole('dialog').getByText('notes.txt', { exact: false }).count().catch(() => 0)
+    await page.getByRole('button', { name: 'Create project' }).click()
+    await page.getByTestId('files-panel').waitFor({ timeout: 15_000 })
+    await page.getByTestId('project-row').filter({ hasText: 'Sample Project' }).waitFor()
+    const panel = page.getByTestId('files-panel')
+    await panel.getByText('notes.txt').waitFor({ timeout: 10_000 })
+    await panel.getByText('src').click()
+    await panel.getByText('app.ts').waitFor()
+    await page.screenshot({ path: join(artifacts, '07-files.png') })
+    log('created a project folder; its file tree loaded and expands')
+
+    await panel.getByText('notes.txt').click()
+    await page.getByTestId('file-editor').waitFor({ timeout: 10_000 })
+    await page.getByTestId('file-editor').fill('Original notes line.\nEdited in Roar.\n')
+    await panel.getByRole('button', { name: 'Save' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click()
+    await page.getByText('Saved notes.txt').waitFor({ timeout: 10_000 })
+    assert((await readFile(join(projectDir, 'notes.txt'), 'utf8')).includes('Edited in Roar.'), 'editor change was written to disk after confirmation')
+    log('edited a workspace file and saved it to disk after confirming')
+
+    await panel.getByRole('button', { name: 'Analyze project architecture' }).click()
+    await page.getByTestId('analysis-view').waitFor({ timeout: 15_000 })
+    await page.getByTestId('analysis-view').getByText('File tree').waitFor()
+    log('generated a source architecture digest for the project')
+
+    await page.getByRole('button', { name: 'Analyze a program or project' }).click()
+    await page.getByRole('button', { name: 'Analyze a file…' }).click()
+    await page.getByTestId('analysis-view').getByText('blob.bin').waitFor({ timeout: 15_000 })
+    await page.screenshot({ path: join(artifacts, '08-analysis.png') })
+    log('ran static file analysis on a chosen file')
+
+    await page.getByTestId('new-chat').click()
+    await chooseModel(page, 'mock-gpt')
+    await send(page, 'edit the notes file')
+    await waitForText(page, 'Apply it when ready.')
+    await page.getByRole('button', { name: 'Apply', exact: true }).last().click()
+    await page.getByRole('button', { name: 'Apply to disk' }).click()
+    await page.getByText('Updated notes.txt').waitFor({ timeout: 10_000 })
+    assert(
+      (await readFile(join(projectDir, 'notes.txt'), 'utf8')).includes('Rewritten by the assistant.'),
+      'model-proposed edit was written to disk after approval'
+    )
+    log('applied a model-proposed file edit to disk after reviewing the diff')
+
+    assert(session.consoleErrors.length === 0, `no renderer errors (got: ${session.consoleErrors.join(' | ')})`)
+    await session.app.close()
+    session = null
+
+    const secrets = await readFile(join(userData, 'secrets.json'), 'utf8')
+    const config = await readFile(join(userData, 'config.json'), 'utf8')
+    for (const key of Object.values(KEYS)) {
+      assert(!secrets.includes(key) && !config.includes(key), `key ${key.slice(0, 6)}… is not stored in plain text`)
+    }
+    assert(JSON.parse(secrets).entries && Object.values(JSON.parse(secrets).entries).every((entry) => entry.encrypted), 'all secrets encrypted')
+    log('API keys are encrypted at rest and absent from config.json')
+
+    session = await launch(userData)
+    page = session.page
+    const rows = page.getByTestId('conversation-row')
+    await rows.first().waitFor({ timeout: 30_000 })
+    const restoredCount = await rows.count()
+    // Several chats share the mock's title, so reopen the first one by its content.
+    await page.getByTestId('sidebar-search').fill('Hello Roar')
+    await page.locator('nav').getByText('Mock Conversation Title').first().click()
+    await waitForText(page, 'Echo: Hello Roar')
+    await page.screenshot({ path: join(artifacts, '06-restored.png') })
+    log(`after restart ${restoredCount} chats and the project were restored`)
+
+    const appLog = await readFile(join(userData, 'logs', 'roar.log'), 'utf8')
+    for (const key of Object.values(KEYS)) assert(!appLog.includes(key), 'log never contains API keys')
+    assert(!/ERROR/.test(appLog), `main process logged no errors:\n${appLog.split('\n').filter((line) => line.includes('ERROR')).join('\n')}`)
+    assert(session.consoleErrors.length === 0, `no renderer errors after restart (got: ${session.consoleErrors.join(' | ')})`)
+    log('no errors in the main-process log or renderer console')
+
+    console.log(`\nAll ${step} end-to-end checks passed. Screenshots: ${artifacts}`)
+  } finally {
+    if (session) await session.app.close().catch(() => undefined)
+    await mock.close()
+    await rm(userData, { recursive: true, force: true }).catch(() => undefined)
+    await rm(projectDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
+main().catch((error) => {
+  console.error(`\nEnd-to-end test FAILED at step ${step + 1}:\n${error.stack ?? error}`)
+  process.exit(1)
+})

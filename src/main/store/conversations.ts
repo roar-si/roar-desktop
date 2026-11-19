@@ -1,0 +1,176 @@
+import { mkdir, readdir, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import {
+  conversationSchema,
+  idSchema,
+  type Conversation,
+  type ConversationMeta,
+  type SearchHit
+} from '@shared/schemas'
+import { getThread } from '@shared/tree'
+import type { Logger } from '../logger'
+import { newId, readJson, writeJsonAtomic } from './atomic'
+import type { AttachmentStore } from './attachments'
+
+function toMeta(conversation: Conversation): ConversationMeta {
+  return {
+    id: conversation.id,
+    title: conversation.title,
+    createdAt: conversation.createdAt,
+    updatedAt: conversation.updatedAt,
+    pinned: conversation.pinned,
+    messageCount: getThread(conversation).length,
+    projectId: conversation.projectId
+  }
+}
+
+function attachmentIds(conversation: Conversation): string[] {
+  const ids: string[] = []
+  for (const message of Object.values(conversation.messages)) {
+    for (const attachment of message.attachments ?? []) ids.push(attachment.id)
+  }
+  return ids
+}
+
+/** A reply that was mid-stream when the app closed must not stay "streaming" forever. */
+function settleInterrupted(conversation: Conversation): Conversation {
+  for (const message of Object.values(conversation.messages)) {
+    if (message.status !== 'streaming') continue
+    if (message.content.length > 0) {
+      message.status = 'complete'
+      message.finishReason = 'aborted'
+    } else {
+      message.status = 'error'
+      message.error = 'The app closed before this response arrived.'
+    }
+  }
+  return conversation
+}
+
+function snippetAround(text: string, index: number, length: number): string {
+  const start = Math.max(0, index - 50)
+  const end = Math.min(text.length, index + length + 90)
+  const body = text.slice(start, end).replace(/\s+/g, ' ').trim()
+  return `${start > 0 ? '…' : ''}${body}${end < text.length ? '…' : ''}`
+}
+
+/** One JSON file per conversation, mirrored in memory for listing and search. */
+export class ConversationStore {
+  private readonly cache = new Map<string, Conversation>()
+
+  constructor(
+    private readonly dir: string,
+    private readonly attachments: AttachmentStore,
+    private readonly log: Logger
+  ) {}
+
+  private file(id: string): string {
+    return join(this.dir, `${idSchema.parse(id)}.json`)
+  }
+
+  async load(): Promise<void> {
+    await mkdir(this.dir, { recursive: true })
+    const names = (await readdir(this.dir)).filter((name) => name.endsWith('.json'))
+    for (const name of names) {
+      try {
+        const parsed = conversationSchema.safeParse(await readJson(join(this.dir, name)))
+        if (!parsed.success) {
+          this.log.warn(`Skipped unreadable conversation file ${name}`, parsed.error.message)
+          continue
+        }
+        this.cache.set(parsed.data.id, settleInterrupted(parsed.data))
+      } catch (error) {
+        this.log.warn(`Skipped unreadable conversation file ${name}`, error)
+      }
+    }
+    this.log.info(`Loaded ${this.cache.size} conversations`)
+  }
+
+  list(): ConversationMeta[] {
+    return [...this.cache.values()].map(toMeta).sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  get(id: string): Conversation | null {
+    return this.cache.get(id) ?? null
+  }
+
+  all(): Conversation[] {
+    return [...this.cache.values()]
+  }
+
+  async save(conversation: Conversation): Promise<ConversationMeta> {
+    const previous = this.cache.get(conversation.id)
+    this.cache.set(conversation.id, conversation)
+    await writeJsonAtomic(this.file(conversation.id), conversation)
+    if (previous) {
+      // Deleting messages can orphan attachment files; reclaim them.
+      const still = new Set(attachmentIds(conversation))
+      const orphaned = attachmentIds(previous).filter((id) => !still.has(id))
+      if (orphaned.length > 0) await this.attachments.remove(orphaned)
+    }
+    return toMeta(conversation)
+  }
+
+  async remove(id: string): Promise<void> {
+    const existing = this.cache.get(id)
+    this.cache.delete(id)
+    await rm(this.file(id), { force: true })
+    if (existing) await this.attachments.remove(attachmentIds(existing))
+  }
+
+  async removeAll(): Promise<void> {
+    for (const id of [...this.cache.keys()]) await this.remove(id)
+  }
+
+  /** Detaches every conversation from a project without deleting the conversations. */
+  async detachProject(projectId: string): Promise<void> {
+    for (const conversation of this.cache.values()) {
+      if (conversation.projectId !== projectId) continue
+      const updated = { ...conversation, projectId: null, updatedAt: conversation.updatedAt }
+      this.cache.set(conversation.id, updated)
+      await writeJsonAtomic(this.file(conversation.id), updated)
+    }
+  }
+
+  search(query: string): SearchHit[] {
+    const needle = query.trim().toLowerCase()
+    if (needle.length === 0) return []
+    const hits: SearchHit[] = []
+    for (const conversation of this.cache.values()) {
+      const titleIndex = conversation.title.toLowerCase().indexOf(needle)
+      let snippet: string | null = titleIndex >= 0 ? '' : null
+      for (const message of Object.values(conversation.messages)) {
+        const index = message.content.toLowerCase().indexOf(needle)
+        if (index >= 0) {
+          snippet = snippetAround(message.content, index, needle.length)
+          break
+        }
+      }
+      if (snippet !== null) {
+        hits.push({ id: conversation.id, title: conversation.title, snippet, updatedAt: conversation.updatedAt })
+      }
+    }
+    return hits.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 60)
+  }
+
+  /**
+   * Imports conversations from an export file. Attachment bytes are not part of
+   * exports, so attachment references are dropped; ids are regenerated on clash.
+   */
+  async importMany(candidates: unknown[]): Promise<number> {
+    let imported = 0
+    for (const candidate of candidates) {
+      const parsed = conversationSchema.safeParse(candidate)
+      if (!parsed.success) {
+        this.log.warn('Skipped an invalid conversation during import', parsed.error.message)
+        continue
+      }
+      const conversation = settleInterrupted(parsed.data)
+      if (this.cache.has(conversation.id)) conversation.id = newId()
+      for (const message of Object.values(conversation.messages)) delete message.attachments
+      await this.save(conversation)
+      imported++
+    }
+    return imported
+  }
+}

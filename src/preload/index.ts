@@ -1,0 +1,89 @@
+import { contextBridge, ipcRenderer } from 'electron'
+import type { IpcRendererEvent } from 'electron'
+import { IPC, type RoarApi } from '@shared/ipc'
+import type { ChatEvent } from '@shared/schemas'
+
+/**
+ * The only bridge between the sandboxed UI and the main process. It exposes a
+ * fixed set of functions — never `ipcRenderer` itself — so the page can only
+ * make the calls listed here.
+ */
+const api: RoarApi = {
+  app: {
+    info: () => ipcRenderer.invoke(IPC.appInfo),
+    openExternal: (url) => ipcRenderer.invoke(IPC.appOpenExternal, url),
+    openLogs: () => ipcRenderer.invoke(IPC.appOpenLogs),
+    copyText: (text) => ipcRenderer.invoke(IPC.appCopyText, text),
+    setTheme: (theme, source) => ipcRenderer.invoke(IPC.appSetTheme, theme, source),
+    log: (level, message) => ipcRenderer.send(IPC.appLog, level, message)
+  },
+  state: {
+    load: () => ipcRenderer.invoke(IPC.stateLoad)
+  },
+  settings: {
+    update: (patch) => ipcRenderer.invoke(IPC.settingsUpdate, patch)
+  },
+  providers: {
+    save: (input) => ipcRenderer.invoke(IPC.providersSave, input),
+    remove: (id) => ipcRenderer.invoke(IPC.providersRemove, id),
+    fetchModels: (id) => ipcRenderer.invoke(IPC.providersFetchModels, id),
+    test: (id) => ipcRenderer.invoke(IPC.providersTest, id)
+  },
+  personas: {
+    save: (personas) => ipcRenderer.invoke(IPC.personasSave, personas)
+  },
+  projects: {
+    save: (project) => ipcRenderer.invoke(IPC.projectsSave, project),
+    remove: (id) => ipcRenderer.invoke(IPC.projectsRemove, id)
+  },
+  workspace: {
+    pickRoot: () => ipcRenderer.invoke(IPC.workspacePickRoot),
+    grant: (path) => ipcRenderer.invoke(IPC.workspaceGrant, path),
+    readDir: (rootId, dir) => ipcRenderer.invoke(IPC.workspaceReadDir, rootId, dir),
+    readFile: (rootId, path) => ipcRenderer.invoke(IPC.workspaceReadFile, rootId, path),
+    writeFile: (rootId, path, content) => ipcRenderer.invoke(IPC.workspaceWriteFile, rootId, path, content),
+    search: (rootId, query) => ipcRenderer.invoke(IPC.workspaceSearch, rootId, query),
+    reveal: (rootId, path) => ipcRenderer.invoke(IPC.workspaceReveal, rootId, path)
+  },
+  analysis: {
+    pick: () => ipcRenderer.invoke(IPC.analysisPick),
+    analyzePath: (rootId, path) => ipcRenderer.invoke(IPC.analysisPath, rootId, path),
+    digest: (rootId) => ipcRenderer.invoke(IPC.analysisDigest, rootId)
+  },
+  conversations: {
+    list: () => ipcRenderer.invoke(IPC.conversationsList),
+    get: (id) => ipcRenderer.invoke(IPC.conversationsGet, id),
+    save: (conversation) => ipcRenderer.invoke(IPC.conversationsSave, conversation),
+    remove: (id) => ipcRenderer.invoke(IPC.conversationsRemove, id),
+    removeAll: () => ipcRenderer.invoke(IPC.conversationsRemoveAll),
+    search: (query) => ipcRenderer.invoke(IPC.conversationsSearch, query),
+    exportToFile: (id, format) => ipcRenderer.invoke(IPC.conversationsExport, id, format),
+    exportAll: () => ipcRenderer.invoke(IPC.conversationsExportAll),
+    importFromFile: () => ipcRenderer.invoke(IPC.conversationsImport)
+  },
+  attachments: {
+    pick: () => ipcRenderer.invoke(IPC.attachmentsPick),
+    importData: (name, mimeType, data) => ipcRenderer.invoke(IPC.attachmentsImportData, name, mimeType, data),
+    read: (id) => ipcRenderer.invoke(IPC.attachmentsRead, id)
+  },
+  chat: {
+    start: (request) => ipcRenderer.invoke(IPC.chatStart, request),
+    stop: (requestId) => ipcRenderer.invoke(IPC.chatStop, requestId),
+    complete: (request) => ipcRenderer.invoke(IPC.chatComplete, request),
+    onEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, payload: ChatEvent): void => listener(payload)
+      ipcRenderer.on(IPC.chatEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.chatEvent, handler)
+    }
+  },
+  preview: {
+    create: (html) => ipcRenderer.invoke(IPC.previewCreate, html)
+  },
+  onMenuCommand: (listener) => {
+    const handler = (_event: IpcRendererEvent, command: string): void => listener(command)
+    ipcRenderer.on(IPC.menuCommand, handler)
+    return () => ipcRenderer.removeListener(IPC.menuCommand, handler)
+  }
+}
+
+contextBridge.exposeInMainWorld('roar', api)

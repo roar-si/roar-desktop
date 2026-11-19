@@ -1,0 +1,467 @@
+import { Check, Info, LoaderCircle, TriangleExclamationPoint, X } from 'lucide-react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ButtonHTMLAttributes,
+  type CSSProperties,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type TextareaHTMLAttributes
+} from 'react'
+import { createPortal } from 'react-dom'
+import { cn } from '@/lib/utils'
+import { useApp } from '@/store/app'
+
+/* ───────────── Buttons ───────────── */
+
+type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger'
+
+const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
+  primary: 'bg-accent text-accent-fg hover:brightness-110 active:brightness-95 font-medium',
+  secondary: 'bg-hover text-fg hover:bg-active border border-line',
+  ghost: 'text-muted hover:text-fg hover:bg-hover',
+  danger: 'bg-danger-soft text-danger hover:brightness-110 border border-danger/20'
+}
+
+interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: ButtonVariant
+  size?: 'sm' | 'md'
+  loading?: boolean
+  icon?: ReactNode
+}
+
+export function Button({ variant = 'secondary', size = 'md', loading, icon, className, children, disabled, ...rest }: ButtonProps) {
+  return (
+    <button
+      type="button"
+      {...rest}
+      disabled={disabled || loading}
+      className={cn(
+        'no-drag inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg whitespace-nowrap transition-[background,filter,color] duration-150',
+        'disabled:opacity-45',
+        size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8.5 px-3.5 text-[13px]',
+        BUTTON_VARIANTS[variant],
+        className
+      )}
+    >
+      {loading ? <LoaderCircle className="size-3.5 animate-spin" /> : icon}
+      {children}
+    </button>
+  )
+}
+
+interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  label: string
+  active?: boolean
+  size?: 'sm' | 'md'
+}
+
+export function IconButton({ label, active, size = 'md', className, children, ...rest }: IconButtonProps) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      {...rest}
+      className={cn(
+        'no-drag inline-flex shrink-0 items-center justify-center rounded-lg transition-colors duration-150 disabled:opacity-40',
+        size === 'sm' ? 'size-7' : 'size-8',
+        active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg',
+        className
+      )}
+    >
+      {children}
+    </button>
+  )
+}
+
+/* ───────────── Form controls ───────────── */
+
+const FIELD =
+  'w-full rounded-lg border border-line bg-bg px-3 text-[13px] text-fg placeholder:text-subtle transition-colors selectable focus:border-accent/70 focus:ring-2 focus:ring-accent/15'
+
+export function TextInput({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
+  return <input spellCheck={false} {...rest} className={cn(FIELD, 'h-9', className)} />
+}
+
+export function TextArea({ className, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
+  return <textarea dir="auto" {...rest} className={cn(FIELD, 'resize-y py-2 leading-relaxed', className)} />
+}
+
+export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-xs font-medium text-muted">{label}</span>
+      {children}
+      {hint ? <span className="mt-1.5 block text-xs leading-relaxed text-subtle">{hint}</span> : null}
+    </label>
+  )
+}
+
+export function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (next: boolean) => void; label: string }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={() => onChange(!checked)}
+      className={cn(
+        'relative h-5 w-9 shrink-0 rounded-full transition-colors duration-200',
+        checked ? 'bg-accent' : 'bg-active'
+      )}
+    >
+      <span
+        className={cn(
+          'absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow-sm transition-transform duration-200',
+          checked && 'translate-x-4'
+        )}
+      />
+    </button>
+  )
+}
+
+export function Segmented<Value extends string>({
+  value,
+  options,
+  onChange
+}: {
+  value: Value
+  options: Array<{ value: Value; label: string }>
+  onChange: (next: Value) => void
+}) {
+  return (
+    <div className="inline-flex rounded-lg border border-line bg-bg p-0.5">
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          onClick={() => onChange(option.value)}
+          className={cn(
+            'h-7 rounded-md px-2.5 text-xs transition-colors',
+            option.value === value ? 'bg-active font-medium text-fg' : 'text-muted hover:text-fg'
+          )}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+export function Spinner({ className }: { className?: string }) {
+  return <LoaderCircle className={cn('size-4 animate-spin text-muted', className)} />
+}
+
+export function Kbd({ children }: { children: ReactNode }) {
+  return (
+    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-line bg-hover px-1 font-sans text-[11px] text-muted">
+      {children}
+    </kbd>
+  )
+}
+
+/* ───────────── Popover ───────────── */
+
+interface PopoverProps {
+  trigger: (props: { onClick: () => void; 'aria-expanded': boolean }, open: boolean) => ReactNode
+  children: (close: () => void) => ReactNode
+  align?: 'start' | 'end'
+  side?: 'bottom' | 'top'
+  className?: string
+  onOpenChange?: (open: boolean) => void
+}
+
+/**
+ * A floating panel anchored to its trigger. It is portalled to <body> and
+ * positioned with fixed coordinates so scroll containers never clip it, and it
+ * flips or shifts to stay inside the window.
+ */
+export function Popover({ trigger, children, align = 'start', side = 'bottom', className, onOpenChange }: PopoverProps) {
+  const [open, setOpen] = useState(false)
+  const [style, setStyle] = useState<CSSProperties>({ visibility: 'hidden' })
+  const anchorRef = useRef<HTMLSpanElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  const change = useCallback(
+    (next: boolean) => {
+      setOpen(next)
+      onOpenChange?.(next)
+    },
+    [onOpenChange]
+  )
+  const close = useCallback(() => change(false), [change])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const place = (): void => {
+      const anchor = anchorRef.current?.getBoundingClientRect()
+      const panel = panelRef.current
+      if (!anchor || !panel) return
+      const gap = 6
+      const margin = 8
+      const { offsetWidth: width, offsetHeight: height } = panel
+      let top = side === 'bottom' ? anchor.bottom + gap : anchor.top - height - gap
+      if (top + height > window.innerHeight - margin) top = Math.max(margin, anchor.top - height - gap)
+      if (top < margin) top = Math.min(anchor.bottom + gap, window.innerHeight - height - margin)
+      let left = align === 'start' ? anchor.left : anchor.right - width
+      left = Math.max(margin, Math.min(left, window.innerWidth - width - margin))
+      setStyle({ top: Math.max(margin, top), left, visibility: 'visible' })
+    }
+    place()
+    const observer = new ResizeObserver(place)
+    if (panelRef.current) observer.observe(panelRef.current)
+    window.addEventListener('resize', place)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', place)
+    }
+  }, [open, align, side])
+
+  useEffect(() => {
+    if (!open) return
+    const onPointer = (event: PointerEvent): void => {
+      const target = event.target as Node
+      if (panelRef.current?.contains(target) || anchorRef.current?.contains(target)) return
+      close()
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        // Close only the popover, not a modal it sits in.
+        event.preventDefault()
+        event.stopPropagation()
+        close()
+      }
+    }
+    document.addEventListener('pointerdown', onPointer, true)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointer, true)
+      document.removeEventListener('keydown', onKey, true)
+    }
+  }, [open, close])
+
+  return (
+    <>
+      <span ref={anchorRef} className="no-drag inline-flex min-w-0">
+        {trigger({ onClick: () => change(!open), 'aria-expanded': open }, open)}
+      </span>
+      {open
+        ? createPortal(
+            <div
+              ref={panelRef}
+              style={style}
+              className={cn(
+                'no-drag fixed z-50 animate-pop-in rounded-xl border border-line bg-elevated shadow-pop',
+                className
+              )}
+            >
+              {children(close)}
+            </div>,
+            document.body
+          )
+        : null}
+    </>
+  )
+}
+
+export function MenuItem({
+  icon,
+  children,
+  onClick,
+  danger,
+  trailing
+}: {
+  icon?: ReactNode
+  children: ReactNode
+  onClick: () => void
+  danger?: boolean
+  trailing?: ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        'flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors',
+        danger ? 'text-danger hover:bg-danger-soft' : 'text-fg hover:bg-hover'
+      )}
+    >
+      {icon ? <span className={cn('shrink-0', danger ? 'text-danger' : 'text-muted')}>{icon}</span> : null}
+      <span className="min-w-0 flex-1 truncate">{children}</span>
+      {trailing}
+    </button>
+  )
+}
+
+/* ───────────── Modal ───────────── */
+
+const FOCUSABLE = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+
+/** Open modals, innermost last: Escape closes only the topmost one. */
+const modalStack: symbol[] = []
+
+export function Modal({
+  onClose,
+  children,
+  className,
+  labelledBy
+}: {
+  onClose: () => void
+  children: ReactNode
+  className?: string
+  labelledBy?: string
+}) {
+  const panelRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null
+    const panel = panelRef.current
+    const autofocus = panel?.querySelector<HTMLElement>('[data-autofocus]')
+    ;(autofocus ?? panel)?.focus()
+    return () => previous?.focus?.()
+  }, [])
+
+  // Listening on the document (not the panel) keeps Escape working even after
+  // focus falls back to <body>, e.g. when the focused button becomes disabled.
+  useEffect(() => {
+    const token = Symbol('modal')
+    modalStack.push(token)
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || modalStack[modalStack.length - 1] !== token) return
+      event.preventDefault()
+      onCloseRef.current()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      modalStack.splice(modalStack.indexOf(token), 1)
+    }
+  }, [])
+
+  const onKeyDown = (event: React.KeyboardEvent): void => {
+    if (event.key !== 'Tab') return
+    // Keep keyboard focus inside the dialog.
+    const items = [...(panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])]
+    const first = items[0]
+    const last = items[items.length - 1]
+    if (!first || !last) return
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault()
+      last.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first.focus()
+    }
+  }
+
+  return createPortal(
+    <div
+      className="no-drag fixed inset-0 z-40 flex animate-fade-in items-center justify-center bg-black/55 p-6 backdrop-blur-[3px]"
+      onPointerDown={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={labelledBy}
+        tabIndex={-1}
+        onKeyDown={onKeyDown}
+        className={cn(
+          'animate-pop-in overflow-hidden rounded-2xl border border-line bg-elevated shadow-pop outline-none',
+          className
+        )}
+      >
+        {children}
+      </div>
+    </div>,
+    document.body
+  )
+}
+
+export function ConfirmDialog() {
+  const request = useApp((state) => state.confirm)
+  const close = useApp((state) => state.closeConfirm)
+  const [busy, setBusy] = useState(false)
+  if (!request) return null
+  const run = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      await request.onConfirm()
+    } finally {
+      setBusy(false)
+      close()
+    }
+  }
+  return (
+    <Modal onClose={close} className="w-full max-w-sm" labelledBy="confirm-title">
+      <div className="p-5">
+        <h2 id="confirm-title" className="text-[15px] font-semibold">
+          {request.title}
+        </h2>
+        <p className="mt-2 text-[13px] leading-relaxed text-muted">{request.message}</p>
+        <div className="mt-5 flex justify-end gap-2">
+          <Button variant="ghost" onClick={close}>
+            Cancel
+          </Button>
+          <Button variant={request.danger ? 'danger' : 'primary'} loading={busy} onClick={() => void run()} data-autofocus>
+            {request.confirmLabel}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+/* ───────────── Toasts ───────────── */
+
+export function Toasts() {
+  const toasts = useApp((state) => state.toasts)
+  const dismiss = useApp((state) => state.dismissToast)
+  return createPortal(
+    <div className="pointer-events-none fixed right-4 bottom-4 z-[60] flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-2">
+      {toasts.map((toast) => (
+        <div
+          key={toast.id}
+          role={toast.kind === 'error' ? 'alert' : 'status'}
+          className="pointer-events-auto flex animate-rise-in items-start gap-2.5 rounded-xl border border-line bg-elevated p-3 shadow-pop"
+        >
+          <span className={cn('mt-0.5 shrink-0', toast.kind === 'error' ? 'text-danger' : toast.kind === 'success' ? 'text-ok' : 'text-muted')}>
+            {toast.kind === 'error' ? <TriangleExclamationPoint className="size-4" /> : toast.kind === 'success' ? <Check className="size-4" /> : <Info className="size-4" />}
+          </span>
+          <p className="selectable min-w-0 flex-1 text-[13px] leading-snug break-words">{toast.message}</p>
+          <button type="button" aria-label="Dismiss" onClick={() => dismiss(toast.id)} className="shrink-0 rounded p-0.5 text-subtle hover:text-fg">
+            <X className="size-3.5" />
+          </button>
+        </div>
+      ))}
+    </div>,
+    document.body
+  )
+}
+
+/* ───────────── Brand ───────────── */
+
+export function Logo({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 32 32" className={className} aria-hidden="true">
+      <rect width="32" height="32" rx="9" fill="var(--accent)" />
+      <path
+        d="M9 21.5V12.2c0-1 .8-1.7 1.7-1.7h4.6c2.6 0 4.5 1.7 4.5 4.1 0 1.8-1 3.2-2.6 3.8l3.3 4.1"
+        fill="none"
+        stroke="var(--accent-fg)"
+        strokeWidth="2.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path d="M22.6 9.2c1.6 1.5 2.5 3.5 2.5 5.7" fill="none" stroke="var(--accent-fg)" strokeWidth="2" strokeLinecap="round" opacity="0.55" />
+    </svg>
+  )
+}

@@ -1,0 +1,228 @@
+import Anthropic from '@anthropic-ai/sdk'
+import type { FinishReason, ModelInfo, ReasoningEffort } from '@shared/schemas'
+import { asRecord, tokenCount } from './http'
+import {
+  ProviderError,
+  parseExtraBody,
+  textWithInlinedFiles,
+  type AdapterContext,
+  type NormalizedMessage,
+  type ProviderAdapter,
+  type StreamEmit,
+  type StreamRequest,
+  type StreamResult
+} from './types'
+
+/** The Anthropic Messages API, through the official SDK. */
+
+type Effort = Exclude<ReasoningEffort, 'default'>
+type ImageMediaType = Anthropic.Base64ImageSource['media_type']
+
+const EFFORT_LEVELS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
+
+/** Thinking budgets for models that predate adaptive thinking. */
+const LEGACY_BUDGET: Record<Effort, number> = { low: 2048, medium: 8192, high: 16384, xhigh: 24576, max: 32768 }
+
+/** Used when the model's own output ceiling is unknown. */
+const FALLBACK_MAX_TOKENS = 8192
+/** Generous default that keeps long answers from being cut off mid-thought. */
+const PREFERRED_MAX_TOKENS = 64000
+
+const OFFICIAL_HOST = 'api.anthropic.com'
+
+function isOfficialHost(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === OFFICIAL_HOST
+  } catch {
+    return false
+  }
+}
+
+export function createAnthropicClient(context: AdapterContext): Anthropic {
+  const { provider } = context
+  // The SDK appends `/v1/...` itself; tolerate a base URL that already ends in /v1.
+  const baseURL = provider.baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
+  const key = provider.apiKey.trim()
+
+  // With no explicit key the SDK would fall back to credentials found on this
+  // machine (environment variables, `ant` login profiles) and could send them
+  // to a third-party endpoint. A key is therefore always passed; when the
+  // provider has none, the Authorization header is explicitly omitted so the
+  // request carries no credential at all (custom headers may still add one).
+  const authHeaders: Record<string, string | null> = key
+    ? isOfficialHost(baseURL)
+      ? {}
+      : // Anthropic-compatible gateways commonly authenticate with x-api-key.
+        { 'x-api-key': key }
+    : { authorization: null }
+
+  return new Anthropic({
+    apiKey: key || 'unused',
+    baseURL,
+    defaultHeaders: { ...authHeaders, ...provider.headers },
+    fetch: context.fetch,
+    maxRetries: 2
+  })
+}
+
+function toMessageParam(message: NormalizedMessage): Anthropic.MessageParam {
+  const text = textWithInlinedFiles(message)
+  if (message.role === 'assistant') return { role: 'assistant', content: text }
+  const blocks: Anthropic.ContentBlockParam[] = []
+  for (const attachment of message.attachments) {
+    const data = attachment.data.toString('base64')
+    if (attachment.meta.kind === 'image') {
+      blocks.push({
+        type: 'image',
+        source: { type: 'base64', media_type: attachment.meta.mimeType as ImageMediaType, data }
+      })
+    } else if (attachment.meta.kind === 'pdf') {
+      blocks.push({
+        type: 'document',
+        title: attachment.meta.name,
+        source: { type: 'base64', media_type: 'application/pdf', data }
+      })
+    }
+  }
+  if (blocks.length === 0) return { role: 'user', content: text }
+  if (text.length > 0) blocks.push({ type: 'text', text })
+  return { role: 'user', content: blocks }
+}
+
+export function buildAnthropicParams(context: AdapterContext, input: StreamRequest): Anthropic.MessageStreamParams {
+  const { params, model } = input
+  const effort = params.reasoningEffort === 'default' ? null : params.reasoningEffort
+
+  const maxTokens =
+    params.maxTokens ?? (model?.maxOutputTokens ? Math.min(model.maxOutputTokens, PREFERRED_MAX_TOKENS) : FALLBACK_MAX_TOKENS)
+
+  const body: Anthropic.MessageStreamParams = {
+    model: input.modelId,
+    max_tokens: maxTokens,
+    messages: input.messages.map(toMessageParam)
+  }
+  if (input.system.trim().length > 0) body.system = input.system
+
+  // Temperature and top-p are deliberately not sent: the Messages API version
+  // this SDK speaks (2026-10-21) rejects sampling parameters on every model.
+  // A compatible gateway that still wants them can receive them through the
+  // provider's "extra body" setting.
+
+  const knowsCapabilities = model?.adaptiveThinking !== undefined || model?.budgetThinking !== undefined
+  if (model?.adaptiveThinking === true || (!knowsCapabilities && effort !== null)) {
+    // Current models think adaptively; without `display: summarized` the
+    // reasoning text arrives empty and the UI would show a silent pause.
+    body.thinking = { type: 'adaptive', display: 'summarized' }
+  } else if (model?.budgetThinking === true && effort !== null && maxTokens > 2048) {
+    body.thinking = { type: 'enabled', budget_tokens: Math.max(1024, Math.min(LEGACY_BUDGET[effort], maxTokens - 1024)) }
+  }
+
+  const effortSupported = model?.effortLevels ? model.effortLevels.includes(effort ?? '') : !knowsCapabilities
+  if (effort !== null && effortSupported) body.output_config = { effort }
+
+  return { ...body, ...parseExtraBody(context.provider) } as Anthropic.MessageStreamParams
+}
+
+function finishFrom(message: Anthropic.Message): StreamResult {
+  const reason = message.stop_reason
+  if (reason === 'refusal') {
+    const details = message.stop_details
+    const category = details?.category ? ` (${details.category})` : ''
+    return {
+      finishReason: 'refusal',
+      detail: details?.explanation ?? `The model declined to respond to this request${category}.`
+    }
+  }
+  let finishReason: FinishReason = 'other'
+  if (reason === 'end_turn' || reason === 'stop_sequence' || reason === null) finishReason = 'stop'
+  else if (reason === 'max_tokens') finishReason = 'length'
+  if (reason === 'model_context_window_exceeded') {
+    return { finishReason: 'length', detail: "The conversation exceeded the model's context window." }
+  }
+  return { finishReason }
+}
+
+/** Most specific first; `APIConnectionError` is a subclass of `APIError` in this SDK. */
+function translate(error: unknown): unknown {
+  if (error instanceof Anthropic.APIUserAbortError) return error
+  if (error instanceof Anthropic.AuthenticationError) {
+    return new ProviderError(`Authentication failed — check the API key. ${error.message}`, 401)
+  }
+  if (error instanceof Anthropic.PermissionDeniedError) {
+    return new ProviderError(`Access denied — the key may lack permission for this model. ${error.message}`, 403)
+  }
+  if (error instanceof Anthropic.NotFoundError) {
+    return new ProviderError(`Not found — check the base URL and model name. ${error.message}`, 404)
+  }
+  if (error instanceof Anthropic.RateLimitError) {
+    return new ProviderError(`Rate limit or quota reached. ${error.message}`, 429)
+  }
+  if (error instanceof Anthropic.APIConnectionError) {
+    const cause = error.cause instanceof Error ? ` (${error.cause.message})` : ''
+    return new ProviderError(`Could not reach the provider: ${error.message}${cause}. Check the base URL and your connection.`)
+  }
+  if (error instanceof Anthropic.APIError) {
+    return new ProviderError(error.message, typeof error.status === 'number' ? error.status : undefined)
+  }
+  return error
+}
+
+export const anthropicAdapter: ProviderAdapter = {
+  async stream(context: AdapterContext, input: StreamRequest, emit: StreamEmit): Promise<StreamResult> {
+    const client = createAnthropicClient(context)
+    try {
+      const stream = client.messages.stream(buildAnthropicParams(context, input), { signal: context.signal })
+      for await (const event of stream) {
+        if (event.type !== 'content_block_delta') continue
+        if (event.delta.type === 'text_delta') emit({ type: 'text', delta: event.delta.text })
+        else if (event.delta.type === 'thinking_delta') emit({ type: 'reasoning', delta: event.delta.thinking })
+      }
+      const message = await stream.finalMessage()
+      const usage = message.usage
+      const cacheRead = tokenCount(usage.cache_read_input_tokens) ?? 0
+      const cacheWrite = tokenCount(usage.cache_creation_input_tokens) ?? 0
+      emit({
+        type: 'usage',
+        usage: {
+          inputTokens: usage.input_tokens + cacheRead + cacheWrite,
+          outputTokens: usage.output_tokens,
+          cachedTokens: cacheRead > 0 ? cacheRead : undefined
+        }
+      })
+      return finishFrom(message)
+    } catch (error) {
+      throw translate(error)
+    }
+  },
+
+  async listModels(context: AdapterContext): Promise<ModelInfo[]> {
+    const client = createAnthropicClient(context)
+    const models: ModelInfo[] = []
+    try {
+      for await (const model of client.models.list({ limit: 1000 }, { signal: context.signal })) {
+        const raw = asRecord(model) ?? {}
+        const capabilities = asRecord(raw.capabilities)
+        const thinkingTypes = asRecord(asRecord(capabilities?.thinking)?.types)
+        const effort = asRecord(capabilities?.effort)
+        const supported = (node: unknown): boolean | undefined => {
+          const value = asRecord(node)?.supported
+          return typeof value === 'boolean' ? value : undefined
+        }
+        models.push({
+          id: model.id,
+          name: model.display_name && model.display_name !== model.id ? model.display_name : undefined,
+          contextWindow: tokenCount(raw.max_input_tokens) || undefined,
+          maxOutputTokens: tokenCount(raw.max_tokens) || undefined,
+          vision: supported(capabilities?.image_input),
+          adaptiveThinking: supported(thinkingTypes?.adaptive),
+          budgetThinking: supported(thinkingTypes?.enabled),
+          effortLevels: effort ? EFFORT_LEVELS.filter((level) => supported(effort[level]) === true) : undefined
+        })
+        if (models.length >= 5000) break
+      }
+    } catch (error) {
+      throw translate(error)
+    }
+    return models
+  }
+}

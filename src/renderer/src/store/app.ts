@@ -1,0 +1,249 @@
+import { create } from 'zustand'
+import type { AppInfo } from '@shared/ipc'
+import {
+  DEFAULT_SETTINGS,
+  type AppSettings,
+  type ModelInfo,
+  type ModelRef,
+  type Persona,
+  type Project,
+  type ProviderConfig,
+  type ProviderInput
+} from '@shared/schemas'
+import { api, errorMessage, logError, uid } from '@/lib/utils'
+
+export type SettingsTab = 'general' | 'providers' | 'personas' | 'data' | 'about'
+
+export interface Toast {
+  id: string
+  kind: 'info' | 'success' | 'error'
+  message: string
+}
+
+export interface ConfirmRequest {
+  title: string
+  message: string
+  confirmLabel: string
+  danger?: boolean
+  onConfirm: () => void | Promise<void>
+}
+
+export interface PreviewState {
+  title: string
+  url: string
+}
+
+interface AppStore {
+  ready: boolean
+  info: AppInfo | null
+  settings: AppSettings
+  providers: ProviderConfig[]
+  personas: Persona[]
+  projects: Project[]
+  /** The project whose chats are shown, or null for all chats. */
+  activeProjectId: string | null
+  /** The project being created or edited, or null when the dialog is closed. */
+  projectDialog: { project: Project | null } | null
+  settingsTab: SettingsTab | null
+  /** Provider to open in the editor when Settings → Providers is shown. */
+  settingsFocusProvider: string | null
+  paletteOpen: boolean
+  preview: PreviewState | null
+  confirm: ConfirmRequest | null
+  toasts: Toast[]
+
+  init(): Promise<void>
+  reload(): Promise<void>
+  updateSettings(patch: Partial<AppSettings>): Promise<void>
+  saveProvider(input: ProviderInput): Promise<ProviderConfig>
+  removeProvider(id: string): Promise<void>
+  fetchModels(id: string): Promise<ProviderConfig>
+  savePersonas(personas: Persona[]): Promise<void>
+  saveProject(project: Project): Promise<Project>
+  removeProject(id: string): Promise<void>
+  setActiveProject(id: string | null): void
+  openProjectDialog(project: Project | null): void
+  closeProjectDialog(): void
+  openSettings(tab?: SettingsTab, providerId?: string): void
+  closeSettings(): void
+  setPalette(open: boolean): void
+  openPreview(title: string, html: string): Promise<void>
+  closePreview(): void
+  ask(request: ConfirmRequest): void
+  closeConfirm(): void
+  toast(kind: Toast['kind'], message: string): void
+  dismissToast(id: string): void
+}
+
+export const useApp = create<AppStore>((set, get) => ({
+  ready: false,
+  info: null,
+  settings: { ...DEFAULT_SETTINGS },
+  providers: [],
+  personas: [],
+  projects: [],
+  activeProjectId: null,
+  projectDialog: null,
+  settingsTab: null,
+  settingsFocusProvider: null,
+  paletteOpen: false,
+  preview: null,
+  confirm: null,
+  toasts: [],
+
+  async init() {
+    const [info, state] = await Promise.all([api.app.info(), api.state.load()])
+    set({ info, ...state, ready: true })
+  },
+
+  async reload() {
+    set(await api.state.load())
+  },
+
+  async updateSettings(patch) {
+    // Apply optimistically so sliders and toggles feel instant.
+    const previous = get().settings
+    set({ settings: { ...previous, ...patch } })
+    try {
+      set({ settings: await api.settings.update(patch) })
+    } catch (error) {
+      set({ settings: previous })
+      logError('settings.update', error)
+      get().toast('error', `Could not save settings: ${errorMessage(error)}`)
+    }
+  },
+
+  async saveProvider(input) {
+    const saved = await api.providers.save(input)
+    set((state) => {
+      const exists = state.providers.some((provider) => provider.id === saved.id)
+      return {
+        providers: exists
+          ? state.providers.map((provider) => (provider.id === saved.id ? saved : provider))
+          : [...state.providers, saved]
+      }
+    })
+    return saved
+  },
+
+  async removeProvider(id) {
+    await api.providers.remove(id)
+    await get().reload()
+  },
+
+  async fetchModels(id) {
+    const updated = await api.providers.fetchModels(id)
+    set((state) => ({ providers: state.providers.map((provider) => (provider.id === id ? updated : provider)) }))
+    return updated
+  },
+
+  async savePersonas(personas) {
+    set({ personas: await api.personas.save(personas) })
+  },
+
+  async saveProject(project) {
+    const saved = await api.projects.save(project)
+    set((state) => {
+      const exists = state.projects.some((item) => item.id === saved.id)
+      return {
+        projects: exists ? state.projects.map((item) => (item.id === saved.id ? saved : item)) : [...state.projects, saved]
+      }
+    })
+    return saved
+  },
+
+  async removeProject(id) {
+    await api.projects.remove(id)
+    set((state) => ({
+      projects: state.projects.filter((project) => project.id !== id),
+      activeProjectId: state.activeProjectId === id ? null : state.activeProjectId
+    }))
+    // Conversations were detached in the main process; refresh their list.
+    await get().reload()
+  },
+
+  setActiveProject(id) {
+    set({ activeProjectId: id })
+  },
+
+  openProjectDialog(project) {
+    set({ projectDialog: { project }, paletteOpen: false })
+  },
+  closeProjectDialog() {
+    set({ projectDialog: null })
+  },
+
+  openSettings(tab = 'general', providerId) {
+    set({ settingsTab: tab, settingsFocusProvider: providerId ?? null, paletteOpen: false })
+  },
+  closeSettings() {
+    set({ settingsTab: null, settingsFocusProvider: null })
+  },
+  setPalette(open) {
+    set({ paletteOpen: open })
+  },
+
+  async openPreview(title, html) {
+    try {
+      set({ preview: { title, url: await api.preview.create(html) } })
+    } catch (error) {
+      logError('preview.create', error)
+      get().toast('error', `Could not open the preview: ${errorMessage(error)}`)
+    }
+  },
+  closePreview() {
+    set({ preview: null })
+  },
+
+  ask(request) {
+    set({ confirm: request })
+  },
+  closeConfirm() {
+    set({ confirm: null })
+  },
+
+  toast(kind, message) {
+    const id = uid()
+    set((state) => ({ toasts: [...state.toasts.slice(-3), { id, kind, message }] }))
+    window.setTimeout(() => get().dismissToast(id), kind === 'error' ? 7000 : 3500)
+  },
+  dismissToast(id) {
+    set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) }))
+  }
+}))
+
+export interface ModelOption {
+  ref: ModelRef
+  provider: ProviderConfig
+  model: ModelInfo
+}
+
+export function listModelOptions(providers: ProviderConfig[]): ModelOption[] {
+  const options: ModelOption[] = []
+  for (const provider of providers) {
+    if (!provider.enabled) continue
+    for (const model of provider.models) {
+      options.push({ ref: { providerId: provider.id, modelId: model.id }, provider, model })
+    }
+  }
+  return options
+}
+
+export function findModel(providers: ProviderConfig[], ref: ModelRef | null): ModelOption | null {
+  if (!ref) return null
+  const provider = providers.find((item) => item.id === ref.providerId && item.enabled)
+  const model = provider?.models.find((item) => item.id === ref.modelId)
+  return provider && model ? { ref, provider, model } : null
+}
+
+export function modelDisplayName(model: ModelInfo): string {
+  return model.name ?? model.id
+}
+
+export function activeProject(state: { projects: Project[]; activeProjectId: string | null }): Project | null {
+  return state.projects.find((project) => project.id === state.activeProjectId) ?? null
+}
+
+export function projectById(state: { projects: Project[] }, id: string | null): Project | null {
+  return id === null ? null : (state.projects.find((project) => project.id === id) ?? null)
+}
