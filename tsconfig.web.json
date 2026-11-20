@@ -16,5 +16,5 @@
     "noEmit": true,
     "paths": { "@shared/*": ["./src/shared/*"], "@/*": ["./src/renderer/src/*"] }
   },
-  "include": ["src/renderer/src/**/*", "src/shared/**/*"]
+  "include": ["src/renderer/src/**/*", "src/shared/**/*", "tests/unit/session-store.test.ts"]
 }

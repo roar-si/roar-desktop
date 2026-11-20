@@ -172,6 +172,15 @@ function GeneralTab() {
       <Row title="Name chats automatically" description="After the first reply, the same model writes a short title.">
         <Toggle label="Name chats automatically" checked={settings.autoTitle} onChange={(autoTitle) => void update({ autoTitle })} />
       </Row>
+      <Row
+        title="Compact long chats"
+        description="At 512K tokens (or 80% of a smaller model window), earlier turns are folded into a summary the model reads instead. Every original message stays in the chat, and the agent can unfold or search them."
+      >
+        <Toggle label="Compact long chats" checked={settings.autoCompact} onChange={(autoCompact) => void update({ autoCompact })} />
+      </Row>
+      <Row title="Session recap" description="After each reply, a one-line recap of the session is shown above the message box.">
+        <Toggle label="Session recap" checked={settings.autoRecap} onChange={(autoRecap) => void update({ autoRecap })} />
+      </Row>
       <Row title="Agent mode for new chats" description="The model can read and write files anywhere and run commands in any installed shell. Switch it per chat from the composer.">
         <Toggle label="Agent mode for new chats" checked={settings.agentByDefault} onChange={(agentByDefault) => void update({ agentByDefault })} />
       </Row>

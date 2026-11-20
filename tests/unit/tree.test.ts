@@ -33,6 +33,7 @@ function sample(): Conversation {
     personaId: null,
     projectId: null,
     agent: false,
+    folds: [],
     params: { ...DEFAULT_PARAMS },
     messages: Object.fromEntries(messages.map((item) => [item.id, item])),
     leafId: 'a2'

@@ -127,6 +127,11 @@ async function main() {
     await page.getByRole('button', { name: /Thought process/ }).last().waitFor()
     log('inline reasoning is shown separately from the answer')
 
+    await page.getByTestId('session-recap').waitFor({ timeout: 20_000 })
+    const recap = await page.getByTestId('session-recap').textContent()
+    assert(recap?.includes('building the Roar context features'), `a one-line session recap appeared (got: ${recap})`)
+    log('a one-line session recap appeared after the turn finished')
+
     await chooseModel(page, 'Claude Mock')
     await send(page, 'math please')
     await page.locator('.katex').first().waitFor({ timeout: 20_000 })

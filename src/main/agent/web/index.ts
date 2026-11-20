@@ -9,6 +9,7 @@ import { z } from 'zod'
 import type { Logger } from '../../logger'
 import type { ToolDefinition } from '../../providers/types'
 import { ToolError } from '../files'
+import { bool, int, object, str, strings } from '../toolSchema'
 import {
   classify,
   convertHtml,
@@ -101,11 +102,6 @@ export const webInputs = {
 export type WebToolName = keyof typeof webInputs
 
 export function webDefinitions(): ToolDefinition[] {
-  const object = (properties: Record<string, unknown>, required: string[]): Record<string, unknown> => ({ type: 'object', properties, required })
-  const str = (description: string): Record<string, unknown> => ({ type: 'string', description })
-  const int = (description: string): Record<string, unknown> => ({ type: 'integer', description })
-  const bool = (description: string): Record<string, unknown> => ({ type: 'boolean', description })
-  const strings = (description: string): Record<string, unknown> => ({ type: 'array', items: { type: 'string' }, description })
   const headers = { type: 'object', additionalProperties: { type: 'string' }, description: 'Extra request headers, such as Authorization, Cookie or Accept.' }
   const timeout = int(`Request timeout in milliseconds. Default ${DEFAULT_TIMEOUT_MS}.`)
   return [

@@ -1,12 +1,15 @@
 import { existsSync, statSync } from 'node:fs'
 import { arch, homedir, release, type as osType, version as osVersion } from 'node:os'
 import { z } from 'zod'
+import { clipMiddle } from '@shared/context'
 import type { Logger } from '../logger'
 import type { ToolCallRequest, ToolDefinition } from '../providers/types'
 import { CloudShell, type SocketFactory, type TokenSource } from './cloudshell'
 import { ToolError, editFileTool, globTool, grepTool, listDirectoryTool, readFileTool, resolvePath, writeFileTool } from './files'
+import { executeFoldTool, foldDefinitions, foldInputs, type FoldArchive } from './folds'
 import { BackgroundRegistry, runProcess, type BackgroundSnapshot, type ProcessOutcome } from './process'
 import { ShellRegistry, findOnPath, type ShellId, type ShellInfo } from './shells'
+import { bool, int, object, str } from './toolSchema'
 import { WebTools, webDefinitions, webInputs, type WebOptions } from './web'
 
 /** What the model sees of one command's output; the middle of anything longer is elided. */
@@ -21,12 +24,12 @@ export interface ToolOutcome {
 export interface ToolContext {
   cwd: string
   signal: AbortSignal
+  /** Folded parts of this conversation, readable through the context tools. */
+  folds?: FoldArchive[]
 }
 
-function clipMiddle(text: string, max = MAX_COMMAND_OUTPUT_CHARS): string {
-  if (text.length <= max) return text
-  const half = Math.floor(max / 2)
-  return `${text.slice(0, half)}\n\n… ${text.length - max} characters omitted …\n\n${text.slice(-half)}`
+function clipCommandOutput(text: string): string {
+  return clipMiddle(text, MAX_COMMAND_OUTPUT_CHARS)
 }
 
 function formatDuration(ms: number): string {
@@ -61,7 +64,8 @@ const inputs = {
   }),
   command_output: z.object({ id: z.string().min(1), wait_ms: z.number().int().min(0).optional() }),
   stop_command: z.object({ id: z.string().min(1) }),
-  ...webInputs
+  ...webInputs,
+  ...foldInputs
 } as const
 type ToolName = keyof typeof inputs
 
@@ -71,10 +75,6 @@ function shellEnumDescription(shells: ShellInfo[], fallback: ShellInfo): string 
 }
 
 function definitions(shells: ShellInfo[], fallback: ShellInfo): ToolDefinition[] {
-  const object = (properties: Record<string, unknown>, required: string[]): Record<string, unknown> => ({ type: 'object', properties, required })
-  const str = (description: string): Record<string, unknown> => ({ type: 'string', description })
-  const int = (description: string): Record<string, unknown> => ({ type: 'integer', description })
-  const bool = (description: string): Record<string, unknown> => ({ type: 'boolean', description })
   const pathHelp = 'Absolute path anywhere on this computer, or relative to the working directory. "~" is the home folder.'
   return [
     {
@@ -253,8 +253,9 @@ export class AgentRuntime {
     return homedir()
   }
 
-  async definitions(): Promise<ToolDefinition[]> {
-    return definitions(await this.shells.shells(), await this.shells.defaultShell())
+  async definitions(includeFoldTools = false): Promise<ToolDefinition[]> {
+    const tools = definitions(await this.shells.shells(), await this.shells.defaultShell())
+    return includeFoldTools ? [...tools, ...foldDefinitions()] : tools
   }
 
   async systemPrompt(cwd: string): Promise<string> {
@@ -375,6 +376,10 @@ export class AgentRuntime {
         return this.web.scrape(input as z.infer<typeof inputs.web_scrape>, signal)
       case 'web_crawl':
         return this.web.crawl(input as z.infer<typeof inputs.web_crawl>, (path) => resolvePath(path, cwd), signal)
+      case 'unfold_context':
+        return executeFoldTool('unfold_context', input as z.infer<typeof inputs.unfold_context>, context.folds)
+      case 'search_context':
+        return executeFoldTool('search_context', input as z.infer<typeof inputs.search_context>, context.folds)
     }
     throw new ToolError(`Unknown tool ${String(name)}`)
   }
@@ -400,7 +405,7 @@ export class AgentRuntime {
         : outcome.aborted
           ? 'interrupted'
           : `exit code ${outcome.exitCode ?? 'unknown'}`
-      return { output: `${clipMiddle(outcome.output.trim()) || '(no output)'}\n\n[azure-cloud-shell · ${status}]`, isError: outcome.exitCode !== 0 }
+      return { output: `${clipCommandOutput(outcome.output.trim()) || '(no output)'}\n\n[azure-cloud-shell · ${status}]`, isError: outcome.exitCode !== 0 }
     }
 
     const cwd = args.cwd ? resolvePath(args.cwd, context.cwd) : context.cwd
@@ -438,7 +443,7 @@ export class AgentRuntime {
 }
 
 function describeOutcome(outcome: ProcessOutcome, shell: ShellInfo, timeoutMs: number): string {
-  const output = clipMiddle(outcome.output.replace(/\r\n/g, '\n').trimEnd())
+  const output = clipCommandOutput(outcome.output.replace(/\r\n/g, '\n').trimEnd())
   let status: string
   if (outcome.timedOut) status = `timed out after ${formatDuration(timeoutMs)}; the process was stopped`
   else if (outcome.aborted) status = 'stopped by the user'
@@ -454,6 +459,6 @@ function describeBackground(snapshot: BackgroundSnapshot): string {
       ? `finished with exit code ${snapshot.exitCode}`
       : `ended${snapshot.signal ? ` by ${snapshot.signal}` : ''}`
   const dropped = snapshot.droppedBytes > 0 ? `(${snapshot.droppedBytes} older bytes were discarded before being read)\n` : ''
-  const output = clipMiddle(snapshot.output.replace(/\r\n/g, '\n').trimEnd())
+  const output = clipCommandOutput(snapshot.output.replace(/\r\n/g, '\n').trimEnd())
   return `${dropped}${output.length > 0 ? output : '(no new output)'}\n\n[${snapshot.id} · ${snapshot.shell} · ${state}]`
 }

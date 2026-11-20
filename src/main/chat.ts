@@ -1,6 +1,8 @@
 import type { TestResult } from '@shared/ipc'
+import { digestText, messageBody } from '@shared/context'
 import { DEFAULT_PARAMS, type ChatEvent, type ChatRequest, type ModelInfo, type ProviderConfig, type Usage } from '@shared/schemas'
 import type { AgentRuntime } from './agent'
+import { foldSystemBlock, type FoldArchive } from './agent/folds'
 import type { Logger } from './logger'
 import { adapterFor } from './providers'
 import {
@@ -17,6 +19,8 @@ import { AttachmentError, type AttachmentStore } from './store/attachments'
 import type { ConfigStore, ResolvedProvider } from './store/config'
 
 const FLUSH_INTERVAL_MS = 24
+/** Characters of a folded text attachment the context tools include per message. */
+const MAX_FOLDED_ATTACHMENT_CHARS = 20_000
 
 /** Shown to the model for a tool call that never produced a result (the run was stopped). */
 const INTERRUPTED_OUTPUT = 'The tool did not finish: the user stopped the run.'
@@ -74,9 +78,11 @@ export class ChatManager {
     return provider
   }
 
-  private async normalize(provider: ResolvedProvider, request: ChatRequest): Promise<StreamRequest> {
+  private async normalize(provider: ResolvedProvider, request: ChatRequest, folded: ReadonlySet<string>): Promise<StreamRequest> {
     const messages: NormalizedMessage[] = []
     for (const message of request.messages) {
+      // A folded message is represented by its summary in the system prompt.
+      if (message.id !== undefined && folded.has(message.id)) continue
       const loaded: LoadedAttachment[] = []
       for (const meta of message.role === 'user' ? (message.attachments ?? []) : []) {
         loaded.push({ meta, data: await this.attachments.read(meta.id) })
@@ -109,6 +115,65 @@ export class ChatManager {
       messages,
       params: request.params
     }
+  }
+
+  /**
+   * Archives the folded spans of a request and returns the ids it hides. Every
+   * original stays in the renderer's conversation; this is the view the model
+   * gets, plus what the agent can read back through the context tools.
+   *
+   * Bodies are only assembled when the context tools can be offered, which is
+   * agent mode. A plain request needs the summaries alone, so it reads no
+   * attachments and builds no message text for folded spans.
+   */
+  private async foldArchive(
+    request: ChatRequest,
+    withBodies: boolean
+  ): Promise<{ archives: FoldArchive[]; folded: Set<string> }> {
+    const folds = request.context?.folds ?? []
+    if (folds.length === 0) return { archives: [], folded: new Set() }
+    const byId = new Map<string, ChatRequest['messages'][number]>()
+    for (const message of request.messages) if (message.id !== undefined) byId.set(message.id, message)
+
+    const archives: FoldArchive[] = []
+    const folded = new Set<string>()
+    for (const fold of folds) {
+      const messages: FoldArchive['messages'] = []
+      for (const id of fold.messageIds) {
+        const message = byId.get(id)
+        if (!message) continue
+        folded.add(id)
+        messages.push({ id, role: message.role, body: withBodies ? await this.foldedBody(message) : '' })
+      }
+      if (messages.length === 0) continue
+      archives.push({
+        id: fold.id,
+        summary: fold.summary,
+        tokens: fold.tokens,
+        messageIds: messages.map((message) => message.id),
+        messages
+      })
+    }
+    return { archives, folded }
+  }
+
+  /**
+   * A folded message's text, plus the text of any text attachments it carried,
+   * so the context tools hand back what the model would otherwise have seen.
+   * Images and PDFs stay as the named files they are.
+   */
+  private async foldedBody(message: ChatRequest['messages'][number]): Promise<string> {
+    const parts = [messageBody(message)]
+    for (const attachment of message.role === 'user' ? (message.attachments ?? []) : []) {
+      if (attachment.kind !== 'text') continue
+      try {
+        const text = (await this.attachments.read(attachment.id)).toString('utf8')
+        if (text.length > 0) parts.push(`[attachment content: ${attachment.name}]\n${digestText(text, MAX_FOLDED_ATTACHMENT_CHARS)}`)
+      } catch {
+        // The attachment is gone from disk; its name still appears above.
+      }
+    }
+    return parts.filter((part) => part.trim().length > 0).join('\n\n')
   }
 
   /** Streams a response, reporting everything (including failure) through `send`. */
@@ -159,14 +224,21 @@ export class ChatManager {
       protocol = provider.protocol
       const context: AdapterContext = { provider, fetch: this.fetchImpl, signal: controller.signal }
       const adapter = adapterFor(provider.protocol)
-      const input = await this.normalize(provider, request)
+      // Folds replace their messages with summaries. Only an agent request can
+      // call the context tools, so only it needs the folded originals read back.
       const agent = request.agent ? this.agent : null
+      const { archives, folded } = await this.foldArchive(request, agent !== null)
+      const input = await this.normalize(provider, request, folded)
       if (request.agent && !agent) throw new Error('Agent mode is not available in this build.')
       const cwd = agent ? agent.workingDirectory(request.agent?.cwd ?? null) : ''
       if (agent) {
-        input.tools = await agent.definitions()
+        input.tools = await agent.definitions(archives.length > 0)
         const prompt = await agent.systemPrompt(cwd)
         input.system = input.system.trim().length > 0 ? `${prompt}\n\n${input.system}` : prompt
+      }
+      if (archives.length > 0) {
+        const block = foldSystemBlock(archives, agent !== null)
+        input.system = input.system.trim().length > 0 ? `${input.system}\n\n${block}` : block
       }
 
       let turns = 0
@@ -192,7 +264,7 @@ export class ChatManager {
         const results: ToolResult[] = []
         for (const call of calls) {
           if (controller.signal.aborted) break
-          const outcome = await agent.execute(call, { cwd, signal: controller.signal })
+          const outcome = await agent.execute(call, { cwd, signal: controller.signal, folds: archives })
           toolCalls++
           results.push({ id: call.id, name: call.name, ...outcome })
           send({ requestId, type: 'tool_result', id: call.id, output: outcome.output, isError: outcome.isError })

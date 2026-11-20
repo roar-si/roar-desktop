@@ -1,11 +1,21 @@
 import { create } from 'zustand'
 import {
+  cleanRecap,
+  contextBudget,
+  estimateMessageTokens,
+  foldsForPath,
+  measureSession,
+  planFold,
+  recapTranscript
+} from '@shared/context'
+import {
   DEFAULT_PARAMS,
   type AnalysisReport,
   type Attachment,
   type ChatEvent,
   type ChatParams,
   type ChatRequestMessage,
+  type ContextFold,
   type Conversation,
   type ConversationMeta,
   type Message,
@@ -13,6 +23,7 @@ import {
 } from '@shared/schemas'
 import { buildChildIndex, collectSubtree, deepestLeaf, pathTo, siblingsOf } from '@shared/tree'
 import { analysisChatMessage, analysisSystemPrompt } from '@/lib/analysisFormat'
+import { summarizeFold } from '@/lib/compaction'
 import { api, errorMessage, logError, uid } from '@/lib/utils'
 import { activeProject, findModel, listModelOptions, modelDisplayName, projectById, useApp } from './app'
 
@@ -44,6 +55,15 @@ interface ChatStore {
   draft: ChatConfig
   /** conversationId → requestId for every reply currently being generated. */
   streaming: Record<string, string>
+  /** conversationId → true while earlier messages are being folded into a summary. */
+  compacting: Record<string, boolean>
+  /**
+   * Bumped whenever a conversation's message tree changes shape (messages added
+   * or removed, or a conversation replaced from disk). Streamed text does not
+   * bump it, so views can memoize the thread's structure without recomputing on
+   * every delta.
+   */
+  structure: number
 
   init(): Promise<void>
   refreshList(): Promise<void>
@@ -126,6 +146,7 @@ function historyFor(conversation: Conversation, leafId: string): ChatRequestMess
     // Failed or stopped-before-output replies carry nothing a model can use.
     if (message.content.trim().length === 0 && attachments.length === 0 && rounds.length === 0) continue
     history.push({
+      id: message.id,
       role: message.role,
       content: message.content,
       attachments: attachments.length > 0 ? attachments : undefined,
@@ -136,16 +157,39 @@ function historyFor(conversation: Conversation, leafId: string): ChatRequestMess
 }
 
 export const useChat = create<ChatStore>((set, get) => {
-  const persist = async (conversationId: string): Promise<void> => {
-    const conversation = get().conversations[conversationId]
-    if (!conversation) return
-    try {
-      const meta = await api.conversations.save(conversation)
-      set((state) => ({ metas: upsertMeta(state.metas, meta) }))
-    } catch (error) {
-      logError('conversations.save', error)
-      useApp.getState().toast('error', `Could not save this chat: ${errorMessage(error)}`)
-    }
+  /** Saves run one at a time per chat, so an older snapshot never overwrites a newer one. */
+  const persistChains = new Map<string, Promise<void>>()
+  /** Summaries are long; a chat runs at most one compaction at a time. */
+  const compactingJobs = new Map<string, Promise<void>>()
+  /**
+   * Sends are serialized per chat, so a send that waited on a fold starts its
+   * own turn. The key is the chat id, or '' for the not-yet-started draft.
+   */
+  const sendQueues = new Map<string, Promise<void>>()
+  /** A failed or pointless attempt is not retried on every turn. */
+  const compactAttempts = new Map<string, number>()
+  /** One recap per finished turn: the leaf is the assistant reply's id. */
+  const recappedLeaves = new Map<string, string>()
+  const recapTimers = new Map<string, number>()
+
+  const persist = (conversationId: string): Promise<void> => {
+    const previous = persistChains.get(conversationId) ?? Promise.resolve()
+    const next = previous.then(async () => {
+      const conversation = get().conversations[conversationId]
+      if (!conversation) return
+      try {
+        const meta = await api.conversations.save(conversation)
+        set((state) => ({ metas: upsertMeta(state.metas, meta) }))
+      } catch (error) {
+        logError('conversations.save', error)
+        useApp.getState().toast('error', `Could not save this chat: ${errorMessage(error)}`)
+      }
+    })
+    persistChains.set(conversationId, next)
+    void next.finally(() => {
+      if (persistChains.get(conversationId) === next) persistChains.delete(conversationId)
+    })
+    return next
   }
 
   const mutate = (conversationId: string, change: (conversation: Conversation) => Conversation): void => {
@@ -154,6 +198,11 @@ export const useChat = create<ChatStore>((set, get) => {
       if (!current) return state
       return { conversations: { ...state.conversations, [conversationId]: change(current) } }
     })
+  }
+
+  /** Records a change to a message tree so views rebuild their thread indexes. */
+  const bumpStructure = (): void => {
+    set((state) => ({ structure: state.structure + 1 }))
   }
 
   const patchMessage = (conversationId: string, messageId: string, patch: (message: Message) => Message): void => {
@@ -196,6 +245,8 @@ export const useChat = create<ChatStore>((set, get) => {
       return { streaming: rest }
     })
     void persist(stream.conversationId).then(() => maybeGenerateTitle(stream.conversationId))
+    scheduleRecap(stream.conversationId)
+    void compactIfNeeded(stream.conversationId, get().conversations[stream.conversationId]?.leafId ?? null)
   }
 
   const handleEvent = (event: ChatEvent): void => {
@@ -289,6 +340,183 @@ export const useChat = create<ChatStore>((set, get) => {
     await persist(conversationId)
   }
 
+  /** A completion request that writes a summary, using the chat's own model. */
+  const summaryWriter = (ref: ModelRef) => async (system: string, user: string): Promise<string> =>
+    api.chat.complete({
+      requestId: `fold-${uid()}`,
+      providerId: ref.providerId,
+      modelId: ref.modelId,
+      system,
+      messages: [{ role: 'user', content: user }],
+      params: { ...DEFAULT_PARAMS, maxTokens: 4096 }
+    })
+
+  /**
+   * Folds the oldest unfolded part of a branch into a running summary once the
+   * request it would produce reaches the model's threshold. Originals are kept;
+   * only the next request changes.
+   */
+  const compactIfNeeded = async (conversationId: string, leafId: string | null, model?: ModelRef): Promise<void> => {
+    const running = compactingJobs.get(conversationId)
+    if (running) {
+      await running
+      return
+    }
+    if (!useApp.getState().settings.autoCompact || leafId === null) return
+    const conversation = get().conversations[conversationId]
+    if (!conversation) return
+    const option = findModel(useApp.getState().providers, model ?? conversation.model)
+    if (!option) return
+    const budget = contextBudget(option.model.contextWindow)
+    if (measureSession(conversation, leafId).context < budget.threshold) return
+    const lastAttempt = compactAttempts.get(conversationId) ?? 0
+    if (Date.now() - lastAttempt < 20_000) return
+
+    // Decide what would be folded before a job exists. A turn with nothing worth
+    // folding must return here: a job created only to return early would leave a
+    // resolved entry in the map, and every later attempt would await it forever.
+    const plan = planFold(pathTo(conversation, leafId), conversation.folds, budget.keep)
+    if (!plan) return
+    const extended = plan.foldId ? conversation.folds?.find((fold) => fold.id === plan.foldId) : undefined
+    const messages = plan.messageIds
+      .map((id) => conversation.messages[id])
+      .filter((message): message is Message => message !== undefined)
+    if (messages.length === 0) return
+    compactAttempts.set(conversationId, Date.now())
+
+    const job = (async () => {
+      set((state) => ({ compacting: { ...state.compacting, [conversationId]: true } }))
+      try {
+        const summary = await summarizeFold(
+          summaryWriter(option.ref),
+          extended?.summary ?? '',
+          messages,
+          option.model.contextWindow
+        )
+        if (summary.trim().length === 0) return
+
+        // The chat may have changed while the summary was written: messages can
+        // be gone and the fold being extended may have been dropped with them.
+        // Re-derive it from the current state, keep only live ids, and start a
+        // fresh fold when the old one is gone, so the summary is never discarded.
+        const latest = get().conversations[conversationId]
+        if (!latest) return
+        const present = plan.messageIds.filter((id) => latest.messages[id] !== undefined)
+        if (present.length === 0) return
+        const target = plan.foldId ? latest.folds?.find((fold) => fold.id === plan.foldId) : undefined
+        const added = present.filter((id) => !target?.messageIds.includes(id))
+        if (added.length === 0) return
+        const tokens = added.reduce((sum, id) => sum + estimateMessageTokens(latest.messages[id]!), 0)
+        const fold: ContextFold = {
+          id: target?.id ?? uid(),
+          messageIds: target ? [...target.messageIds, ...added] : added,
+          summary,
+          tokens: (target?.tokens ?? 0) + tokens,
+          createdAt: Date.now()
+        }
+        // Folding changes what the model is sent, not the chat itself: the list
+        // order and its "last updated" time stay tied to real messages.
+        mutate(conversationId, (current) => {
+          const folds = current.folds ?? []
+          return {
+            ...current,
+            folds: target ? folds.map((item) => (item.id === fold.id ? fold : item)) : [...folds, fold]
+          }
+        })
+        await persist(conversationId)
+        api.app.log('info', `Folded ${added.length} message${added.length === 1 ? '' : 's'} (${fold.tokens} tokens) in ${conversationId}`)
+      } catch (error) {
+        api.app.log('warn', `Context compaction failed: ${errorMessage(error)}`)
+      } finally {
+        set((state) => {
+          const { [conversationId]: _done, ...rest } = state.compacting
+          return { compacting: rest }
+        })
+      }
+    })()
+    compactingJobs.set(conversationId, job)
+    const cleanup = (): void => {
+      if (compactingJobs.get(conversationId) === job) compactingJobs.delete(conversationId)
+    }
+    void job.then(cleanup, cleanup)
+    await job
+  }
+
+  /**
+   * A turn has finished (or the session went idle). One recap per finished
+   * turn, on the model that answered it, shown above the composer.
+   */
+  const generateRecap = async (conversationId: string): Promise<void> => {
+    if (!useApp.getState().settings.autoRecap) return
+    const conversation = get().conversations[conversationId]
+    if (!conversation || get().streaming[conversationId]) return
+    const leafId = conversation.leafId
+    if (leafId === null) return
+    const reply = conversation.messages[leafId]
+    if (!reply || reply.role !== 'assistant' || reply.status === 'streaming') return
+    // A turn that produced nothing (a failure before the first token) changes
+    // nothing worth recapping, and the provider is likely still down.
+    if (reply.content.trim().length === 0 && (reply.rounds ?? []).length === 0) return
+    // One recap per finished turn, across app restarts too.
+    if (conversation.recapLeaf === leafId) return
+    if (recappedLeaves.get(conversationId) === leafId) return
+    // The provider may have no model for this turn; that is not the turn's
+    // fault, so nothing is claimed and the next idle moment tries again.
+    const option = findModel(useApp.getState().providers, reply.model ?? conversation.model)
+    if (!option) return
+    recappedLeaves.set(conversationId, leafId)
+    const claim = (): boolean => recappedLeaves.get(conversationId) === leafId
+    const release = (): void => {
+      if (claim()) recappedLeaves.delete(conversationId)
+    }
+    const path = pathTo(conversation, leafId)
+    // Folded spans contribute their running summaries, so the recap covers the
+    // whole session while remaining small.
+    const folded = foldsForPath(path, conversation.folds).map((fold) => fold.summary)
+
+    try {
+      const raw = await api.chat.complete({
+        requestId: `recap-${uid()}`,
+        providerId: option.ref.providerId,
+        modelId: option.ref.modelId,
+        system:
+          'You write one-line recaps of chat sessions. Reply with a single line of at most 120 characters: what the session is about and where it stands. No quotes, no label and no trailing punctuation.',
+        messages: [{ role: 'user', content: `Recap this session.\n\n${recapTranscript(path, folded)}` }],
+        params: { ...DEFAULT_PARAMS }
+      })
+      const recap = cleanRecap(raw)
+      if (recap.length === 0) {
+        release()
+        return
+      }
+      // The reader moved to another branch while the recap was written.
+      if (get().conversations[conversationId]?.leafId !== leafId) {
+        release()
+        return
+      }
+      mutate(conversationId, (current) => ({ ...current, recap, recapAt: Date.now(), recapLeaf: leafId }))
+      await persist(conversationId)
+    } catch (error) {
+      // Nothing was shown, so the attempt is not spent: the turn can still be
+      // recapped once the provider answers again.
+      release()
+      api.app.log('warn', `Session recap failed: ${errorMessage(error)}`)
+    }
+  }
+
+  /** Waits out a short idle beat, then recaps the turn that just finished. */
+  const scheduleRecap = (conversationId: string): void => {
+    const timer = recapTimers.get(conversationId)
+    if (timer !== undefined) window.clearTimeout(timer)
+    recapTimers.set(
+      conversationId,
+      window.setTimeout(() => {
+        recapTimers.delete(conversationId)
+        void generateRecap(conversationId)
+      }, 1_500)
+    )
+  }
+
   /** Adds an empty assistant message under `parentId` and starts streaming into it. */
   const generate = async (conversationId: string, parentId: string, override?: ModelRef): Promise<void> => {
     const conversation = get().conversations[conversationId]
@@ -299,6 +527,13 @@ export const useChat = create<ChatStore>((set, get) => {
       app.toast('error', 'Choose a model before sending. Add a provider in Settings if none are listed.')
       return
     }
+
+    // A long branch is folded once before this reply is assembled, so the
+    // model starts from the summary rather than an oversized request.
+    await compactIfNeeded(conversationId, parentId, option.ref)
+    const current = get().conversations[conversationId]
+    if (!current || get().streaming[conversationId]) return
+
     const requestId = uid()
     const assistant: Message = {
       id: uid(),
@@ -310,12 +545,13 @@ export const useChat = create<ChatStore>((set, get) => {
       model: option.ref,
       modelLabel: modelDisplayName(option.model)
     }
-    mutate(conversationId, (current) => ({
-      ...current,
-      messages: { ...current.messages, [assistant.id]: assistant },
+    mutate(conversationId, (state) => ({
+      ...state,
+      messages: { ...state.messages, [assistant.id]: assistant },
       leafId: assistant.id,
       updatedAt: Date.now()
     }))
+    bumpStructure()
     streams.set(requestId, {
       requestId,
       conversationId,
@@ -328,15 +564,17 @@ export const useChat = create<ChatStore>((set, get) => {
     set((state) => ({ streaming: { ...state.streaming, [conversationId]: requestId } }))
     void persist(conversationId)
 
+    const folds = foldsForPath(pathTo(current, parentId), current.folds)
     try {
       await api.chat.start({
         requestId,
         providerId: option.ref.providerId,
         modelId: option.ref.modelId,
-        system: conversation.systemPrompt,
-        messages: historyFor(conversation, parentId),
-        params: conversation.params,
-        agent: conversation.agent ? { cwd: projectById(app, conversation.projectId)?.rootPath ?? null } : undefined
+        system: current.systemPrompt,
+        messages: historyFor(current, parentId),
+        params: current.params,
+        agent: current.agent ? { cwd: projectById(app, current.projectId)?.rootPath ?? null } : undefined,
+        context: folds.length > 0 ? { folds } : undefined
       })
     } catch (error) {
       const stream = streams.get(requestId)
@@ -350,6 +588,8 @@ export const useChat = create<ChatStore>((set, get) => {
     activeId: null,
     draft: { model: null, systemPrompt: '', personaId: null, projectId: null, params: { ...DEFAULT_PARAMS }, agent: false },
     streaming: {},
+    compacting: {},
+    structure: 0,
 
     async init() {
       api.chat.onEvent(handleEvent)
@@ -369,8 +609,13 @@ export const useChat = create<ChatStore>((set, get) => {
           return
         }
         set((state) => ({ conversations: { ...state.conversations, [id]: conversation } }))
+        bumpStructure()
       }
       set({ activeId: id })
+      // A long chat kept from a previous session is folded before its next request.
+      void compactIfNeeded(id, get().conversations[id]?.leafId ?? null)
+      // Opening a chat is an idle moment: recap it if its last turn has none.
+      scheduleRecap(id)
     },
 
     newChat() {
@@ -380,58 +625,92 @@ export const useChat = create<ChatStore>((set, get) => {
     async send(text, attachments) {
       const content = text.trim()
       if (content.length === 0 && attachments.length === 0) return false
+      const target = get().activeId
+      let conversationId = target
+      if (target && get().streaming[target]) return false
+      // A fold may be finishing in the background; let it finish so this turn
+      // is assembled from the folded context instead of being dropped.
+      const pending = conversationId ? compactingJobs.get(conversationId) : undefined
+      if (pending) await pending
+      // Sends resume one at a time within a chat, so a queue of quick
+      // submissions starts one turn each rather than racing over the same leaf.
+      // Another chat's send is independent and never waits on this one.
+      const queueKey = target ?? ''
+      const previous = sendQueues.get(queueKey) ?? Promise.resolve()
+      let release = (): void => {}
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      sendQueues.set(queueKey, gate)
+      const finish = (value: boolean): boolean => {
+        release()
+        // Leave no settled entry behind; a queued send has already replaced it.
+        if (sendQueues.get(queueKey) === gate) sendQueues.delete(queueKey)
+        return value
+      }
+      await previous
       const app = useApp.getState()
-      let conversationId = get().activeId
-      if (conversationId && get().streaming[conversationId]) return false
+      conversationId = get().activeId
+      // The reader moved to another chat while this send waited; the text stays
+      // in the original chat's composer instead of landing in the new one.
+      if (conversationId !== target) return finish(false)
+      if (conversationId && get().streaming[conversationId]) return finish(false)
 
-      const config = conversationId ? get().conversations[conversationId] : get().draft
-      if (!config || !findModel(app.providers, config.model)) {
-        app.toast('error', 'Choose a model before sending. Add a provider in Settings if none are listed.')
-        return false
-      }
-
-      const now = Date.now()
-      if (!conversationId) {
-        const draft = get().draft
-        const created: Conversation = {
-          id: uid(),
-          title: titleFromPrompt(content, attachments),
-          createdAt: now,
-          updatedAt: now,
-          pinned: false,
-          model: draft.model,
-          systemPrompt: draft.systemPrompt,
-          personaId: draft.personaId,
-          projectId: draft.projectId,
-          params: draft.params,
-          agent: draft.agent,
-          messages: {},
-          leafId: null
+      try {
+        const config = conversationId ? get().conversations[conversationId] : get().draft
+        if (!config || !findModel(app.providers, config.model)) {
+          app.toast('error', 'Choose a model before sending. Add a provider in Settings if none are listed.')
+          return finish(false)
         }
-        conversationId = created.id
-        set((state) => ({
-          conversations: { ...state.conversations, [created.id]: created },
-          activeId: created.id
-        }))
-      }
 
-      const user: Message = {
-        id: uid(),
-        parentId: get().conversations[conversationId]?.leafId ?? null,
-        role: 'user',
-        content,
-        attachments: attachments.length > 0 ? attachments : undefined,
-        createdAt: now,
-        status: 'complete'
+        const now = Date.now()
+        if (!conversationId) {
+          const draft = get().draft
+          const created: Conversation = {
+            id: uid(),
+            title: titleFromPrompt(content, attachments),
+            createdAt: now,
+            updatedAt: now,
+            pinned: false,
+            model: draft.model,
+            systemPrompt: draft.systemPrompt,
+            personaId: draft.personaId,
+            projectId: draft.projectId,
+            params: draft.params,
+            agent: draft.agent,
+            messages: {},
+            leafId: null,
+            folds: []
+          }
+          conversationId = created.id
+          set((state) => ({
+            conversations: { ...state.conversations, [created.id]: created },
+            activeId: created.id
+          }))
+        }
+
+        const user: Message = {
+          id: uid(),
+          parentId: get().conversations[conversationId]?.leafId ?? null,
+          role: 'user',
+          content,
+          attachments: attachments.length > 0 ? attachments : undefined,
+          createdAt: now,
+          status: 'complete'
+        }
+        mutate(conversationId, (current) => ({
+          ...current,
+          messages: { ...current.messages, [user.id]: user },
+          leafId: user.id,
+          updatedAt: now
+        }))
+        bumpStructure()
+        await generate(conversationId, user.id)
+        return finish(true)
+      } finally {
+        // Idempotent with `finish`; a thrown request still releases the queue.
+        finish(true)
       }
-      mutate(conversationId, (current) => ({
-        ...current,
-        messages: { ...current.messages, [user.id]: user },
-        leafId: user.id,
-        updatedAt: now
-      }))
-      await generate(conversationId, user.id)
-      return true
     },
 
     async startAnalysisChat(report) {
@@ -456,7 +735,8 @@ export const useChat = create<ChatStore>((set, get) => {
         params: { ...DEFAULT_PARAMS },
         agent: false,
         messages: {},
-        leafId: null
+        leafId: null,
+        folds: []
       }
       const user: Message = {
         id: uid(),
@@ -469,6 +749,7 @@ export const useChat = create<ChatStore>((set, get) => {
       conversation.messages[user.id] = user
       conversation.leafId = user.id
       set((state) => ({ conversations: { ...state.conversations, [conversation.id]: conversation }, activeId: conversation.id }))
+      bumpStructure()
       await generate(conversation.id, user.id)
     },
 
@@ -481,6 +762,9 @@ export const useChat = create<ChatStore>((set, get) => {
       const conversation = get().conversations[conversationId]
       const parentId = conversation?.messages[assistantId]?.parentId
       if (!conversation || !parentId || get().streaming[conversationId]) return
+      const pending = compactingJobs.get(conversationId)
+      if (pending) await pending
+      if (get().streaming[conversationId]) return
       await generate(conversationId, parentId, model)
     },
 
@@ -490,6 +774,9 @@ export const useChat = create<ChatStore>((set, get) => {
       const content = text.trim()
       if (!conversation || !original || get().streaming[conversationId]) return
       if (content.length === 0 && (original.attachments ?? []).length === 0) return
+      const pending = compactingJobs.get(conversationId)
+      if (pending) await pending
+      if (get().streaming[conversationId]) return
       // A sibling, not an overwrite: the original prompt and its replies stay reachable.
       const edited: Message = { ...original, id: uid(), content, createdAt: Date.now() }
       mutate(conversationId, (current) => ({
@@ -497,6 +784,7 @@ export const useChat = create<ChatStore>((set, get) => {
         messages: { ...current.messages, [edited.id]: edited },
         leafId: edited.id
       }))
+      bumpStructure()
       await generate(conversationId, edited.id)
     },
 
@@ -508,6 +796,7 @@ export const useChat = create<ChatStore>((set, get) => {
       const target = ids[position + step]
       if (!target) return
       mutate(conversationId, (current) => ({ ...current, leafId: deepestLeaf(index, target) }))
+      bumpStructure()
       void persist(conversationId)
     },
 
@@ -519,6 +808,10 @@ export const useChat = create<ChatStore>((set, get) => {
       const { ids, position } = siblingsOf(conversation, index, messageId)
       const removed = new Set(collectSubtree(index, messageId))
       const messages = Object.fromEntries(Object.entries(conversation.messages).filter(([id]) => !removed.has(id)))
+      // A fold cannot keep the ids of messages that are gone; a fold left with
+      // nothing to describe is dropped. Its summary still covered deleted
+      // content, so the whole fold goes if any of its messages did.
+      const folds = (conversation.folds ?? []).filter((fold) => !fold.messageIds.some((id) => removed.has(id)))
       // Land on a neighbouring branch if there is one, otherwise on the parent.
       const neighbour = ids[position + 1] ?? ids[position - 1]
       let leafId = conversation.leafId
@@ -526,7 +819,8 @@ export const useChat = create<ChatStore>((set, get) => {
         const remaining: Conversation = { ...conversation, messages }
         leafId = neighbour ? deepestLeaf(buildChildIndex(remaining), neighbour) : target.parentId
       }
-      mutate(conversationId, (current) => ({ ...current, messages, leafId, updatedAt: Date.now() }))
+      mutate(conversationId, (current) => ({ ...current, messages, folds, leafId, updatedAt: Date.now() }))
+      bumpStructure()
       void persist(conversationId)
     },
 
@@ -570,6 +864,11 @@ export const useChat = create<ChatStore>((set, get) => {
 
     async remove(id) {
       get().stop(id)
+      const timer = recapTimers.get(id)
+      if (timer !== undefined) window.clearTimeout(timer)
+      recapTimers.delete(id)
+      recappedLeaves.delete(id)
+      compactAttempts.delete(id)
       try {
         await api.conversations.remove(id)
       } catch (error) {
@@ -590,8 +889,12 @@ export const useChat = create<ChatStore>((set, get) => {
 
     async removeAll() {
       for (const id of Object.keys(get().streaming)) get().stop(id)
+      for (const timer of recapTimers.values()) window.clearTimeout(timer)
+      recapTimers.clear()
+      recappedLeaves.clear()
+      compactAttempts.clear()
       await api.conversations.removeAll()
-      set({ conversations: {}, metas: [], activeId: null, draft: defaultDraft() })
+      set({ conversations: {}, metas: [], activeId: null, draft: defaultDraft(), compacting: {} })
     }
   }
 })

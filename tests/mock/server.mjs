@@ -18,6 +18,10 @@ function lastUserText(messages, pick) {
 
 function replyFor(prompt, isTitle) {
   if (isTitle) return 'Mock Conversation Title'
+  if (prompt.startsWith('Recap this session.')) return 'Recap: building the Roar context features, tests passing.'
+  if (prompt.includes('Write the summary of this part') || prompt.includes('Summarize this excerpt') || prompt.includes('Merge the previous summary')) {
+    return 'Summary: the user asked for context folding and a session recap; both are implemented.'
+  }
   if (prompt.includes('edit the notes file')) {
     return 'Here is the updated file:\n\n```txt path=notes.txt\nRewritten by the assistant.\nSecond line.\n```\n\nApply it when ready.'
   }

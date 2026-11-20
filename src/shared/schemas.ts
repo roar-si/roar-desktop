@@ -146,6 +146,24 @@ export const agentRoundSchema = z.object({
 })
 export type AgentRound = z.infer<typeof agentRoundSchema>
 
+/**
+ * Automatic compaction: an earlier span of messages summarized for the model.
+ * The originals stay in `conversation.messages` — a fold only changes what the
+ * next request sends, and the agent can read or search the originals through
+ * its context tools.
+ */
+export const contextFoldSchema = z.object({
+  id,
+  /** The folded messages, oldest first. */
+  messageIds: z.array(id).min(1).max(100_000),
+  /** The running summary the model reads in place of those messages. */
+  summary: z.string().min(1).max(200_000),
+  /** Estimated tokens the folded messages held. */
+  tokens: z.number().int().nonnegative(),
+  createdAt: z.number()
+})
+export type ContextFold = z.infer<typeof contextFoldSchema>
+
 export const messageSchema = z.object({
   id,
   parentId: id.nullable(),
@@ -182,6 +200,13 @@ export const conversationSchema = z.object({
   params: chatParamsSchema,
   /** Agent mode: the model can use tools on this computer. Older chats default to off. */
   agent: z.boolean().default(false),
+  /** Earlier turns folded into summaries for the model; every original is kept. */
+  folds: z.array(contextFoldSchema).max(1000).default([]),
+  /** One-line recap of the session, written after a turn finishes. */
+  recap: z.string().max(2000).optional(),
+  recapAt: z.number().optional(),
+  /** The reply (branch tip) the recap describes, so a turn is recapped once. */
+  recapLeaf: id.optional(),
   messages: z.record(id, messageSchema),
   leafId: id.nullable()
 })
@@ -231,6 +256,10 @@ export const settingsSchema = z.object({
   sidebarOpen: z.boolean(),
   /** New chats start in agent mode. */
   agentByDefault: z.boolean(),
+  /** Fold earlier turns into a summary when a chat reaches the context threshold. */
+  autoCompact: z.boolean(),
+  /** Write a one-line recap of the session after each turn. */
+  autoRecap: z.boolean(),
   /** `builtin` runs the SearXNG service that ships with Roar; `custom` uses `searxngUrl`. */
   searchBackend: searchBackendSchema,
   /** A SearXNG instance (with JSON output enabled) used when `searchBackend` is `custom`; empty falls back to the built-in sources. */
@@ -252,11 +281,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultSystemPrompt: '',
   sidebarOpen: true,
   agentByDefault: true,
+  autoCompact: true,
+  autoRecap: true,
   searchBackend: 'builtin',
   searxngUrl: ''
 }
 
 export const chatRequestMessageSchema = z.object({
+  /** The message this turn came from; folds are matched against it and never sent to the provider. */
+  id: id.optional(),
   role: z.enum(['user', 'assistant']),
   content: z.string().max(4_000_000),
   attachments: z.array(attachmentSchema).max(32).optional(),
@@ -271,6 +304,12 @@ export const agentRequestSchema = z.object({
 })
 export type AgentRequest = z.infer<typeof agentRequestSchema>
 
+/** Folds that apply to this request: the model sees each summary instead of the messages. */
+export const chatContextSchema = z.object({
+  folds: z.array(contextFoldSchema).max(100)
+})
+export type ChatContext = z.infer<typeof chatContextSchema>
+
 export const chatRequestSchema = z.object({
   requestId: id,
   providerId: id,
@@ -279,7 +318,9 @@ export const chatRequestSchema = z.object({
   messages: z.array(chatRequestMessageSchema).min(1).max(5000),
   params: chatParamsSchema,
   /** Present when the reply runs as an agent with tools. */
-  agent: agentRequestSchema.optional()
+  agent: agentRequestSchema.optional(),
+  /** Summaries that replace folded messages in `messages`. */
+  context: chatContextSchema.optional()
 })
 export type ChatRequest = z.infer<typeof chatRequestSchema>
 

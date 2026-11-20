@@ -127,6 +127,20 @@ The **Analyze** button runs purely static analysis — it reads a file's structu
 - **Source projects**: a bounded digest — file tree, language breakdown, and excerpts of central files.
 - **Explain with AI** sends the structured report (never the raw bytes) to the model for an explanation.
 
+## Long sessions: context folding and recap
+
+**Context folding.** When a branch's next request would reach 512K tokens (or 80% of a smaller window the model reports), Roar folds its oldest turns into a running summary before the reply is requested. Nothing is deleted: every original message stays in the chat and on disk, the transcript above the composer keeps showing it, and the model reads a `<folded-context>` summary appended to the system prompt in place of those messages. The model's whole context is always available to it:
+
+- In agent mode the model is offered two tools over the folded originals. `unfold_context` returns a span in full — numbered, paged with `offset`/`limit`, and bounded in characters per call. `search_context` searches every folded message, including tool calls and their results, with plain text or a regular expression and snippets around each match. A folded text attachment's content is kept with its message; images and PDFs stay the named files they are.
+- Folded messages are not sent as messages, so provider role rules stay valid; folding a turn always keeps the kept thread starting on a user message.
+- The recent window (at least six messages and roughly 35% of the threshold) is never folded, so the current exchange stays verbatim.
+- A fold is extended as the chat grows instead of stacking new summaries: one running summary per branch, scoped to the branch that contains every message it covers.
+- Summaries are written by the chat's model in bounded parts, in parallel, then merged. If the model fails, a deterministic digest of the originals stands in, so compaction never blocks a reply.
+- Usage reported by the provider is trusted only for a single-request reply made after the newest fold; agent replies sum several requests, so estimates are used instead.
+- The transcript shows a banner above the early messages: *N earlier messages are summarized for the model* — expandable to read the exact summary the model gets.
+
+**Session recap.** After a turn finishes (or the session goes idle for a moment, such as when a chat is opened), the model that answered writes a single line — at most 120 characters — describing what the session is about and where it stands, shown above the composer. It is generated once per finished turn and never while a reply is streaming; reopening a chat or restarting the app does not write a second recap for the same turn. Both features are on by default under **Settings → General** (*Compact long chats*, *Session recap*).
+
 ## Features
 
 - Streaming responses with reasoning shown separately. This covers Anthropic thinking, OpenAI-style `reasoning_content`, Gemini thoughts, and `<think>` tags from open models.
@@ -137,6 +151,7 @@ The **Analyze** button runs purely static analysis — it reads a file's structu
 - Live HTML/SVG preview in an isolated sandbox. Previews can run scripts but cannot reach the app.
 - Personas (reusable system prompts), a per-chat system prompt, temperature, top-p and max tokens.
 - Automatic chat titles, full-text search, pinning, renaming, Markdown/JSON export, JSON import.
+- Automatic context folding at 512K tokens (originals kept; the agent can unfold or search them) and a one-line session recap after each turn.
 - Command palette (Ctrl+K), keyboard shortcuts, light and dark themes, five accent colours, adjustable text size.
 - Token usage, latency and tokens-per-second for every reply.
 

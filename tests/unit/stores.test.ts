@@ -183,6 +183,7 @@ function conversation(id: string, attachmentId?: string): Conversation {
     personaId: null,
     projectId: null,
     agent: false,
+    folds: [],
     params: { ...DEFAULT_PARAMS },
     messages: {
       u1: {

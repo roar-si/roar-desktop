@@ -1,12 +1,14 @@
 import { ArrowDown, BookOpen, Code, Lightbulb, Mail, Plug } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { buildChildIndex, getThread, siblingsOf } from '@shared/tree'
+import { foldsForIds } from '@shared/context'
+import { buildChildIndex, siblingsOf } from '@shared/tree'
 import { cn, greeting } from '@/lib/utils'
 import { listModelOptions, useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { NEW_CHAT_KEY, useComposer } from '@/store/composer'
 import { Composer } from './Composer'
 import { MessageItem } from './MessageItem'
+import { CompactingNote, FoldBanners, SessionRecap } from './SessionContext'
 import { Button, Logo } from './ui'
 
 const SUGGESTIONS = [
@@ -78,12 +80,45 @@ export function ChatView() {
   const activeId = useChat((state) => state.activeId)
   const conversation = useChat((state) => (state.activeId ? state.conversations[state.activeId] : undefined))
   const busy = useChat((state) => (state.activeId ? state.streaming[state.activeId] !== undefined : false))
+  const compacting = useChat((state) => (state.activeId ? state.compacting[state.activeId] === true : false))
+  const structure = useChat((state) => state.structure)
   const scrollRef = useRef<HTMLDivElement>(null)
   const stickRef = useRef(true)
   const [atBottom, setAtBottom] = useState(true)
 
-  const thread = useMemo(() => (conversation ? getThread(conversation) : []), [conversation])
-  const index = useMemo(() => (conversation ? buildChildIndex(conversation) : null), [conversation])
+  // Streaming updates the conversation object on every flushed delta. The
+  // thread's shape only changes when messages are added or removed, so the path
+  // walk and the child index are keyed on that instead. Content is read from the
+  // current conversation below, so text still appears as it streams.
+  const threadIds = useMemo(() => {
+    if (!conversation) return []
+    const ids: string[] = []
+    const seen = new Set<string>()
+    let cursor = conversation.leafId
+    while (cursor !== null) {
+      const message = conversation.messages[cursor]
+      if (!message || seen.has(cursor)) break
+      seen.add(cursor)
+      ids.push(cursor)
+      cursor = message.parentId
+    }
+    return ids.reverse()
+  }, [conversation?.id, conversation?.leafId, structure])
+
+  const thread = useMemo(
+    () => threadIds.map((id) => conversation?.messages[id]).filter((message): message is NonNullable<typeof message> => message !== undefined),
+    [threadIds, conversation]
+  )
+  const folds = useMemo(() => foldsForIds(threadIds, conversation?.folds), [threadIds, conversation?.folds])
+  // The recap describes the branch it was written on; switching branches hides
+  // it until that branch's turn finishes and writes its own.
+  const recapValid =
+    conversation?.recap !== undefined &&
+    (conversation.recapLeaf === undefined || threadIds.includes(conversation.recapLeaf))
+  const index = useMemo(
+    () => (conversation ? buildChildIndex(conversation) : null),
+    [conversation?.id, structure]
+  )
   const last = thread[thread.length - 1]
   const followKey = `${thread.length}:${last?.content.length ?? 0}:${last?.reasoning?.length ?? 0}:${last?.status ?? ''}`
 
@@ -125,6 +160,7 @@ export function ChatView() {
         data-testid="message-list"
       >
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 px-6 pt-6 pb-10">
+          {folds.length > 0 ? <FoldBanners folds={folds} /> : null}
           {thread.map((message, position) => (
             <MessageItem
               key={message.id}
@@ -155,6 +191,7 @@ export function ChatView() {
           <ArrowDown className="size-4" />
         </button>
         <div className="mx-auto w-full max-w-3xl">
+          {compacting ? <CompactingNote /> : recapValid ? <SessionRecap text={conversation.recap!} /> : null}
           <Composer />
           <p className="mt-2 text-center text-[11px] text-subtle">AI can make mistakes. Check important information.</p>
         </div>
