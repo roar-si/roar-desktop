@@ -36,7 +36,7 @@ import {
  * Ollama, LM Studio, vLLM, LiteLLM and most gateways speak.
  */
 
-function headers(context: AdapterContext): Record<string, string> {
+export function headers(context: AdapterContext): Record<string, string> {
   const result: Record<string, string> = { 'content-type': 'application/json' }
   if (context.provider.apiKey) result.authorization = `Bearer ${context.provider.apiKey}`
   // Custom headers win, so non-Bearer schemes (e.g. Azure's `api-key`) work.

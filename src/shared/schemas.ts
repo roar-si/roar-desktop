@@ -390,6 +390,21 @@ export const contextFoldSchema = z.object({
 })
 export type ContextFold = z.infer<typeof contextFoldSchema>
 
+/** How a project instruction file comes to apply. */
+export const instructionActivationSchema = z.enum(['always', 'directory', 'glob', 'requested', 'manual'])
+export type InstructionActivation = z.infer<typeof instructionActivationSchema>
+
+/** A project instruction file that applied to an agent reply, and why. Its text is never stored with the chat. */
+export const appliedInstructionSchema = z.object({
+  /** Relative to the workspace, with forward slashes. */
+  path: z.string().min(1).max(4096),
+  activation: instructionActivationSchema,
+  reason: z.string().max(1000),
+  /** Only part of the file was given to the model (it is longer than the per-file limit or the budget). */
+  truncated: z.boolean().optional()
+})
+export type AppliedInstruction = z.infer<typeof appliedInstructionSchema>
+
 export const messageSchema = z.object({
   id,
   parentId: id.nullable(),
@@ -411,7 +426,9 @@ export const messageSchema = z.object({
   durationMs: z.number().nonnegative().optional(),
   firstTokenMs: z.number().nonnegative().optional(),
   /** Assistant only, agent mode: what the evidence establishes about the reply's work. */
-  verification: verificationSummarySchema.optional()
+  verification: verificationSummarySchema.optional(),
+  /** Assistant only, agent mode: the project instruction files that applied, in precedence order. */
+  instructions: z.array(appliedInstructionSchema).max(200).optional()
 })
 export type Message = z.infer<typeof messageSchema>
 
@@ -507,6 +524,18 @@ export const settingsSchema = z.object({
   agentScope: z.enum(['workspace', 'unrestricted']),
   /** Ask before running a command that can destroy data outside version control. */
   confirmDestructive: z.boolean(),
+  /** Index workspace folders (project folders and folders opened in the files panel) for codebase search. */
+  codebaseIndexing: z.boolean(),
+  /**
+   * Where semantic search gets its embeddings: `local` runs the bundled model
+   * on this computer, `provider` sends code chunks to an OpenAI-compatible
+   * embeddings endpoint of a configured provider, `off` keeps search lexical.
+   */
+  embeddingSource: z.enum(['local', 'provider', 'off']),
+  /** The provider and model used when `embeddingSource` is `provider`. */
+  embeddingProvider: z.object({ providerId: id, model: z.string().trim().min(1).max(256) }).nullable(),
+  /** Extra exclusions for every workspace index, in .gitignore syntax (one pattern per line). */
+  indexExclusions: z.string().max(20_000),
   /** A SearXNG instance (with JSON output enabled) used when `searchBackend` is `custom`; empty falls back to the built-in sources. */
   searxngUrl: z
     .string()
@@ -532,6 +561,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   searchBackend: 'builtin',
   agentScope: 'workspace',
   confirmDestructive: true,
+  codebaseIndexing: true,
+  embeddingSource: 'local',
+  embeddingProvider: null,
+  indexExclusions: '',
   searxngUrl: ''
 }
 
@@ -642,6 +675,8 @@ export type ChatEvent = { requestId: string } & (
    * note naming the file that holds it. Estimated request tokens before and after.
    */
   | { type: 'context'; cleared: Array<ToolCallRef & { outputPath: string }>; tokensBefore: number; tokensAfter: number }
+  /** The project instruction files that apply to the reply so far, in precedence order (sent when the set changes). */
+  | { type: 'instructions'; applied: AppliedInstruction[] }
   | { type: 'done'; finishReason: FinishReason; detail?: string; native?: NativeTurnRecord; verification?: VerificationSummary }
   | { type: 'error'; message: string; status?: number; verification?: VerificationSummary }
 )
@@ -703,12 +738,117 @@ export interface FileContent {
   size: number
   /** False for files that are not UTF-8 text (binary); content is then empty. */
   text: boolean
+  /** SHA-256 of the bytes on disk when the file was read; a write can require it to be unchanged. */
+  hash: string
 }
 
 export interface WorkspaceSearchHit {
   path: string
   line: number
   preview: string
+}
+
+/* ───────────── Codebase index ───────────── */
+
+export type CodebaseIndexState = 'idle' | 'scanning' | 'indexing' | 'embedding' | 'ready' | 'paused' | 'error' | 'disabled'
+
+/** One workspace's index, as the files panel and settings show it. */
+export interface CodebaseStatus {
+  /** The workspace folder (absolute). */
+  root: string
+  state: CodebaseIndexState
+  /** What the current step is doing, in a few words. */
+  phase: string | null
+  progress: { done: number; total: number } | null
+  files: { indexed: number; pending: number; failed: number; skipped: number }
+  /** Files left out of the index, counted by reason. */
+  excluded: Record<string, number>
+  chunks: number
+  symbols: number
+  /** Chunks that have an embedding from the current model. */
+  embedded: number
+  semantic: { available: boolean; model: string | null; reason: string | null }
+  /** File changes are picked up as they happen. */
+  watching: boolean
+  /** Files changed on disk that are not re-indexed yet. */
+  stale: number
+  /** Merkle root of the indexed files: the same snapshot gives the same value. */
+  snapshot: string | null
+  lastSyncAt: number | null
+  /** The scan stopped at the file limit, so part of the workspace is not indexed. */
+  limited: boolean
+  error: string | null
+  /** Size of the index on disk. */
+  bytes: number
+}
+
+/** One ranked result, with where it is and which signals found it. */
+export interface CodebaseSearchHit {
+  /** Relative to the workspace, with forward slashes. */
+  path: string
+  startLine: number
+  endLine: number
+  symbol: string | null
+  kind: string | null
+  /** A few lines of the chunk around the first match. */
+  snippet: string
+  /** The line `snippet` starts at. */
+  snippetLine: number
+  /** Fused score; higher is better. */
+  score: number
+  /** 1-based rank in each signal that found this chunk. */
+  signals: { semantic?: number; keyword?: number; symbol?: number; path?: number }
+  /** Cosine similarity to the query, when semantic search took part. */
+  similarity?: number
+}
+
+export interface CodebaseSearchResponse {
+  root: string
+  query: string
+  /** `hybrid`: semantic with keyword, symbol and path signals; `lexical`: without semantic. */
+  mode: 'hybrid' | 'lexical'
+  /** Why semantic search did not take part, or what limits the answer. */
+  note: string | null
+  hits: CodebaseSearchHit[]
+  /** Files re-read before answering because they had changed since they were indexed. */
+  refreshed: number
+  elapsedMs: number
+}
+
+/** A project instruction file (AGENTS.md or a .roar/rules file) found in a workspace. */
+export interface InstructionSourceInfo {
+  path: string
+  kind: 'agents' | 'rule'
+  activation: InstructionActivation
+  /** The folder its scope is relative to ('' is the workspace root). */
+  scope: string
+  globs: string[]
+  description: string | null
+  /** Position in precedence order: 1 is the most general, later ones win on conflict. */
+  order: number
+  bytes: number
+  truncated: boolean
+  modifiedAt: number
+  hash: string
+  /** Why the file is not used (for example invalid frontmatter). */
+  error: string | null
+  /** When it applies, in a sentence. */
+  when: string
+}
+
+export interface InstructionReport {
+  root: string
+  sources: InstructionSourceInfo[]
+  /** How conflicts between files are resolved. */
+  precedence: string
+  scannedAt: number
+}
+
+/** Which instruction files apply to one path, and why the others do not. */
+export interface InstructionExplanation {
+  path: string
+  applies: Array<{ path: string; activation: InstructionActivation; reason: string }>
+  notApplied: Array<{ path: string; reason: string }>
 }
 
 /* ───────────── Static analysis ───────────── */

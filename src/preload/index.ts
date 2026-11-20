@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { IPC, type RoarApi, type SearchServiceStatus } from '@shared/ipc'
-import type { ChatEvent } from '@shared/schemas'
+import type { ChatEvent, CodebaseStatus } from '@shared/schemas'
 
 /**
  * The only bridge between the sandboxed UI and the main process. It exposes a
@@ -52,9 +52,35 @@ const api: RoarApi = {
     grant: (path) => ipcRenderer.invoke(IPC.workspaceGrant, path),
     readDir: (rootId, dir) => ipcRenderer.invoke(IPC.workspaceReadDir, rootId, dir),
     readFile: (rootId, path) => ipcRenderer.invoke(IPC.workspaceReadFile, rootId, path),
-    writeFile: (rootId, path, content) => ipcRenderer.invoke(IPC.workspaceWriteFile, rootId, path, content),
+    writeFile: (rootId, path, content, expectedHash) =>
+      expectedHash === undefined
+        ? ipcRenderer.invoke(IPC.workspaceWriteFile, rootId, path, content)
+        : ipcRenderer.invoke(IPC.workspaceWriteFile, rootId, path, content, expectedHash),
     search: (rootId, query) => ipcRenderer.invoke(IPC.workspaceSearch, rootId, query),
     reveal: (rootId, path) => ipcRenderer.invoke(IPC.workspaceReveal, rootId, path)
+  },
+  codebase: {
+    open: (rootId) => ipcRenderer.invoke(IPC.codebaseOpen, rootId),
+    status: (rootId) => ipcRenderer.invoke(IPC.codebaseStatus, rootId),
+    sync: (rootId) => ipcRenderer.invoke(IPC.codebaseSync, rootId),
+    stop: (rootId) => ipcRenderer.invoke(IPC.codebaseStop, rootId),
+    rebuild: (rootId) => ipcRenderer.invoke(IPC.codebaseRebuild, rootId),
+    remove: (rootId) => ipcRenderer.invoke(IPC.codebaseRemove, rootId),
+    stored: () => ipcRenderer.invoke(IPC.codebaseStored),
+    removeStored: (root) => ipcRenderer.invoke(IPC.codebaseRemoveStored, root),
+    search: (rootId, query, options) => ipcRenderer.invoke(IPC.codebaseSearch, rootId, query, options ?? {}),
+    testEmbeddings: () => ipcRenderer.invoke(IPC.codebaseTestEmbeddings),
+    onStatus: (listener) => {
+      const handler = (_event: IpcRendererEvent, status: CodebaseStatus): void => listener(status)
+      ipcRenderer.on(IPC.codebaseEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.codebaseEvent, handler)
+    }
+  },
+  instructions: {
+    list: (rootId) => ipcRenderer.invoke(IPC.instructionsList, rootId),
+    reload: (rootId) => ipcRenderer.invoke(IPC.instructionsReload, rootId),
+    explain: (rootId, path) => ipcRenderer.invoke(IPC.instructionsExplain, rootId, path),
+    create: (rootId, request) => ipcRenderer.invoke(IPC.instructionsCreate, rootId, request)
   },
   analysis: {
     pick: () => ipcRenderer.invoke(IPC.analysisPick),

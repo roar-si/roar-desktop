@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import type { DirListing, FileContent, FileEntry, WorkspaceRoot, WorkspaceSearchHit } from '@shared/schemas'
 import type { Logger } from './logger'
@@ -9,6 +9,15 @@ import { writeFileAtomic } from './store/atomic'
 /** A file-access failure whose message is safe to show to the user. */
 export class WorkspaceError extends Error {}
 
+/** A write refused because the file on disk is not the version the user was editing. */
+export class WorkspaceConflictError extends WorkspaceError {
+  /** Recognized by the renderer through the IPC error message, which carries no class. */
+  static readonly PREFIX = 'Conflict: '
+  constructor(message: string) {
+    super(`${WorkspaceConflictError.PREFIX}${message}`)
+  }
+}
+
 const READ_LIMIT = 1_500_000
 const WRITE_LIMIT = 8_000_000
 const SEARCH_MAX_FILES = 6000
@@ -16,7 +25,7 @@ const SEARCH_MAX_HITS = 200
 const SEARCH_MAX_FILE_BYTES = 2_000_000
 
 /** Directories never shown or searched: heavy, generated, or version-control internals. */
-const IGNORED_DIRS = new Set([
+export const IGNORED_DIRS: ReadonlySet<string> = new Set([
   'node_modules',
   '.git',
   '.hg',
@@ -223,22 +232,30 @@ export class WorkspaceManager {
     const info = await stat(real)
     if (!info.isFile()) throw new WorkspaceError('That path is not a file.')
     const buffer = await readFile(real)
+    const hash = createHash('sha256').update(buffer).digest('hex')
     const truncated = buffer.length > READ_LIMIT
     const slice = truncated ? buffer.subarray(0, READ_LIMIT) : buffer
     if (looksBinary(slice)) {
-      return { path: toPosix(toNativeRelative(rel)), content: '', truncated: false, size: info.size, text: false }
+      return { path: toPosix(toNativeRelative(rel)), content: '', truncated: false, size: info.size, text: false, hash }
     }
     return {
       path: toPosix(toNativeRelative(rel)),
       content: new TextDecoder('utf-8').decode(slice),
       truncated,
       size: info.size,
-      text: true
+      text: true,
+      hash
     }
   }
 
-  /** Writes text to a file inside the root. The UI is responsible for user confirmation. */
-  async writeFile(rootId: string, rel: string, content: string): Promise<FileContent> {
+  /**
+   * Writes text to a file inside the root. The UI is responsible for user
+   * confirmation. `expectedHash` is the hash of the content the user was
+   * editing (null for a file they expect not to exist yet): when the file on
+   * disk is no longer that, nothing is written and a `WorkspaceConflictError`
+   * says so, so a change made elsewhere is never overwritten silently.
+   */
+  async writeFile(rootId: string, rel: string, content: string, expectedHash?: string | null): Promise<FileContent> {
     if (content.length > WRITE_LIMIT) throw new WorkspaceError('That file is too large to save from the editor.')
     const finalReal = await this.resolveForWrite(rootId, rel)
     const existed = await exists(finalReal)
@@ -246,8 +263,30 @@ export class WorkspaceManager {
       const info = await stat(finalReal)
       if (!info.isFile()) throw new WorkspaceError('That path is not a writable file.')
     }
+    if (expectedHash !== undefined) {
+      const current = existed ? createHash('sha256').update(await readFile(finalReal)).digest('hex') : null
+      if (current !== expectedHash) {
+        throw new WorkspaceConflictError(
+          current === null ? `${toPosix(toNativeRelative(rel))} was deleted on disk since it was opened.` : expectedHash === null ? `${toPosix(toNativeRelative(rel))} already exists.` : `${toPosix(toNativeRelative(rel))} changed on disk since it was opened.`
+        )
+      }
+    }
     await writeFileAtomic(finalReal, content)
     this.log.info(`workspace ${existed ? 'updated' : 'created'} ${toPosix(toNativeRelative(rel))}`)
+    return this.readFile(rootId, rel)
+  }
+
+  /** Creates a new file; fails without touching anything when the path already exists. */
+  async createFile(rootId: string, rel: string, content: string): Promise<FileContent> {
+    const finalReal = await this.resolveForWrite(rootId, rel)
+    await mkdir(dirname(finalReal), { recursive: true })
+    try {
+      await writeFile(finalReal, content, { encoding: 'utf8', flag: 'wx' })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new WorkspaceConflictError(`${toPosix(toNativeRelative(rel))} already exists.`)
+      throw error
+    }
+    this.log.info(`workspace created ${toPosix(toNativeRelative(rel))}`)
     return this.readFile(rootId, rel)
   }
 

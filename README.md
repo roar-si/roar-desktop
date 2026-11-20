@@ -25,7 +25,9 @@ Each provider is configured in **Settings → Providers & models**:
 
 - **Projects** group chats and, optionally, a folder on disk. Each project has its own instructions (used as the system prompt for its new chats) and a colour.
 - **Workspace file browser**: open any folder to browse its tree, search its contents, and read files in a side panel. Heavy folders (`node_modules`, `.git`, build output, …) are skipped.
-- **Edit files on disk**: edit a workspace file in the built-in editor and save it. Every write — whether from the editor or from a model-proposed change — is shown as a diff and only written after you confirm. Writes are atomic and stay strictly inside the folders you opened (`..` segments and symlinks that escape the root are refused).
+- **Edit files on disk**: edit a workspace file in the built-in editor and save it. Every write — whether from the editor or from a model-proposed change — is shown as a diff and only written after you confirm. Writes are atomic and stay strictly inside the folders you opened (`..` segments and symlinks that escape the root are refused). A file that changed on disk after you opened it (or after the diff was shown) is never overwritten silently: the save is refused and says so, and saving again replaces the disk version on purpose.
+- **Codebase search**: the search box in the files panel switches between *Text* (exact text in the files) and *Codebase* (the workspace index: meaning, words, symbols and paths — see *Codebase index*). The chip in the panel's header shows the index's state and opens its details and controls.
+- **Instructions**: the panel's *Instructions* tab lists the workspace's `AGENTS.md` files and `.roar/rules`, when each applies and in which order, explains which apply to any path you type, and creates new ones (see *Project instructions*).
 - **Apply model edits**: when a reply contains a code block tagged with a path (```` ```ts path=src/app.ts ````), an **Apply** button opens a diff and writes it to the file after approval.
 - **Attach files to chats** from the tree, or upload by drag-and-drop and paste.
 
@@ -39,7 +41,9 @@ With **Agent** switched on (the button in the message box; new chats start with 
 | `write_file` | Creates or overwrites a file inside the workspace; parent folders are created. The previous version of an overwritten file is saved first. |
 | `edit_file` | Exact-text replacement (unique match or `replace_all`; CRLF files handled). The previous version is saved first. |
 | `list_directory`, `glob`, `grep` | Browse and search anywhere on disk; `glob` and `grep` page long result lists with `offset`. |
-| `search_repo` | Finds the files most relevant to a question about a codebase without an exact pattern: query words (camelCase is split) are matched at word boundaries in paths and contents, a word in the path counts for more, and files containing several different words rank first. Returns a short ranked list with the most telling line of each file. Lexical relevance, not embeddings — local, fast and deterministic, and the result says so. |
+| `search_repo` | Finds the code most relevant to a question — a description in words, an identifier, or both. Inside a workspace it searches the workspace index (semantic similarity, exact words, symbol names and file paths together) and returns ranked chunks, each with its file, line range, symbol and the signals that found it; files changed since indexing are re-read first. Elsewhere it scans the files lexically and says that no index was used, and why. |
+| `find_symbol` | Where a function, class, method or type is defined (from the index's parse of each file), and with `references` the lines that mention it — identifier occurrences, not type-aware references, as the result states. Paged with `offset`. |
+| `load_instructions` | Loads project instruction files that apply on request (a `.roar/rules` file with a description) or manually; their current text joins the agent's instructions from its next step. |
 | `run_command` | Runs any command or multi-line script in a chosen shell, with a timeout, or in the background. |
 | `command_output`, `stop_command` | Read output from and stop background commands (servers, watchers). |
 | `update_plan` | Records the task's steps and each one's status (`pending`, `in_progress`, `done`, `blocked`). The user sees it as a checklist at the top of the reply, and the tool returns the current plan to the model. |
@@ -86,16 +90,73 @@ The boundaries are enforced by the runtime, before a tool touches anything — n
 
 Roar gives the model composable tools and faithful observations, and leaves the planning to the model: what to inspect, which tools to combine, what to keep, when to change course and how to check its work. The host's job is to run what the model asks, report exactly what happened, and keep the boundaries below.
 
-- **Parallel reads.** Calls in one turn that only read (`read_file`, `list_directory`, `glob`, `grep`, `command_output`, `web_search`, `web_scrape`, `web_fetch`/`web_crawl` without a save location, and the context tools) run at the same time, up to eight at once. Every call that changes something runs alone, in the order the model gave, after the reads before it. Results go back in call order.
+- **Parallel reads.** Calls in one turn that only read (`read_file`, `list_directory`, `glob`, `grep`, `search_repo`, `find_symbol`, `load_instructions`, `command_output`, `web_search`, `web_scrape`, `web_fetch`/`web_crawl` without a save location, and the context tools) run at the same time, up to eight at once. Every call that changes something runs alone, in the order the model gave, after the reads before it. Results go back in call order.
 - **Nothing is cut away.** A tool result longer than the result budget (40,000 characters, or about a tenth of a smaller model's window) is saved in full to a file. The model sees its beginning and end and the file's path, and reads or searches the rest with its ordinary file tools. Commands keep their exit status line, which is printed last. Before, the middle of a long command output was dropped for good.
 - **Clearing old results near the limit.** Within one reply, an agent resends everything it has done on every step. When a request would pass the context threshold (80% of the model's reported window, at most 512K tokens), the oldest tool results — never the three newest rounds — are replaced by a note naming the file that holds each in full, freeing space down to 60% of the threshold so it happens rarely. The calls themselves stay. The change is recorded on the calls in the conversation, so every later request sends exactly the same notes; the tool card shows a *cleared* label and the file. It follows **Compact long chats** in Settings → General.
 - **Provider-native reasoning is kept.** Each model turn is stored as the provider produced it — Anthropic thinking blocks with their signatures, Gemini parts with thought signatures, OpenAI-style `reasoning_content` — and sent back verbatim when the same provider and model continue the conversation, on later turns too (OpenAI-compatible servers get `reasoning_content` back within the current turn only, because servers differ on accepting it in earlier ones). Anthropic models accept a replayed thinking block only while everything before it is unchanged, so each block carries a fingerprint of the request prefix it was produced under (system prompt, the tools as a name-sorted set, earlier messages). From the first block that no longer matches — after a fold, a cleared result, or a changed system prompt — the thinking blocks are left out and the turns' text and tool calls stay; the log names how many were left out. Turns from another model are sent in the canonical form.
-- **A stable prefix.** The agent's system prompt is the same for the whole conversation (its date is the day the conversation started), so the provider's prompt cache and any reasoning bound to the prefix carry over from turn to turn. Requests to Anthropic's own API use automatic prompt caching.
+- **A stable prefix.** The agent's system prompt is the same for the whole conversation (its date is the day the conversation started), so the provider's prompt cache and any reasoning bound to the prefix carry over from turn to turn. It changes only when the project instructions do: an instruction file is edited, or a scoped one starts to apply (see *Project instructions*). Requests to Anthropic's own API use automatic prompt caching.
 - **Memory.** Each project has a memory folder that outlasts conversations (chats outside projects share one). The system prompt names it and its index, `MEMORY.md`; the model decides what to read and what to keep there, with the same file tools it uses for everything else.
 - **Recovery.** `write_file` and `edit_file` save the previous version of a file before changing it (up to 50 MB) and name the copy in their result, so the model or the user can undo a change.
 - **Audit trail.** Every call is shown as a card with its arguments, result, duration and any saved file, and is saved with the chat. The main-process log records each call's tool, outcome, duration and size, and every clearing — never arguments or content.
 
 Saved results and previous versions live in the app data folder under `agent/outputs/<chat>/`, created owner-only, and are deleted with the chat. Memory lives under `agent/memory/` and is kept when chats or projects are deleted.
+
+## Codebase index
+
+Roar indexes each workspace on this computer — a folder open in the files panel, or the project folder an agent works in — keeps the index in step with the files, and answers searches by meaning, exact words, symbol names and file paths together, each result with its file and line range. The agent uses it through `search_repo` and `find_symbol`; you use it through the *Codebase* search in the files panel. Turn it off, choose where embeddings come from, and add exclusions in **Settings → Codebase**.
+
+**What is indexed.** Text files of the workspace, minus, in order:
+
+- dependency, build and version-control folders (`node_modules`, `.git`, `dist`, `build`, `target`, `vendor`, virtual environments, caches, …);
+- whatever the workspace's `.gitignore` files (root and nested, with git's own semantics) and `.git/info/exclude` ignore;
+- `.roarignore` files (same syntax, root and nested) and the patterns in Settings, which exclude for Roar only;
+- credential files (the same list the agent may never read), binaries, lockfiles, minified bundles, source maps, files with a generated-code marker, and files over 1 MB.
+
+Symbolic links are never followed, so nothing outside the workspace is read. Credential-shaped values that remain in source (provider keys, tokens, JWTs, private-key blocks) are replaced by a marker before anything is stored or embedded. The home folder and drive roots are never indexed, and a workspace is limited to 100,000 files (the status says when the limit was reached).
+
+**How files become chunks.** Sixteen languages are parsed with tree-sitter (TypeScript, TSX, JavaScript, Python, Go, Rust, Java, C#, C and C++, Ruby, PHP, Bash, PowerShell, CSS — from `@vscode/tree-sitter-wasm`): every definition that fits about 2,400 characters is a chunk of its own, with the comments above it; small neighbours are merged; a class or module too large for one chunk is split into its members, each labelled with what contains it. Every definition is also recorded as a symbol with its kind, line range, container and signature. Other text is split at Markdown headings or blank lines, and definitions are found by keyword (`fun`, `func`, `def`, `class`, `struct`, …).
+
+**Keeping it current.** The index is a SQLite database (Node's built-in driver) with a Merkle manifest: every file's SHA-256, every folder's hash of its entries, and a root hash that names the exact snapshot (shown in the status). A sync compares sizes and times with the manifest and re-reads only what changed; a file whose content hash is unchanged is not re-indexed, and deleted files and folders are removed. Each file is written in one transaction with its manifest entry, so an interrupted run — a stop, a crash, a restart — resumes from the manifest instead of starting over. While a folder is open, a native file watcher (`@parcel/watcher`) reports changes and they are indexed about half a second later; edits to `.gitignore` or `.roarignore` trigger a full re-check. Before any search answers, the files of its results (and changes still queued) are checked against disk and re-indexed if they changed, so a result never quotes stale content. Indexing runs in the background with progress in the files panel and yields between files, so the app stays responsive (measured: 20,000 files in about 18 s with the event loop never blocked more than 36 ms; a re-sync without changes takes about 2 s). It can be stopped, resumed, rebuilt from scratch, or deleted.
+
+**Semantic search.** Chunks are embedded in the background and cached by their content, so an unchanged chunk is never embedded twice — not after an edit elsewhere in its file, a restart, or switching models back.
+
+| Source (Settings → Codebase) | What runs | Where code goes |
+|---|---|---|
+| On this computer (default) | IBM `granite-embedding-small-english-r2` (384 dimensions, 8-bit ONNX, 52 MB), bundled with the app and run by ONNX Runtime | Nowhere |
+| Provider | the `/embeddings` endpoint of a configured OpenAI-compatible provider (OpenAI, Ollama, LM Studio, vLLM, Mistral, Together, …) and the model you name | To that provider (Ollama and LM Studio stay on this computer) |
+| Off | nothing | Nowhere |
+
+The bundled model was chosen by measurement on this repository's own code: it found the right file first for most natural-language questions (mean reciprocal rank 0.82–0.90, against 0.61 for a smaller general model) at about 15 chunks per second on eight threads. ONNX Runtime has no build for Intel Macs; there, use a provider (Ollama works) or keyword search.
+
+When embeddings are unavailable or fail, search keeps working on words, symbols and paths, and every answer says so and why. A failure that may clear (network, rate limit, server error, a request over 90 s) is retried after 1 minute, doubling up to 30 minutes while it persists; one that will not (a rejected key, a missing model, an unsupported response) stops semantic indexing until the settings change or you sync again.
+
+**Ranking.** Each signal ranks chunks on its own — cosine similarity to the query, BM25 over identifiers split into their parts (`createInvoice` matches "invoice") and plural forms, definition names (exact, then by prefix), and words in the file path — and reciprocal-rank fusion combines them. A question in plain words weighs similarity most, a query written in identifiers weighs words and definitions most, and a keyword match on only part of a longer question counts for less. At most three chunks of one file are listed. Each result shows the rank it had in every signal that found it, and its similarity.
+
+## Project instructions
+
+Agents follow the instruction files of the workspace they work in:
+
+- **`AGENTS.md`** — the open format many coding agents read. The one at the workspace root applies to every agent reply; one in a subfolder applies once the conversation works on something inside that folder.
+- **`.roar/rules/**/*.md`** — Roar's scoped rules, with optional frontmatter:
+
+  ```markdown
+  ---
+  description: How to write database migrations   # loaded when the agent asks for it
+  globs: migrations/**, **/*.sql                  # applies to matching files
+  alwaysApply: false                              # true: always applies
+  ---
+  Migrations are reversible and run in a transaction.
+  ```
+
+  `alwaysApply: true` always applies; `globs` apply once the conversation works on a matching file; a `description` alone lists the rule for the agent, which loads it with `load_instructions` when it is relevant; frontmatter with none of these makes a manual rule, loaded only when asked for. A rule without frontmatter always applies. A `.roar/rules` folder inside a subfolder scopes its rules (and their globs) to that subfolder.
+
+**When they apply.** "Worked on" means a path the agent read, wrote, listed or searched in the conversation, or a path of the workspace named in your messages. Applied files are part of the agent's system prompt, between Roar's own agent instructions and the chat's system prompt; the files that do not apply yet are listed by path and condition, so the agent knows they exist. When a tool call makes another file apply, its result says so, and the file's text arrives with the next step.
+
+**Precedence.** General before specific: a file in a deeper folder comes after one above it; within a folder, `AGENTS.md`, then always-on rules, rules for matching files, and rules loaded on request (each group by path). Where two conflict, the later one wins. Your own messages and the chat's system prompt take precedence over every file. Each file is given to the model up to 32,000 characters, and all of them together up to 96,000 — the most specific first; a file left out is named with the reason, never dropped silently.
+
+**Always current.** The files are read from disk for every model request (each re-read only when its size or time stamp changed), and the file watcher reports new and deleted ones, so the agent never works from an old copy — even within one reply, when it edits an instruction file itself. Their text is never stored with the chat: a reply records only which files applied and why, shown under the reply. Roar's per-project instructions (set in the project dialog) and the default system prompt remain separate: they are the chat's system prompt, set when the chat starts.
+
+**Managing them.** The files panel's *Instructions* tab lists every instruction file in precedence order with when it applies, its size and last change, and why a file is not used (invalid frontmatter, no content — HTML comments do not count, as they are notes for people). Type a path to see which files apply to it and why the others do not. *New* creates an `AGENTS.md` for a folder or a rule with frontmatter for the chosen kind and opens it in the editor; creation never replaces an existing file, and saving never overwrites a version changed elsewhere. *Reload* searches the workspace for instruction files again.
 
 ## Verification
 
@@ -244,6 +305,8 @@ Folding works between turns. Within one long agent reply, the oldest tool result
 - Automatic chat titles, full-text search, pinning, renaming, Markdown/JSON export, JSON import.
 - Automatic context folding at 512K tokens (originals kept; the agent can unfold or search them) and a one-line session recap after each turn.
 - Agent work you can follow and undo: a live step checklist, a diff for every file a reply changed with keep/undo, and a dialog approving each destructive command.
+- A private codebase index per workspace: hybrid search by meaning, words, symbols and paths with file and line provenance, kept current as files change, with local embeddings by default.
+- Project instructions from `AGENTS.md` and `.roar/rules`, read fresh for every request, applied by folder, file pattern or on request in a fixed precedence, and shown under each reply.
 - Command palette (Ctrl+K), keyboard shortcuts, light and dark themes, five accent colours, adjustable text size.
 - Token usage, latency and tokens-per-second for every reply.
 
@@ -256,6 +319,7 @@ Folding works between turns. Within one long agent reply, the oldest tool result
 - Logs never contain keys or message content. For agent tool calls they record the tool, outcome, duration and size only.
 - The agent runs with your permissions but not unchecked: file writes stay inside the chat's workspace by default, credential files are refused to every tool in every mode, credential-shaped values in command output are redacted, and destructive commands wait for your approval (see *Permissions and control*). These are enforced in the main process, before the tool runs.
 - Tool results the agent saved and its memory stay in the app data folder, in folders created owner-only; nothing is uploaded anywhere except as part of the conversation sent to the chat's own provider.
+- Codebase indexes are stored per workspace in owner-only folders of the app data folder. They never hold credential files or credential-shaped values, and by default the embedding model runs on this computer; code is sent to a provider for embeddings only when you choose one in Settings → Codebase. Indexes are only built for folders you opened, never for the home folder or a drive root, and symbolic links out of a workspace are not followed.
 - Verification logs and screenshots open from a reply only when the file, with links resolved, is inside the agent's own output folder. Browser probes load pages in a separate in-memory session, never the app's own.
 
 ## Development
@@ -271,10 +335,12 @@ npm test                 # unit tests (adapters run against a local mock of all 
 npm run test:e2e         # builds, then drives the real app end to end
 npm run test:network     # drives Electron's real network stack against public endpoints
 npm run search:check     # validate the assembled search bundle
+npm run embeddings:prepare  # download the pinned embedding model (once; also run by the dist scripts and test:e2e)
+npm run embeddings:check    # validate the embedding bundle
 npm run dist             # Windows installer in dist/ (dist:mac, dist:linux for other platforms)
 ```
 
-`npm test` includes integration tests that start the bundled SearXNG service and run real searches against its engines; they are skipped when the bundle has not been prepared. `npm run test:e2e` also waits for the service to start, restarts it from the settings screen, and asserts the whole app produces no errors in the main-process log. `npm run test:network` exercises Chromium's transport for real — redirect chains (same- and cross-origin), TLS trust and rejection of expired and self-signed certificates, every supported HTTP method, gzip decoding, status passthrough, a streaming download to disk, timeouts, refused connections, DNS failures, and a `web_fetch` redirect through the same client the agent uses.
+`npm test` covers the codebase index end to end — exclusions and privacy, incremental updates and deletions, restart recovery, a damaged database, stopping and resuming, retrieval and provenance, embedding failures and their fallback, a 5,000-file repository, live file events — and project instructions: discovery, precedence, scoping, reload, invalid files, and the agent loop with instructions changing mid-reply. Tests that run the bundled embedding model are skipped until `npm run embeddings:prepare` has been run. It also includes integration tests that start the bundled SearXNG service and run real searches against its engines; they are skipped when the bundle has not been prepared. `npm run test:e2e` also waits for the service to start, restarts it from the settings screen, and asserts the whole app produces no errors in the main-process log. `npm run test:network` exercises Chromium's transport for real — redirect chains (same- and cross-origin), TLS trust and rejection of expired and self-signed certificates, every supported HTTP method, gzip decoding, status passthrough, a streaming download to disk, timeouts, refused connections, DNS failures, and a `web_fetch` redirect through the same client the agent uses.
 
 To run the end-to-end suite against a packaged build, set `ROAR_E2E_EXE`, for example `ROAR_E2E_EXE=dist/win-unpacked/Roar.exe`.
 
@@ -289,6 +355,7 @@ Everything is stored locally in the app data folder (shown in **Settings → Dat
 - `search/`: the built-in search service's generated settings, secret and caches. Deleting it resets the service; it is recreated on the next launch.
 - `agent/outputs/`: per chat, complete tool results that were too long to show the model in full or were cleared from its context, previous versions of files the agent changed, and files moved out of the workspace when their creation was undone (`undone/`). Removed with the chat.
 - `agent/memory/`: the agent's memory folders, one per project plus `general` for chats outside projects.
+- `index/`: one folder per indexed workspace (`index.db`, a SQLite database of the manifest, chunks, symbols and embeddings, and `root.json` naming the folder). Derived data: deleting it only means the folder is indexed again. Settings → Codebase lists and deletes them.
 - `agent/verification/`: the last check results of each project, keyed by the exact state they describe, so a later reply starting from that state has a baseline. Verification logs and screenshots live with each chat under `agent/outputs/<chat>/verification/`.
 - `logs/`
 

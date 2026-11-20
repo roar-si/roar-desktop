@@ -386,6 +386,10 @@ export const useChat = create<ChatStore>((set, get) => {
         set((state) => ({ approvals: state.approvals.filter((item) => item.request.id !== event.id) }))
         if (!event.approved) useApp.getState().toast('info', `Command not run: ${event.reason ?? 'not approved'}.`)
         break
+      case 'instructions':
+        // Which project instruction files apply (never their text), shown under the reply.
+        patchMessage(stream.conversationId, stream.messageId, (message) => ({ ...message, instructions: event.applied }))
+        break
       case 'context':
         // Recorded on the calls themselves, so every later request sends the same notes.
         for (const entry of event.cleared) {

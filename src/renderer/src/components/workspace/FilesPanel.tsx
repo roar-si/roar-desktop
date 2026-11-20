@@ -10,13 +10,38 @@ import {
   X
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import type { CodebaseSearchHit } from '@shared/schemas'
 import { cn } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useWorkspace } from '@/store/workspace'
 import { FileEditor } from './FileEditor'
 import { FileTree } from './FileTree'
 import { AnalysisView } from './AnalysisView'
+import { IndexStatusButton } from './IndexStatus'
+import { InstructionsView } from './InstructionsView'
 import { IconButton, MenuItem, Popover, Spinner } from '../ui'
+
+const SIGNAL_LABELS: Record<keyof CodebaseSearchHit['signals'], string> = { semantic: 'meaning', keyword: 'words', symbol: 'symbol', path: 'path' }
+
+/** One codebase result: where it is, what it holds, and which signals found it. */
+function CodeHit({ hit, onOpen }: { hit: CodebaseSearchHit; onOpen: () => void }) {
+  const signals = (Object.entries(hit.signals) as Array<[keyof CodebaseSearchHit['signals'], number]>).map(([signal, rank]) => `${SIGNAL_LABELS[signal]} #${rank}`)
+  return (
+    <button type="button" onClick={onOpen} className="block w-full px-3 py-2 text-left hover:bg-hover" data-testid="code-hit">
+      <span className="flex min-w-0 items-baseline gap-1.5">
+        <span className="min-w-0 truncate font-mono text-[11.5px] text-accent">
+          {hit.path}:{hit.startLine}-{hit.endLine}
+        </span>
+        {hit.symbol ? <span className="min-w-0 shrink truncate font-mono text-[11px] text-fg">{hit.symbol}</span> : null}
+      </span>
+      <span className="mt-0.5 block text-[10.5px] text-subtle" title="Which signals found this result, and its rank in each">
+        {signals.join(' · ')}
+        {hit.similarity !== undefined ? ` · similarity ${hit.similarity.toFixed(2)}` : ''}
+      </span>
+      <pre className="mt-1 max-h-24 overflow-hidden font-mono text-[11px] leading-snug whitespace-pre text-muted">{hit.snippet}</pre>
+    </button>
+  )
+}
 
 const MIN_WIDTH = 300
 
@@ -79,6 +104,9 @@ function TreePane() {
   const activeRootId = useWorkspace((state) => state.activeRootId)
   const pickRoot = useWorkspace((state) => state.pickRoot)
   const search = useWorkspace((state) => state.search)
+  const codeSearch = useWorkspace((state) => state.codeSearch)
+  const searchMode = useWorkspace((state) => state.searchMode)
+  const setSearchMode = useWorkspace((state) => state.setSearchMode)
   const runSearch = useWorkspace((state) => state.runSearch)
   const clearSearch = useWorkspace((state) => state.clearSearch)
   const openFilePath = useWorkspace((state) => state.openFilePath)
@@ -89,9 +117,10 @@ function TreePane() {
       clearSearch()
       return
     }
-    const timer = window.setTimeout(() => void runSearch(query), 220)
+    // Codebase queries embed the text, so they wait a little longer for typing to settle.
+    const timer = window.setTimeout(() => void runSearch(query), searchMode === 'codebase' ? 400 : 220)
     return () => window.clearTimeout(timer)
-  }, [query, runSearch, clearSearch])
+  }, [query, searchMode, runSearch, clearSearch])
 
   if (!activeRootId) {
     return (
@@ -124,24 +153,58 @@ function TreePane() {
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => event.key === 'Escape' && setQuery('')}
-          placeholder="Search in folder…"
+          placeholder={searchMode === 'codebase' ? 'Search code by meaning, symbols, paths…' : 'Search in folder…'}
           spellCheck={false}
-          className="h-8 w-full rounded-lg border border-transparent bg-hover pr-8 pl-8 text-[12.5px] placeholder:text-subtle focus:border-line-strong"
+          data-testid="folder-search"
+          className="h-8 w-full rounded-lg border border-transparent bg-hover pr-30 pl-8 text-[12.5px] placeholder:text-subtle focus:border-line-strong"
         />
-        {searching ? (
-          <button
-            type="button"
-            aria-label="Clear search"
-            onClick={() => setQuery('')}
-            className="absolute top-1/2 right-4 flex size-5 -translate-y-1/2 items-center justify-center rounded text-subtle hover:text-fg"
-          >
-            <X className="size-3.5" />
-          </button>
-        ) : null}
+        <div className="absolute top-1/2 right-3 flex -translate-y-1/2 items-center gap-0.5">
+          {searching ? (
+            <button type="button" aria-label="Clear search" onClick={() => setQuery('')} className="flex size-5 items-center justify-center rounded text-subtle hover:text-fg">
+              <X className="size-3.5" />
+            </button>
+          ) : null}
+          {(['text', 'codebase'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={searchMode === mode}
+              data-testid={`search-mode-${mode}`}
+              onClick={() => setSearchMode(mode)}
+              title={mode === 'text' ? 'Exact text in the files' : 'Hybrid search of the codebase index: meaning, words, symbols and paths'}
+              className={cn('h-5 rounded px-1.5 text-[10.5px] font-medium', searchMode === mode ? 'bg-active text-fg' : 'text-subtle hover:text-fg')}
+            >
+              {mode === 'text' ? 'Text' : 'Codebase'}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto py-1" dir="ltr">
-        {searching ? (
+        {searching && searchMode === 'codebase' ? (
+          codeSearch.loading && !codeSearch.response ? (
+            <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-subtle">
+              <Spinner className="size-3.5" /> Searching the index…
+            </div>
+          ) : codeSearch.error ? (
+            <p className="px-3 py-3 text-[12.5px] leading-relaxed text-muted" data-testid="code-search-error">
+              {codeSearch.error}
+            </p>
+          ) : codeSearch.response ? (
+            <div data-testid="code-results">
+              <p className="px-3 pt-1.5 pb-1 text-[11px] leading-relaxed text-subtle" data-testid="code-search-mode">
+                {codeSearch.response.mode === 'hybrid' ? 'Hybrid: meaning, words, symbols and paths' : 'Lexical: words, symbols and paths'} · {codeSearch.response.hits.length} result
+                {codeSearch.response.hits.length === 1 ? '' : 's'} · {codeSearch.response.elapsedMs} ms
+                {codeSearch.response.refreshed > 0 ? ` · ${codeSearch.response.refreshed} changed file${codeSearch.response.refreshed === 1 ? '' : 's'} re-read` : ''}
+                {codeSearch.response.note ? <span className="block">{codeSearch.response.note}</span> : null}
+              </p>
+              {codeSearch.response.hits.length === 0 ? <p className="px-3 py-2 text-[12.5px] text-subtle">No matches.</p> : null}
+              {codeSearch.response.hits.map((hit) => (
+                <CodeHit key={`${hit.path}:${hit.startLine}`} hit={hit} onOpen={() => void openFilePath(activeRootId, hit.path, hit.startLine)} />
+              ))}
+            </div>
+          ) : null
+        ) : searching ? (
           search.loading ? (
             <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-subtle">
               <Spinner className="size-3.5" /> Searching…
@@ -153,7 +216,7 @@ function TreePane() {
               <button
                 key={`${hit.path}-${hit.line}-${index}`}
                 type="button"
-                onClick={() => void openFilePath(activeRootId, hit.path)}
+                onClick={() => void openFilePath(activeRootId, hit.path, hit.line)}
                 className="block w-full px-3 py-1.5 text-left hover:bg-hover"
               >
                 <span className="block truncate font-mono text-[11.5px] text-accent">
@@ -207,6 +270,7 @@ export function FilesPanel() {
   if (!panelOpen) return null
 
   const tabs: Array<{ id: typeof view; label: string }> = [{ id: 'tree', label: 'Files' }]
+  if (activeRootId) tabs.push({ id: 'instructions', label: 'Instructions' })
   if (openFile) tabs.push({ id: 'file', label: 'Editor' })
   if (analysis) tabs.push({ id: 'analysis', label: 'Analysis' })
 
@@ -227,6 +291,7 @@ export function FilesPanel() {
           <RootSwitcher />
         </div>
         <div className="no-drag flex items-center">
+          {activeRootId ? <IndexStatusButton rootId={activeRootId} /> : null}
           <IconButton
             label="Analyze project architecture"
             size="sm"
@@ -256,6 +321,7 @@ export function FilesPanel() {
               key={tab.id}
               type="button"
               onClick={() => setView(tab.id)}
+              data-testid={`files-tab-${tab.id}`}
               className={cn(
                 'h-6 rounded-md px-2.5 text-[12px] transition-colors',
                 view === tab.id ? 'bg-active font-medium text-fg' : 'text-muted hover:text-fg'
@@ -268,7 +334,7 @@ export function FilesPanel() {
       ) : null}
 
       <div className="flex min-h-0 flex-1 flex-col" style={{ pointerEvents: resizing ? 'none' : 'auto' }}>
-        {view === 'file' && openFile ? <FileEditor /> : view === 'analysis' ? <AnalysisView /> : <TreePane />}
+        {view === 'file' && openFile ? <FileEditor /> : view === 'analysis' ? <AnalysisView /> : view === 'instructions' && activeRootId ? <InstructionsView /> : <TreePane />}
       </div>
     </aside>
   )

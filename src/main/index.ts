@@ -8,6 +8,7 @@ import { ElectronHttpClient } from './agent/web/electron'
 import { ElectronPageInspector } from './agent/verify/page'
 import { runNetworkSelfCheck } from './agent/web/selfcheck'
 import { ChatManager } from './chat'
+import { CodebaseService, embeddingBundleRoot } from './codebase/service'
 import { openExternalSafely, registerIpc } from './ipc'
 import { log } from './logger'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
@@ -37,6 +38,7 @@ let config: ConfigStore | null = null
 let chat: ChatManager | null = null
 let agent: AgentRuntime | null = null
 let search: SearchController | null = null
+let codebase: CodebaseService | null = null
 
 const vault: Vault = {
   get available() {
@@ -247,6 +249,28 @@ async function bootstrap(): Promise<void> {
   })
   search = searchController
 
+  // Folders the user opened: project folders now (re-granted so the file panel
+  // works after a restart), and folders opened in the files panel later.
+  const workspace = new WorkspaceManager(log)
+  for (const project of store.getProjects()) {
+    if (project.rootPath) await workspace.grant(project.rootPath)
+  }
+
+  // Codebase index and project instructions, private to this computer.
+  const codebaseService = new CodebaseService({
+    dataDir: join(dataDir, 'index'),
+    bundleDir: embeddingBundleRoot({ appPath: app.getAppPath(), resourcesPath: process.resourcesPath, isPackaged: app.isPackaged, env: process.env }),
+    log,
+    fetch: fetchImpl,
+    settings: () => store.getSettings(),
+    provider: (id) => store.resolveProvider(id),
+    workspaceRoots: () => workspace.list().map((root) => root.path),
+    onStatus: (status) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.codebaseEvent, status)
+    }
+  })
+  codebase = codebaseService
+
   const runtime = new AgentRuntime(
     log,
     fetchImpl,
@@ -261,19 +285,14 @@ async function bootstrap(): Promise<void> {
     },
     agentPaths,
     // Browser probes load pages in hidden, isolated windows.
-    new ElectronPageInspector()
+    new ElectronPageInspector(),
+    codebaseService
   )
   agent = runtime
   // Shell discovery (vswhere, PATH lookups) runs ahead of the first agent request.
   void runtime.shells.shells().catch((error) => log.warn('Shell discovery failed', error))
   const manager = new ChatManager(store, attachments, fetchImpl, log, runtime)
   chat = manager
-
-  // Re-grant access to each project's saved folder so the file panel works after a restart.
-  const workspace = new WorkspaceManager(log)
-  for (const project of store.getProjects()) {
-    if (project.rootPath) await workspace.grant(project.rootPath)
-  }
 
   const previews = new PreviewRegistry()
   protocol.handle(PREVIEW_SCHEME, (request) => previews.respond(request.url))
@@ -289,6 +308,7 @@ async function bootstrap(): Promise<void> {
     chat: manager,
     workspace,
     previews,
+    codebase: codebaseService,
     agentOutputs: agentPaths.outputs,
     search: {
       status: () => searchController.status(),
@@ -297,6 +317,7 @@ async function bootstrap(): Promise<void> {
     },
     onSettingsChanged: (_settings, patch) => {
       if ('searchBackend' in patch || 'searxngUrl' in patch) void searchController.sync()
+      void codebaseService.settingsChanged(patch).catch((error) => log.warn('Codebase settings could not be applied', error))
     },
     getWindow: () => mainWindow,
     applyTheme: (theme) => applyTheme(theme)
@@ -327,6 +348,7 @@ if (!app.requestSingleInstanceLock()) {
     chat?.stopAll()
     agent?.dispose()
     search?.dispose()
+    void codebase?.dispose()
   })
 
   app.on('activate', () => {

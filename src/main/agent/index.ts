@@ -1,13 +1,16 @@
 import { existsSync, statSync } from 'node:fs'
 import { arch, homedir, release, type as osType, version as osVersion } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import { clipMiddle } from '@shared/context'
 import type { AgentRequest, VerificationRun } from '@shared/schemas'
 import type { Logger } from '../logger'
 import type { ToolCallRequest, ToolDefinition } from '../providers/types'
+import { normalizeInstructionPath, type InstructionSet } from '../codebase/instructions'
+import type { WorkspaceIndex } from '../codebase/workspaceIndex'
 import { CloudShell, type SocketFactory, type TokenSource } from './cloudshell'
+import { formatSearchResponse, formatSymbolResult } from './codebase'
 import { ToolError, editFileTool, globTool, grepTool, listDirectoryTool, readFileTool, resolvePath, writeFileTool } from './files'
 import { executeFoldTool, foldDefinitions, foldInputs, type FoldArchive, type FoldToolBudget } from './folds'
 import { MAX_RESULT_CHARS, conversationDir, previewOutput, privateDir, saveToolOutput } from './output'
@@ -16,7 +19,7 @@ import { BackgroundRegistry, runProcess, type BackgroundSnapshot, type ProcessOu
 import { ReviewJournal, type ToolChange } from './review'
 import { searchRepoTool } from './search'
 import { ShellRegistry, findOnPath, type ShellId, type ShellInfo } from './shells'
-import { bool, int, object, str } from './toolSchema'
+import { bool, int, object, str, strings } from './toolSchema'
 import type { PlannedCheck } from './verify/detect'
 import type { PageInspector } from './verify/probes'
 import { VerificationSession, type CommandRecord, type Progress } from './verify/session'
@@ -55,6 +58,16 @@ export interface ApprovalAnswer {
   approved: boolean
   /** Why it was refused, when it was not approved by the user. */
   reason?: string
+}
+
+/** The workspace index and project instructions, as the agent's tools use them. */
+export interface CodebaseAccess {
+  /** The index of the workspace that contains `path`, or why there is none to use. */
+  indexFor(path: string): Promise<{ index: WorkspaceIndex; root: string } | { index: null; reason: string }>
+  /** The project instructions of the workspace that contains `cwd`, or null outside any workspace. */
+  instructionsFor(cwd: string): Promise<InstructionSet | null>
+  /** Starts indexing the workspace that contains `cwd` in the background, when indexing is on. */
+  prepare(cwd: string): void
 }
 
 /** The agent's permissions for one reply, read from the user's settings. */
@@ -127,6 +140,8 @@ const READ_ONLY_TOOLS = new Set([
   'glob',
   'grep',
   'search_repo',
+  'find_symbol',
+  'load_instructions',
   'command_output',
   'web_search',
   'web_scrape',
@@ -167,6 +182,15 @@ const inputs = {
     glob: z.string().min(1).optional(),
     limit: z.number().int().min(1).max(100).optional()
   }),
+  find_symbol: z.object({
+    name: z.string().trim().min(1).max(200),
+    references: z.boolean().optional(),
+    path: pathField.optional(),
+    glob: z.string().min(1).optional(),
+    limit: z.number().int().min(1).max(500).optional(),
+    offset: z.number().int().min(0).optional()
+  }),
+  load_instructions: z.object({ paths: z.array(z.string().min(1).max(4096)).min(1).max(20) }),
   update_plan: z.object({
     steps: z
       .array(
@@ -247,16 +271,38 @@ function definitions(shells: ShellInfo[], fallback: ShellInfo): ToolDefinition[]
     {
       name: 'search_repo',
       description:
-        'Find the files most relevant to a question about this codebase, without an exact pattern: query words are matched in file paths and contents, and files containing several different words rank first. Returns a short ranked list with a line from each file. Use it to orient yourself in an unfamiliar repository; use grep for exact patterns and glob for file names.',
+        'Find the code most relevant to a question about this codebase, by meaning as well as words: a natural-language description ("where are expired sessions cleaned up"), an identifier, or both. Inside the workspace it searches the workspace index, combining semantic similarity with exact words, symbol names and file paths, and returns ranked code chunks with their file, line range, symbol and the signals that found them; files changed since indexing are re-read first. Outside an index it falls back to a lexical scan and says so. Use grep for exact patterns or regular expressions, glob for file names, and find_symbol for a definition and its uses.',
       parameters: object(
         {
-          query: str('Words describing what you are looking for, such as "agent tool approval".'),
+          query: str('What you are looking for, in words or identifiers, such as "retry with backoff after a failed request" or "createInvoice".'),
           path: str(`Folder to search. Defaults to the working directory. ${pathHelp}`),
-          glob: str('Only consider files whose path matches this glob, such as "src/**/*.ts".'),
-          limit: int('Maximum files to report (default 15).')
+          glob: str('Only consider files whose path matches this glob, such as "src/**/*.ts" or "*.py".'),
+          limit: int('Maximum results (default 10, at most 100).')
         },
         ['query']
       )
+    },
+    {
+      name: 'find_symbol',
+      description:
+        'Find where a function, class, method, type or other symbol is defined in the workspace, from the workspace index (definitions found by parsing). With references: true it also lists the lines that mention the name — identifier occurrences, not type-aware references, so a different symbol with the same name is listed too. Each entry is path:line. Names that only start with the query are offered when nothing matches exactly.',
+      parameters: object(
+        {
+          name: str('The symbol name exactly as written in code, such as "createInvoice" or "SessionStore".'),
+          references: bool('Also list the lines that mention the name (default false).'),
+          path: str(`Only look inside this folder. Defaults to the working directory. ${pathHelp}`),
+          glob: str('Only consider files whose path matches this glob.'),
+          limit: int('Maximum references to return (default 100).'),
+          offset: int('References to skip, to page through a long list (default 0).')
+        },
+        ['name']
+      )
+    },
+    {
+      name: 'load_instructions',
+      description:
+        'Load project instruction files that your instructions list as loaded on request or manual (.roar/rules files). From your next step their current text is part of your project instructions, for the rest of the conversation. Load one when its description matches the task, or when the user asks for it.',
+      parameters: object({ paths: strings('Workspace-relative paths of the instruction files, as listed in your instructions.') }, ['paths'])
     },
     {
       name: 'update_plan',
@@ -420,7 +466,9 @@ export class AgentRuntime {
     webOptions: Partial<WebOptions> = {},
     private readonly paths?: AgentPaths,
     /** Loads pages for browser probes (the desktop app's hidden windows). */
-    private readonly pages?: PageInspector
+    private readonly pages?: PageInspector,
+    /** The workspace index and project instructions; without it search_repo scans files directly. */
+    readonly codebase?: CodebaseAccess
   ) {
     this.verificationStore = paths?.verification ? new VerificationStore(paths.verification) : undefined
     this.review = new ReviewJournal(log)
@@ -516,7 +564,7 @@ export class AgentRuntime {
       ...shellLines,
       '',
       '# How tools behave',
-      '- Calls in one turn that only read (read_file, list_directory, glob, grep, search_repo, command_output, web_search, web_scrape, web_fetch and web_crawl without a save location, update_plan, and the context tools) run at the same time. Calls that change something run one at a time, in the order given, after the reads listed before them.',
+      '- Calls in one turn that only read (read_file, list_directory, glob, grep, search_repo, find_symbol, load_instructions, command_output, web_search, web_scrape, web_fetch and web_crawl without a save location, update_plan, and the context tools) run at the same time. Calls that change something run one at a time, in the order given, after the reads listed before them.',
       `- A result longer than ${tokens(facts.resultLimit)} characters is saved in full to a file: you see its beginning and end and the file's path, and can read or search that file like any other.`,
       '- write_file and edit_file save the previous version of a file they change, and the result names the copy. edit_file needs the exact current text of the file.',
       '- Commands get no interactive input. Start servers, watchers and other long-running processes with background: true and read them with command_output.',
@@ -652,17 +700,47 @@ export class AgentRuntime {
       }
       case 'search_repo': {
         const args = input as z.infer<typeof inputs.search_repo>
-        return ok(
-          await searchRepoTool(
-            {
-              query: args.query,
-              root: resolvePath(args.path ?? '.', cwd),
-              ...(args.glob ? { glob: args.glob } : {}),
-              ...(args.limit !== undefined ? { limit: args.limit } : {})
-            },
-            signal
-          )
-        )
+        const root = resolvePath(args.path ?? '.', cwd)
+        let reason = 'no workspace index is available here'
+        if (this.codebase) {
+          const found = await this.codebase.indexFor(root)
+          if (found.index) {
+            const under = relativeInside(found.root, root)
+            const response = await found.index.search(args.query, { limit: args.limit ?? 10, signal, ...(under ? { under } : {}), ...(args.glob ? { glob: args.glob } : {}) })
+            return ok(formatSearchResponse(response, root))
+          }
+          reason = found.reason
+        }
+        const scan = await searchRepoTool({ query: args.query, root, ...(args.glob ? { glob: args.glob } : {}), ...(args.limit !== undefined ? { limit: args.limit } : {}) }, signal)
+        return ok(`No index was used (${reason}); this is a direct lexical scan of the files.\n${scan}`)
+      }
+      case 'find_symbol': {
+        const args = input as z.infer<typeof inputs.find_symbol>
+        const root = resolvePath(args.path ?? '.', cwd)
+        const found = this.codebase ? await this.codebase.indexFor(root) : { index: null, reason: 'no workspace index is available here' }
+        if (!found.index) {
+          throw new ToolError(`find_symbol needs the workspace index, and there is none to use: ${found.reason}. Use grep instead, with a pattern such as ${definitionPattern(args.name)}.`)
+        }
+        const under = relativeInside(found.root, root)
+        const options = { references: args.references ?? false, limit: args.limit ?? 100, offset: args.offset ?? 0 }
+        const result = await found.index.findSymbol(args.name, { ...options, ...(under ? { under } : {}), ...(args.glob ? { glob: args.glob } : {}) })
+        return ok(formatSymbolResult(args.name, result, options, root))
+      }
+      case 'load_instructions': {
+        const args = input as z.infer<typeof inputs.load_instructions>
+        const set = this.codebase ? await this.codebase.instructionsFor(cwd) : null
+        if (!set) throw new ToolError('There are no project instructions here: the working directory is not inside a project folder.')
+        const files = await set.load()
+        const known = new Map(files.map((file) => [file.path, file]))
+        const lines: string[] = []
+        for (const raw of args.paths) {
+          const path = normalizeInstructionPath(raw)
+          const file = known.get(path)
+          if (!file) lines.push(`${path}: there is no instruction file with this path. Known files: ${files.map((item) => item.path).join(', ') || 'none'}.`)
+          else if (file.error) lines.push(`${path}: cannot be used — ${file.error}.`)
+          else lines.push(`${path}: loaded. Its current text is part of your project instructions from your next step.`)
+        }
+        return ok(lines.join('\n'))
       }
       case 'update_plan':
         return ok(formatPlan((input as z.infer<typeof inputs.update_plan>).steps))
@@ -894,6 +972,19 @@ export class AgentRuntime {
     this.background.stopAll()
     this.cloudShell.close()
   }
+}
+
+/** `path` relative to `root` with forward slashes, or undefined when it is the root itself. */
+function relativeInside(root: string, path: string): string | undefined {
+  const rel = relative(root, path)
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return undefined
+  return rel.split(sep).join('/')
+}
+
+/** A grep pattern for a definition of `name` in most languages, for when there is no index. */
+function definitionPattern(name: string): string {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return `"\\b(function|class|def|fn|func|interface|type|struct|enum)\\s+${escaped}\\b"`
 }
 
 function describeOutcome(outcome: ProcessOutcome, shell: ShellInfo, timeoutMs: number): string {

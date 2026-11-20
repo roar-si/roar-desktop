@@ -169,7 +169,7 @@ const marker = (text: string) => (): string => text
  * command's result. The patterns match values, not key names, so the model can
  * still tell what leaked without seeing the secret.
  */
-const REDACTIONS: RedactionPattern[] = [
+const CREDENTIAL_VALUES: RedactionPattern[] = [
   { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, replace: marker('[REDACTED PRIVATE KEY]') },
   { pattern: /\bsk-(ant-)?[A-Za-z0-9_-]{20,}\b/g, replace: marker('[REDACTED API KEY]') },
   { pattern: /\b(gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}\b/g, replace: marker('[REDACTED GITHUB TOKEN]') },
@@ -178,24 +178,49 @@ const REDACTIONS: RedactionPattern[] = [
   { pattern: /\bASIA[0-9A-Z]{16}\b/g, replace: marker('[REDACTED AWS KEY]') },
   { pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g, replace: marker('[REDACTED GOOGLE KEY]') },
   { pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, replace: marker('[REDACTED JWT]') },
-  { pattern: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/g, replace: (_match, scheme) => `${scheme} [REDACTED]` },
-  {
-    // `pwd` is a key on POSIX, but `PWD=`/`OLDPWD=` are ordinary environment
-    // lines in `env` output (the working directory, not a credential), so they
-    // are excluded rather than mangled out of every command's result.
-    pattern:
-      /\b([A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|password|passwd|pwd|credential)[A-Za-z0-9_.-]*)(\s*[:=]\s*)(["']?)(?!\[REDACTED)(?!(?:process\.env\.|import\.meta\.env\.|\$))([^\s"',;]{8,})\3/gi,
-    replace: (match, key, separator, quote) =>
-      key.toUpperCase() === 'PWD' || key.toUpperCase() === 'OLDPWD' ? match : `${key}${separator}${quote}[REDACTED]${quote}`
-  }
+  { pattern: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/g, replace: (_match, scheme) => `${scheme} [REDACTED]` }
 ]
 
-/** Replaces credential-shaped values with a marker naming what was hidden. */
-export function redactSecrets(text: string): string {
+/** `name = value` assignments whose name says the value is a credential. */
+const ASSIGNMENT: RedactionPattern = {
+  // `pwd` is a key on POSIX, but `PWD=`/`OLDPWD=` are ordinary environment
+  // lines in `env` output (the working directory, not a credential), so they
+  // are excluded rather than mangled out of every command's result.
+  pattern:
+    /\b([A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|password|passwd|pwd|credential)[A-Za-z0-9_.-]*)(\s*[:=]\s*)(["']?)(?!\[REDACTED)(?!(?:process\.env\.|import\.meta\.env\.|\$))([^\s"',;]{8,})\3/gi,
+  replace: (match, key, separator, quote) =>
+    key.toUpperCase() === 'PWD' || key.toUpperCase() === 'OLDPWD' ? match : `${key}${separator}${quote}[REDACTED]${quote}`
+}
+
+const REDACTIONS: RedactionPattern[] = [...CREDENTIAL_VALUES, ASSIGNMENT]
+
+function applyRedactions(text: string, redactions: RedactionPattern[]): string {
   let result = text
-  for (const { pattern, replace } of REDACTIONS) {
+  for (const { pattern, replace } of redactions) {
     pattern.lastIndex = 0
     result = result.replace(pattern, replace)
   }
   return result
+}
+
+/** Replaces credential-shaped values with a marker naming what was hidden. */
+export function redactSecrets(text: string): string {
+  return applyRedactions(text, REDACTIONS)
+}
+
+/**
+ * Only the value shapes that are credentials wherever they appear — private
+ * key blocks, provider keys, tokens, JWTs, authorization headers — for source
+ * text. The `name = value` rule of `redactSecrets` is left out: in code it
+ * would also hide ordinary expressions such as `token = createToken(user)`.
+ */
+export function redactCredentialValues(text: string): string {
+  // A redacted span keeps its line breaks, so line numbers after it stay those of the file.
+  return applyRedactions(
+    text,
+    CREDENTIAL_VALUES.map(({ pattern, replace }) => ({
+      pattern,
+      replace: (match: string, ...groups: string[]) => `${replace(match, ...groups)}${'\n'.repeat(match.split('\n').length - 1)}`
+    }))
+  )
 }

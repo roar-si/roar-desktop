@@ -124,7 +124,7 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
           </p>
         </div>
 
-        <Field label="Project instructions" hint="Used as the system prompt for new chats in this project.">
+        <Field label="Project instructions" hint="Used as the system prompt for new chats in this project. For instructions agents should follow in its folder, add an AGENTS.md or a rule (files panel → Instructions).">
           <TextArea
             rows={4}
             value={instructions}

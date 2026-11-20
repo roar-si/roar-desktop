@@ -13,3 +13,7 @@ resources/searxng/.prepare/
 resources/searxng/.cache/
 resources/searxng/manifest.json
 resources/searxng/LICENSE
+
+# Embedding model bundle (built by `npm run embeddings:prepare`)
+resources/embeddings/*
+!resources/embeddings/NOTICE.md

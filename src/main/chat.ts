@@ -3,6 +3,7 @@ import { contextBudget, digestText, messageBody, modelToolOutput, type ContextBu
 import { DEFAULT_PARAMS, type ApprovalRequest, type ChatEvent, type ChatRequest, type ModelInfo, type ProviderConfig, type Usage, type VerificationSummary } from '@shared/schemas'
 import type { AgentPolicy, AgentRuntime, AgentSession, ApprovalAnswer, ApprovalAsk, ToolContext, ToolOutcome } from './agent'
 import { CLEAR_TARGET_RATIO, clearOldToolResults } from './agent/clearing'
+import { appliedRecord, callPaths, conversationContext, instructionsBlock, requestedPaths, type AppliedFile, type InstructionContext, type InstructionFile, type InstructionSet } from './codebase/instructions'
 import { foldSystemBlock, type FoldArchive } from './agent/folds'
 import { resultLimit, saveToolOutput } from './agent/output'
 import type { ChangeDiff, UndoAction } from './agent/review'
@@ -33,6 +34,20 @@ const APPROVAL_TIMEOUT_MS = 120_000
 
 /** Shown to the model for a tool call that never produced a result (the run was stopped). */
 const INTERRUPTED_OUTPUT = 'The tool did not finish: the user stopped the run.'
+
+/**
+ * The project instructions of one agent reply: the files are read from disk
+ * before every model turn, and the scoped ones apply once the conversation
+ * works on a path they cover (or the agent loads them).
+ */
+interface ReplyInstructions {
+  set: InstructionSet
+  context: InstructionContext
+  /** The files as of the latest turn. */
+  files: InstructionFile[]
+  /** What was last reported to the renderer, to send only changes. */
+  signature: string
+}
 
 /** Runs `run` over `count` indexes, at most `size` at a time. */
 async function pool(count: number, size: number, run: (index: number) => Promise<void>): Promise<void> {
@@ -282,6 +297,12 @@ export class ChatManager {
       const manageContext = request.agent?.manageContext !== false
       let session: AgentSession | null = null
       let policy: AgentPolicy | null = null
+      // The system prompt is composed from parts so the project instructions can be refreshed every turn.
+      const chatSystem = input.system
+      let agentPrompt = ''
+      let foldBlock = ''
+      let instructions: ReplyInstructions | null = null
+      const compose = (block: string): string => [agentPrompt, block, chatSystem, foldBlock].filter((part) => part.trim().length > 0).join('\n\n')
       if (agent && request.agent) {
         session = await agent.session(request.agent, requestId)
         const settings = this.config.getSettings()
@@ -298,12 +319,12 @@ export class ChatManager {
           scope: policy.scope,
           confirmDestructive: policy.confirmDestructive
         })
-        input.system = input.system.trim().length > 0 ? `${prompt}\n\n${input.system}` : prompt
+        agentPrompt = prompt
+        agent.codebase?.prepare(session.cwd)
+        instructions = await this.replyInstructions(requestId, request, session.cwd)
       }
-      if (archives.length > 0) {
-        const block = foldSystemBlock(archives, agent !== null)
-        input.system = input.system.trim().length > 0 ? `${input.system}\n\n${block}` : block
-      }
+      if (archives.length > 0) foldBlock = foldSystemBlock(archives, agent !== null)
+      input.system = compose('')
       const toolContext: ToolContext | null =
         session && policy
           ? {
@@ -325,6 +346,7 @@ export class ChatManager {
       let gateCycles = 0
       const clearing = { warned: false }
       for (;;) {
+        if (instructions) input.system = compose(await this.refreshInstructions(requestId, instructions, send))
         if (agent && session && manageContext) clearedResults += await this.clearContext(requestId, input, session, budget, send, clearing)
         turnText = ''
         turnUsage = {}
@@ -380,7 +402,7 @@ export class ChatManager {
           ...(result.native ? { native: result.native } : {})
         })
         input.messages.push({ role: 'assistant', content: turnText, attachments: [], toolCalls: calls, native: result.native })
-        const results = await this.runTools(agent, calls, round, toolContext, requestId, send)
+        const results = await this.runTools(agent, calls, round, toolContext, requestId, send, instructions ? (call) => this.instructionNote(instructions!, call, toolContext.cwd) : undefined)
         toolCalls += results.length
         if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError')
         input.messages.push({ role: 'tool', results })
@@ -447,6 +469,57 @@ export class ChatManager {
     })
   }
 
+  /** The reply's project instructions, or null outside a workspace. A failure never fails the reply. */
+  private async replyInstructions(requestId: string, request: ChatRequest, cwd: string): Promise<ReplyInstructions | null> {
+    try {
+      const set = await this.agent?.codebase?.instructionsFor(cwd)
+      if (!set) return null
+      return { set, context: conversationContext(request.messages, set.root, cwd), files: [], signature: '' }
+    } catch (error) {
+      this.log.warn(`chat ${requestId}: project instructions are unavailable`, error)
+      return null
+    }
+  }
+
+  /**
+   * Reads the instruction files again (each is re-read only when it changed on
+   * disk), returns the system-prompt section for this turn, and tells the
+   * renderer when the set that applies has changed.
+   */
+  private async refreshInstructions(requestId: string, state: ReplyInstructions, send: (event: ChatEvent) => void): Promise<string> {
+    let applied: AppliedFile[]
+    try {
+      state.files = await state.set.load()
+      applied = state.set.applicable(state.files, state.context)
+    } catch (error) {
+      // Never an old copy: the model is told the files could not be read this turn.
+      this.log.warn(`chat ${requestId}: could not read the project instructions`, error)
+      return `# Project instructions\nThe workspace's instruction files (AGENTS.md, .roar/rules) could not be read for this request: ${error instanceof Error ? error.message : String(error)}. Read them with read_file if you need them.`
+    }
+    const record = appliedRecord(applied)
+    const signature = JSON.stringify(record) + applied.map((entry) => entry.file.hash).join(',')
+    if (signature !== state.signature) {
+      state.signature = signature
+      send({ requestId, type: 'instructions', applied: record })
+      if (record.length > 0) this.log.info(`chat ${requestId}: ${record.length} project instruction file(s) apply`)
+    }
+    return instructionsBlock(state.files, applied)
+  }
+
+  /**
+   * Records the paths one tool call worked on. When that makes more
+   * instruction files apply, returns a note for the call's result naming them
+   * (their text arrives in the system prompt of the next turn).
+   */
+  private instructionNote(state: ReplyInstructions, call: ToolCallRequest, cwd: string): string | null {
+    const before = new Set(state.set.applicable(state.files, state.context).map((entry) => entry.file.path))
+    for (const path of callPaths(call.name, call.input, state.set.root, cwd)) if (!state.context.touched.includes(path)) state.context.touched.push(path)
+    for (const path of requestedPaths(call.name, call.input)) if (!state.context.requested.includes(path)) state.context.requested.push(path)
+    const added = state.set.applicable(state.files, state.context).filter((entry) => !before.has(entry.file.path))
+    if (added.length === 0) return null
+    return `[Project instructions now apply: ${added.map((entry) => `${entry.file.path} (${entry.reason})`).join('; ')}. Their text is in your instructions from your next step.]`
+  }
+
   /** Answers a pending approval from the renderer. Unknown ids are ignored. */
   approve(requestId: string, approvalId: string, approved: boolean): boolean {
     const pending = this.approvals.get(approvalId)
@@ -506,7 +579,9 @@ export class ChatManager {
     round: number,
     context: ToolContext,
     requestId: string,
-    send: (event: ChatEvent) => void
+    send: (event: ChatEvent) => void,
+    /** A note to add to a call's result (newly applying project instructions). */
+    noteFor?: (call: ToolCallRequest) => string | null
   ): Promise<ToolResult[]> {
     const results: Array<ToolResult | undefined> = new Array(calls.length)
     const runOne = async (index: number): Promise<void> => {
@@ -526,6 +601,8 @@ export class ChatManager {
         outcome = { output: error instanceof Error ? error.message : String(error), isError: true }
       }
       const recognized = observed ? await observed.afterTool(call, outcome) : undefined
+      const note = outcome.isError ? null : (noteFor?.(call) ?? null)
+      if (note) outcome = { ...outcome, output: `${outcome.output}\n\n${note}` }
       // Every file the reply changed is recorded for its keep/undo review.
       if (outcome.change && context.outputDir) agent.review.record(requestId, context.outputDir, outcome.change)
       const evidence = outcome.verification ?? recognized

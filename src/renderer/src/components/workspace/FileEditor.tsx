@@ -7,6 +7,7 @@ import { Button, IconButton } from '../ui'
 
 export function FileEditor() {
   const openFile = useWorkspace((state) => state.openFile)
+  const revealLine = useWorkspace((state) => state.revealLine)
   const buffer = useWorkspace((state) => state.buffer)
   const saving = useWorkspace((state) => state.saving)
   const setBuffer = useWorkspace((state) => state.setBuffer)
@@ -17,8 +18,22 @@ export function FileEditor() {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   useEffect(() => {
-    if (textareaRef.current) textareaRef.current.scrollTop = 0
-  }, [openFile?.path])
+    const area = textareaRef.current
+    if (!area) return
+    if (revealLine === null) {
+      area.scrollTop = 0
+      return
+    }
+    // Scroll a search result's line into view and select it, once.
+    const lines = area.value.split('\n')
+    const line = Math.min(Math.max(revealLine, 1), lines.length)
+    const start = lines.slice(0, line - 1).reduce((sum, text) => sum + text.length + 1, 0)
+    const height = Number.parseFloat(getComputedStyle(area).lineHeight) || 20
+    area.focus()
+    area.setSelectionRange(start, start + (lines[line - 1]?.length ?? 0))
+    area.scrollTop = Math.max(0, (line - 4) * height)
+    useWorkspace.setState({ revealLine: null })
+  }, [openFile?.path, revealLine])
 
   if (!openFile) return null
   const dirty = openFile.text && !openFile.truncated && !sameContent(openFile.saved, buffer)

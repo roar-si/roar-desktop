@@ -18,6 +18,7 @@ import { cn, formatDuration, formatTokens } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { AgentPlan } from './AgentPlan'
+import { AppliedInstructions } from './AppliedInstructions'
 import { ChangeReview } from './ChangeReview'
 import { MessageAttachments } from './Attachments'
 import { Markdown, useCopy } from './Markdown'
@@ -297,6 +298,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
 
       {verifying ? <VerifyingLine text={verifying} /> : null}
 
+      {message.instructions && message.instructions.length > 0 ? <AppliedInstructions applied={message.instructions} /> : null}
       {message.verification ? <VerificationPanel summary={message.verification} /> : null}
       {message.verification?.review && !streaming ? <ChangeReview review={message.verification.review} /> : null}
 

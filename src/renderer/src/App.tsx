@@ -13,6 +13,7 @@ import { FilesPanel } from './components/workspace/FilesPanel'
 import { api, errorMessage, logError } from './lib/utils'
 import { findModel, listModelOptions, useApp } from './store/app'
 import { useChat } from './store/chat'
+import { useWorkspace } from './store/workspace'
 
 function useTheme(): void {
   const theme = useApp((state) => state.settings.theme)
@@ -78,6 +79,11 @@ function useShortcuts(): void {
   }, [])
 }
 
+/** Keeps the index status of every workspace current, wherever it is shown. */
+function useCodebaseStatus(): void {
+  useEffect(() => api.codebase.onStatus((status) => useWorkspace.getState().setIndexStatus(status)), [])
+}
+
 /** When the chosen model disappears (or the first provider is added), pick a usable one. */
 function useDraftModelSync(): void {
   const providers = useApp((state) => state.providers)
@@ -101,6 +107,7 @@ export function App() {
   useTheme()
   useShortcuts()
   useDraftModelSync()
+  useCodebaseStatus()
 
   useEffect(() => {
     void (async () => {

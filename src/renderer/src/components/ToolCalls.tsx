@@ -1,4 +1,4 @@
-import { ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, LoaderCircle, Network, Scan, Search, SearchCode, ShieldCheck, SquareTerminal, Terminal, Wrench } from 'lucide-react'
+import { BookOpenCheck, Braces, ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, LoaderCircle, Network, Scan, Search, SearchCode, ShieldCheck, SquareTerminal, Terminal, Wrench } from 'lucide-react'
 import { memo, useState, type ReactNode } from 'react'
 import type { ToolCall } from '@shared/schemas'
 import { cn } from '@/lib/utils'
@@ -15,6 +15,8 @@ const ICONS: Record<string, typeof Terminal> = {
   glob: Search,
   grep: Search,
   search_repo: SearchCode,
+  find_symbol: Braces,
+  load_instructions: BookOpenCheck,
   web_search: Search,
   web_fetch: Globe,
   web_scrape: Scan,
@@ -32,7 +34,9 @@ const LABELS: Record<string, string> = {
   list_directory: 'List',
   glob: 'Find',
   grep: 'Search',
-  search_repo: 'Search repo',
+  search_repo: 'Search code',
+  find_symbol: 'Find symbol',
+  load_instructions: 'Load instructions',
   web_search: 'Web search',
   web_fetch: 'Fetch',
   web_scrape: 'Scrape',
@@ -65,6 +69,10 @@ function summary(call: ToolCall): string {
       return `/${str(input['pattern'])}/${input['path'] ? `  in ${str(input['path'])}` : ''}${input['glob'] ? `  (${str(input['glob'])})` : ''}`
     case 'search_repo':
       return `${str(input['query'])}${input['path'] ? `  in ${str(input['path'])}` : ''}${input['glob'] ? `  (${str(input['glob'])})` : ''}`
+    case 'find_symbol':
+      return `${str(input['name'])}${input['references'] === true ? '  + references' : ''}${input['path'] ? `  in ${str(input['path'])}` : ''}`
+    case 'load_instructions':
+      return Array.isArray(input['paths']) ? input['paths'].map(String).join(', ') : ''
     case 'command_output':
     case 'stop_command':
       return str(input['id'])

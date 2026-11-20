@@ -2,6 +2,8 @@ import type {
   AnalysisReport,
   AppSettings,
   Attachment,
+  CodebaseSearchResponse,
+  CodebaseStatus,
   ChatEvent,
   ChatRequest,
   Conversation,
@@ -9,6 +11,8 @@ import type {
   DirListing,
   ExportFormat,
   FileContent,
+  InstructionExplanation,
+  InstructionReport,
   ModelInfo,
   Persona,
   Project,
@@ -48,6 +52,21 @@ export const IPC = {
   workspaceWriteFile: 'workspace:write-file',
   workspaceSearch: 'workspace:search',
   workspaceReveal: 'workspace:reveal',
+  codebaseOpen: 'codebase:open',
+  codebaseStatus: 'codebase:status',
+  codebaseSync: 'codebase:sync',
+  codebaseStop: 'codebase:stop',
+  codebaseRebuild: 'codebase:rebuild',
+  codebaseRemove: 'codebase:remove',
+  codebaseStored: 'codebase:stored',
+  codebaseRemoveStored: 'codebase:remove-stored',
+  codebaseSearch: 'codebase:search',
+  codebaseTestEmbeddings: 'codebase:test-embeddings',
+  codebaseEvent: 'codebase:event',
+  instructionsList: 'instructions:list',
+  instructionsReload: 'instructions:reload',
+  instructionsExplain: 'instructions:explain',
+  instructionsCreate: 'instructions:create',
   analysisPick: 'analysis:pick',
   analysisPath: 'analysis:path',
   analysisDigest: 'analysis:digest',
@@ -168,10 +187,47 @@ export interface RoarApi {
     grant(path: string): Promise<WorkspaceRoot | null>
     readDir(rootId: string, dir: string): Promise<DirListing>
     readFile(rootId: string, path: string): Promise<FileContent>
-    /** Writes text to a file inside the root. The UI confirms before calling this. */
-    writeFile(rootId: string, path: string, content: string): Promise<FileContent>
+    /**
+     * Writes text to a file inside the root. The UI confirms before calling
+     * this. With `expectedHash` (the `hash` of the version being edited, or
+     * null for a file expected not to exist), a file that changed on disk is
+     * not overwritten: the call fails with a message starting "Conflict: ".
+     */
+    writeFile(rootId: string, path: string, content: string, expectedHash?: string | null): Promise<FileContent>
     search(rootId: string, query: string): Promise<WorkspaceSearchHit[]>
     reveal(rootId: string, path: string): Promise<void>
+  }
+  codebase: {
+    /** Starts watching and (when indexing is on) indexing a granted folder. */
+    open(rootId: string): Promise<CodebaseStatus>
+    status(rootId: string): Promise<CodebaseStatus>
+    /** Brings the index up to date now; also resumes a stopped index. */
+    sync(rootId: string): Promise<CodebaseStatus>
+    /** Stops indexing; what is indexed stays searchable. */
+    stop(rootId: string): Promise<CodebaseStatus>
+    /** Deletes the index's content and indexes the folder again. */
+    rebuild(rootId: string): Promise<CodebaseStatus>
+    /** Deletes the folder's index from disk. */
+    remove(rootId: string): Promise<void>
+    /** Indexes kept on disk, including folders that are not open. */
+    stored(): Promise<StoredIndex[]>
+    /** Deletes a stored index by its folder (one listed by `stored`). */
+    removeStored(root: string): Promise<void>
+    search(rootId: string, query: string, options?: { limit?: number; glob?: string }): Promise<CodebaseSearchResponse>
+    /** Embeds a test query with the configured embeddings. */
+    testEmbeddings(): Promise<TestResult>
+    /** Index status changes, for every workspace. */
+    onStatus(listener: (status: CodebaseStatus) => void): () => void
+  }
+  instructions: {
+    /** The workspace's instruction files, checked against disk now. */
+    list(rootId: string): Promise<InstructionReport>
+    /** Searches the workspace for instruction files again and re-reads every one. */
+    reload(rootId: string): Promise<InstructionReport>
+    /** Which instruction files apply to a workspace-relative path, and why. */
+    explain(rootId: string, path: string): Promise<InstructionExplanation>
+    /** Creates an instruction file; fails if it exists. Returns its workspace-relative path. */
+    create(rootId: string, request: InstructionCreateRequest): Promise<string>
   }
   analysis: {
     /** Opens a picker (file or folder) and returns a static analysis report. */
@@ -230,3 +286,17 @@ export interface ChangeDiff {
 }
 
 export type UndoAction = 'restored' | 'removed'
+
+/** An index kept on disk. */
+export interface StoredIndex {
+  root: string
+  /** The folder still exists. */
+  exists: boolean
+  /** It is open (being kept up to date) in this session. */
+  open: boolean
+}
+
+/** A new instruction file: an AGENTS.md for a folder, or a rule in a folder's .roar/rules. */
+export type InstructionCreateRequest =
+  | { kind: 'agents'; dir: string }
+  | { kind: 'rule'; dir: string; name: string; activation: 'always' | 'glob' | 'requested' | 'manual'; globs?: string; description?: string }

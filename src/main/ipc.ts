@@ -19,6 +19,8 @@ import {
 } from '@shared/schemas'
 import { AnalysisError, analyzeBinary, digestProject } from './analysis'
 import type { ChatManager } from './chat'
+import { newInstructionFile, type InstructionSet } from './codebase/instructions'
+import type { CodebaseService } from './codebase/service'
 import {
   conversationsFromImport,
   safeFileName,
@@ -37,10 +39,14 @@ import { WorkspaceError, type WorkspaceManager } from './workspace'
 /** A verification log or screenshot that cannot be opened (gone, or not one the agent saved). */
 class EvidenceError extends Error {}
 
+/** A codebase or instructions request that cannot be served, with a message for the user. */
+class CodebaseRequestError extends Error {}
+
 /** Errors whose message is meant for the user and should not be logged as a fault. */
 function isExpected(error: unknown): boolean {
   return (
     error instanceof EvidenceError ||
+    error instanceof CodebaseRequestError ||
     error instanceof AttachmentError ||
     error instanceof WorkspaceError ||
     error instanceof AnalysisError ||
@@ -63,6 +69,7 @@ export interface IpcDependencies {
   workspace: WorkspaceManager
   previews: PreviewRegistry
   search: SearchDependency
+  codebase: CodebaseService
   /** The agent's output folder: verification logs and screenshots can be opened from there. */
   agentOutputs?: string
   /** Called after settings are saved so dependent services can react. */
@@ -84,7 +91,7 @@ export function openExternalSafely(target: string): void {
 }
 
 export function registerIpc(deps: IpcDependencies): void {
-  const { config, conversations, attachments, chat, workspace, previews } = deps
+  const { config, conversations, attachments, chat, workspace, previews, codebase } = deps
 
   /** Only the app's own top-level page may talk to the main process. */
   const assertTrusted = (event: IpcMainInvokeEvent): void => {
@@ -203,14 +210,87 @@ export function registerIpc(deps: IpcDependencies): void {
   handle(IPC.workspaceGrant, z.tuple([z.string().max(4096)]), ([path]) => workspace.grant(path))
   handle(IPC.workspaceReadDir, rootAnd(relPath), ([rootId, dir]) => workspace.readDir(rootId, dir))
   handle(IPC.workspaceReadFile, rootAnd(relPath), ([rootId, path]) => workspace.readFile(rootId, path))
-  handle(IPC.workspaceWriteFile, z.tuple([idSchema, relPath, z.string().max(8_000_000)]), ([rootId, path, content]) =>
-    workspace.writeFile(rootId, path, content)
+  const contentHash = z.string().regex(/^[0-9a-f]{64}$/)
+  handle(IPC.workspaceWriteFile, z.tuple([idSchema, relPath, z.string().max(8_000_000), contentHash.nullable().optional()]), ([rootId, path, content, expected]) =>
+    workspace.writeFile(rootId, path, content, expected)
   )
   handle(IPC.workspaceSearch, rootAnd(z.string().max(500)), ([rootId, query]) => workspace.search(rootId, query))
   handle(IPC.workspaceReveal, rootAnd(relPath), async ([rootId, path]) => {
     if (path === '') await shell.openPath(workspace.root(rootId).path)
     else shell.showItemInFolder(await workspace.absolutePath(rootId, path))
   })
+
+  // Codebase index and project instructions. Folders are named by the id of a
+  // granted workspace root, so only folders the user opened can be indexed.
+  const rootPath = (rootId: string): string => workspace.root(rootId).path
+  handle(IPC.codebaseOpen, oneId, ([rootId]) => codebase.open(rootPath(rootId)))
+  handle(IPC.codebaseStatus, oneId, ([rootId]) => codebase.status(rootPath(rootId)))
+  handle(IPC.codebaseSync, oneId, ([rootId]) => codebase.sync(rootPath(rootId)))
+  handle(IPC.codebaseStop, oneId, ([rootId]) => codebase.stop(rootPath(rootId)))
+  handle(IPC.codebaseRebuild, oneId, ([rootId]) => codebase.rebuild(rootPath(rootId)))
+  handle(IPC.codebaseRemove, oneId, ([rootId]) => codebase.remove(rootPath(rootId)))
+  handle(IPC.codebaseStored, none, () => codebase.stored())
+  handle(IPC.codebaseRemoveStored, z.tuple([z.string().min(1).max(4096)]), async ([root]) => {
+    // Only an index the app itself lists can be removed this way.
+    const stored = await codebase.stored()
+    if (!stored.some((entry) => entry.root === root)) throw new CodebaseRequestError('That index no longer exists.')
+    await codebase.remove(root)
+  })
+  handle(
+    IPC.codebaseSearch,
+    z.tuple([idSchema, z.string().trim().min(1).max(1000), z.object({ limit: z.number().int().min(1).max(100).optional(), glob: z.string().min(1).max(500).optional() })]),
+    async ([rootId, query, options]) => {
+      const found = await codebase.indexFor(rootPath(rootId))
+      if (!found.index) throw new CodebaseRequestError(`Search is not available: ${found.reason}.`)
+      return found.index.search(query, { limit: options.limit ?? 20, ...(options.glob ? { glob: options.glob } : {}) })
+    }
+  )
+  handle(IPC.codebaseTestEmbeddings, none, () => codebase.testEmbeddings())
+  const instructionsOf = async (rootId: string): Promise<InstructionSet> => {
+    const set = await codebase.instructionsFor(rootPath(rootId))
+    if (!set) throw new CodebaseRequestError('Instructions are read from project folders, not from the home folder or a drive root.')
+    return set
+  }
+  handle(IPC.instructionsList, oneId, async ([rootId]) => {
+    const set = await instructionsOf(rootId)
+    return set.report(await set.load())
+  })
+  handle(IPC.instructionsReload, oneId, async ([rootId]) => {
+    const set = await instructionsOf(rootId)
+    return set.report(await set.load(true))
+  })
+  handle(IPC.instructionsExplain, rootAnd(z.string().min(1).max(4096)), async ([rootId, path]) => {
+    const set = await instructionsOf(rootId)
+    return set.explain(await set.load(), path)
+  })
+  handle(
+    IPC.instructionsCreate,
+    rootAnd(
+      z.discriminatedUnion('kind', [
+        z.object({ kind: z.literal('agents'), dir: relPath }),
+        z.object({
+          kind: z.literal('rule'),
+          dir: relPath,
+          name: z.string().trim().min(1).max(100),
+          activation: z.enum(['always', 'glob', 'requested', 'manual']),
+          globs: z.string().max(2000).optional(),
+          description: z.string().max(1000).optional()
+        })
+      ])
+    ),
+    async ([rootId, request]) => {
+      const set = await instructionsOf(rootId)
+      let file
+      try {
+        file = newInstructionFile(request, workspace.root(rootId).name)
+      } catch (error) {
+        throw new CodebaseRequestError(error instanceof Error ? error.message : String(error))
+      }
+      await workspace.createFile(rootId, file.path, file.content)
+      set.invalidate()
+      return file.path
+    }
+  )
 
   handle(IPC.analysisPick, none, async () => {
     const forced = process.env['ROAR_E2E_PICK_FILE']
