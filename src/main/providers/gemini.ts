@@ -13,9 +13,12 @@ import {
 import { parseSse } from './sse'
 import {
   ProviderError,
+  nativeFor,
+  nativeTurn,
   parseExtraBody,
   textWithInlinedFiles,
   type AdapterContext,
+  type NativeTurn,
   type NormalizedMessage,
   type ProviderAdapter,
   type StreamEmit,
@@ -42,7 +45,7 @@ function withCallId(record: Json, id: string): Json {
   return id.startsWith(LOCAL_ID_PREFIX) ? record : { ...record, id }
 }
 
-function toContent(message: NormalizedMessage): Json {
+function toContent(message: NormalizedMessage, native: NativeTurn | undefined): Json {
   if (message.role === 'tool') {
     return {
       role: 'user',
@@ -54,9 +57,8 @@ function toContent(message: NormalizedMessage): Json {
       }))
     }
   }
-  if (message.role === 'assistant' && message.native?.protocol === 'gemini') {
-    return { role: 'model', parts: message.native.data as Json[] }
-  }
+  // Parts go back exactly as received: thought signatures must not be moved or merged.
+  if (native) return { role: 'model', parts: native.data as Json[] }
   const parts: Json[] = []
   for (const attachment of message.attachments) {
     if (attachment.meta.kind === 'text') continue
@@ -78,9 +80,12 @@ function hasFunctionResponse(content: Json): boolean {
  * that was stopped, then a new question) is merged into that turn. Other
  * consecutive turns are sent as they are.
  */
-function toContents(messages: NormalizedMessage[]): Json[] {
+function toContents(context: AdapterContext, input: StreamRequest): Json[] {
   const merged: Json[] = []
-  for (const content of messages.map(toContent)) {
+  const contents = input.messages.map((message) =>
+    toContent(message, message.role === 'tool' ? undefined : nativeFor(message, 'gemini', context, input))
+  )
+  for (const content of contents) {
     const previous = merged.at(-1)
     if (previous && previous.role === content.role && (hasFunctionResponse(previous) || hasFunctionResponse(content))) {
       previous.parts = [...asArray(previous.parts), ...asArray(content.parts)]
@@ -111,7 +116,7 @@ export function buildGeminiBody(context: AdapterContext, input: StreamRequest): 
       thinkingBudget: THINKING_BUDGET[input.params.reasoningEffort]
     }
   }
-  const body: Json = { contents: toContents(input.messages) }
+  const body: Json = { contents: toContents(context, input) }
   if (input.system.trim().length > 0) body.systemInstruction = { parts: [{ text: input.system }] }
   if (input.tools && input.tools.length > 0) {
     body.tools = [
@@ -219,11 +224,14 @@ export const geminiAdapter: ProviderAdapter = {
     if (blocked) return { finishReason: 'content_filter', detail: `The prompt was blocked (${blocked}).` }
     const finishReason = finishFrom(finish)
     if (toolCalls.length > 0 && finishReason === 'stop') {
-      return { finishReason, toolCalls, native: { protocol: 'gemini', data: parts } }
+      return { finishReason, toolCalls, native: nativeTurn('gemini', context, input, parts) }
     }
-    return finishReason === 'content_filter' || finishReason === 'other'
-      ? { finishReason, detail: `Generation stopped: ${finish}.` }
-      : { finishReason }
+    if (finishReason === 'content_filter' || finishReason === 'other') return { finishReason, detail: `Generation stopped: ${finish}.` }
+    // A final answer that carries thought signatures keeps them for the next turn.
+    if (finishReason === 'stop' && parts.some((part) => part.thoughtSignature !== undefined)) {
+      return { finishReason, native: nativeTurn('gemini', context, input, parts) }
+    }
+    return { finishReason }
   },
 
   async listModels(context: AdapterContext): Promise<ModelInfo[]> {

@@ -129,10 +129,33 @@ export const toolCallSchema = z.object({
   id: z.string().min(1).max(256),
   name: z.string().min(1).max(128),
   input: z.record(z.string(), z.unknown()),
+  /** What the model was shown: the whole result, or its beginning and end when it was saved to `outputPath`. */
   output: z.string().max(4_000_000).optional(),
-  isError: z.boolean().optional()
+  isError: z.boolean().optional(),
+  /** File holding the complete result, when it was too long to show in full or was cleared from context. */
+  outputPath: z.string().max(4096).optional(),
+  /** The model's context carries a note pointing at `outputPath` instead of `output`. */
+  cleared: z.boolean().optional(),
+  durationMs: z.number().nonnegative().optional()
 })
 export type ToolCall = z.infer<typeof toolCallSchema>
+
+/**
+ * A model turn exactly as the provider produced it: Anthropic content blocks
+ * with thinking signatures, Gemini parts with thought signatures, an OpenAI
+ * assistant message with `reasoning_content`. Sent back verbatim when the same
+ * provider and model continue the conversation; each adapter decides how far
+ * back its protocol accepts them. `prefix` fingerprints the request that
+ * produced the turn, for protocols that bind reasoning to it.
+ */
+export const nativeTurnSchema = z.object({
+  protocol: protocolSchema,
+  providerId: z.string().min(1).max(128),
+  modelId: z.string().min(1).max(256),
+  prefix: z.string().max(128).optional(),
+  data: z.unknown()
+})
+export type NativeTurnRecord = z.infer<typeof nativeTurnSchema>
 
 /**
  * A step of an agent reply that ended in tool calls: the text and reasoning the
@@ -142,7 +165,8 @@ export type ToolCall = z.infer<typeof toolCallSchema>
 export const agentRoundSchema = z.object({
   text: z.string().max(4_000_000),
   reasoning: z.string().max(4_000_000).optional(),
-  calls: z.array(toolCallSchema).min(1).max(1000)
+  calls: z.array(toolCallSchema).min(1).max(1000),
+  native: nativeTurnSchema.optional()
 })
 export type AgentRound = z.infer<typeof agentRoundSchema>
 
@@ -171,6 +195,8 @@ export const messageSchema = z.object({
   content: z.string().max(4_000_000),
   reasoning: z.string().max(4_000_000).optional(),
   rounds: z.array(agentRoundSchema).max(100_000).optional(),
+  /** Assistant only: the final turn in the provider's own format (see `nativeTurnSchema`). */
+  native: nativeTurnSchema.optional(),
   attachments: z.array(attachmentSchema).max(32).optional(),
   createdAt: z.number(),
   status: z.enum(['complete', 'streaming', 'error']),
@@ -294,15 +320,32 @@ export const chatRequestMessageSchema = z.object({
   content: z.string().max(4_000_000),
   attachments: z.array(attachmentSchema).max(32).optional(),
   /** Assistant only: earlier agent steps, replayed to the model as tool calls and results. */
-  rounds: z.array(agentRoundSchema).max(100_000).optional()
+  rounds: z.array(agentRoundSchema).max(100_000).optional(),
+  /** Assistant only: the final turn in the provider's own format. */
+  native: nativeTurnSchema.optional()
 })
 export type ChatRequestMessage = z.infer<typeof chatRequestMessageSchema>
 
 export const agentRequestSchema = z.object({
   /** Directory relative paths and commands resolve against; null means the home folder. */
-  cwd: z.string().max(4096).nullable()
+  cwd: z.string().max(4096).nullable(),
+  /** The chat this run belongs to: full tool outputs and file backups are kept with it. */
+  conversationId: id.optional(),
+  /** The project whose memory folder the agent uses; null or absent is the shared one. */
+  projectId: id.nullable().optional(),
+  /** When the conversation started. Shown as the date, so the system prompt stays the same all conversation. */
+  startedAt: z.number().optional(),
+  /** Clear the oldest tool results from the model's context when a request nears the model's limit. Default true. */
+  manageContext: z.boolean().optional()
 })
 export type AgentRequest = z.infer<typeof agentRequestSchema>
+
+/** A tool call inside a request's history: the reply (absent `messageId` = the one being written), its round, its position. */
+export interface ToolCallRef {
+  messageId?: string
+  round: number
+  call: number
+}
 
 /** Folds that apply to this request: the model sees each summary instead of the messages. */
 export const chatContextSchema = z.object({
@@ -329,9 +372,14 @@ export type ChatEvent = { requestId: string } & (
   | { type: 'reasoning'; delta: string }
   | { type: 'usage'; usage: Usage }
   /** The text streamed since the last round ended in these tool calls; they run next. */
-  | { type: 'round'; calls: Array<Pick<ToolCall, 'id' | 'name' | 'input'>> }
-  | { type: 'tool_result'; id: string; output: string; isError: boolean }
-  | { type: 'done'; finishReason: FinishReason; detail?: string }
+  | { type: 'round'; calls: Array<Pick<ToolCall, 'id' | 'name' | 'input'>>; native?: NativeTurnRecord }
+  | { type: 'tool_result'; id: string; output: string; isError: boolean; outputPath?: string; durationMs?: number }
+  /**
+   * Tool results the model's context no longer carries in full: each is now a
+   * note naming the file that holds it. Estimated request tokens before and after.
+   */
+  | { type: 'context'; cleared: Array<ToolCallRef & { outputPath: string }>; tokensBefore: number; tokensAfter: number }
+  | { type: 'done'; finishReason: FinishReason; detail?: string; native?: NativeTurnRecord }
   | { type: 'error'; message: string; status?: number }
 )
 

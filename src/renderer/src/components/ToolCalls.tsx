@@ -114,6 +114,12 @@ function InputDetails({ call }: { call: ToolCall }) {
   return <Block label="Input">{JSON.stringify(input, null, 2)}</Block>
 }
 
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`
+  return `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s`
+}
+
 export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCall }) {
   const [open, setOpen] = useState(false)
   const running = call.output === undefined
@@ -132,6 +138,17 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
         <span className="shrink-0 font-medium text-muted">{LABELS[call.name] ?? call.name}</span>
         {shell ? <span className="shrink-0 rounded bg-hover px-1.5 py-px font-mono text-[10.5px] text-subtle">{shell}</span> : null}
         <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg">{summary(call)}</span>
+        {call.cleared ? (
+          <span
+            className="shrink-0 rounded bg-hover px-1.5 py-px text-[10.5px] text-subtle"
+            title="Cleared from the model's context to make room; the model sees a note pointing to the saved file."
+          >
+            cleared
+          </span>
+        ) : null}
+        {call.durationMs !== undefined && !running ? (
+          <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{formatDuration(call.durationMs)}</span>
+        ) : null}
         {running ? (
           <LoaderCircle className="size-3.5 shrink-0 animate-spin text-accent" aria-label="Running" />
         ) : call.isError ? (
@@ -145,6 +162,12 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
         <div className="flex animate-fade-in flex-col gap-2.5 border-t border-line px-3 py-2.5">
           <InputDetails call={call} />
           {running ? <p className="text-[12px] text-subtle italic">Running…</p> : <Block label={call.isError ? 'Error' : 'Result'}>{call.output}</Block>}
+          {call.outputPath ? (
+            <p className="selectable font-mono text-[11.5px] break-all text-subtle">
+              {call.cleared ? 'Cleared from context · full result: ' : 'Full result: '}
+              {call.outputPath}
+            </p>
+          ) : null}
         </div>
       ) : null}
     </div>

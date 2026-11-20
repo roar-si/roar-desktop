@@ -431,6 +431,16 @@ describe('web_fetch', () => {
     expect(requests.filter((request) => request.url.endsWith('/long')).length).toBe(before + 1)
   })
 
+  it('sizes a default page to the run’s result budget, so it pages instead of being saved to a file', async () => {
+    const page = await runtime.execute(
+      { id: 'budget', name: 'web_fetch', input: { url: `${base}/long` } },
+      { cwd: work, signal: never, resultLimit: 4_000, outputDir: join(work, 'saved') }
+    )
+    expect(page.outputPath).toBeUndefined()
+    expect(page.output.length).toBeLessThanOrEqual(4_000)
+    expect(page.output).toMatch(/\(Characters 0–1000 of \d+\. Call again with offset=1000 to continue\.\)/)
+  })
+
   it('extracts PDF text page by page with its metadata', async () => {
     const result = await call('web_fetch', { url: `${base}/paper.pdf` })
     expect(result.isError).toBe(false)

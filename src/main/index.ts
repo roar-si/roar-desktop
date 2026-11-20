@@ -2,7 +2,8 @@ import { join } from 'node:path'
 import { BrowserWindow, Menu, app, nativeTheme, net, protocol, safeStorage, screen, session } from 'electron'
 import type { MenuItemConstructorOptions } from 'electron'
 import { IPC } from '@shared/ipc'
-import { AgentRuntime } from './agent'
+import { AgentRuntime, type AgentPaths } from './agent'
+import { removeConversationFiles } from './agent/output'
 import { ElectronHttpClient } from './agent/web/electron'
 import { runNetworkSelfCheck } from './agent/web/selfcheck'
 import { ChatManager } from './chat'
@@ -195,7 +196,12 @@ async function bootstrap(): Promise<void> {
   await store.load()
   config = store
   const attachments = new AttachmentStore(join(dataDir, 'attachments'))
-  const conversations = new ConversationStore(join(dataDir, 'conversations'), attachments, log)
+  // The agent's own files: complete tool results and previous file versions per
+  // conversation (removed with it), and memory per project (kept).
+  const agentPaths: AgentPaths = { outputs: join(dataDir, 'agent', 'outputs'), memory: join(dataDir, 'agent', 'memory') }
+  const conversations = new ConversationStore(join(dataDir, 'conversations'), attachments, log, (id) =>
+    removeConversationFiles(agentPaths.outputs, id)
+  )
   await conversations.load()
 
   // Chromium's network stack honours the system proxy and certificate store.
@@ -235,14 +241,20 @@ async function bootstrap(): Promise<void> {
   })
   search = searchController
 
-  const runtime = new AgentRuntime(log, fetchImpl, undefined, {
-    client: webClient,
-    settings: () => ({
-      searxngUrl: searchController.url(),
-      searxngHint: searchController.hint(),
-      githubToken: process.env['GITHUB_TOKEN'] || process.env['GH_TOKEN'] || undefined
-    })
-  })
+  const runtime = new AgentRuntime(
+    log,
+    fetchImpl,
+    undefined,
+    {
+      client: webClient,
+      settings: () => ({
+        searxngUrl: searchController.url(),
+        searxngHint: searchController.hint(),
+        githubToken: process.env['GITHUB_TOKEN'] || process.env['GH_TOKEN'] || undefined
+      })
+    },
+    agentPaths
+  )
   agent = runtime
   // Shell discovery (vswhere, PATH lookups) runs ahead of the first agent request.
   void runtime.shells.shells().catch((error) => log.warn('Shell discovery failed', error))

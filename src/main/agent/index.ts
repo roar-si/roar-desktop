@@ -1,24 +1,30 @@
 import { existsSync, statSync } from 'node:fs'
 import { arch, homedir, release, type as osType, version as osVersion } from 'node:os'
+import { join } from 'node:path'
 import { z } from 'zod'
 import { clipMiddle } from '@shared/context'
+import type { AgentRequest } from '@shared/schemas'
 import type { Logger } from '../logger'
 import type { ToolCallRequest, ToolDefinition } from '../providers/types'
 import { CloudShell, type SocketFactory, type TokenSource } from './cloudshell'
 import { ToolError, editFileTool, globTool, grepTool, listDirectoryTool, readFileTool, resolvePath, writeFileTool } from './files'
-import { executeFoldTool, foldDefinitions, foldInputs, type FoldArchive } from './folds'
+import { executeFoldTool, foldDefinitions, foldInputs, type FoldArchive, type FoldToolBudget } from './folds'
+import { MAX_RESULT_CHARS, conversationDir, previewOutput, privateDir, saveToolOutput } from './output'
 import { BackgroundRegistry, runProcess, type BackgroundSnapshot, type ProcessOutcome } from './process'
 import { ShellRegistry, findOnPath, type ShellId, type ShellInfo } from './shells'
 import { bool, int, object, str } from './toolSchema'
 import { WebTools, webDefinitions, webInputs, type WebOptions } from './web'
 
-/** What the model sees of one command's output; the middle of anything longer is elided. */
-const MAX_COMMAND_OUTPUT_CHARS = 40_000
 const DEFAULT_TIMEOUT_MS = 120_000
+/** web_fetch's own largest default page. */
+const WEB_PAGE_CHARS = 50_000
 
 export interface ToolOutcome {
+  /** What the model is shown. */
   output: string
   isError: boolean
+  /** The complete result, when it was longer than the model is shown. */
+  outputPath?: string
 }
 
 export interface ToolContext {
@@ -26,10 +32,46 @@ export interface ToolContext {
   signal: AbortSignal
   /** Folded parts of this conversation, readable through the context tools. */
   folds?: FoldArchive[]
+  /** Where complete results and previous file versions are kept. Without it, long results are clipped. */
+  outputDir?: string
+  /** Characters of one result the model is shown (default MAX_RESULT_CHARS). */
+  resultLimit?: number
 }
 
-function clipCommandOutput(text: string): string {
-  return clipMiddle(text, MAX_COMMAND_OUTPUT_CHARS)
+/** Where the agent keeps files of its own: per-conversation outputs and per-project memory. */
+export interface AgentPaths {
+  outputs: string
+  memory: string
+}
+
+/** The folders and settings one agent run works with. */
+export interface AgentSession {
+  cwd: string
+  outputDir: string
+  /** Absent when the runtime was created without `AgentPaths`. */
+  memoryDir?: string
+  /** Whether the memory folder is the project's own or shared by chats outside projects. */
+  memoryScope: 'project' | 'general'
+  startedAt?: number
+}
+
+/** What the system prompt states about the model's context. */
+export interface ContextFacts {
+  contextWindow?: number
+  /** Request size at which old tool results are cleared, or undefined when that is off. */
+  clearAt?: number
+  resultLimit: number
+}
+
+/**
+ * Tools that only read. Calls to them in one turn run concurrently; every other
+ * call is a barrier that runs alone, in the order the model gave.
+ */
+const READ_ONLY_TOOLS = new Set(['read_file', 'list_directory', 'glob', 'grep', 'command_output', 'web_search', 'web_scrape', 'unfold_context', 'search_context'])
+
+function localDate(time: number): string {
+  const date = new Date(time)
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
 function formatDuration(ms: number): string {
@@ -44,7 +86,7 @@ const inputs = {
   write_file: z.object({ path: pathField, content: z.string() }),
   edit_file: z.object({ path: pathField, old_string: z.string(), new_string: z.string(), replace_all: z.boolean().optional() }),
   list_directory: z.object({ path: pathField.optional() }),
-  glob: z.object({ pattern: z.string().min(1), path: pathField.optional() }),
+  glob: z.object({ pattern: z.string().min(1), path: pathField.optional(), offset: z.number().int().min(0).optional() }),
   grep: z.object({
     pattern: z.string().min(1),
     path: pathField.optional(),
@@ -53,6 +95,7 @@ const inputs = {
     output_mode: z.enum(['content', 'files_with_matches', 'count']).optional(),
     context: z.number().int().min(0).optional(),
     head_limit: z.number().int().min(1).optional(),
+    offset: z.number().int().min(0).optional(),
     multiline: z.boolean().optional()
   }),
   run_command: z.object({
@@ -80,18 +123,19 @@ function definitions(shells: ShellInfo[], fallback: ShellInfo): ToolDefinition[]
     {
       name: 'read_file',
       description:
-        'Read a text file from anywhere on this computer. Returns lines prefixed with their line numbers (cat -n style). Reads up to 2000 lines by default; use offset and limit for long files.',
+        'Read a text file from anywhere on this computer. Returns lines prefixed with their line numbers (cat -n style). A page holds up to 2000 lines and stops early at a character budget; the result says where to continue. Use offset and limit to read any part of a long file.',
       parameters: object({ path: str(pathHelp), offset: int('1-based line to start from.'), limit: int('Number of lines to read.') }, ['path'])
     },
     {
       name: 'write_file',
-      description: 'Create or overwrite a file anywhere on this computer with the given content. Parent directories are created as needed.',
+      description:
+        'Create or overwrite a file anywhere on this computer with the given content. Parent directories are created as needed. When a file is overwritten, its previous version is saved and the result names the copy.',
       parameters: object({ path: str(pathHelp), content: str('The complete new file content.') }, ['path', 'content'])
     },
     {
       name: 'edit_file',
       description:
-        'Replace exact text in a file. old_string must match the current file content exactly (including whitespace) and be unique unless replace_all is true. Read the file first. An empty old_string on a missing file creates it.',
+        'Replace exact text in a file. old_string must match the current file content exactly (including whitespace) and be unique unless replace_all is true. Read the file first. An empty old_string on a missing file creates it. The previous version is saved and the result names the copy.',
       parameters: object(
         {
           path: str(pathHelp),
@@ -111,7 +155,10 @@ function definitions(shells: ShellInfo[], fallback: ShellInfo): ToolDefinition[]
       name: 'glob',
       description:
         'Find files by glob pattern, such as "**/*.ts" or "src/**/test_*.py". Absolute patterns work too. Returns absolute paths, most recently modified first. .git and node_modules are skipped unless the pattern names them.',
-      parameters: object({ pattern: str('Glob pattern.'), path: str(`Directory to search from. ${pathHelp}`) }, ['pattern'])
+      parameters: object(
+        { pattern: str('Glob pattern.'), path: str(`Directory to search from. ${pathHelp}`), offset: int('Matches to skip, to page through a long list (default 0).') },
+        ['pattern']
+      )
     },
     {
       name: 'grep',
@@ -126,6 +173,7 @@ function definitions(shells: ShellInfo[], fallback: ShellInfo): ToolDefinition[]
           output_mode: { type: 'string', enum: ['files_with_matches', 'content', 'count'], description: 'What to return.' },
           context: int('Lines of context around each match (content mode).'),
           head_limit: int('Maximum results to return (default 500).'),
+          offset: int('Results to skip, to page through a long result list (default 0).'),
           multiline: bool('Let the pattern span lines (. matches newlines).')
         },
         ['pattern']
@@ -234,11 +282,35 @@ export class AgentRuntime {
     private readonly log: Logger,
     fetchImpl: typeof fetch,
     socketFactory: SocketFactory = (url) => new WebSocket(url) as unknown as ReturnType<SocketFactory>,
-    webOptions: Partial<WebOptions> = {}
+    webOptions: Partial<WebOptions> = {},
+    private readonly paths?: AgentPaths
   ) {
     this.shells = new ShellRegistry(log)
     this.cloudShell = new CloudShell(azureTokens(this.shells), fetchImpl, socketFactory, log)
     this.web = new WebTools(fetchImpl, log, { settings: () => ({ searxngUrl: process.env['ROAR_SEARXNG_URL'] ?? '' }), ...webOptions })
+  }
+
+  /** Resolves the folders of one run: working directory, the conversation's files, the memory folder. */
+  async session(request: AgentRequest, requestId: string): Promise<AgentSession> {
+    const scope = request.projectId ? 'project' : 'general'
+    const memoryDir = this.paths ? await privateDir(join(this.paths.memory, request.projectId ? `project-${request.projectId}` : 'general')) : undefined
+    return {
+      cwd: this.workingDirectory(request.cwd),
+      outputDir: conversationDir(this.paths?.outputs, request.conversationId, requestId),
+      memoryDir,
+      memoryScope: scope,
+      startedAt: request.startedAt
+    }
+  }
+
+  /** Whether a call only reads, so it can run alongside the other reads of its turn. */
+  isConcurrencySafe(call: ToolCallRequest): boolean {
+    // Malformed calls and unknown tools return their error without doing anything.
+    if (call.invalidArguments !== undefined || !(call.name in inputs)) return true
+    if (READ_ONLY_TOOLS.has(call.name)) return true
+    if (call.name === 'web_fetch') return call.input['save_to'] === undefined
+    if (call.name === 'web_crawl') return call.input['save_dir'] === undefined
+    return false
   }
 
   /** The directory the agent works in: the requested one if it exists, else the home folder. */
@@ -258,13 +330,24 @@ export class AgentRuntime {
     return includeFoldTools ? [...tools, ...foldDefinitions()] : tools
   }
 
-  async systemPrompt(cwd: string): Promise<string> {
+  /**
+   * The agent's system prompt. It states facts the model needs to plan its own
+   * work (environment, how tools and context behave, where memory lives) and
+   * leaves the planning to the model. Everything in it is fixed for the length
+   * of a conversation, the date included, so the prompt prefix — and with it
+   * the provider's cache and any reasoning bound to it — survives from turn to
+   * turn.
+   */
+  async systemPrompt(cwd: string, session?: Omit<AgentSession, 'cwd'>, facts: ContextFacts = { resultLimit: MAX_RESULT_CHARS }): Promise<string> {
     const shells = await this.shells.shells()
     const fallback = await this.shells.defaultShell()
     const platform =
       process.platform === 'win32' ? `${osVersion()} (Windows ${release()}, ${arch()})` : process.platform === 'darwin' ? `macOS (Darwin ${release()}, ${arch()})` : `${osType()} ${release()} (${arch()})`
     const shellLines = shells.map((shell) => `- ${shell.id}${shell.id === fallback.id ? ' (default)' : ''}: ${shell.label}${shell.detail ? ` — ${shell.detail}` : ''}`)
-    return [
+    const date = session?.startedAt !== undefined ? `${localDate(session.startedAt)} (the day this conversation started; a shell command gives the current time)` : localDate(Date.now())
+    const tokens = (value: number): string => value.toLocaleString('en-US')
+
+    const lines = [
       'You are an agent running inside Roar on the user\'s own computer, with full access to it through your tools. You can read, create, edit, move and delete any file or folder anywhere on disk, run any program or command in any of the shells below, and search, read, scrape and crawl the web.',
       '',
       '# Environment',
@@ -272,23 +355,65 @@ export class AgentRuntime {
       `- Home folder: ${homedir()}`,
       `- Working directory: ${cwd} (relative paths and commands start here)`,
       `- Path separator: ${process.platform === 'win32' ? '\\ (forward slashes also work)' : '/'}`,
-      `- Today: ${new Date().toISOString().slice(0, 10)}`,
+      `- Date: ${date}`,
       '',
       '# Shells for run_command',
       ...shellLines,
       '',
+      '# How tools behave',
+      '- Calls in one turn that only read (read_file, list_directory, glob, grep, command_output, web_search, web_scrape, web_fetch and web_crawl without a save location, and the context tools) run at the same time. Calls that change something run one at a time, in the order given, after the reads listed before them.',
+      `- A result longer than ${tokens(facts.resultLimit)} characters is saved in full to a file: you see its beginning and end and the file's path, and can read or search that file like any other.`,
+      '- write_file and edit_file save the previous version of a file they change, and the result names the copy. edit_file needs the exact current text of the file.',
+      '- Commands get no interactive input. Start servers, watchers and other long-running processes with background: true and read them with command_output.'
+    ]
+
+    lines.push('', '# Context')
+    if (facts.contextWindow) lines.push(`- Your context window is ${tokens(facts.contextWindow)} tokens.`)
+    if (facts.clearAt !== undefined) {
+      lines.push(
+        `- When a request would pass about ${tokens(facts.clearAt)} tokens, the oldest tool results are replaced by a note naming the file that holds each in full. Between turns, the earliest messages may be folded into a summary. Keep anything you will need later in a file rather than only in an old tool result.`
+      )
+    }
+    if (session) lines.push(`- Complete results and previous file versions from this conversation are kept in ${session.outputDir}.`)
+
+    if (session?.memoryDir) {
+      lines.push(
+        '',
+        '# Memory',
+        `- ${session.memoryDir} persists across conversations ${session.memoryScope === 'project' ? 'in this project' : 'outside projects'}. Keep there what later work should know: the user's preferences, facts about their setup, decisions and why they were made, lessons from what failed. MEMORY.md in it is the index; a few organized topic files serve better than a log. It may be empty.`
+      )
+    }
+
+    lines.push(
+      '',
       '# Working style',
       '- Do the work with your tools rather than telling the user what to run.',
-      '- Use read_file, write_file, edit_file, list_directory, glob and grep for files; use run_command for everything else.',
-      '- Use web_search for current information, documentation and sources, web_fetch to read pages, PDFs and APIs, web_scrape to pull structured data out of pages, and web_crawl to cover a whole site.',
-      '- Read a file before editing it; edit_file needs the exact current text.',
-      '- Start servers, watchers and other long-running processes with background: true, then check them with command_output.',
-      '- Independent steps can be issued as several tool calls at once.',
       '- Continue until the task is done, then summarize what you did and what changed.'
-    ].join('\n')
+    )
+    return lines.join('\n')
   }
 
+  /**
+   * Runs one tool call. A result longer than the context allows is saved in
+   * full to the run's output folder and the model is shown its beginning and
+   * end with the file's path, so nothing it produced is lost to truncation.
+   */
   async execute(call: ToolCallRequest, context: ToolContext): Promise<ToolOutcome> {
+    const outcome = await this.run(call, context)
+    const limit = context.resultLimit ?? MAX_RESULT_CHARS
+    if (outcome.output.length <= limit) return outcome
+    if (!context.outputDir) return { ...outcome, output: clipMiddle(outcome.output, limit) }
+    try {
+      const path = await saveToolOutput(context.outputDir, call.id, call.name, outcome.output)
+      return { output: previewOutput(outcome.output, path, limit), isError: outcome.isError, outputPath: path }
+    } catch (error) {
+      this.log.warn(`Could not save the full result of ${call.name}`, error)
+      const reason = error instanceof Error ? error.message : String(error)
+      return { ...outcome, output: `${clipMiddle(outcome.output, limit)}\n\n[The middle of this result was left out and could not be saved to a file: ${reason}]` }
+    }
+  }
+
+  private async run(call: ToolCallRequest, context: ToolContext): Promise<ToolOutcome> {
     if (call.invalidArguments !== undefined) {
       return { output: `The arguments for ${call.name} were not a valid JSON object: ${call.invalidArguments.slice(0, 2000)}`, isError: true }
     }
@@ -311,18 +436,19 @@ export class AgentRuntime {
   private async dispatch<Name extends ToolName>(name: Name, input: z.infer<(typeof inputs)[Name]>, context: ToolContext): Promise<ToolOutcome> {
     const { cwd, signal } = context
     const ok = (output: string): ToolOutcome => ({ output, isError: false })
+    const backups = context.outputDir ? join(context.outputDir, 'backups') : undefined
     switch (name) {
       case 'read_file': {
         const args = input as z.infer<typeof inputs.read_file>
-        return ok(await readFileTool(resolvePath(args.path, cwd), args.offset, args.limit))
+        return ok(await readFileTool(resolvePath(args.path, cwd), args.offset, args.limit, context.resultLimit ?? MAX_RESULT_CHARS))
       }
       case 'write_file': {
         const args = input as z.infer<typeof inputs.write_file>
-        return ok(await writeFileTool(resolvePath(args.path, cwd), args.content))
+        return ok(await writeFileTool(resolvePath(args.path, cwd), args.content, backups))
       }
       case 'edit_file': {
         const args = input as z.infer<typeof inputs.edit_file>
-        return ok(await editFileTool(resolvePath(args.path, cwd), args.old_string, args.new_string, args.replace_all ?? false))
+        return ok(await editFileTool(resolvePath(args.path, cwd), args.old_string, args.new_string, args.replace_all ?? false, backups))
       }
       case 'list_directory': {
         const args = input as z.infer<typeof inputs.list_directory>
@@ -330,7 +456,7 @@ export class AgentRuntime {
       }
       case 'glob': {
         const args = input as z.infer<typeof inputs.glob>
-        return ok(await globTool(args.pattern, resolvePath(args.path ?? '.', cwd), signal))
+        return ok(await globTool(args.pattern, resolvePath(args.path ?? '.', cwd), signal, args.offset ?? 0))
       }
       case 'grep': {
         const args = input as z.infer<typeof inputs.grep>
@@ -344,6 +470,7 @@ export class AgentRuntime {
               outputMode: args.output_mode ?? 'files_with_matches',
               context: args.context ?? 0,
               headLimit: args.head_limit,
+              offset: args.offset ?? 0,
               multiline: args.multiline ?? false
             },
             signal
@@ -370,18 +497,29 @@ export class AgentRuntime {
       }
       case 'web_search':
         return this.web.search(input as z.infer<typeof inputs.web_search>, signal)
-      case 'web_fetch':
-        return this.web.fetch(input as z.infer<typeof inputs.web_fetch>, (path) => resolvePath(path, cwd), signal)
+      case 'web_fetch': {
+        const args = input as z.infer<typeof inputs.web_fetch>
+        // A default page fits one result (leaving room for the headers), so long
+        // pages are read with offset rather than saved to a file.
+        const pageChars = Math.min(WEB_PAGE_CHARS, Math.max(1_000, (context.resultLimit ?? MAX_RESULT_CHARS) - 3_000))
+        return this.web.fetch({ ...args, max_chars: args.max_chars ?? pageChars }, (path) => resolvePath(path, cwd), signal)
+      }
       case 'web_scrape':
         return this.web.scrape(input as z.infer<typeof inputs.web_scrape>, signal)
       case 'web_crawl':
         return this.web.crawl(input as z.infer<typeof inputs.web_crawl>, (path) => resolvePath(path, cwd), signal)
       case 'unfold_context':
-        return executeFoldTool('unfold_context', input as z.infer<typeof inputs.unfold_context>, context.folds)
+        return executeFoldTool('unfold_context', input as z.infer<typeof inputs.unfold_context>, context.folds, this.foldBudget(context))
       case 'search_context':
-        return executeFoldTool('search_context', input as z.infer<typeof inputs.search_context>, context.folds)
+        return executeFoldTool('search_context', input as z.infer<typeof inputs.search_context>, context.folds, this.foldBudget(context))
     }
     throw new ToolError(`Unknown tool ${String(name)}`)
+  }
+
+  /** The context tools page within the result budget, leaving room for their headers. */
+  private foldBudget(context: ToolContext): FoldToolBudget {
+    const limit = context.resultLimit ?? MAX_RESULT_CHARS
+    return { chars: Math.max(1_000, limit - 1_000), savesLongResults: context.outputDir !== undefined }
   }
 
   private async resolveShell(requested: string | undefined): Promise<ShellInfo> {
@@ -405,7 +543,7 @@ export class AgentRuntime {
         : outcome.aborted
           ? 'interrupted'
           : `exit code ${outcome.exitCode ?? 'unknown'}`
-      return { output: `${clipCommandOutput(outcome.output.trim()) || '(no output)'}\n\n[azure-cloud-shell · ${status}]`, isError: outcome.exitCode !== 0 }
+      return { output: `${outcome.output.trim() || '(no output)'}\n\n[azure-cloud-shell · ${status}]`, isError: outcome.exitCode !== 0 }
     }
 
     const cwd = args.cwd ? resolvePath(args.cwd, context.cwd) : context.cwd
@@ -443,7 +581,8 @@ export class AgentRuntime {
 }
 
 function describeOutcome(outcome: ProcessOutcome, shell: ShellInfo, timeoutMs: number): string {
-  const output = clipCommandOutput(outcome.output.replace(/\r\n/g, '\n').trimEnd())
+  // Kept whole: `execute` saves a long result to a file rather than cutting it.
+  const output = outcome.output.replace(/\r\n/g, '\n').trimEnd()
   let status: string
   if (outcome.timedOut) status = `timed out after ${formatDuration(timeoutMs)}; the process was stopped`
   else if (outcome.aborted) status = 'stopped by the user'
@@ -459,6 +598,6 @@ function describeBackground(snapshot: BackgroundSnapshot): string {
       ? `finished with exit code ${snapshot.exitCode}`
       : `ended${snapshot.signal ? ` by ${snapshot.signal}` : ''}`
   const dropped = snapshot.droppedBytes > 0 ? `(${snapshot.droppedBytes} older bytes were discarded before being read)\n` : ''
-  const output = clipCommandOutput(snapshot.output.replace(/\r\n/g, '\n').trimEnd())
+  const output = snapshot.output.replace(/\r\n/g, '\n').trimEnd()
   return `${dropped}${output.length > 0 ? output : '(no new output)'}\n\n[${snapshot.id} · ${snapshot.shell} · ${state}]`
 }

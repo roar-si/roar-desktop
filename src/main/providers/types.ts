@@ -1,4 +1,5 @@
-import type { Attachment, ChatParams, FinishReason, ModelInfo, ProviderProtocol, Usage } from '@shared/schemas'
+import type { Attachment, ChatParams, FinishReason, ModelInfo, NativeTurnRecord, ProviderProtocol, ToolCallRef, Usage } from '@shared/schemas'
+import type { Logger } from '../logger'
 import type { ResolvedProvider } from '../store/config'
 
 export interface LoadedAttachment {
@@ -24,19 +25,40 @@ export interface ToolCallRequest {
 export interface ToolResult {
   id: string
   name: string
+  /** What the model is shown for this call. */
   output: string
   isError: boolean
+  /** Where the call sits in the conversation, so a change to it can be recorded there. */
+  ref?: ToolCallRef
+  /** File holding the complete result. */
+  outputPath?: string
+  /** `output` is the note that stands in for a result cleared from the context. */
+  cleared?: boolean
 }
 
 /**
  * An assistant turn exactly as the provider produced it (Anthropic content
  * blocks with thinking signatures, Gemini parts with thought signatures, the
- * OpenAI assistant message). Within one agent run these must be sent back
- * verbatim; an adapter ignores a turn recorded by a different protocol.
+ * OpenAI assistant message). It is persisted with the conversation and sent
+ * back verbatim when the same provider and model continue; how far back a
+ * protocol accepts it is the adapter's decision (see `nativeFor`).
  */
-export interface NativeTurn {
-  protocol: ProviderProtocol
-  data: unknown
+export type NativeTurn = NativeTurnRecord
+
+/**
+ * The native form of an assistant turn, when this request may send it: it was
+ * produced by the same protocol, provider and model. Any other turn is sent in
+ * the protocol's canonical form, which every model accepts.
+ */
+export function nativeFor(message: ChatTurn, protocol: ProviderProtocol, context: AdapterContext, request: StreamRequest): NativeTurn | undefined {
+  const native = message.role === 'assistant' ? message.native : undefined
+  if (!native || native.protocol !== protocol) return undefined
+  if (native.providerId !== context.provider.id || native.modelId !== request.modelId) return undefined
+  return native
+}
+
+export function nativeTurn(protocol: ProviderProtocol, context: AdapterContext, request: StreamRequest, data: unknown, prefix?: string): NativeTurn {
+  return { protocol, providerId: context.provider.id, modelId: request.modelId, ...(prefix ? { prefix } : {}), data }
 }
 
 export interface ChatTurn {
@@ -75,7 +97,7 @@ export interface StreamResult {
   detail?: string
   /** Tools the model wants run before it continues. */
   toolCalls?: ToolCallRequest[]
-  /** This turn in the provider's own format, for continuing the same run. */
+  /** This turn in the provider's own format, for continuing the conversation. */
   native?: NativeTurn
 }
 
@@ -95,6 +117,8 @@ export interface AdapterContext {
   provider: ResolvedProvider
   fetch: typeof fetch
   signal: AbortSignal
+  /** Metadata only (counts, ids); never message content. */
+  log?: Logger
 }
 
 export interface ProviderAdapter {

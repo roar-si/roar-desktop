@@ -143,7 +143,7 @@ export function webDefinitions(): ToolDefinition[] {
           full_page: bool('Convert the whole page, including navigation, headers and footers, instead of only the main content.'),
           selector: str('CSS selector: convert only the matching elements, such as "article", "#content" or "table.prices".'),
           offset: int('Character offset to start from, for reading long content in parts.'),
-          max_chars: int(`Characters to return from offset (default ${DEFAULT_MAX_CHARS}).`),
+          max_chars: int(`Characters to return from offset (default: as many as fit in one result, at most ${DEFAULT_MAX_CHARS}).`),
           method: str('HTTP method. Default GET.'),
           headers,
           body: str('Request body, for POST, PUT and similar.'),

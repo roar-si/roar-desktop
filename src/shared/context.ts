@@ -55,6 +55,23 @@ export interface FoldableCall {
   input: Record<string, unknown>
   output?: string
   isError?: boolean
+  outputPath?: string
+  cleared?: boolean
+}
+
+/**
+ * What the model's context holds for a tool result that was cleared to make
+ * room. The same text is produced when the result is cleared mid-run and every
+ * time the conversation is replayed afterwards, so the request a model sees
+ * stays byte-identical from turn to turn.
+ */
+export function clearedToolOutput(path: string): string {
+  return `[This result was cleared from the context to make room. It is saved in full at ${path} — read it with read_file or search it with grep.]`
+}
+
+/** The text a tool call contributes to the model's context. */
+export function modelToolOutput(call: Pick<FoldableCall, 'output' | 'outputPath' | 'cleared'>): string | undefined {
+  return call.cleared && call.outputPath ? clearedToolOutput(call.outputPath) : call.output
 }
 
 export interface FoldableRound {
@@ -94,7 +111,9 @@ export function estimateMessageTokens(message: FoldableMessage): number {
     if (round.reasoning) tokens += estimateTextTokens(round.reasoning)
     for (const call of round.calls) {
       tokens += estimateTextTokens(call.name) + estimateTextTokens(safeJson(call.input))
-      if (call.output !== undefined) tokens += estimateTextTokens(call.output)
+      // A cleared result costs the model only the note that replaced it.
+      const output = modelToolOutput(call)
+      if (output !== undefined) tokens += estimateTextTokens(output)
     }
   }
   return tokens
@@ -246,6 +265,7 @@ export function messageBody(message: FoldableMessage): string {
     for (const call of round.calls) {
       parts.push(`[tool call ${call.name}] ${safeJson(call.input)}`)
       if (call.output !== undefined) parts.push(`[tool result${call.isError ? ' (error)' : ''}]\n${call.output}`)
+      if (call.outputPath) parts.push(`[full tool result saved at ${call.outputPath}]`)
     }
   }
   return parts.join('\n\n')

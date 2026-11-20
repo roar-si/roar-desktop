@@ -1,8 +1,10 @@
 import type { TestResult } from '@shared/ipc'
-import { digestText, messageBody } from '@shared/context'
+import { contextBudget, digestText, messageBody, modelToolOutput, type ContextBudget } from '@shared/context'
 import { DEFAULT_PARAMS, type ChatEvent, type ChatRequest, type ModelInfo, type ProviderConfig, type Usage } from '@shared/schemas'
-import type { AgentRuntime } from './agent'
+import type { AgentRuntime, AgentSession, ToolContext } from './agent'
+import { CLEAR_TARGET_RATIO, clearOldToolResults } from './agent/clearing'
 import { foldSystemBlock, type FoldArchive } from './agent/folds'
+import { resultLimit, saveToolOutput } from './agent/output'
 import type { Logger } from './logger'
 import { adapterFor } from './providers'
 import {
@@ -13,6 +15,7 @@ import {
   type NormalizedMessage,
   type StreamEmit,
   type StreamRequest,
+  type ToolCallRequest,
   type ToolResult
 } from './providers/types'
 import { AttachmentError, type AttachmentStore } from './store/attachments'
@@ -21,9 +24,20 @@ import type { ConfigStore, ResolvedProvider } from './store/config'
 const FLUSH_INTERVAL_MS = 24
 /** Characters of a folded text attachment the context tools include per message. */
 const MAX_FOLDED_ATTACHMENT_CHARS = 20_000
+/** Read-only calls of one turn that run at the same time. */
+const MAX_PARALLEL_TOOLS = 8
 
 /** Shown to the model for a tool call that never produced a result (the run was stopped). */
 const INTERRUPTED_OUTPUT = 'The tool did not finish: the user stopped the run.'
+
+/** Runs `run` over `count` indexes, at most `size` at a time. */
+async function pool(count: number, size: number, run: (index: number) => Promise<void>): Promise<void> {
+  let next = 0
+  const workers = Array.from({ length: Math.min(size, count) }, async () => {
+    for (let index = next++; index < count; index = next++) await run(index)
+  })
+  await Promise.all(workers)
+}
 
 function addUsage(a: Usage, b: Usage): Usage {
   const sum = (x: number | undefined, y: number | undefined): number | undefined => (x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0))
@@ -87,26 +101,38 @@ export class ChatManager {
       for (const meta of message.role === 'user' ? (message.attachments ?? []) : []) {
         loaded.push({ meta, data: await this.attachments.read(meta.id) })
       }
-      // Earlier agent steps replay as the tool calls and results the model saw then.
-      for (const round of message.role === 'assistant' ? (message.rounds ?? []) : []) {
+      // Earlier agent steps replay as the tool calls and results the model saw
+      // then, in the provider's own format where it was kept, and with the
+      // same note in place of any result that was cleared from the context.
+      const rounds = message.role === 'assistant' ? (message.rounds ?? []) : []
+      rounds.forEach((round, roundIndex) => {
         messages.push({
           role: 'assistant',
           content: round.text,
           attachments: [],
-          toolCalls: round.calls.map((call) => ({ id: call.id, name: call.name, input: call.input }))
+          toolCalls: round.calls.map((call) => ({ id: call.id, name: call.name, input: call.input })),
+          ...(round.native ? { native: round.native } : {})
         })
         messages.push({
           role: 'tool',
-          results: round.calls.map((call) => ({
+          results: round.calls.map((call, callIndex): ToolResult => ({
             id: call.id,
             name: call.name,
-            output: call.output ?? INTERRUPTED_OUTPUT,
-            isError: call.output === undefined || call.isError === true
+            output: modelToolOutput(call) ?? INTERRUPTED_OUTPUT,
+            isError: call.output === undefined || call.isError === true,
+            ...(message.id !== undefined ? { ref: { messageId: message.id, round: roundIndex, call: callIndex } } : {}),
+            ...(call.outputPath ? { outputPath: call.outputPath } : {}),
+            ...(call.cleared && call.outputPath ? { cleared: true } : {})
           }))
         })
-      }
-      if (message.role === 'assistant' && message.content.length === 0 && (message.rounds ?? []).length > 0) continue
-      messages.push({ role: message.role, content: message.content, attachments: loaded })
+      })
+      if (message.role === 'assistant' && message.content.length === 0 && rounds.length > 0) continue
+      messages.push({
+        role: message.role,
+        content: message.content,
+        attachments: loaded,
+        ...(message.role === 'assistant' && message.native ? { native: message.native } : {})
+      })
     }
     return {
       modelId: request.modelId,
@@ -222,7 +248,7 @@ export class ChatManager {
     try {
       const provider = this.resolve(request.providerId)
       protocol = provider.protocol
-      const context: AdapterContext = { provider, fetch: this.fetchImpl, signal: controller.signal }
+      const context: AdapterContext = { provider, fetch: this.fetchImpl, signal: controller.signal, log: this.log }
       const adapter = adapterFor(provider.protocol)
       // Folds replace their messages with summaries. Only an agent request can
       // call the context tools, so only it needs the folded originals read back.
@@ -230,20 +256,36 @@ export class ChatManager {
       const { archives, folded } = await this.foldArchive(request, agent !== null)
       const input = await this.normalize(provider, request, folded)
       if (request.agent && !agent) throw new Error('Agent mode is not available in this build.')
-      const cwd = agent ? agent.workingDirectory(request.agent?.cwd ?? null) : ''
-      if (agent) {
+
+      const budget = contextBudget(input.model?.contextWindow)
+      const limit = resultLimit(input.model?.contextWindow)
+      const manageContext = request.agent?.manageContext !== false
+      let session: AgentSession | null = null
+      if (agent && request.agent) {
+        session = await agent.session(request.agent, requestId)
         input.tools = await agent.definitions(archives.length > 0)
-        const prompt = await agent.systemPrompt(cwd)
+        const prompt = await agent.systemPrompt(session.cwd, session, {
+          contextWindow: input.model?.contextWindow,
+          clearAt: manageContext ? budget.threshold : undefined,
+          resultLimit: limit
+        })
         input.system = input.system.trim().length > 0 ? `${prompt}\n\n${input.system}` : prompt
       }
       if (archives.length > 0) {
         const block = foldSystemBlock(archives, agent !== null)
         input.system = input.system.trim().length > 0 ? `${input.system}\n\n${block}` : block
       }
+      const toolContext: ToolContext | null = session
+        ? { cwd: session.cwd, signal: controller.signal, folds: archives, outputDir: session.outputDir, resultLimit: limit }
+        : null
 
       let turns = 0
       let toolCalls = 0
+      let rounds = 0
+      let clearedResults = 0
+      const clearing = { warned: false }
       for (;;) {
+        if (agent && session && manageContext) clearedResults += await this.clearContext(requestId, input, session, budget, send, clearing)
         turnText = ''
         turnUsage = {}
         const result = await adapter.stream(context, input, emit).catch((error: unknown) => {
@@ -251,29 +293,31 @@ export class ChatManager {
         })
         usageBefore = addUsage(usageBefore, turnUsage)
         turns++
-        if (!agent || !result.toolCalls || result.toolCalls.length === 0) {
+        if (!agent || !toolContext || !result.toolCalls || result.toolCalls.length === 0) {
           flush()
-          send({ requestId, type: 'done', finishReason: result.finishReason, detail: result.detail })
+          send({ requestId, type: 'done', finishReason: result.finishReason, detail: result.detail, ...(result.native ? { native: result.native } : {}) })
           break
         }
 
         flush()
         const calls = result.toolCalls
-        send({ requestId, type: 'round', calls: calls.map((call) => ({ id: call.id, name: call.name, input: call.input })) })
+        const round = rounds++
+        send({
+          requestId,
+          type: 'round',
+          calls: calls.map((call) => ({ id: call.id, name: call.name, input: call.input })),
+          ...(result.native ? { native: result.native } : {})
+        })
         input.messages.push({ role: 'assistant', content: turnText, attachments: [], toolCalls: calls, native: result.native })
-        const results: ToolResult[] = []
-        for (const call of calls) {
-          if (controller.signal.aborted) break
-          const outcome = await agent.execute(call, { cwd, signal: controller.signal, folds: archives })
-          toolCalls++
-          results.push({ id: call.id, name: call.name, ...outcome })
-          send({ requestId, type: 'tool_result', id: call.id, output: outcome.output, isError: outcome.isError })
-        }
+        const results = await this.runTools(agent, calls, round, toolContext, requestId, send)
+        toolCalls += results.length
         if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError')
         input.messages.push({ role: 'tool', results })
       }
       this.log.info(
-        `chat ${requestId} done (${protocol}, ${request.modelId}, ${Date.now() - started}ms${agent ? `, agent: ${turns} turns, ${toolCalls} tool calls` : ''})`
+        `chat ${requestId} done (${protocol}, ${request.modelId}, ${Date.now() - started}ms${
+          agent ? `, agent: ${turns} turns, ${toolCalls} tool calls${clearedResults > 0 ? `, ${clearedResults} results cleared from context` : ''}` : ''
+        })`
       )
     } catch (error) {
       flush()
@@ -288,6 +332,100 @@ export class ChatManager {
     } finally {
       this.active.delete(requestId)
     }
+  }
+
+  /**
+   * Runs one turn's tool calls. Calls that only read run together (up to
+   * MAX_PARALLEL_TOOLS at once); any other call runs alone, after everything
+   * before it, so the order the model gave is kept wherever it can matter.
+   * Results are reported as each call finishes and returned in call order.
+   */
+  private async runTools(
+    agent: AgentRuntime,
+    calls: ToolCallRequest[],
+    round: number,
+    context: ToolContext,
+    requestId: string,
+    send: (event: ChatEvent) => void
+  ): Promise<ToolResult[]> {
+    const results: Array<ToolResult | undefined> = new Array(calls.length)
+    const runOne = async (index: number): Promise<void> => {
+      if (context.signal.aborted) return
+      const call = calls[index]!
+      const started = Date.now()
+      let outcome: { output: string; isError: boolean; outputPath?: string }
+      try {
+        outcome = await agent.execute(call, context)
+      } catch (error) {
+        // `execute` reports failures as results; this guards a group of parallel calls.
+        this.log.warn(`chat ${requestId} tool ${call.name} threw`, error)
+        outcome = { output: error instanceof Error ? error.message : String(error), isError: true }
+      }
+      const durationMs = Date.now() - started
+      const outputPath = outcome.outputPath
+      results[index] = { id: call.id, name: call.name, output: outcome.output, isError: outcome.isError, ref: { round, call: index }, ...(outputPath ? { outputPath } : {}) }
+      send({ requestId, type: 'tool_result', id: call.id, output: outcome.output, isError: outcome.isError, durationMs, ...(outputPath ? { outputPath } : {}) })
+      // An audit line per call: which tool, how it ended, how long, how much. Never its content.
+      this.log.info(
+        `chat ${requestId} tool ${call.name} ${outcome.isError ? 'error' : 'ok'} ${durationMs}ms ${outcome.output.length} chars${outputPath ? ' (full result saved to a file)' : ''}`
+      )
+    }
+
+    let index = 0
+    while (index < calls.length && !context.signal.aborted) {
+      if (!agent.isConcurrencySafe(calls[index]!)) {
+        await runOne(index)
+        index++
+        continue
+      }
+      let end = index
+      while (end < calls.length && agent.isConcurrencySafe(calls[end]!)) end++
+      const first = index
+      await pool(end - first, MAX_PARALLEL_TOOLS, (offset) => runOne(first + offset))
+      index = end
+    }
+    return results.filter((result): result is ToolResult => result !== undefined)
+  }
+
+  /**
+   * Clears the oldest tool results from the request when it nears the model's
+   * threshold, and tells the renderer which ones, so the conversation records
+   * the change and every later request sends the same notes. Returns how many
+   * results were cleared.
+   */
+  private async clearContext(
+    requestId: string,
+    input: StreamRequest,
+    session: AgentSession,
+    budget: ContextBudget,
+    send: (event: ChatEvent) => void,
+    state: { warned: boolean }
+  ): Promise<number> {
+    const outcome = await clearOldToolResults(input, {
+      threshold: budget.threshold,
+      target: Math.floor(budget.threshold * CLEAR_TARGET_RATIO),
+      save: (result) => saveToolOutput(session.outputDir, result.id, result.name, result.output),
+      onSaveError: (result, error) => this.log.warn(`chat ${requestId}: could not save a ${result.name} result before clearing it; it stays in context`, error)
+    })
+    if (!outcome) return 0
+    if (outcome.cleared.length === 0) {
+      if (!state.warned) {
+        this.log.warn(`chat ${requestId}: request is ~${outcome.tokensBefore} tokens (threshold ${budget.threshold}) and no older tool result can be cleared`)
+        state.warned = true
+      }
+      return 0
+    }
+    send({
+      requestId,
+      type: 'context',
+      cleared: outcome.cleared.map((result) => ({ ...result.ref!, outputPath: result.outputPath! })),
+      tokensBefore: outcome.tokensBefore,
+      tokensAfter: outcome.tokensAfter
+    })
+    this.log.info(
+      `chat ${requestId}: cleared ${outcome.cleared.length} tool result(s) from context (~${outcome.tokensBefore} → ~${outcome.tokensAfter} tokens, threshold ${budget.threshold})`
+    )
+    return outcome.cleared.length
   }
 
   stop(requestId: string): void {

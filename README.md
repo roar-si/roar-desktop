@@ -35,10 +35,10 @@ With **Agent** switched on (the button in the message box; new chats start with 
 
 | Tool | What it does |
 |---|---|
-| `read_file` | Reads any file by absolute or relative path (line-numbered, paged with `offset`/`limit`). |
-| `write_file` | Creates or overwrites a file anywhere; parent folders are created. |
-| `edit_file` | Exact-text replacement (unique match or `replace_all`; CRLF files handled). |
-| `list_directory`, `glob`, `grep` | Browse and search anywhere on disk. |
+| `read_file` | Reads any file by absolute or relative path (line-numbered, paged with `offset`/`limit`; a page also stops at the result budget and says where to continue). |
+| `write_file` | Creates or overwrites a file anywhere; parent folders are created. The previous version of an overwritten file is saved first. |
+| `edit_file` | Exact-text replacement (unique match or `replace_all`; CRLF files handled). The previous version is saved first. |
+| `list_directory`, `glob`, `grep` | Browse and search anywhere on disk; `glob` and `grep` page long result lists with `offset`. |
 | `run_command` | Runs any command or multi-line script in a chosen shell, with a timeout, or in the background. |
 | `command_output`, `stop_command` | Read output from and stop background commands (servers, watchers). |
 | `web_search` | Searches the web, news, Wikipedia, GitHub, Stack Overflow, Hacker News or arXiv, with domain, recency and language filters and paging. |
@@ -67,6 +67,21 @@ Shells are detected at startup, and only the ones installed are offered to the m
 - `cmd` built-ins print in the system OEM code page when no console is attached, so characters outside that code page show as `?`. Program output (git, node, …) is decoded as UTF-8. Use PowerShell for full Unicode.
 - **Azure Cloud Shell** connects with your existing Azure sign-in on this computer (`az login` or `Connect-AzAccount`). It keeps one session open, so the working directory and variables persist between commands. Cloud Shell must have been opened once at [shell.azure.com](https://shell.azure.com) to choose its settings.
 - Stopping a reply ends the running command and every process it started. Background commands end when Roar quits.
+
+### How the agent works with its context
+
+Roar gives the model composable tools and faithful observations, and leaves the planning to the model: what to inspect, which tools to combine, what to keep, when to change course and how to check its work. The host's job is to run what the model asks, report exactly what happened, and keep the boundaries below.
+
+- **Parallel reads.** Calls in one turn that only read (`read_file`, `list_directory`, `glob`, `grep`, `command_output`, `web_search`, `web_scrape`, `web_fetch`/`web_crawl` without a save location, and the context tools) run at the same time, up to eight at once. Every call that changes something runs alone, in the order the model gave, after the reads before it. Results go back in call order.
+- **Nothing is cut away.** A tool result longer than the result budget (40,000 characters, or about a tenth of a smaller model's window) is saved in full to a file. The model sees its beginning and end and the file's path, and reads or searches the rest with its ordinary file tools. Commands keep their exit status line, which is printed last. Before, the middle of a long command output was dropped for good.
+- **Clearing old results near the limit.** Within one reply, an agent resends everything it has done on every step. When a request would pass the context threshold (80% of the model's reported window, at most 512K tokens), the oldest tool results — never the three newest rounds — are replaced by a note naming the file that holds each in full, freeing space down to 60% of the threshold so it happens rarely. The calls themselves stay. The change is recorded on the calls in the conversation, so every later request sends exactly the same notes; the tool card shows a *cleared* label and the file. It follows **Compact long chats** in Settings → General.
+- **Provider-native reasoning is kept.** Each model turn is stored as the provider produced it — Anthropic thinking blocks with their signatures, Gemini parts with thought signatures, OpenAI-style `reasoning_content` — and sent back verbatim when the same provider and model continue the conversation, on later turns too (OpenAI-compatible servers get `reasoning_content` back within the current turn only, because servers differ on accepting it in earlier ones). Anthropic models accept a replayed thinking block only while everything before it is unchanged, so each block carries a fingerprint of the request prefix it was produced under (system prompt, the tools as a name-sorted set, earlier messages). From the first block that no longer matches — after a fold, a cleared result, or a changed system prompt — the thinking blocks are left out and the turns' text and tool calls stay; the log names how many were left out. Turns from another model are sent in the canonical form.
+- **A stable prefix.** The agent's system prompt is the same for the whole conversation (its date is the day the conversation started), so the provider's prompt cache and any reasoning bound to the prefix carry over from turn to turn. Requests to Anthropic's own API use automatic prompt caching.
+- **Memory.** Each project has a memory folder that outlasts conversations (chats outside projects share one). The system prompt names it and its index, `MEMORY.md`; the model decides what to read and what to keep there, with the same file tools it uses for everything else.
+- **Recovery.** `write_file` and `edit_file` save the previous version of a file before changing it (up to 50 MB) and name the copy in their result, so the model or the user can undo a change.
+- **Audit trail.** Every call is shown as a card with its arguments, result, duration and any saved file, and is saved with the chat. The main-process log records each call's tool, outcome, duration and size, and every clearing — never arguments or content.
+
+Saved results and previous versions live in the app data folder under `agent/outputs/<chat>/`, created owner-only, and are deleted with the chat. Memory lives under `agent/memory/` and is kept when chats or projects are deleted.
 
 ## Web search and research
 
@@ -139,6 +154,8 @@ The **Analyze** button runs purely static analysis — it reads a file's structu
 - Usage reported by the provider is trusted only for a single-request reply made after the newest fold; agent replies sum several requests, so estimates are used instead.
 - The transcript shows a banner above the early messages: *N earlier messages are summarized for the model* — expandable to read the exact summary the model gets.
 
+Folding works between turns. Within one long agent reply, the oldest tool results are cleared instead (see *How the agent works with its context*): both write down what changed in the conversation, so later requests stay consistent.
+
 **Session recap.** After a turn finishes (or the session goes idle for a moment, such as when a chat is opened), the model that answered writes a single line — at most 120 characters — describing what the session is about and where it stands, shown above the composer. It is generated once per finished turn and never while a reply is streaming; reopening a chat or restarting the app does not write a second recap for the same turn. Both features are on by default under **Settings → General** (*Compact long chats*, *Session recap*).
 
 ## Features
@@ -161,7 +178,8 @@ The **Analyze** button runs purely static analysis — it reads a file's structu
 - Every IPC call is validated against a schema and accepted only from the app's own window.
 - Remote images in model output are not loaded, so a response cannot leak conversation data through an image URL. Links open in your browser.
 - For a provider with no key, Anthropic requests carry no credential. Roar never falls back to credentials found on the machine.
-- Logs never contain keys or message content.
+- Logs never contain keys or message content. For agent tool calls they record the tool, outcome, duration and size only.
+- Tool results the agent saved and its memory stay in the app data folder, in folders created owner-only; nothing is uploaded anywhere except as part of the conversation sent to the chat's own provider.
 
 ## Development
 
@@ -192,6 +210,8 @@ Everything is stored locally in the app data folder (shown in **Settings → Dat
 - `conversations/`: one file per chat.
 - `attachments/`
 - `search/`: the built-in search service's generated settings, secret and caches. Deleting it resets the service; it is recreated on the next launch.
+- `agent/outputs/`: per chat, complete tool results that were too long to show the model in full or were cleared from its context, and previous versions of files the agent changed. Removed with the chat.
+- `agent/memory/`: the agent's memory folders, one per project plus `general` for chats outside projects.
 - `logs/`
 
 To relocate the data folder, set `ROAR_USER_DATA`.

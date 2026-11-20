@@ -80,10 +80,12 @@ export function foldDefinitions(): ToolDefinition[] {
 }
 
 const MAX_UNFOLD_MESSAGES = 200
-/** Characters of originals one call returns; larger spans are read page by page. */
-const MAX_UNFOLD_CHARS = 120_000
-/** Characters of snippets one search returns across every message it reports. */
-const MAX_SEARCH_CHARS = 120_000
+/**
+ * Characters of originals one call returns, and of snippets one search returns,
+ * unless the caller passes the run's own result budget. Larger spans are read
+ * page by page.
+ */
+const DEFAULT_BUDGET_CHARS = 120_000
 /** How long a model-supplied regular expression may run before its worker is stopped. */
 const REGEX_TIMEOUT_MS = 2_000
 
@@ -101,7 +103,7 @@ function missing(foldId: string | undefined): ToolOutcome {
 type UnfoldInput = z.infer<typeof foldInputs.unfold_context>
 type SearchInput = z.infer<typeof foldInputs.search_context>
 
-function unfold(args: UnfoldInput, archives: FoldArchive[] | undefined): ToolOutcome {
+function unfold(args: UnfoldInput, archives: FoldArchive[] | undefined, budget: number, whole: boolean): ToolOutcome {
   const selected = select(args.fold, archives)
   if (selected.length === 0) return missing(args.fold)
   const messages = selected.flatMap((archive) => archive.messages)
@@ -112,17 +114,20 @@ function unfold(args: UnfoldInput, archives: FoldArchive[] | undefined): ToolOut
   }
   // Respect both the message count and the character budget, so one call never
   // returns an unbounded body. A message larger than the whole budget is
-  // trimmed in the middle; the conversation still holds its original.
+  // returned alone and whole when the caller saves long results to a file
+  // (`whole`); otherwise it is trimmed in the middle.
   const page: FoldArchiveMessage[] = []
   let chars = 0
   let trimmed = 0
   for (let index = offset - 1; index < messages.length && page.length < limit; index++) {
     const message = messages[index]!
+    if (message.body.length > budget && whole) {
+      if (page.length === 0) page.push(message)
+      break
+    }
     const body =
-      message.body.length > MAX_UNFOLD_CHARS
-        ? (trimmed++, clipMiddle(message.body, MAX_UNFOLD_CHARS, 'characters omitted; the original is intact'))
-        : message.body
-    if (page.length > 0 && chars + body.length > MAX_UNFOLD_CHARS) break
+      message.body.length > budget ? (trimmed++, clipMiddle(message.body, budget, 'characters omitted; the original is intact')) : message.body
+    if (page.length > 0 && chars + body.length > budget) break
     page.push({ ...message, body })
     chars += body.length
   }
@@ -131,7 +136,7 @@ function unfold(args: UnfoldInput, archives: FoldArchive[] | undefined): ToolOut
   const header =
     trimmed === 0
       ? `${count} restored in full, oldest first.`
-      : `${count} restored, oldest first. ${trimmed} message${trimmed === 1 ? ' is' : 's are'} longer than ${MAX_UNFOLD_CHARS} characters and trimmed in the middle; the originals are intact in the conversation.`
+      : `${count} restored, oldest first. ${trimmed} message${trimmed === 1 ? ' is' : 's are'} longer than ${budget} characters and trimmed in the middle; the originals are intact in the conversation.`
   const nextOffset = offset + page.length
   const footer = nextOffset <= messages.length ? `\n\nContinue with offset ${nextOffset}.` : ''
   return { output: `${header}\n\n${blocks.join('\n\n')}${footer}`, isError: false }
@@ -237,7 +242,8 @@ function describeMatches(
   archives: FoldArchive[],
   found: Array<{ archive: FoldArchive; index: number; span: MatchSpan }>,
   limit: number,
-  contextChars: number
+  contextChars: number,
+  budget: number
 ): ToolOutcome {
   if (count === 0) {
     const messages = archives.reduce((sum, archive) => sum + archive.messages.length, 0)
@@ -249,7 +255,7 @@ function describeMatches(
   let total = 0
   for (const { archive, index, span } of found) {
     total++
-    if (matches.length >= limit || chars >= MAX_SEARCH_CHARS) continue
+    if (matches.length >= limit || chars >= budget) continue
     const message = archive.messages[index]!
     const start = Math.max(0, span.index - contextChars)
     const end = Math.min(message.body.length, span.index + span.length + contextChars)
@@ -257,7 +263,7 @@ function describeMatches(
     const block = `[fold ${archive.id} · message ${index + 1}/${archive.messages.length} · ${message.role}]\n${start > 0 ? '…' : ''}${snippet}${end < message.body.length ? '…' : ''}`
     // Snippets stop at the character budget too, so a search over a very large
     // fold cannot return megabytes; every match is still counted below.
-    if (matches.length > 0 && chars + block.length > MAX_SEARCH_CHARS) continue
+    if (matches.length > 0 && chars + block.length > budget) continue
     matches.push(block)
     chars += block.length
   }
@@ -270,7 +276,7 @@ function describeMatches(
   return { output: `${total} matching message${total === 1 ? '' : 's'}.\n\n${matches.join('\n\n')}${shown}`, isError: false }
 }
 
-async function search(args: SearchInput, archives: FoldArchive[] | undefined): Promise<ToolOutcome> {
+async function search(args: SearchInput, archives: FoldArchive[] | undefined, budget: number): Promise<ToolOutcome> {
   const selected = select(args.fold, archives)
   if (selected.length === 0) return missing(args.fold)
   const expressions: Array<{ archive: FoldArchive; index: number; body: string }> = []
@@ -308,25 +314,39 @@ async function search(args: SearchInput, archives: FoldArchive[] | undefined): P
     count++
     found.push({ ...expressions[position]!, span })
   }
-  return describeMatches(count, args.query, selected, found, limit, contextChars)
+  return describeMatches(count, args.query, selected, found, limit, contextChars, budget)
 }
+
+/** How a fold tool sizes its result: the character budget, and whether a long result is saved to a file. */
+export interface FoldToolBudget {
+  chars: number
+  /** The caller keeps complete results in a file, so one oversized message can be returned whole. */
+  savesLongResults: boolean
+}
+
+const DEFAULT_FOLD_BUDGET: FoldToolBudget = { chars: DEFAULT_BUDGET_CHARS, savesLongResults: false }
 
 export function executeFoldTool(
   name: 'unfold_context',
   input: UnfoldInput,
-  archives: FoldArchive[] | undefined
+  archives: FoldArchive[] | undefined,
+  budget?: FoldToolBudget
 ): Promise<ToolOutcome>
 export function executeFoldTool(
   name: 'search_context',
   input: SearchInput,
-  archives: FoldArchive[] | undefined
+  archives: FoldArchive[] | undefined,
+  budget?: FoldToolBudget
 ): Promise<ToolOutcome>
 export async function executeFoldTool(
   name: FoldToolName,
   input: UnfoldInput | SearchInput,
-  archives: FoldArchive[] | undefined
+  archives: FoldArchive[] | undefined,
+  budget: FoldToolBudget = DEFAULT_FOLD_BUDGET
 ): Promise<ToolOutcome> {
-  return name === 'unfold_context' ? unfold(input as UnfoldInput, archives) : search(input as SearchInput, archives)
+  return name === 'unfold_context'
+    ? unfold(input as UnfoldInput, archives, budget.chars, budget.savesLongResults)
+    : search(input as SearchInput, archives, budget.chars)
 }
 
 /**

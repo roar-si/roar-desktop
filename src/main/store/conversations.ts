@@ -61,7 +61,9 @@ export class ConversationStore {
   constructor(
     private readonly dir: string,
     private readonly attachments: AttachmentStore,
-    private readonly log: Logger
+    private readonly log: Logger,
+    /** Removes data kept elsewhere for a conversation (the agent's saved results and file versions). */
+    private readonly onRemove?: (id: string) => Promise<void>
   ) {}
 
   private file(id: string): string {
@@ -116,6 +118,14 @@ export class ConversationStore {
     this.cache.delete(id)
     await rm(this.file(id), { force: true })
     if (existing) await this.attachments.remove(attachmentIds(existing))
+    if (this.onRemove) {
+      try {
+        await this.onRemove(id)
+      } catch (error) {
+        // The conversation itself is gone; leftover files are not worth failing the delete.
+        this.log.warn(`Could not remove the agent files of conversation ${id}`, error)
+      }
+    }
   }
 
   async removeAll(): Promise<void> {

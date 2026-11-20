@@ -29,6 +29,7 @@ export function toMarkdown(conversation: Conversation): string {
           const fence = '````'
           lines.push(`**Tool: ${call.name}**${call.isError ? ' (failed)' : ''}`, '', `${fence}json`, JSON.stringify(call.input, null, 2), fence, '')
           if (call.output !== undefined) lines.push(`${fence}text`, call.output, fence, '')
+          if (call.outputPath) lines.push(`_Full result saved at ${call.outputPath}_`, '')
         }
       }
     }

@@ -1,8 +1,10 @@
+import { randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { glob, lstat, mkdir, open, readFile, readdir, readlink, stat, writeFile } from 'node:fs/promises'
+import { copyFile, glob, lstat, mkdir, open, readFile, readdir, readlink, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
+import { MAX_RESULT_CHARS } from './output'
 
 /** A failure the model should see as the tool's result. */
 export class ToolError extends Error {
@@ -21,6 +23,8 @@ const MAX_GLOB_RESULTS = 1000
 const DEFAULT_GREP_LIMIT = 500
 const GREP_MAX_FILE_BYTES = 64 * 1024 * 1024
 const GREP_LINE_CHARS = 500
+/** Files up to this size get their previous version saved before an agent write changes them. */
+const MAX_BACKUP_BYTES = 50 * 1024 * 1024
 
 /**
  * Resolves a path the model gave: `~` is the home folder, relative paths are
@@ -73,7 +77,12 @@ function formatSize(bytes: number): string {
 
 /* ───────────── read_file ───────────── */
 
-export async function readFileTool(path: string, offset: number | undefined, limit: number | undefined): Promise<string> {
+/**
+ * Reads a page of a text file. A page ends at `limit` lines or at `maxChars`
+ * characters, whichever comes first, so one read always fits the context it
+ * goes into; the result says where to continue.
+ */
+export async function readFileTool(path: string, offset: number | undefined, limit: number | undefined, maxChars = MAX_RESULT_CHARS): Promise<string> {
   let info
   try {
     info = await stat(path)
@@ -92,6 +101,10 @@ export async function readFileTool(path: string, offset: number | undefined, lim
   const lines: string[] = []
   let lineNumber = 0
   let more = false
+  let chars = 0
+  let budgetReached = false
+  // Room is left for the closing note, so a page with its note fits `maxChars`.
+  const budget = Math.max(200, maxChars - 200)
   const stream = createReadStream(path, { encoding: 'utf8' })
   const reader = createInterface({ input: stream, crlfDelay: Infinity })
   try {
@@ -104,7 +117,14 @@ export async function readFileTool(path: string, offset: number | undefined, lim
       }
       let line = lineNumber === 1 ? raw.replace(/^\uFEFF/, '') : raw
       if (line.length > MAX_LINE_CHARS) line = `${line.slice(0, MAX_LINE_CHARS)}… [line truncated, ${line.length} characters]`
-      lines.push(`${String(lineNumber).padStart(6)}\t${line}`)
+      const numbered = `${String(lineNumber).padStart(6)}\t${line}`
+      if (lines.length > 0 && chars + numbered.length + 1 > budget) {
+        more = true
+        budgetReached = true
+        break
+      }
+      lines.push(numbered)
+      chars += numbered.length + 1
     }
   } catch (error) {
     describeFsError(error, path)
@@ -114,12 +134,38 @@ export async function readFileTool(path: string, offset: number | undefined, lim
   }
   if (lines.length === 0) return `${path} has ${lineNumber} line${lineNumber === 1 ? '' : 's'}; offset ${start} is past the end.`
   const next = start + lines.length
+  if (budgetReached) {
+    return `${lines.join('\n')}\n\n(This page stopped at ${maxChars} characters; the file is ${formatSize(info.size)}. Read again with offset=${next} to continue.)`
+  }
   return more ? `${lines.join('\n')}\n\n(More lines follow. Read again with offset=${next} to continue.)` : lines.join('\n')
+}
+
+/* ───────────── Previous versions ───────────── */
+
+/**
+ * Copies a file the agent is about to change into `backupDir`, so the change
+ * can be undone by the user or by the agent itself. Returns a sentence for the
+ * tool result naming the copy, or saying why there is none.
+ */
+async function backUp(path: string, backupDir: string | undefined): Promise<string> {
+  if (!backupDir) return ''
+  try {
+    const info = await stat(path)
+    if (!info.isFile()) return ''
+    if (info.size > MAX_BACKUP_BYTES) return ` The previous version (${formatSize(info.size)}) was not saved: larger than ${formatSize(MAX_BACKUP_BYTES)}.`
+    await mkdir(backupDir, { recursive: true, mode: 0o700 })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const target = join(backupDir, `${stamp}-${randomBytes(2).toString('hex')}-${basename(path)}`)
+    await copyFile(path, target)
+    return ` Previous version saved at ${target}.`
+  } catch (error) {
+    return ` The previous version could not be saved (${error instanceof Error ? error.message : String(error)}).`
+  }
 }
 
 /* ───────────── write_file ───────────── */
 
-export async function writeFileTool(path: string, content: string): Promise<string> {
+export async function writeFileTool(path: string, content: string, backupDir?: string): Promise<string> {
   let existed = false
   try {
     const info = await stat(path)
@@ -129,6 +175,7 @@ export async function writeFileTool(path: string, content: string): Promise<stri
     if (error instanceof ToolError) throw error
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') describeFsError(error, path)
   }
+  const saved = existed ? await backUp(path, backupDir) : ''
   try {
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, content, 'utf8')
@@ -137,7 +184,7 @@ export async function writeFileTool(path: string, content: string): Promise<stri
   }
   const bytes = Buffer.byteLength(content, 'utf8')
   const lines = content.length === 0 ? 0 : content.split('\n').length
-  return `${existed ? 'Overwrote' : 'Created'} ${path} (${lines} line${lines === 1 ? '' : 's'}, ${formatSize(bytes)}).`
+  return `${existed ? 'Overwrote' : 'Created'} ${path} (${lines} line${lines === 1 ? '' : 's'}, ${formatSize(bytes)}).${saved}`
 }
 
 /* ───────────── edit_file ───────────── */
@@ -160,7 +207,7 @@ function snippetAround(content: string, index: number, length: number): string {
   return shown.join('\n')
 }
 
-export async function editFileTool(path: string, oldString: string, newString: string, replaceAll: boolean): Promise<string> {
+export async function editFileTool(path: string, oldString: string, newString: string, replaceAll: boolean, backupDir?: string): Promise<string> {
   if (oldString === newString) throw new ToolError('old_string and new_string are identical; there is nothing to change.')
   let content: string
   try {
@@ -195,12 +242,13 @@ export async function editFileTool(path: string, oldString: string, newString: s
   const first = content.indexOf(target)
   // Slicing, not String.replace: replacement text containing `$&` or `$1` must stay literal.
   const updated = replaceAll ? content.split(target).join(replacement) : content.slice(0, first) + replacement + content.slice(first + target.length)
+  const saved = await backUp(path, backupDir)
   try {
     await writeFile(path, updated, 'utf8')
   } catch (error) {
     describeFsError(error, path)
   }
-  const summary = `Edited ${path}: replaced ${count} occurrence${count === 1 ? '' : 's'}.`
+  const summary = `Edited ${path}: replaced ${count} occurrence${count === 1 ? '' : 's'}.${saved}`
   return `${summary}\n\n${snippetAround(updated, first, replacement.length)}`
 }
 
@@ -248,7 +296,7 @@ function splitPattern(pattern: string, base: string): { cwd: string; pattern: st
   return { cwd: process.platform === 'win32' && /^[a-zA-Z]:$/.test(root) ? `${root}/` : root, pattern: segments.join('/') }
 }
 
-export async function globTool(pattern: string, base: string, signal: AbortSignal): Promise<string> {
+export async function globTool(pattern: string, base: string, signal: AbortSignal, offset = 0): Promise<string> {
   const split = splitPattern(pattern, base)
   const wantsNoise = [...NOISE_DIRS].some((dir) => split.pattern.includes(dir))
   const matches: Array<{ path: string; mtime: number }> = []
@@ -268,9 +316,11 @@ export async function globTool(pattern: string, base: string, signal: AbortSigna
     describeFsError(error, split.cwd)
   }
   if (matches.length === 0) return `No files match ${pattern} in ${split.cwd}.`
+  if (offset >= total) return `${total} file${total === 1 ? '' : 's'} match ${pattern}; offset ${offset} is past the end.`
   matches.sort((a, b) => b.mtime - a.mtime)
-  const shown = matches.slice(0, MAX_GLOB_RESULTS).map((match) => match.path)
-  const more = total > MAX_GLOB_RESULTS ? `\n… ${total - MAX_GLOB_RESULTS} more matches. Use a narrower pattern.` : ''
+  const shown = matches.slice(offset, offset + MAX_GLOB_RESULTS).map((match) => match.path)
+  const rest = total - offset - shown.length
+  const more = rest > 0 ? `\n… ${rest} more matches (${total} in total). Continue with offset=${offset + shown.length}, or use a narrower pattern.` : ''
   return `${shown.join('\n')}${more}`
 }
 
@@ -284,6 +334,8 @@ export interface GrepOptions {
   outputMode: 'content' | 'files_with_matches' | 'count'
   context: number
   headLimit?: number
+  /** Results to skip, for paging through a long result list. */
+  offset?: number
   multiline: boolean
 }
 
@@ -334,7 +386,9 @@ export async function grepTool(options: GrepOptions, signal: AbortSignal): Promi
   }
   const files: AsyncIterable<string> | string[] = rootInfo.isFile() ? [options.path] : walk(options.path, signal)
   const root = rootInfo.isFile() ? dirname(options.path) : options.path
-  const limit = options.headLimit ?? DEFAULT_GREP_LIMIT
+  const offset = options.offset ?? 0
+  // Results are collected through the requested page; skipped ones are dropped after.
+  const limit = offset + (options.headLimit ?? DEFAULT_GREP_LIMIT)
   const out: string[] = []
   let truncated = false
   let matchedFiles = 0
@@ -397,8 +451,14 @@ export async function grepTool(options: GrepOptions, signal: AbortSignal): Promi
   }
 
   if (out.length === 0) return `No matches for /${options.pattern}/ in ${options.path}.`
-  const shown = out.slice(0, limit)
-  const note = truncated ? `\n\n(Stopped at ${limit} results. Narrow the search with path or glob, or raise head_limit.)` : ''
-  const header = options.outputMode === 'content' ? '' : `${matchedFiles} file${matchedFiles === 1 ? '' : 's'}\n`
+  if (offset >= out.length) return `${out.length} result${out.length === 1 ? '' : 's'} in total; offset ${offset} is past the end.`
+  const shown = out.slice(offset, limit)
+  const range = offset > 0 ? ` (results ${offset + 1}–${offset + shown.length})` : ''
+  const note = truncated
+    ? `\n\n(Stopped at ${limit} results${range}. Continue with offset=${limit}, narrow the search with path or glob, or raise head_limit.)`
+    : offset > 0
+      ? `\n\n(Results ${offset + 1}–${offset + shown.length}; nothing follows.)`
+      : ''
+  const header = options.outputMode === 'content' ? '' : `${matchedFiles} file${matchedFiles === 1 ? '' : 's'}${truncated ? ' so far' : ''}\n`
   return `${header}${shown.join('\n')}${note}`
 }

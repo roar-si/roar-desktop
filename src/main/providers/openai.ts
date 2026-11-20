@@ -14,6 +14,8 @@ import { parseSse } from './sse'
 import { ThinkTagSplitter } from './think'
 import {
   ProviderError,
+  nativeFor,
+  nativeTurn,
   parseExtraBody,
   parseToolArguments,
   textWithInlinedFiles,
@@ -49,7 +51,7 @@ function wireToolCalls(calls: ToolCallRequest[]): Json[] {
   }))
 }
 
-function toWireMessages(message: NormalizedMessage): Json[] {
+function toWireMessages(message: NormalizedMessage, native: NativeTurn | undefined): Json[] {
   if (message.role === 'tool') {
     return message.results.map((result) => ({
       role: 'tool',
@@ -57,7 +59,7 @@ function toWireMessages(message: NormalizedMessage): Json[] {
       content: result.output.length > 0 ? result.output : '(no output)'
     }))
   }
-  if (message.role === 'assistant' && message.native?.protocol === 'openai') return [message.native.data as Json]
+  if (native) return [native.data as Json]
   if (message.role === 'assistant' && message.toolCalls && message.toolCalls.length > 0) {
     const text = textWithInlinedFiles(message)
     return [{ role: 'assistant', content: text.length > 0 ? text : null, tool_calls: wireToolCalls(message.toolCalls) }]
@@ -88,7 +90,14 @@ function wireEffort(effort: ReasoningEffort): string | undefined {
 export function buildOpenAiBody(context: AdapterContext, input: StreamRequest): Json {
   const messages: Json[] = []
   if (input.system.trim().length > 0) messages.push({ role: 'system', content: input.system })
-  for (const message of input.messages) messages.push(...toWireMessages(message))
+  // Servers that stream `reasoning_content` differ on replaying it: some need it
+  // back within a tool loop, some reject it in earlier turns. Native turns are
+  // therefore sent only for the current turn (after the last user message).
+  const currentTurn = input.messages.findLastIndex((message) => message.role === 'user')
+  input.messages.forEach((message, index) => {
+    const native = message.role !== 'tool' && index > currentTurn ? nativeFor(message, 'openai', context, input) : undefined
+    messages.push(...toWireMessages(message, native))
+  })
 
   const body: Json = { model: input.modelId, messages, stream: true }
   if (input.tools && input.tools.length > 0) {
@@ -200,10 +209,10 @@ class ToolCallAccumulator {
 }
 
 /** The turn as the server produced it; `reasoning_content` is echoed for servers that require it. */
-function nativeAssistant(text: string, calls: ToolCallRequest[], reasoning: string, reasoningField: boolean): NativeTurn {
+function nativeAssistant(text: string, calls: ToolCallRequest[], reasoning: string, reasoningField: boolean): Json {
   const message: Json = { role: 'assistant', content: text.length > 0 ? text : null, tool_calls: wireToolCalls(calls) }
   if (reasoningField && reasoning.length > 0) message.reasoning_content = reasoning
-  return { protocol: 'openai', data: message }
+  return message
 }
 
 function toolResult(finish: string | undefined, calls: ToolCallRequest[], native: (calls: ToolCallRequest[]) => NativeTurn): StreamResult {
@@ -246,7 +255,8 @@ export const openAiAdapter: ProviderAdapter = {
       if (chunk.length > 0) emitSplit(splitter.push(chunk))
     }
     const finishContent = (): void => emitSplit(splitter.flush())
-    const native = (calls: ToolCallRequest[]): NativeTurn => nativeAssistant(visibleText, calls, reasoningSoFar, reasoningField)
+    const native = (calls: ToolCallRequest[]): NativeTurn =>
+      nativeTurn('openai', context, input, nativeAssistant(visibleText, calls, reasoningSoFar, reasoningField))
 
     const contentType = response.headers.get('content-type') ?? ''
     if (!contentType.includes('event-stream') && contentType.includes('json')) {

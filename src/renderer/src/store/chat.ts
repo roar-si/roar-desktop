@@ -150,10 +150,23 @@ function historyFor(conversation: Conversation, leafId: string): ChatRequestMess
       role: message.role,
       content: message.content,
       attachments: attachments.length > 0 ? attachments : undefined,
-      rounds: rounds.length > 0 ? rounds : undefined
+      rounds: rounds.length > 0 ? rounds : undefined,
+      native: message.role === 'assistant' ? message.native : undefined
     })
   }
   return history
+}
+
+/** Marks one tool call in a reply as cleared from the model's context. */
+function markCleared(message: Message, round: number, call: number, outputPath: string): Message {
+  const target = message.rounds?.[round]?.calls[call]
+  if (!target || !message.rounds) return message
+  return {
+    ...message,
+    rounds: message.rounds.map((item, roundIndex) =>
+      roundIndex !== round ? item : { ...item, calls: item.calls.map((entry, callIndex) => (callIndex === call ? { ...entry, cleared: true, outputPath } : entry)) }
+    )
+  }
 }
 
 export const useChat = create<ChatStore>((set, get) => {
@@ -279,7 +292,12 @@ export const useChat = create<ChatStore>((set, get) => {
           reasoning: undefined,
           rounds: [
             ...(message.rounds ?? []),
-            { text: message.content, reasoning: message.reasoning || undefined, calls: event.calls.map((call) => ({ ...call })) }
+            {
+              text: message.content,
+              reasoning: message.reasoning || undefined,
+              calls: event.calls.map((call) => ({ ...call })),
+              ...(event.native ? { native: event.native } : {})
+            }
           ]
         }))
         break
@@ -288,16 +306,34 @@ export const useChat = create<ChatStore>((set, get) => {
           ...message,
           rounds: message.rounds?.map((round) => ({
             ...round,
-            calls: round.calls.map((call) => (call.id === event.id && call.output === undefined ? { ...call, output: event.output, isError: event.isError } : call))
+            calls: round.calls.map((call) =>
+              call.id === event.id && call.output === undefined
+                ? {
+                    ...call,
+                    output: event.output,
+                    isError: event.isError,
+                    ...(event.outputPath ? { outputPath: event.outputPath } : {}),
+                    ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {})
+                  }
+                : call
+            )
           }))
         }))
+        break
+      case 'context':
+        // Recorded on the calls themselves, so every later request sends the same notes.
+        for (const entry of event.cleared) {
+          patchMessage(stream.conversationId, entry.messageId ?? stream.messageId, (message) => markCleared(message, entry.round, entry.call, entry.outputPath))
+        }
+        api.app.log('info', `Cleared ${event.cleared.length} tool result(s) from the model's context (~${event.tokensBefore} → ~${event.tokensAfter} tokens)`)
         break
       case 'done':
         finishStream(stream, (message) => ({
           ...settleCalls(message),
           status: 'complete',
           finishReason: event.finishReason,
-          finishDetail: event.detail
+          finishDetail: event.detail,
+          ...(event.native ? { native: event.native } : {})
         }))
         break
       case 'error':
@@ -564,7 +600,8 @@ export const useChat = create<ChatStore>((set, get) => {
     set((state) => ({ streaming: { ...state.streaming, [conversationId]: requestId } }))
     void persist(conversationId)
 
-    const folds = foldsForPath(pathTo(current, parentId), current.folds)
+    const path = pathTo(current, parentId)
+    const folds = foldsForPath(path, current.folds)
     try {
       await api.chat.start({
         requestId,
@@ -573,7 +610,15 @@ export const useChat = create<ChatStore>((set, get) => {
         system: current.systemPrompt,
         messages: historyFor(current, parentId),
         params: current.params,
-        agent: current.agent ? { cwd: projectById(app, current.projectId)?.rootPath ?? null } : undefined,
+        agent: current.agent
+          ? {
+              cwd: projectById(app, current.projectId)?.rootPath ?? null,
+              conversationId,
+              projectId: current.projectId,
+              startedAt: current.createdAt,
+              manageContext: app.settings.autoCompact
+            }
+          : undefined,
         context: folds.length > 0 ? { folds } : undefined
       })
     } catch (error) {

@@ -2,6 +2,8 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import {
   DEFAULT_PARAMS,
   DEFAULT_SETTINGS,
+  chatRequestSchema,
+  conversationSchema,
   type ChatEvent,
   type ChatRequest,
   type Conversation,
@@ -497,5 +499,75 @@ describe('automatic context in the chat store', () => {
     emit!({ requestId: request.requestId, type: 'done', finishReason: 'stop' })
     await until(() => useChat.getState().streaming.c3 === undefined)
     expect(useChat.getState().structure).toBe(afterSend)
+  }, 20_000)
+})
+
+describe('agent state in the chat store', () => {
+  /** A short agent chat whose one reply made a tool call. */
+  function agentConversation(): Conversation {
+    const user = message(0, null, 'user', 'look around')
+    const reply: Message = {
+      ...message(1, 'm0', 'assistant', 'Done.'),
+      rounds: [{ text: '', calls: [{ id: 'old1', name: 'read_file', input: { path: 'a' }, output: 'aaa', isError: false }] }]
+    }
+    return { ...longConversation('c9', 0), title: 'Agent chat', agent: true, createdAt: 5, messages: { m0: user, m1: reply }, leafId: 'm1' }
+  }
+
+  it('records native turns, saved results and cleared calls, and sends them back with the next request', async () => {
+    saved = [agentConversation()]
+    await useChat.getState().open('c9')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    expect(await useChat.getState().send('continue', [])).toBe(true)
+    const request = started.at(-1)!
+    // The run knows its conversation, the memory scope, and a start date that never changes.
+    expect(request.agent).toEqual({ cwd: null, conversationId: 'c9', projectId: null, startedAt: 5, manageContext: true })
+
+    const roundNative = { protocol: 'openai' as const, providerId: 'p1', modelId: 'm1', data: { role: 'assistant', content: null, reasoning_content: 'why' } }
+    const finalNative = { protocol: 'openai' as const, providerId: 'p1', modelId: 'm1', prefix: 'abc', data: { role: 'assistant', content: 'All set.' } }
+    emit!({ requestId: request.requestId, type: 'round', calls: [{ id: 'n1', name: 'grep', input: { pattern: 'x' } }], native: roundNative })
+    emit!({ requestId: request.requestId, type: 'tool_result', id: 'n1', output: 'preview', isError: false, outputPath: '/tmp/full.txt', durationMs: 42 })
+    emit!({
+      requestId: request.requestId,
+      type: 'context',
+      cleared: [
+        { messageId: 'm1', round: 0, call: 0, outputPath: '/tmp/old1.txt' },
+        { round: 0, call: 0, outputPath: '/tmp/full.txt' },
+        // A reference that no longer exists is ignored.
+        { messageId: 'm1', round: 7, call: 0, outputPath: '/tmp/none.txt' }
+      ],
+      tokensBefore: 100,
+      tokensAfter: 50
+    })
+    emit!({ requestId: request.requestId, type: 'text', delta: 'All set.' })
+    emit!({ requestId: request.requestId, type: 'done', finishReason: 'stop', native: finalNative })
+    await until(() => useChat.getState().streaming.c9 === undefined)
+
+    const conversation = useChat.getState().conversations.c9!
+    expect(conversation.messages.m1!.rounds![0]!.calls[0]).toMatchObject({ id: 'old1', output: 'aaa', cleared: true, outputPath: '/tmp/old1.txt' })
+    const reply = conversation.messages[conversation.leafId!]!
+    expect(reply.native).toEqual(finalNative)
+    expect(reply.rounds![0]!.native).toEqual(roundNative)
+    expect(reply.rounds![0]!.calls[0]).toEqual({ id: 'n1', name: 'grep', input: { pattern: 'x' }, output: 'preview', isError: false, outputPath: '/tmp/full.txt', durationMs: 42, cleared: true })
+    // What is saved to disk passes the same validation the main process applies.
+    await until(() => saved.find((item) => item.id === 'c9')?.messages[reply.id]?.native !== undefined)
+    expect(() => conversationSchema.parse(saved.find((item) => item.id === 'c9'))).not.toThrow()
+
+    expect(await useChat.getState().send('again', [])).toBe(true)
+    const next = started.at(-1)!
+    expect(() => chatRequestSchema.parse(next)).not.toThrow()
+    const replayed = next.messages.find((item) => item.id === reply.id)!
+    expect(replayed.native).toEqual(finalNative)
+    expect(replayed.rounds![0]!.native).toEqual(roundNative)
+    expect(replayed.rounds![0]!.calls[0]).toMatchObject({ cleared: true, outputPath: '/tmp/full.txt' })
+    expect(next.messages.find((item) => item.id === 'm1')!.rounds![0]!.calls[0]).toMatchObject({ cleared: true, outputPath: '/tmp/old1.txt' })
+  }, 20_000)
+
+  it('turns context management off with automatic compaction', async () => {
+    useApp.setState({ settings: { ...DEFAULT_SETTINGS, autoTitle: false, autoCompact: false } })
+    saved = [agentConversation()]
+    await useChat.getState().open('c9')
+    expect(await useChat.getState().send('continue', [])).toBe(true)
+    expect(started.at(-1)!.agent?.manageContext).toBe(false)
   }, 20_000)
 })

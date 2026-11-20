@@ -1,11 +1,15 @@
+import { createHash, type Hash } from 'node:crypto'
 import Anthropic from '@anthropic-ai/sdk'
 import type { FinishReason, ModelInfo, ReasoningEffort } from '@shared/schemas'
 import { asRecord, tokenCount } from './http'
 import {
   ProviderError,
+  nativeFor,
+  nativeTurn,
   parseExtraBody,
   textWithInlinedFiles,
   type AdapterContext,
+  type NativeTurn,
   type NormalizedMessage,
   type ProviderAdapter,
   type StreamEmit,
@@ -65,7 +69,13 @@ export function createAnthropicClient(context: AdapterContext): Anthropic {
   })
 }
 
-function toMessageParam(message: NormalizedMessage): Anthropic.MessageParam {
+/**
+ * Prefix fingerprints of native turns, keyed by the request message built for
+ * each. Undefined means the turn carries none and cannot be verified.
+ */
+type Bindings = WeakMap<Anthropic.MessageParam, string | undefined>
+
+function toMessageParam(message: NormalizedMessage, native: NativeTurn | undefined, bindings: Bindings): Anthropic.MessageParam {
   if (message.role === 'tool') {
     return {
       role: 'user',
@@ -81,8 +91,10 @@ function toMessageParam(message: NormalizedMessage): Anthropic.MessageParam {
   }
   const text = textWithInlinedFiles(message)
   if (message.role === 'assistant') {
-    if (message.native?.protocol === 'anthropic') {
-      return { role: 'assistant', content: message.native.data as Anthropic.ContentBlockParam[] }
+    if (native) {
+      const param: Anthropic.MessageParam = { role: 'assistant', content: native.data as Anthropic.ContentBlockParam[] }
+      bindings.set(param, native.prefix)
+      return param
     }
     if (!message.toolCalls || message.toolCalls.length === 0) return { role: 'assistant', content: text }
     const blocks: Anthropic.ContentBlockParam[] = text.length > 0 ? [{ type: 'text', text }] : []
@@ -123,9 +135,12 @@ function hasToolResult(message: Anthropic.MessageParam): boolean {
   return typeof message.content !== 'string' && message.content.some((block) => block.type === 'tool_result')
 }
 
-function toMessageParams(messages: NormalizedMessage[]): Anthropic.MessageParam[] {
+function toMessageParams(context: AdapterContext, input: StreamRequest, bindings: Bindings): Anthropic.MessageParam[] {
   const merged: Anthropic.MessageParam[] = []
-  for (const message of messages.map(toMessageParam)) {
+  const params = input.messages.map((message) =>
+    toMessageParam(message, message.role === 'tool' ? undefined : nativeFor(message, 'anthropic', context, input), bindings)
+  )
+  for (const message of params) {
     const previous = merged.at(-1)
     if (previous && previous.role === message.role && (hasToolResult(previous) || hasToolResult(message))) {
       previous.content = [...asBlocks(previous.content), ...asBlocks(message.content)]
@@ -148,6 +163,83 @@ function nativeBlocks(content: Anthropic.ContentBlock[]): Anthropic.ContentBlock
   return blocks
 }
 
+/* ───────────── Thinking-block binding ───────────── */
+
+function isThinking(block: Anthropic.ContentBlockParam): boolean {
+  return block.type === 'thinking' || block.type === 'redacted_thinking'
+}
+
+/**
+ * A running fingerprint of a request prefix, as the Messages API binds a
+ * thinking block to it: the system prompt, the tools as a name-sorted set, and
+ * every earlier message. Thinking blocks themselves are not part of a prefix,
+ * so removing them never changes a fingerprint.
+ */
+class PrefixHash {
+  private readonly hash: Hash
+
+  constructor(system: Anthropic.MessageStreamParams['system'], tools: Anthropic.MessageStreamParams['tools']) {
+    // Toolsets carry no name; their type identifies them.
+    const key = (tool: Anthropic.ToolUnion): string => ('name' in tool && typeof tool.name === 'string' ? tool.name : tool.type)
+    const sorted = [...(tools ?? [])].sort((a, b) => key(a).localeCompare(key(b)))
+    this.hash = createHash('sha256').update(JSON.stringify({ system: system ?? null, tools: sorted }))
+  }
+
+  add(message: Anthropic.MessageParam): void {
+    const content = typeof message.content === 'string' ? message.content : message.content.filter((block) => !isThinking(block))
+    this.hash.update('\n').update(JSON.stringify({ role: message.role, content }))
+  }
+
+  digest(): string {
+    return this.hash.copy().digest('hex')
+  }
+}
+
+/** The fingerprint a turn produced by this request is bound to. */
+export function anthropicPrefix(body: Anthropic.MessageStreamParams): string {
+  const hash = new PrefixHash(body.system, body.tools)
+  for (const message of body.messages) hash.add(message)
+  return hash.digest()
+}
+
+/**
+ * Current models accept a replayed thinking block only while everything
+ * before it is unchanged (the system prompt, the tools, every earlier message);
+ * a block replayed after an edit is rejected. Each replayed block is checked
+ * against the fingerprint recorded when it was produced. From the first block
+ * that no longer matches (the system prompt or tools changed, a fold or a
+ * cleared tool result rewrote history) every thinking block is left out: a
+ * trailing run of removed blocks keeps the request valid, and because the
+ * check is a pure function of what is sent, every later request leaves out the
+ * same blocks and keeps the same prefix.
+ */
+function keepBoundThinking(body: Anthropic.MessageStreamParams, bindings: Bindings): { kept: number; dropped: number } {
+  const hash = new PrefixHash(body.system, body.tools)
+  let broken = false
+  let kept = 0
+  let dropped = 0
+  body.messages = body.messages.map((message) => {
+    let sent = message
+    if (message.role === 'assistant' && typeof message.content !== 'string' && message.content.some(isThinking)) {
+      if (!broken) {
+        const expected = bindings.get(message)
+        if (expected === undefined || expected !== hash.digest()) broken = true
+      }
+      const count = message.content.filter(isThinking).length
+      if (broken) {
+        const content = message.content.filter((block) => !isThinking(block))
+        sent = { role: 'assistant', content: content.length > 0 ? content : [{ type: 'text', text: '(no response text)' }] }
+        dropped += count
+      } else {
+        kept += count
+      }
+    }
+    hash.add(sent)
+    return sent
+  })
+  return { kept, dropped }
+}
+
 export function buildAnthropicParams(context: AdapterContext, input: StreamRequest): Anthropic.MessageStreamParams {
   const { params, model } = input
   const effort = params.reasoningEffort === 'default' ? null : params.reasoningEffort
@@ -155,10 +247,11 @@ export function buildAnthropicParams(context: AdapterContext, input: StreamReque
   const maxTokens =
     params.maxTokens ?? (model?.maxOutputTokens ? Math.min(model.maxOutputTokens, PREFERRED_MAX_TOKENS) : FALLBACK_MAX_TOKENS)
 
+  const bindings: Bindings = new WeakMap()
   const body: Anthropic.MessageStreamParams = {
     model: input.modelId,
     max_tokens: maxTokens,
-    messages: toMessageParams(input.messages)
+    messages: toMessageParams(context, input, bindings)
   }
   if (input.system.trim().length > 0) body.system = input.system
   if (input.tools && input.tools.length > 0) {
@@ -186,10 +279,21 @@ export function buildAnthropicParams(context: AdapterContext, input: StreamReque
   const effortSupported = model?.effortLevels ? model.effortLevels.includes(effort ?? '') : !knowsCapabilities
   if (effort !== null && effortSupported) body.output_config = { effort }
 
-  return { ...body, ...parseExtraBody(context.provider) } as Anthropic.MessageStreamParams
+  // An agent run resends the whole conversation on every step. Automatic
+  // caching moves the cache breakpoint to the newest block, so each step pays
+  // only for what it appended. Compatible gateways may not know the field, so
+  // it is sent to Anthropic's own API only (a gateway can get it via extra body).
+  if (isOfficialHost(context.provider.baseUrl)) body.cache_control = { type: 'ephemeral' }
+
+  const final = { ...body, ...parseExtraBody(context.provider) } as Anthropic.MessageStreamParams
+  const { kept, dropped } = keepBoundThinking(final, bindings)
+  if (dropped > 0) {
+    context.log?.info(`anthropic: sent ${kept} earlier thinking block(s); left out ${dropped} whose conversation prefix has changed since`)
+  }
+  return final
 }
 
-function finishFrom(message: Anthropic.Message): StreamResult {
+function finishFrom(message: Anthropic.Message, native: (blocks: Anthropic.ContentBlockParam[]) => NativeTurn): StreamResult {
   const reason = message.stop_reason
   if (reason === 'refusal') {
     const details = message.stop_details
@@ -204,7 +308,7 @@ function finishFrom(message: Anthropic.Message): StreamResult {
       .filter((block): block is Anthropic.ToolUseBlock => block.type === 'tool_use')
       .map((block) => ({ id: block.id, name: block.name, input: (block.input ?? {}) as Record<string, unknown> }))
     if (toolCalls.length > 0) {
-      return { finishReason: 'stop', toolCalls, native: { protocol: 'anthropic', data: nativeBlocks(message.content) } }
+      return { finishReason: 'stop', toolCalls, native: native(nativeBlocks(message.content)) }
     }
   }
   let finishReason: FinishReason = 'other'
@@ -212,6 +316,12 @@ function finishFrom(message: Anthropic.Message): StreamResult {
   else if (reason === 'max_tokens') finishReason = 'length'
   if (reason === 'model_context_window_exceeded') {
     return { finishReason: 'length', detail: "The conversation exceeded the model's context window." }
+  }
+  // A finished answer keeps its thinking for the turns that follow. Without
+  // thinking blocks the canonical text is the same turn, so nothing is kept.
+  if ((reason === 'end_turn' || reason === 'stop_sequence') && message.content.some((block) => block.type === 'thinking' || block.type === 'redacted_thinking')) {
+    const blocks = nativeBlocks(message.content)
+    if (!blocks.some((block) => block.type === 'tool_use')) return { finishReason, native: native(blocks) }
   }
   return { finishReason }
 }
@@ -245,7 +355,9 @@ export const anthropicAdapter: ProviderAdapter = {
   async stream(context: AdapterContext, input: StreamRequest, emit: StreamEmit): Promise<StreamResult> {
     const client = createAnthropicClient(context)
     try {
-      const stream = client.messages.stream(buildAnthropicParams(context, input), { signal: context.signal })
+      const params = buildAnthropicParams(context, input)
+      const prefix = anthropicPrefix(params)
+      const stream = client.messages.stream(params, { signal: context.signal })
       for await (const event of stream) {
         if (event.type !== 'content_block_delta') continue
         if (event.delta.type === 'text_delta') emit({ type: 'text', delta: event.delta.text })
@@ -263,7 +375,7 @@ export const anthropicAdapter: ProviderAdapter = {
           cachedTokens: cacheRead > 0 ? cacheRead : undefined
         }
       })
-      return finishFrom(message)
+      return finishFrom(message, (blocks) => nativeTurn('anthropic', context, input, blocks, prefix))
     } catch (error) {
       throw translate(error)
     }
