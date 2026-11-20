@@ -390,6 +390,9 @@ export function registerIpc(deps: IpcDependencies): void {
   handle(IPC.chatApprove, z.tuple([idSchema, idSchema, z.boolean()]), ([requestId, approvalId, approved]) => chat.approve(requestId, approvalId, approved))
   handle(IPC.chatChangeDiff, z.tuple([idSchema, z.string().min(1).max(4096)]), ([reviewId, path]) => chat.changeDiff(reviewId, path))
   handle(IPC.chatUndoChange, z.tuple([idSchema, z.string().min(1).max(4096)]), ([reviewId, path]) => chat.undoChange(reviewId, path))
+  handle(IPC.chatRevertPart, z.tuple([idSchema, z.string().min(1).max(4096), z.string().max(4_000_000), z.string().max(4_000_000)]), ([reviewId, path, expected, next]) =>
+    chat.revertPart(reviewId, path, expected, next)
+  )
 
   handle(IPC.previewCreate, z.tuple([z.string().max(5_000_000)]), ([html]) => previews.create(html))
 }

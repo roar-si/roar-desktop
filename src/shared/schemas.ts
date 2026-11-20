@@ -271,7 +271,14 @@ export const reviewFileSchema = z.object({
   /** Copy of the previous content under the app's agent output folder; absent for a new file. */
   backupPath: z.string().max(4096).optional(),
   /** The tool created this file, so undoing removes it. */
-  created: z.boolean()
+  created: z.boolean(),
+  /**
+   * The reader's decision on this change: kept as written, or undone (the
+   * previous content restored, or the created file moved away). `expired`: the
+   * app closed before a decision, so the change stayed as written and its
+   * controls ended with that run. Absent while the change still waits for review.
+   */
+  decision: z.enum(['kept', 'restored', 'removed', 'expired']).optional()
 })
 export type ReviewFile = z.infer<typeof reviewFileSchema>
 
@@ -467,6 +474,12 @@ export interface ConversationMeta {
   pinned: boolean
   messageCount: number
   projectId: string | null
+  /** The session runs with tools on this computer. */
+  agent: boolean
+  /** Changed files on the shown branch still waiting for keep or undo. */
+  pendingReview: number
+  /** The latest reply on the shown branch failed. */
+  failed: boolean
 }
 
 export interface SearchHit {
@@ -492,6 +505,70 @@ export type Accent = z.infer<typeof accentSchema>
 export const searchBackendSchema = z.enum(['builtin', 'custom'])
 export type SearchBackend = z.infer<typeof searchBackendSchema>
 
+/** The two workbench experiences: agent sessions first, or files first. */
+export const workbenchSchema = z.enum(['agents', 'editor'])
+export type Workbench = z.infer<typeof workbenchSchema>
+
+/** The most agent sessions shown side by side. */
+export const MAX_TILES = 4
+
+const ratio = z.number().min(0.15).max(0.85)
+
+/**
+ * The arrangement of the workbench, restored on the next launch. Every field
+ * falls back to its default on its own, so one bad value (an older version's
+ * file, a hand edit) never costs the rest of the arrangement, or the settings.
+ */
+export const layoutSchema = z.object({
+  workbench: workbenchSchema.catch('agents'),
+  sidebarWidth: z.number().int().min(200).max(480).catch(272),
+  agents: z
+    .object({
+      /** The session in each tile, left to right then top to bottom; null is the new-session draft. */
+      tiles: z.array(z.string().min(1).max(128).nullable()).min(1).max(MAX_TILES).catch([null]),
+      focused: z.number().int().min(0).max(MAX_TILES - 1).catch(0),
+      maximized: z.boolean().catch(false),
+      /** Width of the first column, as a share of the tile area. */
+      columnRatio: ratio.catch(0.5),
+      /** Height of the first row, as a share of the tile area. */
+      rowRatio: ratio.catch(0.5),
+      reviewOpen: z.boolean().catch(true),
+      reviewWidth: z.number().int().min(280).max(960).catch(380)
+    })
+    .catch({ tiles: [null], focused: 0, maximized: false, columnRatio: 0.5, rowRatio: 0.5, reviewOpen: true, reviewWidth: 380 }),
+  editor: z
+    .object({
+      /** Folders open in the explorer, by absolute path, so they are granted again on launch. */
+      // Too many entries are trimmed, not discarded: the newest folders are kept.
+      roots: z
+        .array(z.string().min(1).max(4096))
+        .transform((list) => list.slice(-16))
+        .catch([]),
+      activeRoot: z.string().max(4096).nullable().catch(null),
+      /** Open tabs of each editor group (one or two groups). */
+      groups: z
+        .array(
+          z.object({
+            tabs: z
+              .array(z.object({ root: z.string().min(1).max(4096), path: z.string().min(1).max(4096) }))
+              .transform((list) => list.slice(0, 40)),
+            active: z.number().int().min(0).max(39)
+          })
+        )
+        .min(1)
+        .max(2)
+        .catch([{ tabs: [], active: 0 }]),
+      focusedGroup: z.number().int().min(0).max(1).catch(0),
+      groupRatio: ratio.catch(0.5),
+      agentOpen: z.boolean().catch(true),
+      agentWidth: z.number().int().min(300).max(960).catch(420)
+    })
+    .catch({ roots: [], activeRoot: null, groups: [{ tabs: [], active: 0 }], focusedGroup: 0, groupRatio: 0.5, agentOpen: true, agentWidth: 420 })
+})
+export type Layout = z.infer<typeof layoutSchema>
+
+export const DEFAULT_LAYOUT: Layout = layoutSchema.parse({ agents: {}, editor: {} })
+
 export const settingsSchema = z.object({
   theme: z.enum(['system', 'light', 'dark']),
   accent: accentSchema,
@@ -501,6 +578,8 @@ export const settingsSchema = z.object({
   defaultModel: modelRefSchema.nullable(),
   defaultSystemPrompt: z.string().max(200_000),
   sidebarOpen: z.boolean(),
+  /** How the workbench is arranged; restored on launch. */
+  layout: layoutSchema.catch(() => structuredClone(DEFAULT_LAYOUT)),
   /** New chats start in agent mode. */
   agentByDefault: z.boolean(),
   /** Fold earlier turns into a summary when a chat reaches the context threshold. */
@@ -524,7 +603,7 @@ export const settingsSchema = z.object({
   agentScope: z.enum(['workspace', 'unrestricted']),
   /** Ask before running a command that can destroy data outside version control. */
   confirmDestructive: z.boolean(),
-  /** Index workspace folders (project folders and folders opened in the files panel) for codebase search. */
+  /** Index workspace folders (project folders and folders opened in the Explorer) for codebase search. */
   codebaseIndexing: z.boolean(),
   /**
    * Where semantic search gets its embeddings: `local` runs the bundled model
@@ -554,6 +633,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultModel: null,
   defaultSystemPrompt: '',
   sidebarOpen: true,
+  layout: DEFAULT_LAYOUT,
   agentByDefault: true,
   autoCompact: true,
   autoRecap: true,
@@ -752,7 +832,7 @@ export interface WorkspaceSearchHit {
 
 export type CodebaseIndexState = 'idle' | 'scanning' | 'indexing' | 'embedding' | 'ready' | 'paused' | 'error' | 'disabled'
 
-/** One workspace's index, as the files panel and settings show it. */
+/** One workspace's index, as the Explorer and settings show it. */
 export interface CodebaseStatus {
   /** The workspace folder (absolute). */
   root: string

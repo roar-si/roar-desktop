@@ -1,0 +1,98 @@
+import { Bot, Code2, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, Search } from 'lucide-react'
+import type { Workbench } from '@shared/schemas'
+import { cn } from '@/lib/utils'
+import { useApp } from '@/store/app'
+import { useChat } from '@/store/chat'
+import { useWorkspace, isDirty } from '@/store/workspace'
+import { useLayout, workbench } from '@/store/workbench'
+import { IconButton, Kbd, Logo } from './ui'
+
+function SwitchButton({ id, label, icon, badge }: { id: Workbench; label: string; icon: React.ReactNode; badge?: React.ReactNode }) {
+  const current = useLayout((layout) => layout.workbench)
+  const active = current === id
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      onClick={() => workbench.set(id)}
+      data-testid={`workbench-${id}`}
+      title={`${label} (Ctrl+E switches)`}
+      className={cn(
+        'flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] transition-colors',
+        active ? 'bg-elevated font-medium text-fg shadow-[0_0_0_1px_var(--line)]' : 'text-muted hover:text-fg'
+      )}
+    >
+      {icon}
+      {label}
+      {badge}
+    </button>
+  )
+}
+
+/**
+ * The window's top edge: the sidebar toggle, the switch between the agents and
+ * editor workbenches, and the command centre. The rest of the bar drags the window.
+ */
+export function TitleBar() {
+  const platform = useApp((state) => state.info?.platform)
+  const sidebarOpen = useApp((state) => state.settings.sidebarOpen)
+  const updateSettings = useApp((state) => state.updateSettings)
+  const setPalette = useApp((state) => state.setPalette)
+  const mode = useLayout((layout) => layout.workbench)
+  const reviewOpen = useLayout((layout) => layout.agents.reviewOpen)
+  const agentOpen = useLayout((layout) => layout.editor.agentOpen)
+  const running = useChat((state) => Object.keys(state.streaming).length)
+  const unsaved = useWorkspace((state) => Object.values(state.docs).filter(isDirty).length)
+  const mac = platform === 'darwin'
+  const rightOpen = mode === 'agents' ? reviewOpen : agentOpen
+
+  return (
+    <header className={cn('drag flex h-10 shrink-0 items-center gap-2 border-b border-line bg-surface', mac ? 'pl-20' : 'pl-2.5', mac ? 'pr-2.5' : 'pr-[148px]')}>
+      {mac ? null : <Logo className="size-5 shrink-0" />}
+      <IconButton
+        label={sidebarOpen ? 'Hide sidebar (Ctrl+B)' : 'Show sidebar (Ctrl+B)'}
+        size="sm"
+        onClick={() => void updateSettings({ sidebarOpen: !sidebarOpen })}
+        data-testid="toggle-sidebar"
+      >
+        {sidebarOpen ? <PanelLeftClose className="size-4" /> : <PanelLeft className="size-4" />}
+      </IconButton>
+      <div role="tablist" aria-label="Workbench" className="no-drag flex items-center gap-0.5 rounded-lg bg-hover p-0.5">
+        <SwitchButton
+          id="agents"
+          label="Agents"
+          icon={<Bot className="size-3.5" />}
+          badge={running > 0 ? <span className="flex size-4 items-center justify-center rounded-full bg-accent text-[10px] font-semibold text-accent-fg tabular-nums" aria-label={`${running} running`}>{running}</span> : null}
+        />
+        <SwitchButton
+          id="editor"
+          label="Editor"
+          icon={<Code2 className="size-3.5" />}
+          badge={unsaved > 0 ? <span className="size-1.5 rounded-full bg-accent" aria-label={`${unsaved} unsaved`} /> : null}
+        />
+      </div>
+      <div className="flex min-w-0 flex-1 justify-center">
+        <button
+          type="button"
+          onClick={() => setPalette(true)}
+          data-testid="command-centre"
+          className="no-drag flex h-7 w-full max-w-md min-w-0 items-center gap-2 rounded-md border border-line bg-bg/60 px-2.5 text-[12.5px] text-subtle transition-colors hover:border-line-strong hover:text-muted"
+        >
+          <Search className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate text-left">Search sessions, files and commands</span>
+          <Kbd>Ctrl K</Kbd>
+        </button>
+      </div>
+      <IconButton
+        label={mode === 'agents' ? (reviewOpen ? 'Hide review (Ctrl+Shift+R)' : 'Show review (Ctrl+Shift+R)') : agentOpen ? 'Hide agent (Ctrl+L)' : 'Show agent (Ctrl+L)'}
+        size="sm"
+        active={rightOpen}
+        onClick={() => (mode === 'agents' ? workbench.toggleReview() : workbench.toggleAgentPane())}
+        data-testid="toggle-right-pane"
+      >
+        {rightOpen ? <PanelRightClose className="size-4" /> : <PanelRight className="size-4" />}
+      </IconButton>
+    </header>
+  )
+}

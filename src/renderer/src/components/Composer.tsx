@@ -1,11 +1,13 @@
-import { ArrowUp, Brain, Check, ChevronDown, Paperclip, Square, Terminal, UserRound, X } from 'lucide-react'
+import { ArrowUp, Brain, Check, ChevronDown, Paperclip, SlidersHorizontal, Square, Terminal, UserRound, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
-import type { Attachment, ReasoningEffort } from '@shared/schemas'
+import { DEFAULT_PARAMS, type Attachment, type ReasoningEffort } from '@shared/schemas'
 import { api, cn, errorMessage, logError } from '@/lib/utils'
 import { findModel, useApp } from '@/store/app'
-import { useActiveConfig, useChat } from '@/store/chat'
-import { NEW_CHAT_KEY, useComposer } from '@/store/composer'
+import { useChat, useSessionConfig } from '@/store/chat'
+import { composerKey, useComposer } from '@/store/composer'
 import { PendingAttachments } from './Attachments'
+import { ModelPicker } from './ModelPicker'
+import { SessionSettings } from './SessionSettings'
 import { Popover } from './ui'
 
 const EMPTY: Attachment[] = []
@@ -22,8 +24,10 @@ const EFFORTS: Array<{ value: ReasoningEffort; label: string; hint: string }> = 
   { value: 'max', label: 'Max', hint: 'No limit on thinking' }
 ]
 
-function EffortControl() {
-  const config = useActiveConfig()
+const TOOL = 'flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[12.5px] transition-colors hover:bg-hover'
+
+function EffortControl({ session }: { session: string | null }) {
+  const config = useSessionConfig(session)
   const providers = useApp((state) => state.providers)
   const updateConfig = useChat((state) => state.updateConfig)
   const option = findModel(providers, config.model)
@@ -37,14 +41,12 @@ function EffortControl() {
         <button
           type="button"
           {...props}
-          title="Reasoning effort"
-          className={cn(
-            'flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12.5px] transition-colors hover:bg-hover',
-            config.params.reasoningEffort === 'default' ? 'text-muted' : 'text-accent'
-          )}
+          title={`Reasoning effort: ${current.label}`}
+          aria-label={`Reasoning effort: ${current.label}`}
+          className={cn(TOOL, config.params.reasoningEffort === 'default' ? 'text-muted' : 'text-accent')}
         >
           <Brain className="size-4" />
-          <span className="hidden sm:inline">{current.label}</span>
+          <span className="hidden @[30rem]:inline">{current.label}</span>
           <ChevronDown className="size-3 opacity-60" />
         </button>
       )}
@@ -62,7 +64,7 @@ function EffortControl() {
                 type="button"
                 disabled={unsupported}
                 onClick={() => {
-                  updateConfig({ params: { ...config.params, reasoningEffort: effort.value } })
+                  updateConfig({ params: { ...config.params, reasoningEffort: effort.value } }, session)
                   close()
                 }}
                 className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-hover disabled:opacity-40 disabled:hover:bg-transparent"
@@ -81,42 +83,65 @@ function EffortControl() {
   )
 }
 
-/** Agent mode gives the model tools for this computer: files anywhere and every installed shell. */
-function AgentToggle() {
-  const config = useActiveConfig()
+/** Agent mode gives the model tools for this computer: files and every installed shell. */
+function AgentToggle({ session }: { session: string | null }) {
+  const config = useSessionConfig(session)
   const updateConfig = useChat((state) => state.updateConfig)
   return (
     <button
       type="button"
-      onClick={() => updateConfig({ agent: !config.agent })}
+      onClick={() => updateConfig({ agent: !config.agent }, session)}
       aria-pressed={config.agent}
       data-testid="agent-toggle"
       title={config.agent ? 'Agent mode on: the model can work with files and run commands on this computer' : 'Agent mode off: chat only'}
-      className={cn(
-        'flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12.5px] transition-colors hover:bg-hover',
-        config.agent ? 'text-accent' : 'text-muted'
-      )}
+      className={cn(TOOL, config.agent ? 'text-accent' : 'text-muted')}
     >
       <Terminal className="size-4" />
-      <span className="hidden sm:inline">Agent</span>
+      <span className="hidden @[30rem]:inline">Agent</span>
     </button>
   )
 }
 
-function PersonaChip() {
-  const config = useActiveConfig()
+function SettingsButton({ session }: { session: string | null }) {
+  const config = useSessionConfig(session)
+  const customized =
+    config.systemPrompt.trim().length > 0 ||
+    config.params.temperature !== null ||
+    config.params.topP !== null ||
+    config.params.maxTokens !== null ||
+    config.params.reasoningEffort !== DEFAULT_PARAMS.reasoningEffort
+  return (
+    <Popover
+      side="top"
+      align="end"
+      trigger={(props, open) => (
+        <button type="button" {...props} aria-label="Session settings" title="Session settings" className={cn(TOOL, open ? 'bg-active text-fg' : 'text-muted')}>
+          <span className="relative">
+            <SlidersHorizontal className="size-4" />
+            {customized ? <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-accent" /> : null}
+          </span>
+        </button>
+      )}
+    >
+      {() => <SessionSettings key={session ?? 'draft'} session={session} />}
+    </Popover>
+  )
+}
+
+function PersonaChip({ session }: { session: string | null }) {
+  const config = useSessionConfig(session)
   const personas = useApp((state) => state.personas)
   const updateConfig = useChat((state) => state.updateConfig)
   const persona = personas.find((item) => item.id === config.personaId)
   if (!persona) return null
   return (
-    <span className="flex h-7 max-w-44 items-center gap-1.5 rounded-lg bg-accent-soft pr-1 pl-2 text-[12px] text-accent">
+    <span className="flex h-7 max-w-44 min-w-0 items-center gap-1.5 rounded-lg bg-accent-soft pr-1 pl-2 text-[12px] text-accent">
       <UserRound className="size-3.5 shrink-0" />
       <span className="truncate">{persona.name}</span>
       <button
         type="button"
         aria-label="Remove persona"
-        onClick={() => updateConfig({ personaId: null, systemPrompt: useApp.getState().settings.defaultSystemPrompt })}
+        onClick={() => updateConfig({ personaId: null, systemPrompt: useApp.getState().settings.defaultSystemPrompt }, session)}
         className="flex size-5 items-center justify-center rounded hover:bg-accent/15"
       >
         <X className="size-3" />
@@ -125,22 +150,23 @@ function PersonaChip() {
   )
 }
 
-export function Composer({ autoFocus }: { autoFocus?: boolean }) {
-  const activeId = useChat((state) => state.activeId)
-  const key = activeId ?? NEW_CHAT_KEY
+/** The message box of one session, with that session's model, effort, agent mode and settings. */
+export function Composer({ session, autoFocus }: { session: string | null; autoFocus?: boolean }) {
+  const key = composerKey(session)
   const text = useComposer((state) => state.texts[key] ?? '')
   const attachments = useComposer((state) => state.attachments[key] ?? EMPTY)
-  const focusTick = useComposer((state) => state.focusTick)
+  const focusRequest = useComposer((state) => (state.focusRequest?.key === key ? state.focusRequest.tick : 0))
   const setText = useComposer((state) => state.setText)
   const setAttachments = useComposer((state) => state.setAttachments)
   const clear = useComposer((state) => state.clear)
-  const streaming = useChat((state) => (activeId ? state.streaming[activeId] !== undefined : false))
+  const streaming = useChat((state) => (session ? state.streaming[session] !== undefined : false))
   const send = useChat((state) => state.send)
   const stop = useChat((state) => state.stop)
+  const updateConfig = useChat((state) => state.updateConfig)
   const sendOnEnter = useApp((state) => state.settings.sendOnEnter)
   const providers = useApp((state) => state.providers)
   const toast = useApp((state) => state.toast)
-  const config = useActiveConfig()
+  const config = useSessionConfig(session)
   const [uploading, setUploading] = useState(0)
   const [dragging, setDragging] = useState(false)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -154,8 +180,15 @@ export function Composer({ autoFocus }: { autoFocus?: boolean }) {
 
   useEffect(resize, [text, resize])
   useEffect(() => {
-    if (autoFocus || focusTick > 0) inputRef.current?.focus()
-  }, [key, focusTick, autoFocus])
+    if (autoFocus) inputRef.current?.focus()
+  }, [key, autoFocus])
+  useEffect(() => {
+    if (focusRequest === 0) return
+    const input = inputRef.current
+    if (!input) return
+    input.focus()
+    input.setSelectionRange(input.value.length, input.value.length)
+  }, [focusRequest])
 
   const addAttachments = useCallback(
     (added: Attachment[]) => {
@@ -210,7 +243,7 @@ export function Composer({ autoFocus }: { autoFocus?: boolean }) {
     const sentText = text
     const sentAttachments = attachments
     clear(key)
-    const ok = await send(sentText, sentAttachments)
+    const ok = await send(sentText, sentAttachments, session)
     if (!ok) {
       setText(key, sentText)
       setAttachments(key, sentAttachments)
@@ -233,6 +266,7 @@ export function Composer({ autoFocus }: { autoFocus?: boolean }) {
   }
 
   const onDrop = (event: DragEvent<HTMLDivElement>): void => {
+    if (!event.dataTransfer.types.includes('Files')) return
     event.preventDefault()
     setDragging(false)
     void importFiles([...event.dataTransfer.files])
@@ -256,7 +290,7 @@ export function Composer({ autoFocus }: { autoFocus?: boolean }) {
     >
       <div
         className={cn(
-          'rounded-[20px] border bg-elevated shadow-float transition-[border-color,box-shadow] duration-200',
+          'rounded-2xl border bg-elevated shadow-float transition-[border-color,box-shadow] duration-200',
           dragging ? 'border-accent ring-4 ring-accent/15' : 'border-line-strong focus-within:border-accent/50 focus-within:ring-4 focus-within:ring-accent/10'
         )}
       >
@@ -269,13 +303,14 @@ export function Composer({ autoFocus }: { autoFocus?: boolean }) {
           rows={1}
           value={text}
           data-testid="composer-input"
-          placeholder={activeId ? 'Reply…' : 'Ask anything…'}
+          aria-label={session ? 'Message this session' : 'Describe a task to start a session'}
+          placeholder={session ? 'Reply, or give the next instruction…' : config.agent ? 'Describe a task for the agent…' : 'Ask anything…'}
           onChange={(event) => setText(key, event.target.value)}
           onPaste={onPaste}
           onKeyDown={(event) => {
-            if (event.key === 'Escape' && streaming && activeId) {
+            if (event.key === 'Escape' && streaming && session) {
               event.preventDefault()
-              stop(activeId)
+              stop(session)
               return
             }
             if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
@@ -285,30 +320,28 @@ export function Composer({ autoFocus }: { autoFocus?: boolean }) {
               void submit()
             }
           }}
-          className="selectable block max-h-80 min-h-[52px] w-full resize-none bg-transparent px-4.5 pt-3.5 pb-1 text-[calc(0.9375rem*var(--font-scale,1))] leading-relaxed placeholder:text-subtle"
+          className="selectable block max-h-80 min-h-[48px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[calc(0.9375rem*var(--font-scale,1))] leading-relaxed placeholder:text-subtle"
         />
-        <div className="flex items-center gap-1 px-2.5 pt-1 pb-2.5">
-          <button
-            type="button"
-            onClick={() => void pick()}
-            title="Attach files (images, PDFs, text)"
-            aria-label="Attach files"
-            className="flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-fg"
-          >
+        <div className="flex min-w-0 items-center gap-0.5 px-2 pt-0.5 pb-2">
+          <button type="button" onClick={() => void pick()} title="Attach files (images, PDFs, text)" aria-label="Attach files" className={cn(TOOL, 'text-muted hover:text-fg')}>
             <Paperclip className="size-4" />
           </button>
-          <EffortControl />
-          <AgentToggle />
-          <PersonaChip />
+          <div className="min-w-0 shrink">
+            <ModelPicker value={config.model} onChange={(model) => updateConfig({ model }, session)} />
+          </div>
+          <EffortControl session={session} />
+          <AgentToggle session={session} />
+          <PersonaChip session={session} />
           <div className="flex-1" />
-          {uploading > 0 ? <span className="mr-1 text-[11.5px] text-subtle">Attaching…</span> : null}
-          {streaming && activeId ? (
+          {uploading > 0 ? <span className="mr-1 shrink-0 text-[11.5px] text-subtle">Attaching…</span> : null}
+          <SettingsButton session={session} />
+          {streaming && session ? (
             <button
               type="button"
-              onClick={() => stop(activeId)}
+              onClick={() => stop(session)}
               aria-label="Stop generating"
               title="Stop (Esc)"
-              className="flex size-8 items-center justify-center rounded-full bg-fg text-bg transition-transform hover:scale-105"
+              className="ml-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-transform hover:scale-105"
             >
               <Square className="size-3 fill-current" />
             </button>
@@ -319,7 +352,7 @@ export function Composer({ autoFocus }: { autoFocus?: boolean }) {
               disabled={!canSend}
               aria-label="Send message"
               data-testid="send-button"
-              className="flex size-8 items-center justify-center rounded-full bg-accent text-accent-fg transition-[transform,opacity] hover:scale-105 disabled:scale-100 disabled:opacity-30"
+              className="ml-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg transition-[transform,opacity] hover:scale-105 disabled:scale-100 disabled:opacity-30"
             >
               <ArrowUp className="size-4" strokeWidth={2.5} />
             </button>
@@ -327,7 +360,7 @@ export function Composer({ autoFocus }: { autoFocus?: boolean }) {
         </div>
       </div>
       {dragging ? (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-[20px] bg-accent-soft text-[13px] font-medium text-accent">
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-2xl bg-accent-soft text-[13px] font-medium text-accent">
           Drop files to attach
         </div>
       ) : null}

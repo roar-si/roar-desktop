@@ -20,8 +20,10 @@ import {
   type ConversationMeta,
   type Message,
   type ModelRef,
-  type ApprovalRequest
+  type ApprovalRequest,
+  type ReviewFile
 } from '@shared/schemas'
+import { withDecision } from '@shared/review'
 import { buildChildIndex, collectSubtree, deepestLeaf, pathTo, siblingsOf } from '@shared/tree'
 import { analysisChatMessage, analysisSystemPrompt } from '@/lib/analysisFormat'
 import { summarizeFold } from '@/lib/compaction'
@@ -75,12 +77,24 @@ interface ChatStore {
    * every delta.
    */
   structure: number
+  /**
+   * The session the draft most recently became. The workbench puts it in the
+   * draft's tile, wherever focus is by then.
+   */
+  promotedDraft: string | null
 
   init(): Promise<void>
   refreshList(): Promise<void>
+  /** Loads a session without showing it (a tile restored from the last launch). */
+  load(id: string): Promise<boolean>
   open(id: string): Promise<void>
   newChat(): void
-  send(text: string, attachments: Attachment[]): Promise<boolean>
+  /** Shows the draft as it is, without starting it over. */
+  focusDraft(): void
+  /** Sends into `target` (a session, or null for the draft), whichever session is focused. */
+  send(text: string, attachments: Attachment[], target: string | null): Promise<boolean>
+  /** Records the reader's decision on one file of a reply's review, and saves it with the session. */
+  setReviewDecision(conversationId: string, messageId: string, path: string, decision: ReviewFile['decision']): void
   /** Opens a fresh chat that asks the model to explain a static analysis report. */
   startAnalysisChat(report: AnalysisReport): Promise<void>
   stop(conversationId: string): void
@@ -90,7 +104,8 @@ interface ChatStore {
   editAndResend(conversationId: string, userMessageId: string, text: string): Promise<void>
   selectSibling(conversationId: string, messageId: string, step: -1 | 1): void
   deleteMessage(conversationId: string, messageId: string): void
-  updateConfig(patch: Partial<ChatConfig>): void
+  /** Changes a session's settings: `target`, or the focused session when omitted. */
+  updateConfig(patch: Partial<ChatConfig>, target?: string | null): void
   rename(id: string, title: string): void
   togglePin(id: string): void
   remove(id: string): Promise<void>
@@ -714,6 +729,7 @@ export const useChat = create<ChatStore>((set, get) => {
     verifying: {},
     approvals: [],
     structure: 0,
+    promotedDraft: null,
 
     async init() {
       api.chat.onEvent(handleEvent)
@@ -724,16 +740,25 @@ export const useChat = create<ChatStore>((set, get) => {
       set({ metas: await api.conversations.list() })
     },
 
+    async load(id) {
+      if (get().conversations[id]) return true
+      const conversation = await api.conversations.get(id).catch((error: unknown) => {
+        logError('conversations.get', error)
+        return null
+      })
+      if (!conversation) return false
+      // Another load of the same session may have finished first; keep that copy.
+      if (get().conversations[id]) return true
+      set((state) => ({ conversations: { ...state.conversations, [id]: conversation } }))
+      bumpStructure()
+      return true
+    },
+
     async open(id) {
-      if (!get().conversations[id]) {
-        const conversation = await api.conversations.get(id)
-        if (!conversation) {
-          useApp.getState().toast('error', 'That chat could not be found.')
-          await get().refreshList()
-          return
-        }
-        set((state) => ({ conversations: { ...state.conversations, [id]: conversation } }))
-        bumpStructure()
+      if (!(await get().load(id))) {
+        useApp.getState().toast('error', 'That session could not be found.')
+        await get().refreshList()
+        return
       }
       set({ activeId: id })
       // A long chat kept from a previous session is folded before its next request.
@@ -746,12 +771,23 @@ export const useChat = create<ChatStore>((set, get) => {
       set({ activeId: null, draft: defaultDraft() })
     },
 
-    async send(text, attachments) {
+    focusDraft() {
+      if (get().activeId !== null) set({ activeId: null })
+    },
+
+    setReviewDecision(conversationId, messageId, path, decision) {
+      patchMessage(conversationId, messageId, (message) => withDecision(message, path, decision))
+      void persist(conversationId)
+    },
+
+    async send(text, attachments, target) {
       const content = text.trim()
       if (content.length === 0 && attachments.length === 0) return false
-      const target = get().activeId
       let conversationId = target
       if (target && get().streaming[target]) return false
+      // A draft send that waits behind another one must not start a second
+      // session from the same draft once the first has turned it into one.
+      const promotedAtStart = get().promotedDraft
       // A fold may be finishing in the background; let it finish so this turn
       // is assembled from the folded context instead of being dropped.
       const pending = conversationId ? compactingJobs.get(conversationId) : undefined
@@ -774,10 +810,10 @@ export const useChat = create<ChatStore>((set, get) => {
       }
       await previous
       const app = useApp.getState()
-      conversationId = get().activeId
-      // The reader moved to another chat while this send waited; the text stays
-      // in the original chat's composer instead of landing in the new one.
-      if (conversationId !== target) return finish(false)
+      // The session was deleted, or the draft started, while this send waited:
+      // the text goes back to its composer instead of landing somewhere else.
+      if (target !== null && !get().conversations[target]) return finish(false)
+      if (target === null && get().promotedDraft !== promotedAtStart) return finish(false)
       if (conversationId && get().streaming[conversationId]) return finish(false)
 
       try {
@@ -809,7 +845,9 @@ export const useChat = create<ChatStore>((set, get) => {
           conversationId = created.id
           set((state) => ({
             conversations: { ...state.conversations, [created.id]: created },
-            activeId: created.id
+            // Focus stays where the reader put it; only a focused draft follows.
+            activeId: state.activeId === null ? created.id : state.activeId,
+            promotedDraft: created.id
           }))
         }
 
@@ -957,15 +995,15 @@ export const useChat = create<ChatStore>((set, get) => {
       void persist(conversationId)
     },
 
-    updateConfig(patch) {
-      const { activeId } = get()
+    updateConfig(patch, target) {
+      const session = target === undefined ? get().activeId : target
       if (patch.model) void useApp.getState().updateSettings({ defaultModel: patch.model })
-      if (!activeId) {
+      if (!session) {
         set((state) => ({ draft: { ...state.draft, ...patch } }))
         return
       }
-      mutate(activeId, (conversation) => ({ ...conversation, ...patch }))
-      void persist(activeId)
+      mutate(session, (conversation) => ({ ...conversation, ...patch }))
+      void persist(session)
     },
 
     rename(id, title) {
@@ -1032,7 +1070,7 @@ export const useChat = create<ChatStore>((set, get) => {
   }
 })
 
-/** The config the composer and top bar are currently editing. */
-export function useActiveConfig(): ChatConfig {
-  return useChat((state) => (state.activeId ? (state.conversations[state.activeId] ?? state.draft) : state.draft))
+/** The settings of one session (null: the draft), as its composer and header edit them. */
+export function useSessionConfig(session: string | null): ChatConfig {
+  return useChat((state) => (session ? (state.conversations[session] ?? state.draft) : state.draft))
 }

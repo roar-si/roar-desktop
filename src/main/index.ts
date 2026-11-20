@@ -22,7 +22,7 @@ import { WorkspaceManager } from './workspace'
 const isDev = !app.isPackaged && process.env['ELECTRON_RENDERER_URL'] !== undefined
 /** Test-only entry point: exercise the network stack, print a report, exit. */
 const NETWORK_SELFCHECK = process.env['ROAR_NETWORK_SELFCHECK'] === '1'
-const TITLE_BAR_HEIGHT = 48
+const TITLE_BAR_HEIGHT = 40
 const BACKGROUND = { dark: '#0f0f11', light: '#faf9f6' }
 const SYMBOL = { dark: '#d6d6dc', light: '#3a3a40' }
 
@@ -84,10 +84,11 @@ function buildMenu(): void {
     {
       label: 'File',
       submenu: [
-        { label: 'New Chat', accelerator: 'CmdOrCtrl+N', click: send('new-chat') },
+        { label: 'New Session', accelerator: 'CmdOrCtrl+N', click: send('new-chat') },
         { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: send('settings') },
         { type: 'separator' },
-        { role: process.platform === 'darwin' ? 'close' : 'quit' }
+        // Cmd/Ctrl+W closes the focused tile or tab inside the workbench, not the window.
+        process.platform === 'darwin' ? { role: 'close', accelerator: 'CmdOrCtrl+Shift+W' } : { role: 'quit' }
       ]
     },
     { role: 'editMenu' },
@@ -102,7 +103,16 @@ function buildMenu(): void {
         ...(isDev ? [{ role: 'reload' } as MenuItemConstructorOptions, { role: 'toggleDevTools' } as MenuItemConstructorOptions] : [])
       ]
     },
-    { role: 'windowMenu' }
+    {
+      // Not the stock window menu: its Close takes Ctrl+W, which closes the
+      // focused tile or tab inside the workbench.
+      label: 'Window',
+      submenu: [
+        { role: 'minimize' },
+        ...(process.platform === 'darwin' ? [{ role: 'zoom' } as MenuItemConstructorOptions] : []),
+        { role: 'close', accelerator: 'CmdOrCtrl+Shift+W' }
+      ]
+    }
   ]
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
@@ -121,7 +131,7 @@ function createWindow(store: ConfigStore): BrowserWindow {
     backgroundColor: BACKGROUND[initial],
     titleBarStyle: 'hidden',
     ...(process.platform === 'darwin'
-      ? { trafficLightPosition: { x: 16, y: 16 } }
+      ? { trafficLightPosition: { x: 14, y: 12 } }
       : { titleBarOverlay: { color: '#00000000', symbolColor: SYMBOL[initial], height: TITLE_BAR_HEIGHT } }),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -251,7 +261,7 @@ async function bootstrap(): Promise<void> {
   search = searchController
 
   // Folders the user opened: project folders now (re-granted so the file panel
-  // works after a restart), and folders opened in the files panel later.
+  // works after a restart), and folders opened in the Explorer later.
   const workspace = new WorkspaceManager(log)
   for (const project of store.getProjects()) {
     if (project.rootPath) await workspace.grant(project.rootPath)

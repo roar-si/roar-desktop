@@ -48,7 +48,7 @@ function Stat({ label, value }: { label: string; value: string }) {
 
 const count = (value: number): string => value.toLocaleString()
 
-/** The index chip in the files panel header, with details and controls in a popover. */
+/** The index chip in the Explorer header, with details and controls in a popover. */
 export function IndexStatusButton({ rootId }: { rootId: string }) {
   const root = useWorkspace((state) => state.roots[rootId])
   const status = useWorkspace((state) => (root ? state.indexStatus[root.path] : undefined))

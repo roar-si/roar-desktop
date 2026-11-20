@@ -84,18 +84,41 @@ async function expectEditorAtLine(page, line) {
   const editor = page.getByTestId('file-editor')
   await editor.waitFor({ timeout: 10_000 })
   await page.waitForTimeout(700)
-  const view = await editor.evaluate((area) => ({
-    scrollTop: area.scrollTop,
-    clientHeight: area.clientHeight,
-    lineHeight: Number.parseFloat(getComputedStyle(area).lineHeight),
-    paddingTop: Number.parseFloat(getComputedStyle(area).paddingTop),
-    selectedLine: area.value.slice(0, area.selectionStart).split('\n').length,
-    selectedText: area.value.slice(area.selectionStart, area.selectionEnd)
-  }))
-  const top = view.paddingTop + (line - 1) * view.lineHeight
-  assert(view.selectedLine === line, `line ${line} is selected (selection is on line ${view.selectedLine})`)
-  assert(view.selectedText.length > 0, 'the line is highlighted')
-  assert(view.scrollTop > 0 && top >= view.scrollTop && top + view.lineHeight <= view.scrollTop + view.clientHeight, `line ${line} is in view (scrollTop ${view.scrollTop}, line top ${top}, height ${view.clientHeight})`)
+  const view = await page.evaluate(() => {
+    const scroller = document.querySelector('.cm-scroller')
+    const gutter = document.querySelector('.cm-activeLineGutter')
+    const active = document.querySelector('.cm-activeLine')
+    const box = scroller?.getBoundingClientRect()
+    const row = active?.getBoundingClientRect()
+    return {
+      gutterLine: Number(gutter?.textContent ?? 0),
+      selectedText: window.getSelection()?.toString() ?? '',
+      activeText: active?.textContent ?? '',
+      scrollTop: scroller?.scrollTop ?? 0,
+      visible: Boolean(box && row && row.top >= box.top && row.bottom <= box.bottom)
+    }
+  })
+  assert(view.gutterLine === line, `line ${line} is the active line (gutter shows ${view.gutterLine})`)
+  assert(view.selectedText.length > 0 && view.activeText.includes(view.selectedText.trim()), `the line is highlighted (selection: ${JSON.stringify(view.selectedText)})`)
+  assert(view.scrollTop > 0 && view.visible, `line ${line} is in view (scrollTop ${view.scrollTop})`)
+}
+
+/** Replaces the whole text of the open editor, the way a person would: select all, then type. */
+async function setEditorText(page, text) {
+  await page.getByTestId('file-editor').click()
+  await page.keyboard.press('Control+A')
+  await page.keyboard.insertText(text)
+}
+
+/** Saves the open file with the editor's Save button; no confirmation is asked. */
+async function saveEditor(page) {
+  await page.getByTestId('editor-workbench').getByRole('button', { name: 'Save', exact: true }).click()
+}
+
+/** Shows a workbench: "agents" (sessions) or "editor" (files). */
+async function showWorkbench(page, id) {
+  await page.getByTestId(`workbench-${id}`).click()
+  await page.getByTestId(id === 'agents' ? 'agents-workbench' : 'editor-workbench').waitFor({ timeout: 10_000 })
 }
 
 async function waitForText(page, text, timeout = 20_000) {
@@ -238,7 +261,7 @@ async function main() {
 
     await page.getByTestId('new-chat').click()
     await page.getByTestId('sidebar-search').fill('needle-that-does-not-exist')
-    await page.getByText('No chats match').waitFor()
+    await page.getByText('No sessions match').waitFor()
     await page.getByTestId('sidebar-search').fill('Hello Roar')
     await page.locator('nav').getByText('Mock Conversation Title').first().waitFor()
     await page.getByTestId('sidebar-search').fill('')
@@ -288,8 +311,10 @@ async function main() {
     await page.getByRole('button', { name: 'Connect a folder' }).click()
     await page.getByRole('dialog').getByText('notes.txt', { exact: false }).count().catch(() => 0)
     await page.getByRole('button', { name: 'Create project' }).click()
-    await page.getByTestId('files-panel').waitFor({ timeout: 15_000 })
+    await page.getByTestId('session-target').filter({ hasText: 'Sample Project' }).waitFor({ timeout: 10_000 })
     await page.getByTestId('project-row').filter({ hasText: 'Sample Project' }).waitFor()
+    await showWorkbench(page, 'editor')
+    await page.getByTestId('files-panel').waitFor({ timeout: 15_000 })
     const panel = page.getByTestId('files-panel')
     await panel.getByText('notes.txt').waitFor({ timeout: 10_000 })
     await panel.getByText('src').click()
@@ -299,24 +324,26 @@ async function main() {
 
     await panel.getByText('notes.txt').click()
     await page.getByTestId('file-editor').waitFor({ timeout: 10_000 })
-    await page.getByTestId('file-editor').fill('Original notes line.\nEdited in Roar.\n')
-    await panel.getByRole('button', { name: 'Save' }).click()
-    await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click()
+    await setEditorText(page, 'Original notes line.\nEdited in Roar.\n')
+    await page.getByTestId('editor-tab').filter({ hasText: 'notes.txt' }).getByRole('button', { name: 'Close (unsaved changes)' }).waitFor({ timeout: 5_000 })
+    await page.keyboard.press('Control+S')
     await page.getByText('Saved notes.txt').waitFor({ timeout: 10_000 })
-    assert((await readFile(join(projectDir, 'notes.txt'), 'utf8')).includes('Edited in Roar.'), 'editor change was written to disk after confirmation')
-    log('edited a workspace file and saved it to disk after confirming')
+    assert((await readFile(join(projectDir, 'notes.txt'), 'utf8')).includes('Edited in Roar.'), 'editor change was written to disk with Ctrl+S')
+    log('edited a workspace file in the editor and saved it with Ctrl+S')
 
     await panel.getByRole('button', { name: 'Analyze project architecture' }).click()
     await page.getByTestId('analysis-view').waitFor({ timeout: 15_000 })
     await page.getByTestId('analysis-view').getByText('File tree').waitFor()
     log('generated a source architecture digest for the project')
 
-    await page.getByRole('button', { name: 'Analyze a program or project' }).click()
-    await page.getByRole('button', { name: 'Analyze a file…' }).click()
+    await page.keyboard.press('Control+K')
+    await page.keyboard.type('Analyze a file')
+    await page.keyboard.press('Enter')
     await page.getByTestId('analysis-view').getByText('blob.bin').waitFor({ timeout: 15_000 })
     await page.screenshot({ path: join(artifacts, '08-analysis.png') })
     log('ran static file analysis on a chosen file')
 
+    await showWorkbench(page, 'agents')
     await page.getByTestId('new-chat').click()
     await chooseModel(page, 'mock-gpt')
     await send(page, 'edit the notes file')
@@ -332,7 +359,7 @@ async function main() {
 
     // ── Codebase index and project instructions ──
     const semantic = existsSync(join(packagedExe ? join(dirname(packagedExe), 'resources') : join(root, 'resources'), 'embeddings', 'manifest.json'))
-    await panel.getByTestId('files-tab-tree').click().catch(() => undefined)
+    await showWorkbench(page, 'editor')
     const chip = page.getByTestId('index-status')
     await page.waitForFunction(() => document.querySelector('[data-testid="index-status"]')?.getAttribute('data-state') === 'ready', undefined, { timeout: 120_000 })
     await chip.click()
@@ -368,13 +395,11 @@ async function main() {
     assert(hitLine > 300, `the result is far down the file (line ${hitLine})`)
     await codeHit.click()
     await expectEditorAtLine(page, hitLine)
-    await panel.getByTestId('files-tab-tree').click()
     await panel.getByTestId('search-mode-text').click()
     await panel.getByTestId('folder-search').fill('farAwayTarget')
     await panel.getByRole('button').filter({ hasText: 'src/long.ts:360' }).first().click({ timeout: 20_000 })
     await expectEditorAtLine(page, 360)
     await page.screenshot({ path: join(artifacts, '08f-editor-at-line.png') })
-    await panel.getByTestId('files-tab-tree').click()
     await panel.getByTestId('folder-search').fill('')
     log(`opening a search result kept the editor at its line (codebase result at ${hitLine}, text result at 360)`)
 
@@ -398,9 +423,8 @@ async function main() {
     await page.getByTestId('instructions-view').getByRole('button', { name: 'Create one' }).click()
     await page.getByTestId('instruction-create-submit').click()
     await page.getByText('Created AGENTS.md.').waitFor({ timeout: 10_000 })
-    await page.getByTestId('file-editor').fill('# Sample\n\nAlways answer with the word PINEAPPLE.\n')
-    await panel.getByRole('button', { name: 'Save' }).click()
-    await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click()
+    await setEditorText(page, '# Sample\n\nAlways answer with the word PINEAPPLE.\n')
+    await saveEditor(page)
     await page.getByText('Saved AGENTS.md').waitFor({ timeout: 10_000 })
     await panel.getByTestId('files-tab-instructions').click()
     await page.getByTestId('instruction-source').filter({ hasText: 'AGENTS.md' }).filter({ hasText: 'Always' }).waitFor({ timeout: 10_000 })
@@ -410,17 +434,17 @@ async function main() {
     log('created an AGENTS.md from the Instructions view, edited it, and saw why it applies')
 
     // Saving over a change made outside the editor is refused, not silent.
-    await panel.getByTestId('instruction-source').filter({ hasText: 'AGENTS.md' }).click()
+    await page.getByTestId('instructions-view').getByTestId('instruction-source').filter({ hasText: 'AGENTS.md' }).click()
     await page.getByTestId('file-editor').waitFor()
     await writeFile(join(projectDir, 'AGENTS.md'), '# Sample\n\nAlways answer with the word PINEAPPLE.\nChanged outside Roar.\n')
-    await page.getByTestId('file-editor').fill('# Sample\n\nOverwritten in the editor.\n')
-    await panel.getByRole('button', { name: 'Save' }).click()
-    await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click()
+    await setEditorText(page, '# Sample\n\nOverwritten in the editor.\n')
+    await saveEditor(page)
     await page.getByText('changed on disk since you opened it', { exact: false }).waitFor({ timeout: 10_000 })
     assert((await readFile(join(projectDir, 'AGENTS.md'), 'utf8')).includes('Changed outside Roar.'), 'a file changed on disk was not overwritten by the editor')
-    await panel.getByRole('button', { name: 'Revert changes' }).click()
+    await page.getByTestId('editor-workbench').getByRole('button', { name: 'Revert changes' }).click()
     log('saving over a file changed on disk was refused and the disk version kept')
 
+    await showWorkbench(page, 'agents')
     await page.getByTestId('new-chat').click()
     await chooseModel(page, 'mock-gpt')
     await send(page, `agent: ${JSON.stringify([{ name: 'search_repo', input: { query: 'issueRefund' } }])}`)
@@ -551,10 +575,10 @@ async function main() {
     const review = page.getByTestId('message-list').getByTestId('change-review').last()
     await review.waitFor({ timeout: 30_000 })
     const changed = review.getByTestId('review-file').filter({ hasText: 'review-me.txt' })
-    await changed.getByRole('button', { name: /review-me\.txt/ }).click()
+    await changed.locator('[data-review-row]').click()
     await changed.getByText('written for review', { exact: false }).waitFor({ timeout: 15_000 })
     await page.screenshot({ path: join(artifacts, '13-change-review.png') })
-    await changed.getByRole('button', { name: 'Undo' }).click()
+    await changed.getByTestId('review-undo').click()
     await page.getByText('Undid the creation of', { exact: false }).waitFor({ timeout: 15_000 })
     assert(
       await access(join(projectDir, 'review-me.txt')).then(
@@ -731,6 +755,10 @@ async function main() {
     log('no errors in the main-process log or renderer console')
 
     console.log(`\nAll ${step} end-to-end checks passed. Screenshots: ${artifacts}`)
+  } catch (error) {
+    // What the window showed when the step failed, for diagnosis.
+    if (session) await session.page.screenshot({ path: join(artifacts, 'failure.png') }).catch(() => undefined)
+    throw error
   } finally {
     if (session) await session.app.close().catch(() => undefined)
     await mock.close()

@@ -7,6 +7,7 @@ import {
   type ConversationMeta,
   type SearchHit
 } from '@shared/schemas'
+import { lastReply, pendingReviewCount } from '@shared/review'
 import { getThread } from '@shared/tree'
 import type { Logger } from '../logger'
 import { newId, readJson, writeJsonAtomic } from './atomic'
@@ -20,7 +21,10 @@ function toMeta(conversation: Conversation): ConversationMeta {
     updatedAt: conversation.updatedAt,
     pinned: conversation.pinned,
     messageCount: getThread(conversation).length,
-    projectId: conversation.projectId
+    projectId: conversation.projectId,
+    agent: conversation.agent,
+    pendingReview: pendingReviewCount(conversation),
+    failed: lastReply(conversation)?.status === 'error'
   }
 }
 
@@ -43,6 +47,21 @@ function settleInterrupted(conversation: Conversation): Conversation {
       message.status = 'error'
       message.error = 'The app closed before this response arrived.'
     }
+  }
+  return conversation
+}
+
+/**
+ * Review controls act through a journal that lives only for the app run that
+ * made the changes. A change still undecided when a conversation is read from
+ * disk was made in an earlier run: it stayed as written, and it can no longer
+ * be undone from the review, so it is not counted as waiting for review.
+ */
+function settleReviews(conversation: Conversation): Conversation {
+  for (const message of Object.values(conversation.messages)) {
+    const review = message.verification?.review
+    if (!review) continue
+    for (const file of review.files) if (file.decision === undefined) file.decision = 'expired'
   }
   return conversation
 }
@@ -80,7 +99,7 @@ export class ConversationStore {
           this.log.warn(`Skipped unreadable conversation file ${name}`, parsed.error.message)
           continue
         }
-        this.cache.set(parsed.data.id, settleInterrupted(parsed.data))
+        this.cache.set(parsed.data.id, settleReviews(settleInterrupted(parsed.data)))
       } catch (error) {
         this.log.warn(`Skipped unreadable conversation file ${name}`, error)
       }

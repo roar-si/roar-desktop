@@ -300,7 +300,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
 
       {message.instructions && message.instructions.length > 0 ? <AppliedInstructions applied={message.instructions} /> : null}
       {message.verification ? <VerificationPanel summary={message.verification} /> : null}
-      {message.verification?.review && !streaming ? <ChangeReview review={message.verification.review} /> : null}
+      {message.verification?.review && !streaming ? <ChangeReview session={conversationId} messageId={message.id} review={message.verification.review} /> : null}
 
       {message.status === 'error' ? (
         <Notice tone="error">
@@ -327,7 +327,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
           <div className="flex-1">
             <p>{message.finishDetail ?? 'The response reached the output token limit and was cut off.'}</p>
             {isLast ? (
-              <Button size="sm" className="mt-2" disabled={busy} onClick={() => void send('Continue exactly where you left off.', [])}>
+              <Button size="sm" className="mt-2" disabled={busy} onClick={() => void send('Continue exactly where you left off.', [], conversationId)}>
                 Continue
               </Button>
             ) : null}

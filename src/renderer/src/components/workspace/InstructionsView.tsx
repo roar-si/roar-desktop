@@ -126,8 +126,7 @@ function CreateForm({ rootId, onDone }: { rootId: string; onDone: () => void }) 
 }
 
 /** The workspace's instruction files: what applies when, in which order, and why. */
-export function InstructionsView() {
-  const rootId = useWorkspace((state) => state.activeRootId)
+export function InstructionsView({ rootId }: { rootId: string }) {
   const entry = useWorkspace((state) => (rootId ? state.instructions[rootId] : undefined))
   const explanation = useWorkspace((state) => state.explanation)
   const loadInstructions = useWorkspace((state) => state.loadInstructions)
@@ -137,16 +136,14 @@ export function InstructionsView() {
   const [probe, setProbe] = useState('')
 
   useEffect(() => {
-    if (rootId) void loadInstructions(rootId)
+    void loadInstructions(rootId)
   }, [rootId, loadInstructions])
 
   useEffect(() => {
-    if (!rootId) return
     const timer = window.setTimeout(() => void explainInstructions(rootId, probe), 250)
     return () => window.clearTimeout(timer)
   }, [rootId, probe, explainInstructions])
 
-  if (!rootId) return null
   const report = entry?.report
 
   return (

@@ -239,7 +239,7 @@ describe('automatic context in the chat store', () => {
     // The compactor is done and the UI note is gone.
     expect(useChat.getState().compacting.c1).toBeUndefined()
 
-    await useChat.getState().send('keep going', [])
+    await useChat.getState().send('keep going', [], useChat.getState().activeId)
     expect(started).toHaveLength(1)
     const request = started[0]!
     expect(request.system).toBe('Be helpful.')
@@ -364,7 +364,7 @@ describe('automatic context in the chat store', () => {
     expect(useChat.getState().conversations.c3?.recapLeaf).toBe(conversation.recapLeaf)
 
     // A new turn: no recap mid-stream, one after it finishes.
-    await useChat.getState().send('next question', [])
+    await useChat.getState().send('next question', [], useChat.getState().activeId)
     const request = started.at(-1)!
     emit!({ requestId: request.requestId, type: 'text', delta: 'An answer.' })
     expect(recapCalls()).toHaveLength(1)
@@ -415,7 +415,7 @@ describe('automatic context in the chat store', () => {
     expect(completions).toHaveLength(1)
 
     // The user types while the fold is still being summarized.
-    const first = useChat.getState().send('one more thing', [])
+    const first = useChat.getState().send('one more thing', [], useChat.getState().activeId)
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect(started).toHaveLength(0)
 
@@ -428,11 +428,11 @@ describe('automatic context in the chat store', () => {
     const request = started[0]!
     // A second submission mid-stream is refused; once the turn ends, the next
     // send starts its own turn under the new leaf.
-    expect(await useChat.getState().send('while streaming', [])).toBe(false)
+    expect(await useChat.getState().send('while streaming', [], useChat.getState().activeId)).toBe(false)
     emit!({ requestId: request.requestId, type: 'text', delta: 'Answer.' })
     emit!({ requestId: request.requestId, type: 'done', finishReason: 'stop' })
     await until(() => useChat.getState().streaming.c4 === undefined)
-    expect(await useChat.getState().send('after the reply', [])).toBe(true)
+    expect(await useChat.getState().send('after the reply', [], useChat.getState().activeId)).toBe(true)
     await until(() => started.length === 2)
     expect(started[1]!.messages.at(-1)?.content).toBe('after the reply')
   }, 20_000)
@@ -444,14 +444,14 @@ describe('automatic context in the chat store', () => {
     const releaseStart = holdNextStart()
     await useChat.getState().open('c2')
     // The first chat's request is held open.
-    const first = useChat.getState().send('question one', [])
+    const first = useChat.getState().send('question one', [], useChat.getState().activeId)
     await until(() => startGate === null && useChat.getState().streaming.c2 !== undefined)
     expect(started).toHaveLength(0)
 
     // Another chat is opened and sent while the first request has not started
     // delivering. Its send must not wait on the first chat's queue.
     await useChat.getState().open('c3')
-    const second = useChat.getState().send('question two', [])
+    const second = useChat.getState().send('question two', [], useChat.getState().activeId)
     await until(() => started.length === 1, 2_000)
     expect(started[0]!.messages.at(-1)?.content).toBe('question two')
 
@@ -469,7 +469,7 @@ describe('automatic context in the chat store', () => {
     // A quick sequence of finished turns: each send releases its gate, and no
     // settled gate is left in the queue to delay the next one.
     for (let turn = 1; turn <= 3; turn++) {
-      expect(await useChat.getState().send(`turn ${turn}`, [])).toBe(true)
+      expect(await useChat.getState().send(`turn ${turn}`, [], useChat.getState().activeId)).toBe(true)
       const request = started.at(-1)!
       emit!({ requestId: request.requestId, type: 'text', delta: `answer ${turn}` })
       emit!({ requestId: request.requestId, type: 'done', finishReason: 'stop' })
@@ -486,7 +486,7 @@ describe('automatic context in the chat store', () => {
     await new Promise((resolve) => setTimeout(resolve, 1_800))
     const before = useChat.getState().structure
 
-    await useChat.getState().send('a new turn', [])
+    await useChat.getState().send('a new turn', [], useChat.getState().activeId)
     expect(useChat.getState().structure).toBeGreaterThan(before)
     const afterSend = useChat.getState().structure
 
@@ -518,7 +518,7 @@ describe('agent state in the chat store', () => {
     await useChat.getState().open('c9')
     await new Promise((resolve) => setTimeout(resolve, 100))
 
-    expect(await useChat.getState().send('continue', [])).toBe(true)
+    expect(await useChat.getState().send('continue', [], useChat.getState().activeId)).toBe(true)
     const request = started.at(-1)!
     // The run knows its conversation, the memory scope, a start date that never changes, and whether to verify.
     expect(request.agent).toEqual({ cwd: null, conversationId: 'c9', projectId: null, startedAt: 5, manageContext: true, verify: true })
@@ -553,7 +553,7 @@ describe('agent state in the chat store', () => {
     await until(() => saved.find((item) => item.id === 'c9')?.messages[reply.id]?.native !== undefined)
     expect(() => conversationSchema.parse(saved.find((item) => item.id === 'c9'))).not.toThrow()
 
-    expect(await useChat.getState().send('again', [])).toBe(true)
+    expect(await useChat.getState().send('again', [], useChat.getState().activeId)).toBe(true)
     const next = started.at(-1)!
     expect(() => chatRequestSchema.parse(next)).not.toThrow()
     const replayed = next.messages.find((item) => item.id === reply.id)!
@@ -567,14 +567,14 @@ describe('agent state in the chat store', () => {
     useApp.setState({ settings: { ...DEFAULT_SETTINGS, autoTitle: false, autoCompact: false } })
     saved = [agentConversation()]
     await useChat.getState().open('c9')
-    expect(await useChat.getState().send('continue', [])).toBe(true)
+    expect(await useChat.getState().send('continue', [], useChat.getState().activeId)).toBe(true)
     expect(started.at(-1)!.agent?.manageContext).toBe(false)
   }, 20_000)
 
   it('records verification: evidence on calls, gate rounds, live status and the reply status, and replays gate rounds', async () => {
     saved = [agentConversation()]
     await useChat.getState().open('c9')
-    expect(await useChat.getState().send('fix it', [])).toBe(true)
+    expect(await useChat.getState().send('fix it', [], useChat.getState().activeId)).toBe(true)
     const request = started.at(-1)!
     const id = request.requestId
     const check = { id: '/p::test', name: 'test', kind: 'test' as const, source: 'project' as const, root: '/p', command: 'npm test', status: 'failed' as const, startedAt: 1, durationMs: 9, summary: 'exit code 1' }
@@ -605,7 +605,7 @@ describe('agent state in the chat store', () => {
     await until(() => saved.find((item) => item.id === 'c9')?.messages[reply.id]?.verification !== undefined)
     expect(() => conversationSchema.parse(saved.find((item) => item.id === 'c9'))).not.toThrow()
 
-    expect(await useChat.getState().send('again', [])).toBe(true)
+    expect(await useChat.getState().send('again', [], useChat.getState().activeId)).toBe(true)
     const next = started.at(-1)!
     expect(() => chatRequestSchema.parse(next)).not.toThrow()
     expect(next.messages.find((item) => item.id === reply.id)!.rounds![1]!.gate?.message).toBe('[Roar verification] test fails')
@@ -615,7 +615,7 @@ describe('agent state in the chat store', () => {
     useApp.setState({ settings: { ...DEFAULT_SETTINGS, autoTitle: false, verifyChanges: false } })
     saved = [agentConversation()]
     await useChat.getState().open('c9')
-    expect(await useChat.getState().send('continue', [])).toBe(true)
+    expect(await useChat.getState().send('continue', [], useChat.getState().activeId)).toBe(true)
     expect(started.at(-1)!.agent?.verify).toBe(false)
   }, 20_000)
 })

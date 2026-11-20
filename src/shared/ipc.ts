@@ -88,6 +88,7 @@ export const IPC = {
   chatApprove: 'chat:approve',
   chatChangeDiff: 'chat:change-diff',
   chatUndoChange: 'chat:undo-change',
+  chatRevertPart: 'chat:revert-part',
   chatEvent: 'chat:event',
   previewCreate: 'preview:create',
   menuCommand: 'menu:command'
@@ -263,6 +264,12 @@ export interface RoarApi {
     changeDiff(reviewId: string, path: string): Promise<ChangeDiff>
     /** Returns one of a reply's recorded files to its content before the reply. */
     undoChange(reviewId: string, path: string): Promise<UndoAction>
+    /**
+     * Writes `next` (the file with some of the reply's hunks taken back) only if
+     * the file still holds `expected`; a write over a newer version is refused
+     * with a message that starts with "Conflict: ".
+     */
+    revertPart(reviewId: string, path: string, expected: string, next: string): Promise<void>
     onEvent(listener: (event: ChatEvent) => void): () => void
   }
   preview: {
@@ -283,6 +290,8 @@ export interface ChangeDiff {
   after: string | null
   /** A side was larger than the review limit, so it was not loaded. */
   tooLarge: boolean
+  /** The file existed before the reply but its saved copy cannot be read, so `before` is unknown, not empty. */
+  beforeMissing: boolean
 }
 
 export type UndoAction = 'restored' | 'removed'

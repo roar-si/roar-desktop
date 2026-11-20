@@ -1,0 +1,249 @@
+import { ArrowDown, Binary, Bug, FolderSearch, Plug, ShieldCheck } from 'lucide-react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { foldsForIds } from '@shared/context'
+import { buildChildIndex, siblingsOf } from '@shared/tree'
+import { cn } from '@/lib/utils'
+import { listModelOptions, projectById, useApp } from '@/store/app'
+import { useChat } from '@/store/chat'
+import { composerKey, useComposer } from '@/store/composer'
+import { useWorkbenchUi } from '@/store/workbench'
+import { Composer } from './Composer'
+import { MessageItem } from './MessageItem'
+import { CompactingNote, FoldBanners, SessionRecap } from './SessionContext'
+import { Button, Logo } from './ui'
+
+/** Starting points that reflect what Roar is for: systems, security and backend engineering. */
+const STARTERS = [
+  { icon: Bug, label: 'Debug a failure', prompt: 'Find the root cause of this failure and fix it, with a test that reproduces it: ' },
+  { icon: ShieldCheck, label: 'Security review', prompt: 'Review this project for security weaknesses, ranked by severity with file and line evidence: ' },
+  { icon: Binary, label: 'Analyze a binary', prompt: 'Statically analyze this executable and explain its structure, imports and anything suspicious: ' },
+  { icon: FolderSearch, label: 'Map the architecture', prompt: 'Map the architecture of this codebase: components, data flow and the riskiest areas. ' }
+]
+
+function DraftStart({ compact }: { compact: boolean }) {
+  const providers = useApp((state) => state.providers)
+  const openSettings = useApp((state) => state.openSettings)
+  const draftProject = useChat((state) => state.draft.projectId)
+  const project = useApp((state) => projectById(state, draftProject))
+  const setText = useComposer((state) => state.setText)
+  const focus = useComposer((state) => state.focus)
+  const hasModels = listModelOptions(providers).length > 0
+
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[8vh]">
+      <div className="w-full max-w-2xl animate-rise-in">
+        <div className={cn('flex flex-col items-center text-center', compact ? 'mb-5' : 'mb-7')}>
+          <Logo className={cn('mb-4', compact ? 'size-8' : 'size-10')} />
+          <h1 className={cn('font-semibold tracking-tight', compact ? 'text-[19px]' : 'text-[24px]')}>{hasModels ? 'New session' : 'Welcome to Roar'}</h1>
+          <p className="mt-1.5 text-[13.5px] text-muted">
+            {hasModels
+              ? project
+                ? `Working in ${project.name}${project.rootPath ? '' : ' (no folder)'}.`
+                : 'Describe the task. The agent works on this computer and shows its evidence.'
+              : 'Connect a model provider to start a session.'}
+          </p>
+        </div>
+
+        {hasModels ? (
+          <>
+            <Composer session={null} autoFocus />
+            {compact ? null : (
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
+                {STARTERS.map(({ icon: Icon, label, prompt }) => (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => {
+                      setText(composerKey(null), prompt)
+                      focus(composerKey(null))
+                    }}
+                    className="flex h-8 items-center gap-2 rounded-full border border-line px-3.5 text-[12.5px] text-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg"
+                  >
+                    <Icon className="size-3.5" />
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="mx-auto max-w-md rounded-2xl border border-line bg-elevated p-6 text-center shadow-float">
+            <span className="mx-auto mb-4 flex size-10 items-center justify-center rounded-xl bg-accent-soft text-accent">
+              <Plug className="size-5" />
+            </span>
+            <h2 className="text-[15px] font-semibold">Bring any model</h2>
+            <p className="mt-1.5 text-[13px] leading-relaxed text-muted">
+              Anthropic, OpenAI, Gemini, OpenRouter, Groq, Mistral, local models through Ollama or LM Studio — or any endpoint that speaks one of
+              their APIs.
+            </p>
+            <Button variant="primary" className="mt-5" onClick={() => openSettings('providers')} data-testid="connect-provider">
+              Connect a provider
+            </Button>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function Loading() {
+  return (
+    <div className="flex flex-1 items-center justify-center text-[12.5px] text-subtle" aria-busy="true">
+      Loading session…
+    </div>
+  )
+}
+
+/**
+ * One session: its thread, following the output while it streams, and its
+ * composer. `compact` drops the starter suggestions when the tile is small.
+ */
+export function SessionView({ session, compact = false }: { session: string | null; compact?: boolean }) {
+  const conversation = useChat((state) => (session ? state.conversations[session] : undefined))
+  const busy = useChat((state) => (session ? state.streaming[session] !== undefined : false))
+  const compacting = useChat((state) => (session ? state.compacting[session] === true : false))
+  const structure = useChat((state) => state.structure)
+  const load = useChat((state) => state.load)
+  const scrollRequest = useWorkbenchUi((state) => (state.scrollRequest?.session === session ? state.scrollRequest : null))
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const stickRef = useRef(true)
+  const [atBottom, setAtBottom] = useState(true)
+
+  const [missing, setMissing] = useState<string | null>(null)
+  useEffect(() => {
+    if (!session || conversation) return
+    let alive = true
+    void load(session).then((found) => alive && !found && setMissing(session))
+    return () => {
+      alive = false
+    }
+  }, [session, conversation, load])
+
+  // Streaming updates the conversation object on every flushed delta. The
+  // thread's shape only changes when messages are added or removed, so the path
+  // walk and the child index are keyed on that instead. Content is read from the
+  // current conversation below, so text still appears as it streams.
+  const threadIds = useMemo(() => {
+    if (!conversation) return []
+    const ids: string[] = []
+    const seen = new Set<string>()
+    let cursor = conversation.leafId
+    while (cursor !== null) {
+      const message = conversation.messages[cursor]
+      if (!message || seen.has(cursor)) break
+      seen.add(cursor)
+      ids.push(cursor)
+      cursor = message.parentId
+    }
+    return ids.reverse()
+  }, [conversation?.id, conversation?.leafId, structure])
+
+  const thread = useMemo(
+    () => threadIds.map((id) => conversation?.messages[id]).filter((message): message is NonNullable<typeof message> => message !== undefined),
+    [threadIds, conversation]
+  )
+  const folds = useMemo(() => foldsForIds(threadIds, conversation?.folds), [threadIds, conversation?.folds])
+  // The recap describes the branch it was written on; switching branches hides
+  // it until that branch's turn finishes and writes its own.
+  const recapValid = conversation?.recap !== undefined && (conversation.recapLeaf === undefined || threadIds.includes(conversation.recapLeaf))
+  const index = useMemo(() => (conversation ? buildChildIndex(conversation) : null), [conversation?.id, structure])
+  const last = thread[thread.length - 1]
+  const followKey = `${thread.length}:${last?.content.length ?? 0}:${last?.reasoning?.length ?? 0}:${last?.status ?? ''}`
+
+  // A newly shown session starts at its latest message.
+  useLayoutEffect(() => {
+    stickRef.current = true
+    const element = scrollRef.current
+    if (element) element.scrollTop = element.scrollHeight
+  }, [session, conversation === undefined])
+
+  // Follow streaming output, unless the reader has scrolled up.
+  useLayoutEffect(() => {
+    const element = scrollRef.current
+    if (element && stickRef.current) element.scrollTop = element.scrollHeight
+  }, [followKey])
+
+  // Sending a message always brings the view back down.
+  useEffect(() => {
+    if (last?.role === 'user' || (last?.status === 'streaming' && last.content.length === 0)) {
+      stickRef.current = true
+      const element = scrollRef.current
+      if (element) element.scrollTo({ top: element.scrollHeight })
+    }
+  }, [last?.id, last?.role, last?.status, last?.content.length])
+
+  // The activity list asked to see a tool call: bring it into view and mark it briefly.
+  useEffect(() => {
+    if (!scrollRequest) return
+    const target = scrollRef.current?.querySelector<HTMLElement>(`[data-call-id="${CSS.escape(scrollRequest.callId)}"]`)
+    if (!target) return
+    stickRef.current = false
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    target.dataset.flash = 'true'
+    const timer = window.setTimeout(() => delete target.dataset.flash, 1400)
+    return () => window.clearTimeout(timer)
+  }, [scrollRequest])
+
+  if (session === null) return <DraftStart compact={compact} />
+  if (missing === session && !conversation) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6 text-center text-[12.5px] text-muted" role="alert">
+        This session could not be loaded. Its file may have been removed. Close the tile to continue.
+      </div>
+    )
+  }
+  if (!conversation || !index) return <Loading />
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={scrollRef}
+        onScroll={(event) => {
+          const element = event.currentTarget
+          const distance = element.scrollHeight - element.scrollTop - element.clientHeight
+          stickRef.current = distance < 80
+          setAtBottom(distance < 80)
+        }}
+        className="min-h-0 flex-1 overflow-y-auto"
+        data-testid="message-list"
+      >
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-7 px-5 pt-5 pb-8">
+          {folds.length > 0 ? <FoldBanners folds={folds} /> : null}
+          {thread.map((message, position) => (
+            <MessageItem
+              key={message.id}
+              conversationId={conversation.id}
+              message={message}
+              siblings={siblingsOf(conversation, index, message.id)}
+              isLast={position === thread.length - 1}
+              busy={busy}
+            />
+          ))}
+        </div>
+      </div>
+
+      <div className="relative px-4 pb-3">
+        <div className="pointer-events-none absolute inset-x-0 -top-6 h-6 bg-gradient-to-t from-bg to-transparent" />
+        <button
+          type="button"
+          aria-label="Scroll to the latest message"
+          tabIndex={atBottom ? -1 : 0}
+          onClick={() => {
+            stickRef.current = true
+            scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
+          }}
+          className={cn(
+            'absolute -top-11 left-1/2 z-10 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-elevated text-muted shadow-pop transition-all duration-200 hover:text-fg',
+            atBottom ? 'pointer-events-none translate-y-2 opacity-0' : 'opacity-100'
+          )}
+        >
+          <ArrowDown className="size-4" />
+        </button>
+        <div className="mx-auto w-full max-w-3xl">
+          {compacting ? <CompactingNote /> : recapValid ? <SessionRecap text={conversation.recap!} /> : null}
+          <Composer session={conversation.id} />
+        </div>
+      </div>
+    </div>
+  )
+}

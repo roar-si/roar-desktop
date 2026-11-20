@@ -4,7 +4,7 @@ import type { ToolCall } from '@shared/schemas'
 import { cn } from '@/lib/utils'
 import { RunDetails } from './Verification'
 
-const ICONS: Record<string, typeof Terminal> = {
+export const ICONS: Record<string, typeof Terminal> = {
   run_command: Terminal,
   command_output: SquareTerminal,
   stop_command: SquareTerminal,
@@ -24,7 +24,7 @@ const ICONS: Record<string, typeof Terminal> = {
   verify: ShieldCheck
 }
 
-const LABELS: Record<string, string> = {
+export const LABELS: Record<string, string> = {
   run_command: 'Run',
   command_output: 'Output of',
   stop_command: 'Stop',
@@ -49,7 +49,7 @@ function str(value: unknown): string {
 }
 
 /** One line that says what the call does. */
-function summary(call: ToolCall): string {
+export function summary(call: ToolCall): string {
   const input = call.input
   switch (call.name) {
     case 'run_command': {
@@ -138,7 +138,7 @@ function InputDetails({ call }: { call: ToolCall }) {
   return <Block label="Input">{JSON.stringify(input, null, 2)}</Block>
 }
 
-function formatDuration(ms: number): string {
+export function formatDuration(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)} ms`
   if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`
   return `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s`
@@ -151,7 +151,11 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
   const shell = call.name === 'run_command' && typeof call.input['shell'] === 'string' ? call.input['shell'] : null
 
   return (
-    <div className={cn('rounded-xl border bg-elevated text-[13px]', call.isError ? 'border-danger/30' : 'border-line')} data-tool={call.name}>
+    <div
+      className={cn('rounded-xl border bg-elevated text-[13px] transition-shadow duration-300 data-[flash=true]:ring-2 data-[flash=true]:ring-accent/60', call.isError ? 'border-danger/30' : 'border-line')}
+      data-tool={call.name}
+      data-call-id={call.id}
+    >
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}

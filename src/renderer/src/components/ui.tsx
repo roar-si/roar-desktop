@@ -189,6 +189,8 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
   const change = useCallback(
     (next: boolean) => {
       setOpen(next)
+      // Each opening is measured afresh, hidden until it is placed.
+      if (!next) setStyle({ visibility: 'hidden' })
       onOpenChange?.(next)
     },
     [onOpenChange]
@@ -220,6 +222,13 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
       window.removeEventListener('resize', place)
     }
   }, [open, align, side])
+
+  // The panel is measured while hidden, and a hidden element cannot take focus,
+  // so the field marked `data-autofocus` is focused once the panel is shown.
+  const visible = open && style.visibility === 'visible'
+  useEffect(() => {
+    if (visible) panelRef.current?.querySelector<HTMLElement>('[data-autofocus]')?.focus()
+  }, [visible])
 
   useEffect(() => {
     if (!open) return
@@ -446,6 +455,137 @@ export function Toasts() {
     document.body
   )
 }
+
+/* ───────────── Resizer ───────────── */
+
+interface ResizerProps {
+  /** `vertical` separates side-by-side panes (drag left/right); `horizontal` stacks them (drag up/down). */
+  orientation: 'vertical' | 'horizontal'
+  label: string
+  /** Called during a drag with the pointer's distance from where the drag began. */
+  onDrag: (delta: number) => void
+  /** Called once when a drag (or a key press) is done, to save the result. */
+  onCommit: () => void
+  /** One keyboard step: -1 for left/up, 1 for right/down. */
+  onStep: (direction: -1 | 1) => void
+  /** Double-click restores the default size. */
+  onReset?: () => void
+  value: number
+  min: number
+  max: number
+  className?: string
+}
+
+/**
+ * A draggable divider between two panes, operable with the keyboard as an ARIA
+ * window splitter. The pane owning the size applies it; this only reports the
+ * gesture, so live dragging never writes settings until the drag ends.
+ */
+export function Resizer({ orientation, label, onDrag, onCommit, onStep, onReset, value, min, max, className }: ResizerProps) {
+  const [dragging, setDragging] = useState(false)
+  const start = useRef(0)
+  const handlers = useRef({ onDrag, onCommit })
+  handlers.current = { onDrag, onCommit }
+
+  useEffect(() => {
+    if (!dragging) return
+    const vertical = orientation === 'vertical'
+    const onMove = (event: PointerEvent): void => handlers.current.onDrag((vertical ? event.clientX : event.clientY) - start.current)
+    const onUp = (): void => {
+      setDragging(false)
+      handlers.current.onCommit()
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    document.body.style.cursor = vertical ? 'col-resize' : 'row-resize'
+    // Iframes and editors under the pointer would otherwise swallow the move events.
+    document.body.dataset.resizing = 'true'
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      document.body.style.cursor = ''
+      delete document.body.dataset.resizing
+    }
+  }, [dragging, orientation])
+
+  return (
+    <div
+      role="separator"
+      tabIndex={0}
+      aria-orientation={orientation}
+      aria-label={label}
+      aria-valuenow={Math.round(value)}
+      aria-valuemin={Math.round(min)}
+      aria-valuemax={Math.round(max)}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return
+        event.preventDefault()
+        start.current = orientation === 'vertical' ? event.clientX : event.clientY
+        setDragging(true)
+      }}
+      onDoubleClick={onReset}
+      onKeyDown={(event) => {
+        const back = orientation === 'vertical' ? 'ArrowLeft' : 'ArrowUp'
+        const forward = orientation === 'vertical' ? 'ArrowRight' : 'ArrowDown'
+        if (event.key !== back && event.key !== forward) return
+        event.preventDefault()
+        onStep(event.key === back ? -1 : 1)
+      }}
+      className={cn(
+        'no-drag group/resizer relative z-20 shrink-0 outline-none',
+        orientation === 'vertical' ? '-mx-[3px] w-[7px] cursor-col-resize' : '-my-[3px] h-[7px] cursor-row-resize',
+        className
+      )}
+    >
+      <span
+        className={cn(
+          'pointer-events-none absolute bg-transparent transition-colors duration-150 group-hover/resizer:bg-accent/50 group-focus-visible/resizer:bg-accent',
+          orientation === 'vertical' ? 'inset-y-0 left-[3px] w-px' : 'inset-x-0 top-[3px] h-px',
+          dragging && 'bg-accent'
+        )}
+      />
+    </div>
+  )
+}
+
+/** Keeps a pane size that follows a drag live and is saved when the drag ends. */
+export function useDragSize(saved: number, clamp: (value: number) => number, save: (value: number) => void) {
+  const [live, setLive] = useState<number | null>(null)
+  const origin = useRef(saved)
+  const value = live ?? saved
+  return {
+    value,
+    drag(delta: number, sign: 1 | -1 = 1) {
+      if (live === null) origin.current = saved
+      setLive(clamp(origin.current + sign * delta))
+    },
+    commit() {
+      if (live !== null) save(live)
+      setLive(null)
+    },
+    step(next: number) {
+      save(clamp(next))
+    }
+  }
+}
+
+/** Whether a media query matches, kept current as the window changes. */
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches)
+  useEffect(() => {
+    const media = window.matchMedia(query)
+    const update = (): void => setMatches(media.matches)
+    update()
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [query])
+  return matches
+}
+
+/** Below this window width a side pane floats over the work area instead of taking width from it. */
+export const NARROW_WINDOW = '(max-width: 1099px)'
 
 /* ───────────── Brand ───────────── */
 

@@ -187,6 +187,12 @@
   user-select: text;
 }
 
+/* While a divider is dragged, nothing underneath may capture the pointer. */
+body[data-resizing] iframe,
+body[data-resizing] .cm-editor {
+  pointer-events: none;
+}
+
 .thinking-label {
   background: linear-gradient(90deg, var(--fg-subtle) 0%, var(--fg) 40%, var(--fg-subtle) 80%);
   background-size: 200% 100%;

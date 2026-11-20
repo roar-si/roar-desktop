@@ -63,7 +63,7 @@ export function CodebaseTab() {
     <div className="p-6" data-testid="settings-codebase">
       <Row
         title="Index workspaces"
-        description="Folders open in the files panel, and the project folders agents work in, are indexed on this computer and kept up to date as files change, so the agent and the files panel can search code by meaning, words, symbols and paths. Indexes are stored in the app data folder."
+        description="Folders open in the Explorer, and the project folders agents work in, are indexed on this computer and kept up to date as files change, so the agent and the Explorer can search code by meaning, words, symbols and paths. Indexes are stored in the app data folder."
       >
         <Toggle label="Index workspaces" checked={settings.codebaseIndexing} onChange={(codebaseIndexing) => void update({ codebaseIndexing })} />
       </Row>
@@ -190,7 +190,7 @@ export function CodebaseTab() {
       <div className="pt-4 text-[12px] leading-relaxed text-subtle">
         <p className="text-[13px] font-medium text-fg">Project instructions</p>
         <p className="mt-1">
-          Agents follow the <span className="font-mono">AGENTS.md</span> files and <span className="font-mono">.roar/rules</span> of the workspace they work in, read from disk for every request. See which apply and why, and create or edit them, in the files panel under Instructions.
+          Agents follow the <span className="font-mono">AGENTS.md</span> files and <span className="font-mono">.roar/rules</span> of the workspace they work in, read from disk for every request. See which apply and why, and create or edit them, in the Editor's Explorer under Instructions.
         </p>
       </div>
     </div>

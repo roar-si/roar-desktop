@@ -15,7 +15,7 @@ import {
 import { memo, type ReactNode } from 'react'
 import type { FileEntry } from '@shared/schemas'
 import { cn, formatBytes } from '@/lib/utils'
-import { useWorkspace } from '@/store/workspace'
+import { docKey, useWorkspace } from '@/store/workspace'
 import { MenuItem, Popover, Spinner } from '../ui'
 
 const CODE_EXTS = new Set([
@@ -111,10 +111,14 @@ function RowMenu({ rootId, entry }: { rootId: string; entry: FileEntry }) {
 
 function Row({ rootId, entry, depth }: { rootId: string; entry: FileEntry; depth: number }) {
   const expanded = useWorkspace((state) => state.expanded[`${rootId}::${entry.path}`] ?? false)
-  const activePath = useWorkspace((state) => state.openFile?.path ?? null)
+  const activeKey = useWorkspace((state) => {
+    const group = state.groups[state.focusedGroup]
+    const tab = group?.tabs[group.active]
+    return tab?.kind === 'file' ? tab.key : null
+  })
   const toggleDir = useWorkspace((state) => state.toggleDir)
   const openFilePath = useWorkspace((state) => state.openFilePath)
-  const isActive = entry.type === 'file' && activePath === entry.path
+  const isActive = entry.type === 'file' && activeKey === docKey(rootId, entry.path)
 
   return (
     <>

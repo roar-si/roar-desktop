@@ -73,10 +73,13 @@ export function groupByRecency(metas: ConversationMeta[], now = Date.now()): Met
   return buckets.filter((bucket) => bucket.items.length > 0)
 }
 
-export function greeting(date = new Date()): string {
-  const hour = date.getHours()
-  if (hour < 5) return 'Still up?'
-  if (hour < 12) return 'Good morning'
-  if (hour < 18) return 'Good afternoon'
-  return 'Good evening'
+/** A compact age for list rows: "now", "5m", "3h", "2d", "4w", or a short date. */
+export function relativeTime(timestamp: number, now = Date.now()): string {
+  const seconds = Math.max(0, Math.round((now - timestamp) / 1000))
+  if (seconds < 60) return 'now'
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h`
+  if (seconds < 7 * 86_400) return `${Math.floor(seconds / 86_400)}d`
+  if (seconds < 60 * 86_400) return `${Math.floor(seconds / (7 * 86_400))}w`
+  return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 }

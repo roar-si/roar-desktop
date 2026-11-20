@@ -1,19 +1,20 @@
 import { useEffect, useState } from 'react'
+import { AgentsWorkbench } from './components/agents/AgentsWorkbench'
 import { ApprovalDialog } from './components/ApprovalDialog'
-import { ChatView } from './components/ChatView'
 import { CommandPalette } from './components/CommandPalette'
+import { EditorWorkbench } from './components/editor/EditorWorkbench'
 import { PreviewPanel } from './components/PreviewPanel'
+import { ProjectDialog } from './components/ProjectDialog'
 import { SettingsModal } from './components/settings/SettingsModal'
 import { Sidebar } from './components/Sidebar'
-import { TopBar } from './components/TopBar'
-import { ProjectDialog } from './components/ProjectDialog'
+import { TitleBar } from './components/TitleBar'
 import { ConfirmDialog, Logo, Toasts } from './components/ui'
 import { EditApprovalModal } from './components/workspace/EditApprovalModal'
-import { FilesPanel } from './components/workspace/FilesPanel'
 import { api, errorMessage, logError } from './lib/utils'
-import { findModel, listModelOptions, useApp } from './store/app'
+import { findModel, flushLayout, listModelOptions, useApp } from './store/app'
 import { useChat } from './store/chat'
 import { useWorkspace } from './store/workspace'
+import { startWorkbench, workbench } from './store/workbench'
 
 function useTheme(): void {
   const theme = useApp((state) => state.settings.theme)
@@ -41,39 +42,116 @@ function useTheme(): void {
   }, [fontScale])
 }
 
+/** A modal dialog owns the keyboard; workbench shortcuts wait until it closes. */
+function dialogOpen(): boolean {
+  return document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+}
+
+/**
+ * The keyboard map. Shortcuts follow the workbench in front: in Agents they act
+ * on tiles, in the Editor on groups and tabs. Text inputs keep their own keys;
+ * only chords with Ctrl (Cmd on macOS) are taken here.
+ */
+function handleShortcut(event: KeyboardEvent): boolean {
+  const mod = event.ctrlKey || event.metaKey
+  if (!mod || event.altKey) return false
+  const app = useApp.getState()
+  const key = event.key.toLowerCase()
+  const shift = event.shiftKey
+  const mode = app.settings.layout.workbench
+
+  if (key === 'k' && !shift) {
+    app.setPalette(!app.paletteOpen)
+    return true
+  }
+  if (dialogOpen()) return false
+  if (key === ',' && !shift) {
+    app.openSettings('general')
+    return true
+  }
+  if (key === 'b' && !shift) {
+    void app.updateSettings({ sidebarOpen: !app.settings.sidebarOpen })
+    return true
+  }
+  if (key === 'e' && !shift) {
+    workbench.toggle()
+    return true
+  }
+  if (key === 'n' && !shift) {
+    useChat.getState().newChat()
+    if (mode === 'editor') workbench.toggleAgentPane(true)
+    return true
+  }
+  if (key === 'r' && shift) {
+    workbench.toggleReview()
+    if (mode !== 'agents') workbench.set('agents')
+    return true
+  }
+  if (key === 'l' && !shift && mode === 'editor') {
+    // A selection in the editor was already quoted by the editor's own Ctrl+L.
+    workbench.toggleAgentPane()
+    return true
+  }
+  if (key === '\\' && !shift) {
+    if (mode === 'agents') workbench.split()
+    else useWorkspace.getState().splitEditor()
+    return true
+  }
+  if (/^[1-4]$/.test(event.key) && !shift) {
+    const index = Number(event.key) - 1
+    if (mode === 'agents') workbench.focusTile(index)
+    else useWorkspace.getState().focusGroup(index)
+    return true
+  }
+  if (key === 'enter' && shift && mode === 'agents') {
+    workbench.toggleMaximize()
+    return true
+  }
+  if (key === 'w' && !shift) {
+    if (mode === 'agents') workbench.closeTile(app.settings.layout.agents.focused)
+    else {
+      const { groups, focusedGroup, closeTab } = useWorkspace.getState()
+      const group = groups[focusedGroup]
+      if (group && group.tabs.length > 0) closeTab(focusedGroup, group.active)
+    }
+    return true
+  }
+  if (key === 'tab') {
+    const step = shift ? -1 : 1
+    if (mode === 'agents') {
+      const { tiles, focused } = app.settings.layout.agents
+      workbench.focusTile((focused + step + tiles.length) % tiles.length)
+    } else {
+      const { groups, focusedGroup, activateTab } = useWorkspace.getState()
+      const group = groups[focusedGroup]
+      if (group && group.tabs.length > 0) activateTab(focusedGroup, (group.active + step + group.tabs.length) % group.tabs.length)
+    }
+    return true
+  }
+  return false
+}
+
 function useShortcuts(): void {
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
-      const mod = event.ctrlKey || event.metaKey
-      if (!mod || event.altKey) return
-      const key = event.key.toLowerCase()
-      const app = useApp.getState()
-      if (key === 'k') {
-        event.preventDefault()
-        app.setPalette(!app.paletteOpen)
-      } else if (key === 'n' && !event.shiftKey) {
-        event.preventDefault()
-        app.closeSettings()
-        useChat.getState().newChat()
-      } else if (key === ',') {
-        event.preventDefault()
-        app.openSettings('general')
-      } else if (key === 'b' && !event.shiftKey) {
-        event.preventDefault()
-        void app.updateSettings({ sidebarOpen: !app.settings.sidebarOpen })
-      }
+      if (event.defaultPrevented) return
+      if (handleShortcut(event)) event.preventDefault()
     }
     window.addEventListener('keydown', onKey)
+    // A change made just before the window closes is written straight away.
+    window.addEventListener('pagehide', flushLayout)
     const unsubscribe = api.onMenuCommand((command) => {
       if (command === 'new-chat') {
         useApp.getState().closeSettings()
         useChat.getState().newChat()
+        if (useApp.getState().settings.layout.workbench === 'editor') workbench.toggleAgentPane(true)
       } else if (command === 'settings') {
         useApp.getState().openSettings('general')
       }
     })
     return () => {
       window.removeEventListener('keydown', onKey)
+      window.removeEventListener('pagehide', flushLayout)
       unsubscribe()
     }
   }, [])
@@ -89,7 +167,6 @@ function useDraftModelSync(): void {
   const providers = useApp((state) => state.providers)
   useEffect(() => {
     const chat = useChat.getState()
-    if (chat.activeId !== null) return
     if (findModel(providers, chat.draft.model)) return
     const preferred = findModel(providers, useApp.getState().settings.defaultModel)
     const fallback = preferred ?? listModelOptions(providers)[0]
@@ -100,8 +177,10 @@ function useDraftModelSync(): void {
 export function App() {
   const ready = useApp((state) => state.ready)
   const sidebarOpen = useApp((state) => state.settings.sidebarOpen)
+  const mode = useApp((state) => state.settings.layout.workbench)
   const projectDialog = useApp((state) => state.projectDialog)
   const closeProjectDialog = useApp((state) => state.closeProjectDialog)
+  const [started, setStarted] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
 
   useTheme()
@@ -114,6 +193,10 @@ export function App() {
       try {
         await useApp.getState().init()
         await useChat.getState().init()
+        // The arrangement of the last launch: tiles, then folders and tabs.
+        await startWorkbench()
+        await useWorkspace.getState().restore()
+        setStarted(true)
       } catch (error) {
         logError('init', error)
         setFailure(errorMessage(error))
@@ -132,23 +215,24 @@ export function App() {
     )
   }
 
-  if (!ready) {
+  if (!ready || !started) {
     return (
-      <div className="drag flex h-full items-center justify-center">
+      <div className="drag flex h-full items-center justify-center" aria-busy="true" aria-label="Starting Roar">
         <Logo className="size-10 animate-pulse" />
       </div>
     )
   }
 
   return (
-    <div className="flex h-full">
-      {sidebarOpen ? <Sidebar /> : null}
-      <main className="flex min-w-0 flex-1 flex-col">
-        <TopBar />
-        <ChatView />
-      </main>
-      <PreviewPanel />
-      <FilesPanel />
+    <div className="flex h-full flex-col">
+      <TitleBar />
+      <div className="flex min-h-0 flex-1">
+        {sidebarOpen ? <Sidebar /> : null}
+        <main className="flex min-w-0 flex-1" aria-label={mode === 'agents' ? 'Agents' : 'Editor'}>
+          {mode === 'agents' ? <AgentsWorkbench /> : <EditorWorkbench />}
+        </main>
+        <PreviewPanel />
+      </div>
       <SettingsModal />
       <CommandPalette />
       <ApprovalDialog />

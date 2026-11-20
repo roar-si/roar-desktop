@@ -1,0 +1,327 @@
+import { Columns2, FolderTree, GripVertical, Maximize2, Minimize2, PanelRight, X } from 'lucide-react'
+import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react'
+import { MAX_TILES } from '@shared/schemas'
+import { tileAreas } from '@/lib/tiles'
+import { cn } from '@/lib/utils'
+import { projectById, useApp } from '@/store/app'
+import { useChat } from '@/store/chat'
+import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
+import { SessionView } from '../SessionView'
+import { SessionStatusMark, useSessionState } from '../SessionStatus'
+import { ConversationMenu } from '../Sidebar'
+import { IconButton, NARROW_WINDOW, Resizer, useDragSize, useMediaQuery } from '../ui'
+import { ReviewPane } from './ReviewPane'
+
+/** Drag payload types; a session comes from the sidebar, a tile from a tile header. */
+export const SESSION_MIME = 'application/x-roar-session'
+const TILE_MIME = 'application/x-roar-tile'
+
+function TileTitle({ session, renaming, setRenaming }: { session: string | null; renaming: boolean; setRenaming: (value: boolean) => void }) {
+  const title = useChat((state) => (session ? (state.conversations[session]?.title ?? state.metas.find((meta) => meta.id === session)?.title) : undefined))
+  const projectId = useChat((state) => (session ? state.conversations[session]?.projectId : state.draft.projectId))
+  const project = useApp((state) => projectById(state, projectId ?? null))
+  const rename = useChat((state) => state.rename)
+
+  if (renaming && session) {
+    return (
+      <input
+        autoFocus
+        defaultValue={title}
+        dir="auto"
+        aria-label="Session title"
+        onBlur={(event) => {
+          setRenaming(false)
+          rename(session, event.target.value)
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') event.currentTarget.blur()
+          else if (event.key === 'Escape') setRenaming(false)
+        }}
+        className="selectable h-6 min-w-0 flex-1 rounded border border-accent/60 bg-bg px-1.5 text-[12.5px]"
+      />
+    )
+  }
+  return (
+    <span className="flex min-w-0 flex-1 items-center gap-2">
+      <span
+        className={cn('min-w-0 truncate text-[12.5px]', session ? 'font-medium text-fg' : 'text-muted')}
+        dir="auto"
+        onDoubleClick={() => session && setRenaming(true)}
+        title={session ? 'Double-click to rename' : undefined}
+        data-testid="tile-title"
+      >
+        {session ? title || 'Untitled session' : 'New session'}
+      </span>
+      {project ? (
+        <span className="hidden min-w-0 shrink items-center gap-1 truncate text-[11px] text-subtle @[26rem]:flex">
+          <FolderTree className="size-3 shrink-0" />
+          <span className="truncate">{project.name}</span>
+        </span>
+      ) : null}
+    </span>
+  )
+}
+
+function DropZone({ label, onDrop, className, testId }: { label: string; onDrop: (event: DragEvent) => void; className: string; testId: string }) {
+  const [over, setOver] = useState(false)
+  return (
+    <div
+      onDragOver={(event) => {
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'move'
+        setOver(true)
+      }}
+      onDragLeave={() => setOver(false)}
+      onDrop={(event) => {
+        event.preventDefault()
+        setOver(false)
+        onDrop(event)
+      }}
+      data-testid={testId}
+      className={cn(
+        'absolute z-30 flex items-center justify-center rounded-lg border-2 border-dashed text-[12px] font-medium transition-colors',
+        over ? 'border-accent bg-accent-soft text-accent' : 'border-line-strong bg-bg/70 text-muted',
+        className
+      )}
+    >
+      {label}
+    </div>
+  )
+}
+
+function Tile({ index, session, count }: { index: number; session: string | null; count: number }) {
+  const focused = useLayout((layout) => layout.agents.focused === index)
+  const maximized = useLayout((layout) => layout.agents.maximized)
+  const drag = useWorkbenchUi((state) => state.drag)
+  const setDrag = useWorkbenchUi((state) => state.setDrag)
+  const meta = useChat((state) => (session ? (state.conversations[session] ?? state.metas.find((item) => item.id === session)) : undefined))
+  const status = useSessionState(session)
+  const many = count > 1
+  const [compact, setCompact] = useState(false)
+  const [renaming, setRenaming] = useState(false)
+  const tileRef = useRef<HTMLElement>(null)
+
+  // Small tiles drop the starter suggestions; measured, not guessed from the count.
+  useEffect(() => {
+    const element = tileRef.current
+    if (!element) return
+    const observer = new ResizeObserver(([entry]) => setCompact((entry?.contentRect.height ?? 600) < 520))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  const dropTargets = drag !== null && !(drag.kind === 'tile' && drag.index === index) && !(drag.kind === 'session' && drag.session === session)
+  const canSplit = count < MAX_TILES && drag?.kind === 'session'
+
+  return (
+    <section
+      ref={tileRef}
+      aria-label={`Tile ${index + 1}${meta ? `: ${meta.title}` : ': new session'}`}
+      data-testid="session-tile"
+      data-tile-index={index}
+      data-tile-focused={focused}
+      onPointerDownCapture={() => !focused && workbench.focusTile(index)}
+      onFocusCapture={() => !focused && workbench.focusTile(index)}
+      className={cn(
+        '@container relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg',
+        many && 'rounded-lg border',
+        many && (focused ? 'border-accent/45 shadow-[0_0_0_1px_var(--accent-soft)]' : 'border-line')
+      )}
+    >
+      <header
+        draggable={many}
+        onDragStart={(event) => {
+          event.dataTransfer.setData(TILE_MIME, String(index))
+          event.dataTransfer.effectAllowed = 'move'
+          setDrag({ kind: 'tile', index })
+        }}
+        onDragEnd={() => setDrag(null)}
+        className={cn('flex h-9 shrink-0 items-center gap-1.5 border-b pr-1 pl-2', focused && many ? 'border-accent/20 bg-accent-soft/40' : 'border-line')}
+      >
+        {many ? <GripVertical className="size-3.5 shrink-0 cursor-grab text-subtle" aria-hidden="true" /> : null}
+        <span className="text-[10.5px] text-subtle tabular-nums" title={`Ctrl+${index + 1}`}>
+          {index + 1}
+        </span>
+        <TileTitle session={session} renaming={renaming} setRenaming={setRenaming} />
+        <SessionStatusMark state={status} />
+        <IconButton label="New session beside (Ctrl+\)" size="sm" disabled={count >= MAX_TILES} onClick={() => workbench.split(null, index)}>
+          <Columns2 className="size-3.5" />
+        </IconButton>
+        {many ? (
+          <IconButton label={maximized ? 'Restore tiles (Ctrl+Shift+Enter)' : 'Maximize tile (Ctrl+Shift+Enter)'} size="sm" onClick={() => {
+            workbench.focusTile(index)
+            workbench.toggleMaximize()
+          }}>
+            {maximized ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+          </IconButton>
+        ) : null}
+        {meta && session ? <ConversationMenu meta={{ id: session, title: meta.title, pinned: meta.pinned }} onRename={() => setRenaming(true)} trigger="button" small /> : null}
+        {many || session !== null ? (
+          <IconButton label="Close tile (Ctrl+W)" size="sm" onClick={() => workbench.closeTile(index)} data-testid="close-tile">
+            <X className="size-3.5" />
+          </IconButton>
+        ) : null}
+      </header>
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <SessionView session={session} compact={compact || count > 2} />
+      </div>
+      {dropTargets ? (
+        drag.kind === 'tile' ? (
+          <DropZone label="Swap tiles" testId="drop-swap" className="inset-2" onDrop={() => {
+            workbench.swapTiles(drag.index, index)
+            setDrag(null)
+          }} />
+        ) : (
+          <>
+            <DropZone
+              label="Open here"
+              testId="drop-open"
+              className={canSplit ? 'inset-y-2 left-2 right-[34%]' : 'inset-2'}
+              onDrop={(event) => {
+                const id = event.dataTransfer.getData(SESSION_MIME)
+                if (id) workbench.openInTile(id, index)
+                setDrag(null)
+              }}
+            />
+            {canSplit ? (
+              <DropZone
+                label="Split"
+                testId="drop-split"
+                className="inset-y-2 right-2 w-[calc(34%-12px)]"
+                onDrop={(event) => {
+                  const id = event.dataTransfer.getData(SESSION_MIME)
+                  if (id) workbench.split(id, index)
+                  setDrag(null)
+                }}
+              />
+            ) : null}
+          </>
+        )
+      ) : null}
+    </section>
+  )
+}
+
+const clampRatio = (value: number): number => Math.min(0.85, Math.max(0.15, value))
+
+function TileGrid() {
+  const tiles = useLayout((layout) => layout.agents.tiles)
+  const focused = useLayout((layout) => layout.agents.focused)
+  const maximized = useLayout((layout) => layout.agents.maximized)
+  const columnRatio = useLayout((layout) => layout.agents.columnRatio)
+  const rowRatio = useLayout((layout) => layout.agents.rowRatio)
+  const gridRef = useRef<HTMLDivElement>(null)
+  const columns = useDragSize(columnRatio, clampRatio, (value) => workbench.setRatios({ columnRatio: value }))
+  const rows = useDragSize(rowRatio, clampRatio, (value) => workbench.setRatios({ rowRatio: value }))
+
+  if (maximized || tiles.length === 1) {
+    const index = maximized ? focused : 0
+    return (
+      <div className={cn('flex min-h-0 min-w-0 flex-1', tiles.length > 1 && 'p-1.5')}>
+        <Tile key={tiles[index] ?? 'draft'} index={index} session={tiles[index] ?? null} count={maximized ? tiles.length : 1} />
+      </div>
+    )
+  }
+
+  // Tiles are laid out as two columns; a column holding two tiles stacks them at the row ratio.
+  const areas = tileAreas(tiles.length)
+  const column = (number: number): ReactNode[] => {
+    const cells = tiles.map((session, index) => ({ session, index, area: areas[index]! })).filter((cell) => cell.area.column === number)
+    const nodes: ReactNode[] = []
+    cells.forEach((cell, position) => {
+      if (position > 0) {
+        nodes.push(
+          <Resizer
+            key={`row-${number}`}
+            orientation="horizontal"
+            label="Resize tile rows"
+            value={rows.value * 100}
+            min={15}
+            max={85}
+            onDrag={(delta) => rows.drag(delta / (gridRef.current?.clientHeight ?? 1))}
+            onCommit={rows.commit}
+            onStep={(direction) => rows.step(rows.value + direction * 0.05)}
+            onReset={() => rows.step(0.5)}
+          />
+        )
+      }
+      nodes.push(
+        <div key={cell.session ?? 'draft'} className="flex min-h-0 min-w-0 flex-col" style={{ flex: cells.length === 1 ? '1 1 0' : `${position === 0 ? rows.value : 1 - rows.value} 1 0` }}>
+          <Tile index={cell.index} session={cell.session} count={tiles.length} />
+        </div>
+      )
+    })
+    return nodes
+  }
+
+  return (
+    <div ref={gridRef} className="flex min-h-0 min-w-0 flex-1 gap-0 p-1.5" data-testid="tile-grid">
+      <div className="flex min-h-0 min-w-0 flex-col gap-1.5" style={{ flex: `${columns.value} 1 0` }}>
+        {column(1)}
+      </div>
+      <Resizer
+        orientation="vertical"
+        label="Resize tile columns"
+        value={columns.value * 100}
+        min={15}
+        max={85}
+        className="mx-[0px] w-1.5"
+        onDrag={(delta) => columns.drag(delta / (gridRef.current?.clientWidth ?? 1))}
+        onCommit={columns.commit}
+        onStep={(direction) => columns.step(columns.value + direction * 0.05)}
+        onReset={() => columns.step(0.5)}
+      />
+      <div className="flex min-h-0 min-w-0 flex-col gap-1.5" style={{ flex: `${1 - columns.value} 1 0` }}>
+        {column(2)}
+      </div>
+    </div>
+  )
+}
+
+const clampReview = (value: number): number => Math.min(Math.min(960, window.innerWidth - 560), Math.max(280, value))
+
+/** Sessions first: tiled agent sessions, with the focused session's review beside them. */
+export function AgentsWorkbench() {
+  const reviewOpen = useLayout((layout) => layout.agents.reviewOpen)
+  const reviewWidth = useLayout((layout) => layout.agents.reviewWidth)
+  const review = useDragSize(reviewWidth, clampReview, (value) => workbench.setReviewWidth(value))
+  const narrow = useMediaQuery(NARROW_WINDOW)
+
+  return (
+    <div className="relative flex min-h-0 min-w-0 flex-1" data-testid="agents-workbench">
+      <TileGrid />
+      {reviewOpen && narrow ? (
+        // A narrow window keeps the tiles whole; the review floats over them until closed.
+        <div
+          className="absolute inset-y-0 right-0 z-30 flex w-[min(380px,90%)] animate-fade-in flex-col border-l border-line bg-surface shadow-pop"
+          onKeyDown={(event) => event.key === 'Escape' && workbench.toggleReview(false)}
+        >
+          <ReviewPane />
+        </div>
+      ) : reviewOpen ? (
+        <>
+          <Resizer
+            orientation="vertical"
+            label="Resize review"
+            value={review.value}
+            min={280}
+            max={960}
+            onDrag={(delta) => review.drag(delta, -1)}
+            onCommit={review.commit}
+            onStep={(direction) => review.step(review.value - direction * 24)}
+            onReset={() => review.step(380)}
+          />
+          <div className="flex min-h-0 shrink-0 flex-col border-l border-line" style={{ width: review.value }}>
+            <ReviewPane />
+          </div>
+        </>
+      ) : (
+        <div className="flex shrink-0 flex-col items-center border-l border-line bg-surface px-1 py-1.5">
+          <IconButton label="Show review (Ctrl+Shift+R)" size="sm" onClick={() => workbench.toggleReview(true)} data-testid="show-review">
+            <PanelRight className="size-3.5" />
+          </IconButton>
+        </div>
+      )}
+    </div>
+  )
+}

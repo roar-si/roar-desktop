@@ -58,7 +58,7 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
     try {
       const saved = await saveProject(next)
       setActiveProject(saved.id)
-      // Open its folder in the files panel so it's ready to browse right away.
+      // Open its folder in the Explorer so it is ready to browse right away.
       if (saved.rootPath) void openProjectFolder(saved)
       toast('success', `Project "${saved.name}" saved.`)
       onClose()
@@ -124,7 +124,7 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
           </p>
         </div>
 
-        <Field label="Project instructions" hint="Used as the system prompt for new chats in this project. For instructions agents should follow in its folder, add an AGENTS.md or a rule (files panel → Instructions).">
+        <Field label="Project instructions" hint="Used as the system prompt for new sessions in this project. For instructions agents should follow in its folder, add an AGENTS.md or a rule (Editor → Explorer → Instructions).">
           <TextArea
             rows={4}
             value={instructions}

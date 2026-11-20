@@ -223,6 +223,44 @@ describe('ConversationStore', () => {
     expect(message?.finishReason).toBe('aborted')
   })
 
+  it('counts undecided changes as waiting for review this run, and as expired once reloaded', async () => {
+    const attachments = new AttachmentStore(join(dir, 'attachments'))
+    const folder = join(dir, 'reviewed-conversations')
+    const store = new ConversationStore(folder, attachments, silent)
+    await store.load()
+    const reviewed = conversation('c9')
+    reviewed.agent = true
+    reviewed.messages.a1 = {
+      ...reviewed.messages.a1!,
+      status: 'complete',
+      verification: {
+        status: 'unverified',
+        headline: 'Nothing checked.',
+        changedFiles: [],
+        changedCount: 0,
+        checks: [],
+        gateCycles: 0,
+        runs: 0,
+        review: {
+          id: 'reply-1',
+          files: [
+            { path: '/w/a.ts', created: false },
+            { path: '/w/b.ts', created: true, decision: 'kept' }
+          ]
+        }
+      }
+    }
+    const meta = await store.save(reviewed)
+    expect(meta).toMatchObject({ agent: true, pendingReview: 1, failed: false })
+
+    // A later run cannot undo through the review any more: the change stayed as written.
+    const reloaded = new ConversationStore(folder, attachments, silent)
+    await reloaded.load()
+    const files = reloaded.get('c9')?.messages.a1?.verification?.review?.files
+    expect(files?.map((file) => file.decision)).toEqual(['expired', 'kept'])
+    expect(reloaded.list().find((item) => item.id === 'c9')?.pendingReview).toBe(0)
+  })
+
   it('deletes attachment files with the conversation and when messages are removed', async () => {
     const attachments = new AttachmentStore(join(dir, 'attachments'))
     const store = new ConversationStore(join(dir, 'conversations'), attachments, silent)

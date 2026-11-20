@@ -17,5 +17,5 @@
     "paths": { "@shared/*": ["./src/shared/*"] }
   },
   "include": ["electron.vite.config.ts", "vitest.config.mts", "src/main/**/*", "src/preload/**/*", "src/shared/**/*", "tests/**/*.ts"],
-  "exclude": ["tests/unit/session-store.test.ts"]
+  "exclude": ["tests/unit/session-store.test.ts", "tests/unit/workbench.test.ts"]
 }

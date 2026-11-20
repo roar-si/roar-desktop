@@ -28,7 +28,7 @@ export interface CodebaseServiceOptions {
   fetch: typeof fetch
   settings: () => AppSettings
   provider: (id: string) => ResolvedProvider | null
-  /** Folders the user opened (project folders and folders opened in the files panel). */
+  /** Folders the user opened (project folders and folders opened in the Explorer). */
   workspaceRoots: () => string[]
   onStatus: (status: CodebaseStatus) => void
   /** Start file watchers (default true; tests can drive events directly). */

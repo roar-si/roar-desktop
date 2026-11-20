@@ -3,6 +3,7 @@ import type { AppInfo } from '@shared/ipc'
 import {
   DEFAULT_SETTINGS,
   type AppSettings,
+  type Layout,
   type ModelInfo,
   type ModelRef,
   type Persona,
@@ -55,6 +56,12 @@ interface AppStore {
   init(): Promise<void>
   reload(): Promise<void>
   updateSettings(patch: Partial<AppSettings>): Promise<void>
+  /**
+   * Changes the workbench arrangement. It applies at once and is written to
+   * disk shortly after, one write at a time, so rapid changes (focusing tiles,
+   * switching tabs) cost one save and never land out of order.
+   */
+  updateLayout(change: (layout: Layout) => Layout): void
   saveProvider(input: ProviderInput): Promise<ProviderConfig>
   removeProvider(id: string): Promise<void>
   fetchModels(id: string): Promise<ProviderConfig>
@@ -73,6 +80,19 @@ interface AppStore {
   closeConfirm(): void
   toast(kind: Toast['kind'], message: string): void
   dismissToast(id: string): void
+}
+
+/** Debounce for writing the arrangement; the latest one always wins. */
+const LAYOUT_SAVE_MS = 250
+let layoutTimer: number | null = null
+let layoutWrite: Promise<void> = Promise.resolve()
+
+/** Writes an arrangement change still waiting for its debounce (the window is closing). */
+export function flushLayout(): void {
+  if (layoutTimer === null) return
+  window.clearTimeout(layoutTimer)
+  layoutTimer = null
+  void api.settings.update({ layout: useApp.getState().settings.layout }).catch((error) => logError('settings.layout', error))
 }
 
 export const useApp = create<AppStore>((set, get) => ({
@@ -105,12 +125,35 @@ export const useApp = create<AppStore>((set, get) => ({
     const previous = get().settings
     set({ settings: { ...previous, ...patch } })
     try {
-      set({ settings: await api.settings.update(patch) })
+      const saved = await api.settings.update(patch)
+      // The arrangement has its own writer; a save of other settings returns the
+      // last arrangement written, which may be older than the one on screen.
+      set((state) => ({ settings: patch.layout ? saved : { ...saved, layout: state.settings.layout } }))
     } catch (error) {
-      set({ settings: previous })
+      set((state) => ({ settings: { ...previous, layout: state.settings.layout } }))
       logError('settings.update', error)
       get().toast('error', `Could not save settings: ${errorMessage(error)}`)
     }
+  },
+
+  updateLayout(change) {
+    const previous = get().settings.layout
+    const next = change(previous)
+    if (next === previous) return
+    set((state) => ({ settings: { ...state.settings, layout: next } }))
+    if (layoutTimer !== null) window.clearTimeout(layoutTimer)
+    layoutTimer = window.setTimeout(() => {
+      layoutTimer = null
+      layoutWrite = layoutWrite.then(async () => {
+        // Whatever is current when the write starts is what is saved.
+        const layout = get().settings.layout
+        try {
+          await api.settings.update({ layout })
+        } catch (error) {
+          logError('settings.layout', error)
+        }
+      })
+    }, LAYOUT_SAVE_MS)
   },
 
   async saveProvider(input) {

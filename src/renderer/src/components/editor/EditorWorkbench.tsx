@@ -1,0 +1,352 @@
+import { BookOpenCheck, Boxes, ChevronRight, Columns2, FileCode, FileX, MessageSquarePlus, PanelRight, RotateCcw, Save, ScanSearch, SquarePen, X } from 'lucide-react'
+import { useEffect, useRef, useState, type DragEvent } from 'react'
+import { cn, formatBytes } from '@/lib/utils'
+import { useChat } from '@/store/chat'
+import { isDirty, tabId, useWorkspace, type EditorDoc, type TabRef } from '@/store/workspace'
+import { useLayout, workbench } from '@/store/workbench'
+import { SessionView } from '../SessionView'
+import { Button, IconButton, NARROW_WINDOW, Resizer, useDragSize, useMediaQuery } from '../ui'
+import { AnalysisView } from '../workspace/AnalysisView'
+import { InstructionsView } from '../workspace/InstructionsView'
+import { CodeEditor, pruneEditorStates } from './CodeEditor'
+
+const TAB_MIME = 'application/x-roar-tab'
+
+function TabLabel({ tab }: { tab: TabRef }) {
+  const doc = useWorkspace((state) => (tab.kind === 'file' ? state.docs[tab.key] : undefined))
+  const root = useWorkspace((state) => (tab.kind === 'instructions' ? state.roots[tab.rootId] : undefined))
+  const analysis = useWorkspace((state) => (tab.kind === 'analysis' ? state.analysis : null))
+  if (tab.kind === 'file') return <>{doc?.name ?? 'File'}</>
+  if (tab.kind === 'instructions') return <>Instructions{root ? ` · ${root.name}` : ''}</>
+  return <>{analysis ? `Analysis · ${analysis.name}` : 'Analysis'}</>
+}
+
+function TabIcon({ tab }: { tab: TabRef }) {
+  if (tab.kind === 'instructions') return <BookOpenCheck className="size-3.5 shrink-0 text-subtle" />
+  if (tab.kind === 'analysis') return <Boxes className="size-3.5 shrink-0 text-subtle" />
+  return <FileCode className="size-3.5 shrink-0 text-subtle" />
+}
+
+function Tab({ group, index, tab, active, focusedGroup }: { group: number; index: number; tab: TabRef; active: boolean; focusedGroup: boolean }) {
+  const activateTab = useWorkspace((state) => state.activateTab)
+  const closeTab = useWorkspace((state) => state.closeTab)
+  const moveTab = useWorkspace((state) => state.moveTab)
+  const dirty = useWorkspace((state) => (tab.kind === 'file' ? isDirty(state.docs[tab.key]) : false))
+  const path = useWorkspace((state) => (tab.kind === 'file' ? state.docs[tab.key]?.path : undefined))
+  const [over, setOver] = useState(false)
+
+  return (
+    <div
+      role="tab"
+      tabIndex={active ? 0 : -1}
+      aria-selected={active}
+      draggable
+      title={path}
+      data-testid="editor-tab"
+      data-tab={tabId(tab)}
+      onDragStart={(event) => {
+        event.dataTransfer.setData(TAB_MIME, `${group}:${index}`)
+        event.dataTransfer.effectAllowed = 'move'
+      }}
+      onDragOver={(event) => {
+        if (!event.dataTransfer.types.includes(TAB_MIME)) return
+        event.preventDefault()
+        setOver(true)
+      }}
+      onDragLeave={() => setOver(false)}
+      onDrop={(event) => {
+        setOver(false)
+        const raw = event.dataTransfer.getData(TAB_MIME)
+        if (!raw) return
+        event.preventDefault()
+        event.stopPropagation()
+        const [fromGroup, fromIndex] = raw.split(':').map(Number) as [number, number]
+        moveTab(fromGroup, fromIndex, group, index)
+      }}
+      onClick={() => activateTab(group, index)}
+      onAuxClick={(event) => event.button === 1 && closeTab(group, index)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') activateTab(group, index)
+        else if (event.key === 'Delete') closeTab(group, index)
+      }}
+      className={cn(
+        'group/tab relative flex h-full max-w-56 min-w-0 shrink-0 cursor-pointer items-center gap-1.5 border-r border-line pr-1 pl-3 text-[12.5px] transition-colors',
+        active ? 'bg-bg text-fg' : 'text-muted hover:bg-hover hover:text-fg',
+        over && 'shadow-[inset_2px_0_0_var(--accent)]'
+      )}
+    >
+      {active ? <span className={cn('absolute inset-x-0 top-0 h-px', focusedGroup ? 'bg-accent' : 'bg-line-strong')} /> : null}
+      <TabIcon tab={tab} />
+      <span className="min-w-0 truncate">
+        <TabLabel tab={tab} />
+      </span>
+      <button
+        type="button"
+        aria-label={dirty ? 'Close (unsaved changes)' : 'Close tab'}
+        onClick={(event) => {
+          event.stopPropagation()
+          closeTab(group, index)
+        }}
+        className="relative flex size-5 shrink-0 items-center justify-center rounded text-subtle hover:bg-active hover:text-fg"
+      >
+        {dirty ? <span className="size-2 rounded-full bg-accent group-hover/tab:hidden" aria-hidden="true" /> : null}
+        <X className={cn('size-3.5', dirty ? 'hidden group-hover/tab:block' : active ? '' : 'opacity-0 group-hover/tab:opacity-100')} />
+      </button>
+    </div>
+  )
+}
+
+function Breadcrumbs({ doc }: { doc: EditorDoc }) {
+  const root = useWorkspace((state) => state.roots[doc.rootId])
+  const parts = doc.path.split('/')
+  return (
+    <div className="flex h-7 min-w-0 shrink-0 items-center gap-0.5 overflow-hidden border-b border-line px-3 text-[11.5px] text-subtle" dir="ltr">
+      {root ? <span className="shrink-0">{root.name}</span> : null}
+      {parts.map((part, index) => (
+        <span key={index} className={cn('flex min-w-0 items-center gap-0.5', index === parts.length - 1 ? 'shrink-0 text-muted' : 'truncate')}>
+          <ChevronRight className="size-3 shrink-0" />
+          <span className="truncate">{part}</span>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+function FileActions({ doc }: { doc: EditorDoc }) {
+  const save = useWorkspace((state) => state.save)
+  const revert = useWorkspace((state) => state.revert)
+  const saving = useWorkspace((state) => state.saving[doc.key] === true)
+  const addFileToChat = useWorkspace((state) => state.addFileToChat)
+  const analyzeFile = useWorkspace((state) => state.analyzeFile)
+  const dirty = isDirty(doc)
+  return (
+    <>
+      <IconButton label="Add file to the agent's message" size="sm" onClick={() => void addFileToChat(doc.rootId, doc.path)}>
+        <MessageSquarePlus className="size-3.5" />
+      </IconButton>
+      <IconButton label="Analyze (static)" size="sm" onClick={() => void analyzeFile(doc.rootId, doc.path)}>
+        <ScanSearch className="size-3.5" />
+      </IconButton>
+      <IconButton label="Revert changes" size="sm" disabled={!dirty} onClick={() => revert(doc.key)}>
+        <RotateCcw className="size-3.5" />
+      </IconButton>
+      <Button size="sm" variant={dirty ? 'primary' : 'ghost'} icon={<Save className="size-3.5" />} disabled={!dirty || saving} loading={saving} onClick={() => void save(doc.key)} title="Save (Ctrl+S)" className="h-6.5">
+        Save
+      </Button>
+    </>
+  )
+}
+
+function Unreadable({ doc }: { doc: EditorDoc }) {
+  const analyzeFile = useWorkspace((state) => state.analyzeFile)
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+      <span className="flex size-11 items-center justify-center rounded-xl bg-hover text-subtle">
+        <FileX className="size-5" />
+      </span>
+      <div>
+        <p className="text-[13px] font-medium">{doc.truncated ? 'This file is too large to edit here' : 'This is a binary file'}</p>
+        <p className="mt-1 text-[12px] text-muted">
+          {formatBytes(doc.size)}
+          {doc.truncated ? ' · open it in an external editor to change it' : ' · it cannot be edited as text'}
+        </p>
+      </div>
+      <Button size="sm" icon={<ScanSearch className="size-3.5" />} onClick={() => void analyzeFile(doc.rootId, doc.path)}>
+        Analyze statically
+      </Button>
+    </div>
+  )
+}
+
+function Group({ index, count }: { index: number; count: number }) {
+  const group = useWorkspace((state) => state.groups[index])
+  const focused = useWorkspace((state) => state.focusedGroup === index)
+  const focusGroup = useWorkspace((state) => state.focusGroup)
+  const moveTab = useWorkspace((state) => state.moveTab)
+  const splitEditor = useWorkspace((state) => state.splitEditor)
+  const tab = group?.tabs[group.active]
+  const doc = useWorkspace((state) => (tab?.kind === 'file' ? state.docs[tab.key] : undefined))
+  const [splitTarget, setSplitTarget] = useState(false)
+  if (!group) return null
+
+  const dropOnBar = (event: DragEvent): void => {
+    const raw = event.dataTransfer.getData(TAB_MIME)
+    if (!raw) return
+    event.preventDefault()
+    const [fromGroup, fromIndex] = raw.split(':').map(Number) as [number, number]
+    moveTab(fromGroup, fromIndex, index, group.tabs.length)
+  }
+
+  return (
+    <section
+      className="flex h-full min-h-0 min-w-0 flex-col"
+      aria-label={`Editor group ${index + 1}`}
+      data-testid="editor-group"
+      data-focused={focused}
+      onPointerDownCapture={() => focusGroup(index)}
+      onFocusCapture={() => focusGroup(index)}
+    >
+      <div className="flex h-9 shrink-0 items-stretch border-b border-line bg-surface">
+        <div
+          role="tablist"
+          aria-label="Open files"
+          className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:none]"
+          onDragOver={(event) => event.dataTransfer.types.includes(TAB_MIME) && event.preventDefault()}
+          onDrop={dropOnBar}
+        >
+          {group.tabs.map((item, at) => (
+            <Tab key={tabId(item)} group={index} index={at} tab={item} active={at === group.active} focusedGroup={focused && count > 1} />
+          ))}
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5 px-1.5">
+          {doc && doc.text && !doc.truncated ? <FileActions doc={doc} /> : null}
+          <IconButton label={count > 1 ? 'Focus the other group (Ctrl+\\)' : 'Split editor (Ctrl+\\)'} size="sm" onClick={splitEditor} data-testid="split-editor">
+            <Columns2 className="size-3.5" />
+          </IconButton>
+        </div>
+      </div>
+      {doc ? <Breadcrumbs doc={doc} /> : null}
+      <div
+        className="relative flex min-h-0 flex-1 flex-col"
+        onDragOver={(event) => {
+          if (count > 1 || !event.dataTransfer.types.includes(TAB_MIME)) return
+          event.preventDefault()
+          setSplitTarget(true)
+        }}
+        onDragLeave={() => setSplitTarget(false)}
+        onDrop={(event) => {
+          setSplitTarget(false)
+          const raw = event.dataTransfer.getData(TAB_MIME)
+          if (!raw || count > 1) return
+          event.preventDefault()
+          const [fromGroup, fromIndex] = raw.split(':').map(Number) as [number, number]
+          moveTab(fromGroup, fromIndex, 1, 0)
+        }}
+      >
+        {!tab ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-[12.5px] text-subtle">
+            <FileCode className="size-6" />
+            <p>{count > 1 ? 'Drag a tab here, or open a file while this group is focused.' : 'Open a file from the Explorer.'}</p>
+            <p className="text-[11.5px]">Ctrl+S saves · Ctrl+F finds · Ctrl+L sends a selection to the agent</p>
+          </div>
+        ) : tab.kind === 'analysis' ? (
+          <AnalysisView />
+        ) : tab.kind === 'instructions' ? (
+          <InstructionsView rootId={tab.rootId} />
+        ) : !doc ? null : doc.text && !doc.truncated ? (
+          <CodeEditor doc={doc} autoFocus={focused} />
+        ) : (
+          <Unreadable doc={doc} />
+        )}
+        {splitTarget ? (
+          <div className="pointer-events-none absolute inset-y-2 right-2 left-1/2 z-30 flex items-center justify-center rounded-lg border-2 border-dashed border-accent bg-accent-soft text-[12px] font-medium text-accent">
+            Split right
+          </div>
+        ) : null}
+      </div>
+    </section>
+  )
+}
+
+const clampRatio = (value: number): number => Math.min(0.85, Math.max(0.15, value))
+const clampAgent = (value: number): number => Math.min(Math.min(960, window.innerWidth - 520), Math.max(300, value))
+
+function AgentPane() {
+  const session = useChat((state) => state.activeId)
+  const title = useChat((state) => (state.activeId ? state.conversations[state.activeId]?.title : undefined))
+  const newChat = useChat((state) => state.newChat)
+  return (
+    <aside className="@container flex h-full min-w-0 flex-col bg-bg" aria-label="Agent" data-testid="agent-pane">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line bg-surface pr-1 pl-3">
+        <span className="text-[12px] font-medium">Agent</span>
+        <span className="min-w-0 flex-1 truncate text-[12px] text-subtle" dir="auto" title={title}>
+          {session ? `· ${title || 'Untitled session'}` : '· new session'}
+        </span>
+        <IconButton label="New session (Ctrl+N)" size="sm" onClick={newChat}>
+          <SquarePen className="size-3.5" />
+        </IconButton>
+        <IconButton label="Hide agent (Ctrl+L)" size="sm" onClick={() => workbench.toggleAgentPane(false)}>
+          <X className="size-3.5" />
+        </IconButton>
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <SessionView session={session} compact />
+      </div>
+    </aside>
+  )
+}
+
+/** Files first: editor groups with tabs, and the focused agent session beside them. */
+export function EditorWorkbench() {
+  const groups = useWorkspace((state) => state.groups.length)
+  const docs = useWorkspace((state) => state.docs)
+  const agentOpen = useLayout((layout) => layout.editor.agentOpen)
+  const agentWidth = useLayout((layout) => layout.editor.agentWidth)
+  const groupRatio = useLayout((layout) => layout.editor.groupRatio)
+  const areaRef = useRef<HTMLDivElement>(null)
+  const ratio = useDragSize(groupRatio, clampRatio, (value) => workbench.setGroupRatio(value))
+  const agent = useDragSize(agentWidth, clampAgent, (value) => workbench.setAgentWidth(value))
+  const narrow = useMediaQuery(NARROW_WINDOW)
+
+  // Editor states of closed files are dropped with their documents.
+  useEffect(() => pruneEditorStates(new Set(Object.keys(docs))), [docs])
+
+  return (
+    <div className="relative flex min-h-0 min-w-0 flex-1" data-testid="editor-workbench">
+      <div ref={areaRef} className="flex min-h-0 min-w-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-col" style={{ flex: groups > 1 ? `${ratio.value} 1 0` : '1 1 0' }}>
+          <Group index={0} count={groups} />
+        </div>
+        {groups > 1 ? (
+          <>
+            <Resizer
+              orientation="vertical"
+              label="Resize editor groups"
+              value={ratio.value * 100}
+              min={15}
+              max={85}
+              className="border-l border-line"
+              onDrag={(delta) => ratio.drag(delta / (areaRef.current?.clientWidth ?? 1))}
+              onCommit={ratio.commit}
+              onStep={(direction) => ratio.step(ratio.value + direction * 0.05)}
+              onReset={() => ratio.step(0.5)}
+            />
+            <div className="flex min-h-0 min-w-0 flex-col" style={{ flex: `${1 - ratio.value} 1 0` }}>
+              <Group index={1} count={groups} />
+            </div>
+          </>
+        ) : null}
+      </div>
+      {agentOpen && narrow ? (
+        // A narrow window keeps the editor whole; the agent floats over it until closed.
+        <div className="absolute inset-y-0 right-0 z-30 flex w-[min(420px,92%)] animate-fade-in flex-col border-l border-line bg-bg shadow-pop">
+          <AgentPane />
+        </div>
+      ) : agentOpen ? (
+        <>
+          <Resizer
+            orientation="vertical"
+            label="Resize agent"
+            value={agent.value}
+            min={300}
+            max={960}
+            className="border-l border-line"
+            onDrag={(delta) => agent.drag(delta, -1)}
+            onCommit={agent.commit}
+            onStep={(direction) => agent.step(agent.value - direction * 24)}
+            onReset={() => agent.step(420)}
+          />
+          <div className="flex min-h-0 shrink-0 flex-col" style={{ width: agent.value }}>
+            <AgentPane />
+          </div>
+        </>
+      ) : (
+        <div className="flex shrink-0 flex-col items-center border-l border-line bg-surface px-1 py-1.5">
+          <IconButton label="Show agent (Ctrl+L)" size="sm" onClick={() => workbench.toggleAgentPane(true)} data-testid="show-agent">
+            <PanelRight className="size-3.5" />
+          </IconButton>
+        </div>
+      )}
+    </div>
+  )
+}

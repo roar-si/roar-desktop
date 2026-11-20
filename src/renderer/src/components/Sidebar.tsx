@@ -1,22 +1,44 @@
-import { Download, Ellipsis, FileText, PanelLeftClose, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash, X } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { ConversationMeta, SearchHit } from '@shared/schemas'
-import { api, cn, errorMessage, groupByRecency, logError } from '@/lib/utils'
-import { useApp } from '@/store/app'
+import { ChevronRight, Download, Ellipsis, FileText, FolderOpen, FolderPlus, Moon, Pencil, Pin, PinOff, Plus, Search, Settings, SquarePen, Sun, Trash, X } from 'lucide-react'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { Accent, ConversationMeta, Project, SearchHit } from '@shared/schemas'
+import { api, cn, errorMessage, groupByRecency, logError, relativeTime } from '@/lib/utils'
+import { activeProject, useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
-import { ProjectsSection } from './ProjectsSection'
-import { IconButton, Kbd, Logo, MenuItem, Popover } from './ui'
+import { useWorkspace } from '@/store/workspace'
+import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
+import { SESSION_MIME } from './agents/AgentsWorkbench'
+import { Explorer } from './editor/Explorer'
+import { SessionStatusMark, describeState, needsReader, sessionStateOf, useSessionState } from './SessionStatus'
+import { IconButton, Kbd, MenuItem, Popover, Resizer, useDragSize } from './ui'
+
+const PROJECT_COLOR: Record<Accent, string> = {
+  amber: '#f2a33a',
+  coral: '#ff7d5c',
+  violet: '#a78bfa',
+  blue: '#5ea6fb',
+  green: '#4ad98a'
+}
 
 async function exportConversation(id: string, format: 'markdown' | 'json'): Promise<void> {
   try {
-    if (await api.conversations.exportToFile(id, format)) useApp.getState().toast('success', 'Chat exported.')
+    if (await api.conversations.exportToFile(id, format)) useApp.getState().toast('success', 'Session exported.')
   } catch (error) {
     logError('conversations.export', error)
     useApp.getState().toast('error', `Export failed: ${errorMessage(error)}`)
   }
 }
 
-export function ConversationMenu({ meta, onRename, trigger }: { meta: Pick<ConversationMeta, 'id' | 'title' | 'pinned'>; onRename: () => void; trigger: 'dots' | 'button' }) {
+export function ConversationMenu({
+  meta,
+  onRename,
+  trigger,
+  small
+}: {
+  meta: Pick<ConversationMeta, 'id' | 'title' | 'pinned'>
+  onRename: () => void
+  trigger: 'dots' | 'button'
+  small?: boolean
+}) {
   const togglePin = useChat((state) => state.togglePin)
   const remove = useChat((state) => state.remove)
   const ask = useApp((state) => state.ask)
@@ -27,7 +49,7 @@ export function ConversationMenu({ meta, onRename, trigger }: { meta: Pick<Conve
         trigger === 'dots' ? (
           <button
             type="button"
-            aria-label="Chat options"
+            aria-label="Session options"
             {...props}
             onClick={(event) => {
               event.stopPropagation()
@@ -35,14 +57,14 @@ export function ConversationMenu({ meta, onRename, trigger }: { meta: Pick<Conve
             }}
             className={cn(
               'flex size-6 shrink-0 items-center justify-center rounded-md text-muted hover:bg-active hover:text-fg',
-              open ? 'opacity-100' : 'opacity-0 group-hover/item:opacity-100 focus-visible:opacity-100'
+              open ? 'opacity-100' : 'opacity-0 group-hover/item:opacity-100 group-focus-within/item:opacity-100 focus-visible:opacity-100'
             )}
           >
             <Ellipsis className="size-4" />
           </button>
         ) : (
-          <IconButton label="Chat options" {...props} active={open}>
-            <Ellipsis className="size-4" />
+          <IconButton label="Session options" size={small ? 'sm' : 'md'} {...props} active={open}>
+            <Ellipsis className={small ? 'size-3.5' : 'size-4'} />
           </IconButton>
         )
       }
@@ -92,8 +114,8 @@ export function ConversationMenu({ meta, onRename, trigger }: { meta: Pick<Conve
             onClick={() => {
               close()
               ask({
-                title: 'Delete chat?',
-                message: `"${meta.title || 'Untitled chat'}" and all of its branches and attachments will be permanently deleted.`,
+                title: 'Delete session?',
+                message: `"${meta.title || 'Untitled session'}" and all of its branches and attachments will be permanently deleted. Files the agent changed stay as they are.`,
                 confirmLabel: 'Delete',
                 danger: true,
                 onConfirm: () => remove(meta.id)
@@ -120,6 +142,7 @@ function RenameInput({ initial, onDone }: { initial: string; onDone: (value: str
       ref={ref}
       value={value}
       dir="auto"
+      aria-label="Session title"
       onChange={(event) => setValue(event.target.value)}
       onBlur={() => onDone(value)}
       onKeyDown={(event) => {
@@ -131,9 +154,19 @@ function RenameInput({ initial, onDone }: { initial: string; onDone: (value: str
   )
 }
 
-function ConversationRow({ meta, active, streaming }: { meta: ConversationMeta; active: boolean; streaming: boolean }) {
-  const open = useChat((state) => state.open)
+/** Opens a session: in the focused tile, or (Ctrl/Cmd or middle click) in a new tile beside it. */
+function openSession(id: string, split: boolean): void {
+  if (split) workbench.split(id)
+  else void useChat.getState().open(id)
+  workbench.set('agents')
+}
+
+const SessionRow = memo(function SessionRow({ meta, depth = 0 }: { meta: ConversationMeta; depth?: number }) {
+  const active = useChat((state) => state.activeId === meta.id)
+  const shown = useLayout((layout) => layout.agents.tiles.includes(meta.id))
   const rename = useChat((state) => state.rename)
+  const setDrag = useWorkbenchUi((state) => state.setDrag)
+  const status = useSessionState(meta.id, meta)
   const [renaming, setRenaming] = useState(false)
 
   if (renaming) {
@@ -150,47 +183,170 @@ function ConversationRow({ meta, active, streaming }: { meta: ConversationMeta; 
     )
   }
 
+  const label = describeState(status)
   return (
     <div
       role="button"
       tabIndex={0}
-      onClick={() => void open(meta.id)}
+      draggable
+      onDragStart={(event) => {
+        event.dataTransfer.setData(SESSION_MIME, meta.id)
+        event.dataTransfer.effectAllowed = 'move'
+        setDrag({ kind: 'session', session: meta.id })
+      }}
+      onDragEnd={() => setDrag(null)}
+      onClick={(event) => openSession(meta.id, event.ctrlKey || event.metaKey)}
+      onAuxClick={(event) => {
+        if (event.button === 1) openSession(meta.id, true)
+      }}
       onDoubleClick={() => setRenaming(true)}
       onKeyDown={(event) => {
-        if (event.key === 'Enter') void open(meta.id)
+        if (event.key === 'Enter') openSession(meta.id, event.ctrlKey || event.metaKey)
         else if (event.key === 'F2') setRenaming(true)
       }}
+      title={`${meta.title || 'Untitled session'}${label ? ` — ${label}` : ''}\nCtrl+click or drag onto a tile to open it beside the others`}
       data-testid="conversation-row"
+      data-session-id={meta.id}
+      aria-current={active ? 'true' : undefined}
       className={cn(
-        'group/item flex h-8.5 cursor-pointer items-center gap-2 rounded-lg pr-1 pl-2.5 text-[13px] transition-colors',
+        'group/item relative flex h-8 cursor-pointer items-center gap-2 rounded-md pr-1 text-[13px] transition-colors',
         active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
       )}
+      style={{ paddingLeft: `${10 + depth * 12}px` }}
     >
-      {streaming ? <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent" aria-label="Generating" /> : null}
+      {shown ? <span className="absolute top-1.5 bottom-1.5 left-0.5 w-0.5 rounded-full bg-accent/70" aria-hidden="true" /> : null}
       <span className="min-w-0 flex-1 truncate" dir="auto">
-        {meta.title || 'Untitled chat'}
+        {meta.title || 'Untitled session'}
       </span>
-      <ConversationMenu meta={meta} onRename={() => setRenaming(true)} trigger="dots" />
+      <SessionStatusMark state={status} />
+      <span className="shrink-0 text-[10.5px] text-subtle tabular-nums group-focus-within/item:hidden group-hover/item:hidden">{relativeTime(meta.updatedAt)}</span>
+      <span className="hidden group-focus-within/item:flex group-hover/item:flex">
+        <ConversationMenu meta={meta} onRename={() => setRenaming(true)} trigger="dots" />
+      </span>
+    </div>
+  )
+})
+
+function SectionHeader({ children, actions, open, onToggle, count }: { children: ReactNode; actions?: ReactNode; open?: boolean; onToggle?: () => void; count?: number }) {
+  return (
+    <div className="group/section flex h-7 items-center gap-1 pr-1 pl-1.5">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={onToggle ? open : undefined}
+        disabled={!onToggle}
+        className="flex min-w-0 flex-1 items-center gap-1 text-left text-[11px] font-medium tracking-wide text-subtle uppercase disabled:cursor-default"
+      >
+        {onToggle ? <ChevronRight className={cn('size-3 shrink-0 transition-transform', open && 'rotate-90')} /> : null}
+        <span className="min-w-0 truncate">{children}</span>
+        {count !== undefined ? <span className="ml-0.5 font-normal tabular-nums normal-case">{count}</span> : null}
+      </button>
+      {actions ? <span className="flex items-center opacity-0 group-focus-within/section:opacity-100 group-hover/section:opacity-100">{actions}</span> : null}
     </div>
   )
 }
 
+function SmallAction({ label, onClick, children, testId }: { label: string; onClick: () => void; children: ReactNode; testId?: string }) {
+  return (
+    <button type="button" aria-label={label} title={label} onClick={onClick} data-testid={testId} className="flex size-5.5 items-center justify-center rounded text-subtle hover:bg-hover hover:text-fg">
+      {children}
+    </button>
+  )
+}
+
+function ProjectGroup({ project, metas, expanded, onToggle }: { project: Project; metas: ConversationMeta[]; expanded: boolean; onToggle: () => void }) {
+  const openProjectDialog = useApp((state) => state.openProjectDialog)
+  const setActiveProject = useApp((state) => state.setActiveProject)
+  const openProject = useWorkspace((state) => state.openProject)
+  const target = useApp((state) => state.activeProjectId === project.id)
+
+  return (
+    <section className="mb-1" data-testid="project-row" aria-label={`Project ${project.name}`}>
+      <div className={cn('group/section flex h-8 items-center gap-1 rounded-md pr-1 pl-1.5 text-[13px]', target && 'bg-hover')}>
+        <button type="button" onClick={onToggle} aria-expanded={expanded} className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-fg">
+          <ChevronRight className={cn('size-3 shrink-0 text-subtle transition-transform', expanded && 'rotate-90')} />
+          <span className="size-2.5 shrink-0 rounded-sm" style={{ background: PROJECT_COLOR[project.color] }} />
+          <span className="min-w-0 truncate font-medium">{project.name}</span>
+          <span className="shrink-0 text-[11px] text-subtle tabular-nums">{metas.length}</span>
+        </button>
+        <span className="flex items-center opacity-0 group-focus-within/section:opacity-100 group-hover/section:opacity-100">
+          <SmallAction
+            label={`New session in ${project.name}`}
+            onClick={() => {
+              setActiveProject(project.id)
+              useChat.getState().newChat()
+              workbench.set('agents')
+            }}
+          >
+            <Plus className="size-3.5" />
+          </SmallAction>
+          {project.rootPath ? (
+            <SmallAction
+              label={`Open ${project.name}'s folder in the editor`}
+              onClick={() => {
+                void openProject(project)
+                workbench.set('editor')
+              }}
+            >
+              <FolderOpen className="size-3.5" />
+            </SmallAction>
+          ) : null}
+          <SmallAction label={`Edit ${project.name}`} onClick={() => openProjectDialog(project)}>
+            <Pencil className="size-3" />
+          </SmallAction>
+        </span>
+      </div>
+      {expanded ? (
+        metas.length > 0 ? (
+          <div className="flex flex-col gap-px">
+            {metas.map((meta) => (
+              <SessionRow key={meta.id} meta={meta} depth={1} />
+            ))}
+          </div>
+        ) : (
+          <p className="py-1 pl-8 text-[12px] text-subtle">No sessions yet.</p>
+        )
+      ) : null}
+    </section>
+  )
+}
+
+/** Sessions that need the reader now: an approval, changes to review, or a failure. */
+function NeedsYou({ metas }: { metas: ConversationMeta[] }) {
+  // A joined string keeps the selector stable while streaming text changes nothing here.
+  const ids = useChat((state) => metas.filter((meta) => needsReader(sessionStateOf(state, meta.id, meta))).map((meta) => meta.id).join(','))
+  const waiting = useMemo(() => {
+    const wanted = new Set(ids.split(',').filter(Boolean))
+    return metas.filter((meta) => wanted.has(meta.id))
+  }, [ids, metas])
+  if (waiting.length === 0) return null
+  return (
+    <section className="mb-2" aria-label="Needs you" data-testid="needs-you">
+      <SectionHeader count={waiting.length}>Needs you</SectionHeader>
+      <div className="flex flex-col gap-px">
+        {waiting.map((meta) => (
+          <SessionRow key={meta.id} meta={meta} />
+        ))}
+      </div>
+    </section>
+  )
+}
+
 function SearchResults({ hits, query }: { hits: SearchHit[] | null; query: string }) {
-  const open = useChat((state) => state.open)
   const activeId = useChat((state) => state.activeId)
   if (hits === null) return <p className="px-3 py-4 text-[12.5px] text-subtle">Searching…</p>
-  if (hits.length === 0) return <p className="px-3 py-4 text-[12.5px] text-subtle">No chats match “{query}”.</p>
+  if (hits.length === 0) return <p className="px-3 py-4 text-[12.5px] text-subtle">No sessions match “{query}”.</p>
   return (
     <div className="flex flex-col gap-0.5">
       {hits.map((hit) => (
         <button
           key={hit.id}
           type="button"
-          onClick={() => void open(hit.id)}
-          className={cn('rounded-lg px-2.5 py-2 text-left transition-colors', hit.id === activeId ? 'bg-active' : 'hover:bg-hover')}
+          onClick={(event) => openSession(hit.id, event.ctrlKey || event.metaKey)}
+          className={cn('rounded-md px-2.5 py-2 text-left transition-colors', hit.id === activeId ? 'bg-active' : 'hover:bg-hover')}
         >
           <span className="block truncate text-[13px] text-fg" dir="auto">
-            {hit.title || 'Untitled chat'}
+            {hit.title || 'Untitled session'}
           </span>
           {hit.snippet ? (
             <span className="mt-0.5 line-clamp-2 block text-[11.5px] leading-snug text-subtle" dir="auto">
@@ -203,17 +359,15 @@ function SearchResults({ hits, query }: { hits: SearchHit[] | null; query: strin
   )
 }
 
-export function Sidebar() {
+function Sessions() {
   const metas = useChat((state) => state.metas)
-  const activeId = useChat((state) => state.activeId)
-  const streaming = useChat((state) => state.streaming)
-  const newChat = useChat((state) => state.newChat)
-  const openSettings = useApp((state) => state.openSettings)
-  const updateSettings = useApp((state) => state.updateSettings)
-  const platform = useApp((state) => state.info?.platform)
-  const activeProjectId = useApp((state) => state.activeProjectId)
+  const projects = useApp((state) => state.projects)
+  const openProjectDialog = useApp((state) => state.openProjectDialog)
+  const target = useApp((state) => activeProject(state))
+  const setActiveProject = useApp((state) => state.setActiveProject)
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<SearchHit[] | null>(null)
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
 
   useEffect(() => {
     const trimmed = query.trim()
@@ -238,34 +392,44 @@ export function Sidebar() {
     }
   }, [query])
 
-  const visibleMetas = useMemo(
-    () => (activeProjectId ? metas.filter((meta) => meta.projectId === activeProjectId) : metas),
-    [metas, activeProjectId]
-  )
-  const groups = useMemo(() => groupByRecency(visibleMetas), [visibleMetas])
+  const byProject = useMemo(() => {
+    const groups = new Map<string, ConversationMeta[]>()
+    const loose: ConversationMeta[] = []
+    const known = new Set(projects.map((project) => project.id))
+    for (const meta of metas) {
+      if (meta.projectId && known.has(meta.projectId)) groups.set(meta.projectId, [...(groups.get(meta.projectId) ?? []), meta])
+      else loose.push(meta)
+    }
+    return { groups, loose: groupByRecency(loose) }
+  }, [metas, projects])
   const searching = query.trim().length > 0
+  const toggle = (key: string): void => setCollapsed((state) => ({ ...state, [key]: !state[key] }))
 
   return (
-    <aside className="flex h-full w-[268px] shrink-0 flex-col border-r border-line bg-surface">
-      <div className={cn('drag flex h-12 shrink-0 items-center gap-2 pr-2', platform === 'darwin' ? 'pl-20' : 'pl-4')}>
-        <Logo className="size-6 shrink-0" />
-        <span className="flex-1 text-[14px] font-semibold tracking-tight">Roar</span>
-        <IconButton label="Hide sidebar (Ctrl+B)" onClick={() => void updateSettings({ sidebarOpen: false })}>
-          <PanelLeftClose className="size-4" />
-        </IconButton>
-      </div>
-
-      <div className="flex flex-col gap-1.5 px-2.5 pb-2">
+    <>
+      <div className="flex flex-col gap-1.5 px-2 pb-2">
         <button
           type="button"
-          onClick={newChat}
+          onClick={() => {
+            useChat.getState().newChat()
+            workbench.set('agents')
+          }}
           data-testid="new-chat"
-          className="flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium text-fg transition-colors hover:bg-hover"
+          className="flex h-8.5 items-center gap-2.5 rounded-md px-2.5 text-[13px] font-medium text-fg transition-colors hover:bg-hover"
         >
           <SquarePen className="size-4 text-accent" />
-          <span className="flex-1 text-left">New chat</span>
+          <span className="flex-1 text-left">New session</span>
           <Kbd>Ctrl N</Kbd>
         </button>
+        {target ? (
+          <div className="flex items-center gap-1.5 rounded-md bg-hover px-2.5 py-1 text-[11.5px] text-muted" data-testid="session-target">
+            <span className="size-2 shrink-0 rounded-sm" style={{ background: PROJECT_COLOR[target.color] }} />
+            <span className="min-w-0 flex-1 truncate">New sessions start in {target.name}</span>
+            <button type="button" aria-label="Start new sessions without a project" onClick={() => setActiveProject(null)} className="shrink-0 text-subtle hover:text-fg">
+              <X className="size-3" />
+            </button>
+          </div>
+        ) : null}
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-subtle" />
           <input
@@ -274,10 +438,11 @@ export function Sidebar() {
             onKeyDown={(event) => {
               if (event.key === 'Escape') setQuery('')
             }}
-            placeholder="Search chats"
+            placeholder="Search sessions"
+            aria-label="Search sessions"
             spellCheck={false}
             data-testid="sidebar-search"
-            className="selectable h-8.5 w-full rounded-lg border border-transparent bg-hover pr-8 pl-8 text-[13px] placeholder:text-subtle focus:border-line-strong"
+            className="selectable h-8 w-full rounded-md border border-transparent bg-hover pr-8 pl-8 text-[13px] placeholder:text-subtle focus:border-line-strong"
           />
           {searching ? (
             <button
@@ -292,42 +457,114 @@ export function Sidebar() {
         </div>
       </div>
 
-      <nav className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3" aria-label="Chats">
-        {searching ? null : <ProjectsSection />}
+      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-3" aria-label="Sessions">
         {searching ? (
           <SearchResults hits={hits} query={query.trim()} />
-        ) : groups.length === 0 ? (
-          <p className="px-3 py-6 text-center text-[12.5px] leading-relaxed text-subtle">
-            {activeProjectId ? 'No chats in this project yet.' : 'Your chats will appear here.'}
-          </p>
         ) : (
-          groups.map((group) => (
-            <section key={group.label} className="mb-3">
-              <h3 className="sticky top-0 z-[1] bg-surface px-2.5 pt-2 pb-1 text-[11px] font-medium tracking-wide text-subtle">
-                {group.label}
-              </h3>
-              <div className="flex flex-col gap-px">
-                {group.items.map((meta) => (
-                  <ConversationRow key={meta.id} meta={meta} active={meta.id === activeId} streaming={streaming[meta.id] !== undefined} />
+          <>
+            <NeedsYou metas={metas} />
+            <SectionHeader
+              actions={
+                <SmallAction label="New project" onClick={() => openProjectDialog(null)} testId="new-project">
+                  <FolderPlus className="size-3.5" />
+                </SmallAction>
+              }
+            >
+              Projects
+            </SectionHeader>
+            {projects.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => openProjectDialog(null)}
+                className="mb-2 flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] text-subtle hover:bg-hover hover:text-fg"
+              >
+                <FolderPlus className="size-3.5" /> Group sessions by project and folder
+              </button>
+            ) : (
+              <div className="mb-2">
+                {projects.map((project) => (
+                  <ProjectGroup
+                    key={project.id}
+                    project={project}
+                    metas={byProject.groups.get(project.id) ?? []}
+                    expanded={!collapsed[project.id]}
+                    onToggle={() => toggle(project.id)}
+                  />
                 ))}
               </div>
-            </section>
-          ))
+            )}
+            {metas.length === 0 ? (
+              <p className="px-3 py-5 text-center text-[12.5px] leading-relaxed text-subtle">Sessions you start appear here, with their status.</p>
+            ) : (
+              byProject.loose.map((group) => (
+                <section key={group.label} className="mb-2">
+                  <SectionHeader open={!collapsed[`g:${group.label}`]} onToggle={() => toggle(`g:${group.label}`)} count={group.items.length}>
+                    {group.label}
+                  </SectionHeader>
+                  {collapsed[`g:${group.label}`] ? null : (
+                    <div className="flex flex-col gap-px">
+                      {group.items.map((meta) => (
+                        <SessionRow key={meta.id} meta={meta} />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              ))
+            )}
+          </>
         )}
       </nav>
+    </>
+  )
+}
 
-      <div className="border-t border-line p-2.5">
-        <button
-          type="button"
-          onClick={() => openSettings('general')}
-          data-testid="open-settings"
-          className="flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg"
-        >
-          <Settings className="size-4" />
-          <span className="flex-1 text-left">Settings</span>
-          <Kbd>Ctrl ,</Kbd>
-        </button>
-      </div>
-    </aside>
+const clampSidebar = (value: number): number => Math.min(440, Math.max(220, value))
+
+/**
+ * The command centre: sessions by project with their live status in the
+ * agents workbench, the explorer in the editor. Settings and theme sit at the
+ * foot in both.
+ */
+export function Sidebar() {
+  const mode = useLayout((layout) => layout.workbench)
+  const savedWidth = useLayout((layout) => layout.sidebarWidth)
+  const openSettings = useApp((state) => state.openSettings)
+  const updateSettings = useApp((state) => state.updateSettings)
+  const size = useDragSize(savedWidth, clampSidebar, (value) => workbench.setSidebarWidth(value))
+  const dark = useApp((state) => state.settings.theme) === 'dark' || document.documentElement.dataset.theme === 'dark'
+
+  return (
+    <>
+      <aside className="flex h-full shrink-0 flex-col bg-surface" style={{ width: size.value }} data-testid="sidebar" aria-label={mode === 'agents' ? 'Sessions' : 'Explorer'}>
+        <div className="flex min-h-0 flex-1 flex-col pt-2">{mode === 'agents' ? <Sessions /> : <Explorer />}</div>
+        <div className="flex items-center gap-1 border-t border-line p-1.5">
+          <button
+            type="button"
+            onClick={() => openSettings('general')}
+            data-testid="open-settings"
+            className="flex h-8 flex-1 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg"
+          >
+            <Settings className="size-4" />
+            <span className="flex-1 text-left">Settings</span>
+            <Kbd>Ctrl ,</Kbd>
+          </button>
+          <IconButton label={dark ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => void updateSettings({ theme: dark ? 'light' : 'dark' })}>
+            {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+          </IconButton>
+        </div>
+      </aside>
+      <Resizer
+        orientation="vertical"
+        label="Resize sidebar"
+        value={size.value}
+        min={220}
+        max={440}
+        className="border-l border-line"
+        onDrag={(delta) => size.drag(delta)}
+        onCommit={size.commit}
+        onStep={(direction) => size.step(size.value + direction * 16)}
+        onReset={() => size.step(272)}
+      />
+    </>
   )
 }

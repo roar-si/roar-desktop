@@ -1,0 +1,257 @@
+import { BookOpenCheck, Boxes, ChevronDown, FolderMinus, FolderOpen, FolderPlus, FolderTree, RefreshCw, Search, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import type { CodebaseSearchHit } from '@shared/schemas'
+import { cn } from '@/lib/utils'
+import { useWorkspace } from '@/store/workspace'
+import { IconButton, MenuItem, Popover, Spinner } from '../ui'
+import { FileTree } from '../workspace/FileTree'
+import { IndexStatusButton } from '../workspace/IndexStatus'
+
+const SIGNAL_LABELS: Record<keyof CodebaseSearchHit['signals'], string> = { semantic: 'meaning', keyword: 'words', symbol: 'symbol', path: 'path' }
+
+/** One codebase result: where it is, what it holds, and which signals found it. */
+function CodeHit({ hit, onOpen }: { hit: CodebaseSearchHit; onOpen: () => void }) {
+  const signals = (Object.entries(hit.signals) as Array<[keyof CodebaseSearchHit['signals'], number]>).map(([signal, rank]) => `${SIGNAL_LABELS[signal]} #${rank}`)
+  return (
+    <button type="button" onClick={onOpen} className="block w-full px-3 py-2 text-left hover:bg-hover" data-testid="code-hit">
+      <span className="flex min-w-0 items-baseline gap-1.5">
+        <span className="min-w-0 truncate font-mono text-[11.5px] text-accent">
+          {hit.path}:{hit.startLine}-{hit.endLine}
+        </span>
+        {hit.symbol ? <span className="min-w-0 shrink truncate font-mono text-[11px] text-fg">{hit.symbol}</span> : null}
+      </span>
+      <span className="mt-0.5 block text-[10.5px] text-subtle" title="Which signals found this result, and its rank in each">
+        {signals.join(' · ')}
+        {hit.similarity !== undefined ? ` · similarity ${hit.similarity.toFixed(2)}` : ''}
+      </span>
+      <pre className="mt-1 max-h-24 overflow-hidden font-mono text-[11px] leading-snug whitespace-pre text-muted">{hit.snippet}</pre>
+    </button>
+  )
+}
+
+function RootSwitcher() {
+  const roots = useWorkspace((state) => state.roots)
+  const activeRootId = useWorkspace((state) => state.activeRootId)
+  const setActiveRoot = useWorkspace((state) => state.setActiveRoot)
+  const pickRoot = useWorkspace((state) => state.pickRoot)
+  const closeRoot = useWorkspace((state) => state.closeRoot)
+  const active = activeRootId ? roots[activeRootId] : null
+  const list = Object.values(roots)
+
+  return (
+    <Popover
+      trigger={(props) => (
+        <button
+          type="button"
+          {...props}
+          className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-[13px] hover:bg-hover"
+          title={active?.path}
+          data-testid="root-switcher"
+        >
+          <FolderTree className="size-4 shrink-0 text-accent" />
+          <span className="min-w-0 flex-1 truncate text-left font-medium">{active?.name ?? 'No folder open'}</span>
+          <ChevronDown className="size-3.5 shrink-0 text-subtle" />
+        </button>
+      )}
+    >
+      {(close) => (
+        <div className="w-64 p-1.5">
+          {list.map((root) => (
+            <MenuItem
+              key={root.id}
+              icon={<FolderOpen className="size-3.5" />}
+              onClick={() => {
+                close()
+                setActiveRoot(root.id)
+              }}
+            >
+              <span className="block truncate" title={root.path}>
+                {root.name}
+              </span>
+            </MenuItem>
+          ))}
+          {list.length > 0 ? <div className="my-1 h-px bg-line" /> : null}
+          <MenuItem
+            icon={<FolderPlus className="size-3.5" />}
+            onClick={() => {
+              close()
+              void pickRoot()
+            }}
+          >
+            Open a folder…
+          </MenuItem>
+          {active ? (
+            <MenuItem
+              icon={<FolderMinus className="size-3.5" />}
+              onClick={() => {
+                close()
+                closeRoot(active.id)
+              }}
+            >
+              Close {active.name}
+            </MenuItem>
+          ) : null}
+        </div>
+      )}
+    </Popover>
+  )
+}
+
+/** Files of the open folders: the tree, exact-text and codebase search, the index, instructions. */
+export function Explorer() {
+  const activeRootId = useWorkspace((state) => state.activeRootId)
+  const pickRoot = useWorkspace((state) => state.pickRoot)
+  const search = useWorkspace((state) => state.search)
+  const codeSearch = useWorkspace((state) => state.codeSearch)
+  const searchMode = useWorkspace((state) => state.searchMode)
+  const setSearchMode = useWorkspace((state) => state.setSearchMode)
+  const runSearch = useWorkspace((state) => state.runSearch)
+  const clearSearch = useWorkspace((state) => state.clearSearch)
+  const openFilePath = useWorkspace((state) => state.openFilePath)
+  const analyzeRoot = useWorkspace((state) => state.analyzeRoot)
+  const refresh = useWorkspace((state) => state.refresh)
+  const openInstructions = useWorkspace((state) => state.openInstructions)
+  const [query, setQuery] = useState('')
+
+  useEffect(() => {
+    if (query.trim().length < 2) {
+      clearSearch()
+      return
+    }
+    // Codebase queries embed the text, so they wait a little longer for typing to settle.
+    const timer = window.setTimeout(() => void runSearch(query), searchMode === 'codebase' ? 400 : 220)
+    return () => window.clearTimeout(timer)
+  }, [query, searchMode, runSearch, clearSearch, activeRootId])
+
+  if (!activeRootId) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center" data-testid="files-panel">
+        <span className="flex size-11 items-center justify-center rounded-xl bg-accent-soft text-accent">
+          <FolderTree className="size-5" />
+        </span>
+        <div>
+          <p className="text-[13px] font-medium">No folder open</p>
+          <p className="mt-1 text-[12px] leading-relaxed text-muted">Open a folder to browse, edit, search and analyze its files.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void pickRoot()}
+          className="flex h-8 items-center gap-2 rounded-md bg-accent px-3 text-[13px] font-medium text-accent-fg"
+          data-testid="open-folder"
+        >
+          <FolderPlus className="size-4" /> Open a folder
+        </button>
+      </div>
+    )
+  }
+
+  const searching = query.trim().length >= 2
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="files-panel">
+      <div className="flex items-center gap-0.5 px-1.5 pb-1.5">
+        <div className="flex min-w-0 flex-1 [&>span]:min-w-0 [&>span]:flex-1">
+          <RootSwitcher />
+        </div>
+        <div className="flex shrink-0">
+          <IndexStatusButton rootId={activeRootId} />
+        </div>
+        <IconButton label="Project instructions" size="sm" onClick={() => openInstructions(activeRootId)} data-testid="files-tab-instructions">
+          <BookOpenCheck className="size-3.5" />
+        </IconButton>
+        <IconButton label="Analyze project architecture" size="sm" onClick={() => void analyzeRoot(activeRootId)}>
+          <Boxes className="size-3.5" />
+        </IconButton>
+        <IconButton label="Refresh" size="sm" onClick={() => void refresh(activeRootId, '')}>
+          <RefreshCw className="size-3.5" />
+        </IconButton>
+      </div>
+      <div className="relative px-2 pb-1.5">
+        <Search className="pointer-events-none absolute top-1/2 left-4.5 size-3.5 -translate-y-[60%] text-subtle" />
+        <input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => event.key === 'Escape' && setQuery('')}
+          placeholder={searchMode === 'codebase' ? 'Search by meaning, symbol, path…' : 'Search in folder…'}
+          aria-label="Search in folder"
+          spellCheck={false}
+          data-testid="folder-search"
+          className="selectable h-8 w-full rounded-md border border-transparent bg-hover pr-[7.5rem] pl-8 text-[12.5px] placeholder:text-subtle focus:border-line-strong"
+        />
+        <div className="absolute top-1/2 right-3.5 flex -translate-y-[60%] items-center gap-0.5">
+          {searching ? (
+            <button type="button" aria-label="Clear search" onClick={() => setQuery('')} className="flex size-5 items-center justify-center rounded text-subtle hover:text-fg">
+              <X className="size-3.5" />
+            </button>
+          ) : null}
+          {(['text', 'codebase'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={searchMode === mode}
+              data-testid={`search-mode-${mode}`}
+              onClick={() => setSearchMode(mode)}
+              title={mode === 'text' ? 'Exact text in the files' : 'Hybrid search of the codebase index: meaning, words, symbols and paths'}
+              className={cn('h-5 rounded px-1.5 text-[10.5px] font-medium', searchMode === mode ? 'bg-active text-fg' : 'text-subtle hover:text-fg')}
+            >
+              {mode === 'text' ? 'Text' : 'Code'}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-auto border-t border-line py-1" dir="ltr" data-testid="files-tab-tree">
+        {searching && searchMode === 'codebase' ? (
+          codeSearch.loading && !codeSearch.response ? (
+            <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-subtle">
+              <Spinner className="size-3.5" /> Searching the index…
+            </div>
+          ) : codeSearch.error ? (
+            <p className="px-3 py-3 text-[12.5px] leading-relaxed text-muted" data-testid="code-search-error">
+              {codeSearch.error}
+            </p>
+          ) : codeSearch.response ? (
+            <div data-testid="code-results">
+              <p className="px-3 pt-1.5 pb-1 text-[11px] leading-relaxed text-subtle" data-testid="code-search-mode">
+                {codeSearch.response.mode === 'hybrid' ? 'Hybrid: meaning, words, symbols and paths' : 'Lexical: words, symbols and paths'} · {codeSearch.response.hits.length} result
+                {codeSearch.response.hits.length === 1 ? '' : 's'} · {codeSearch.response.elapsedMs} ms
+                {codeSearch.response.refreshed > 0 ? ` · ${codeSearch.response.refreshed} changed file${codeSearch.response.refreshed === 1 ? '' : 's'} re-read` : ''}
+                {codeSearch.response.note ? <span className="block">{codeSearch.response.note}</span> : null}
+              </p>
+              {codeSearch.response.hits.length === 0 ? <p className="px-3 py-2 text-[12.5px] text-subtle">No matches.</p> : null}
+              {codeSearch.response.hits.map((hit) => (
+                <CodeHit key={`${hit.path}:${hit.startLine}`} hit={hit} onOpen={() => void openFilePath(activeRootId, hit.path, hit.startLine)} />
+              ))}
+            </div>
+          ) : null
+        ) : searching ? (
+          search.loading ? (
+            <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-subtle">
+              <Spinner className="size-3.5" /> Searching…
+            </div>
+          ) : search.hits.length === 0 ? (
+            <p className="px-3 py-3 text-[12.5px] text-subtle">No matches.</p>
+          ) : (
+            search.hits.map((hit, index) => (
+              <button
+                key={`${hit.path}-${hit.line}-${index}`}
+                type="button"
+                onClick={() => void openFilePath(activeRootId, hit.path, hit.line)}
+                className="block w-full px-3 py-1.5 text-left hover:bg-hover"
+              >
+                <span className="block truncate font-mono text-[11.5px] text-accent">
+                  {hit.path}:{hit.line}
+                </span>
+                <span className="mt-0.5 block truncate font-mono text-[11px] text-muted">{hit.preview}</span>
+              </button>
+            ))
+          )
+        ) : (
+          <div className="px-1">
+            <FileTree rootId={activeRootId} dir="" depth={0} />
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

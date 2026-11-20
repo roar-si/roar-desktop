@@ -1,5 +1,11 @@
 import {
+  Bot,
   Boxes,
+  Code2,
+  Columns2,
+  FileCode,
+  FileDiff,
+  Maximize2,
   CornerDownLeft,
   FolderOpen,
   FolderPlus,
@@ -21,6 +27,7 @@ import { api, cn, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { useWorkspace } from '@/store/workspace'
+import { workbench } from '@/store/workbench'
 import { Kbd, Modal } from './ui'
 
 interface Command {
@@ -28,7 +35,7 @@ interface Command {
   label: string
   hint?: string
   icon: ReactNode
-  section: 'Actions' | 'Chats'
+  section: 'Actions' | 'Files' | 'Chats'
   run: () => void
 }
 
@@ -46,6 +53,8 @@ function Palette() {
   const metas = useChat((state) => state.metas)
   const personas = useApp((state) => state.personas)
   const theme = useApp((state) => state.settings.theme)
+  // Labels such as "Hide the review pane" follow the arrangement.
+  const layoutKey = useApp((state) => state.settings.layout)
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<SearchHit[]>([])
   const [cursor, setCursor] = useState(0)
@@ -75,19 +84,45 @@ function Palette() {
     const chat = useChat.getState()
     const workspace = useWorkspace.getState()
     const resolvedDark = document.documentElement.dataset.theme === 'dark'
+    const layout = app.settings.layout
     const actions: Command[] = [
-      { id: 'new', label: 'New chat', hint: 'Ctrl N', icon: <SquarePen className="size-4" />, section: 'Actions', run: chat.newChat },
+      { id: 'new', label: 'New session', hint: 'Ctrl N', icon: <SquarePen className="size-4" />, section: 'Actions', run: () => {
+        // As Ctrl+N: the new session must be visible wherever it starts.
+        chat.newChat()
+        if (layout.workbench === 'editor') workbench.toggleAgentPane(true)
+      } },
+      { id: 'split', label: 'New session beside the focused one', hint: 'Ctrl \\', icon: <Columns2 className="size-4" />, section: 'Actions', run: () => {
+        workbench.set('agents')
+        workbench.split()
+      } },
+      {
+        id: 'workbench',
+        label: layout.workbench === 'agents' ? 'Switch to the Editor' : 'Switch to Agents',
+        hint: 'Ctrl E',
+        icon: layout.workbench === 'agents' ? <Code2 className="size-4" /> : <Bot className="size-4" />,
+        section: 'Actions',
+        run: workbench.toggle
+      },
+      { id: 'review', label: layout.agents.reviewOpen ? 'Hide the review pane' : 'Show the review pane', hint: 'Ctrl Shift R', icon: <FileDiff className="size-4" />, section: 'Actions', run: () => {
+        workbench.set('agents')
+        workbench.toggleReview()
+      } },
+      { id: 'agent-pane', label: layout.editor.agentOpen ? 'Hide the agent beside the editor' : 'Show the agent beside the editor', icon: <PanelRight className="size-4" />, section: 'Actions', run: () => {
+        workbench.set('editor')
+        workbench.toggleAgentPane()
+      } },
+      { id: 'maximize', label: layout.agents.maximized ? 'Restore all tiles' : 'Maximize the focused tile', hint: 'Ctrl Shift Enter', icon: <Maximize2 className="size-4" />, section: 'Actions', run: workbench.toggleMaximize },
+      { id: 'split-editor', label: 'Split the editor', icon: <Columns2 className="size-4" />, section: 'Actions', run: () => {
+        workbench.set('editor')
+        workspace.splitEditor()
+      } },
       { id: 'new-project', label: 'New project', icon: <FolderPlus className="size-4" />, section: 'Actions', run: () => app.openProjectDialog(null) },
-      { id: 'open-folder', label: 'Open a folder', icon: <FolderOpen className="size-4" />, section: 'Actions', run: () => void workspace.pickRoot() },
+      { id: 'open-folder', label: 'Open a folder', icon: <FolderOpen className="size-4" />, section: 'Actions', run: () => {
+        workbench.set('editor')
+        void workspace.pickRoot()
+      } },
       { id: 'analyze-file', label: 'Analyze a file (static)', icon: <ScanSearch className="size-4" />, section: 'Actions', run: () => void workspace.pickAndAnalyze() },
       { id: 'analyze-folder', label: 'Analyze a project folder', icon: <Boxes className="size-4" />, section: 'Actions', run: () => void workspace.pickFolderAndAnalyze() },
-      {
-        id: 'files-panel',
-        label: workspace.panelOpen ? 'Hide files panel' : 'Show files panel',
-        icon: <PanelRight className="size-4" />,
-        section: 'Actions',
-        run: () => (workspace.panelOpen ? workspace.closePanel() : workspace.openPanel())
-      },
       { id: 'settings', label: 'Open settings', hint: 'Ctrl ,', icon: <Settings className="size-4" />, section: 'Actions', run: () => app.openSettings('general') },
       { id: 'providers', label: 'Manage providers and models', icon: <Plug className="size-4" />, section: 'Actions', run: () => app.openSettings('providers') },
       {
@@ -105,6 +140,14 @@ function Palette() {
         section: 'Actions',
         run: () => void app.updateSettings({ sidebarOpen: !app.settings.sidebarOpen })
       },
+      ...Object.values(workspace.docs).map<Command>((doc) => ({
+        id: `doc-${doc.key}`,
+        label: `Go to ${doc.path}`,
+        hint: workspace.roots[doc.rootId]?.name,
+        icon: <FileCode className="size-4" />,
+        section: 'Files',
+        run: () => void workspace.openFilePath(doc.rootId, doc.path)
+      })),
       ...personas.map<Command>((persona) => ({
         id: `persona-${persona.id}`,
         label: `Use persona: ${persona.name}`,
@@ -113,7 +156,7 @@ function Palette() {
         run: () => chat.updateConfig({ personaId: persona.id, systemPrompt: persona.systemPrompt })
       }))
     ]
-    const filtered = query.trim() ? actions.filter((action) => matches(action.label, query)) : actions.slice(0, 5)
+    const filtered = query.trim() ? actions.filter((action) => matches(action.label, query)) : actions.filter((action) => action.section === 'Actions').slice(0, 6)
     const chats: Command[] =
       query.trim().length >= 2
         ? hits.map((hit) => ({
@@ -122,18 +165,24 @@ function Palette() {
             hint: hit.snippet || undefined,
             icon: <MessageSquare className="size-4" />,
             section: 'Chats',
-            run: () => void chat.open(hit.id)
+            run: () => {
+              workbench.set('agents')
+              void chat.open(hit.id)
+            }
           }))
         : metas.slice(0, 8).map((meta) => ({
             id: `chat-${meta.id}`,
             label: meta.title || 'Untitled chat',
             icon: <MessageSquare className="size-4" />,
             section: 'Chats',
-            run: () => void chat.open(meta.id)
+            run: () => {
+              workbench.set('agents')
+              void chat.open(meta.id)
+            }
           }))
     return [...filtered, ...chats]
     // `theme` keeps the theme label current.
-  }, [query, hits, metas, personas, theme])
+  }, [query, hits, metas, personas, theme, layoutKey])
 
   useEffect(() => setCursor(0), [query, hits])
   useEffect(() => {
@@ -168,7 +217,7 @@ function Palette() {
               run(commands[cursor])
             }
           }}
-          placeholder="Search chats and commands…"
+          placeholder="Search sessions, open files and commands…"
           spellCheck={false}
           className="h-13 min-w-0 flex-1 bg-transparent text-[14px] placeholder:text-subtle"
         />
@@ -181,7 +230,7 @@ function Palette() {
           lastSection = command.section
           return (
             <div key={command.id}>
-              {header ? <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium tracking-wide text-subtle uppercase">{command.section}</div> : null}
+              {header ? <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium tracking-wide text-subtle uppercase">{command.section === 'Chats' ? 'Sessions' : command.section}</div> : null}
               <button
                 type="button"
                 data-active={index === cursor}
@@ -194,7 +243,7 @@ function Palette() {
                   <span className="block truncate text-[13px]" dir="auto">
                     {command.label}
                   </span>
-                  {command.hint && command.section === 'Chats' ? (
+                  {command.hint && command.section !== 'Actions' ? (
                     <span className="block truncate text-[11.5px] text-subtle" dir="auto">
                       {command.hint}
                     </span>

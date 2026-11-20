@@ -540,6 +540,12 @@ export class ChatManager {
     return this.agent.review.undo(reviewId, path)
   }
 
+  /** Takes back part of one recorded change, if the file still holds `expected`. */
+  revertPart(reviewId: string, path: string, expected: string, next: string): Promise<void> {
+    if (!this.agent) throw new Error('Agent mode is not available in this build.')
+    return this.agent.review.revertPart(reviewId, path, expected, next)
+  }
+
   /** Refuses every pending approval of one reply, so nothing it asked for runs. */
   private cancelApprovals(requestId: string): void {
     for (const [id, pending] of [...this.approvals]) {

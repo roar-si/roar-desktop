@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { ChangeDiff, UndoAction } from '@shared/ipc'
 import type { ReviewFile } from '@shared/schemas'
@@ -106,7 +106,48 @@ export class ReviewJournal {
       }
     }
     const [before, after] = await Promise.all([read(file.backupPath), read(file.path)])
-    return { path: file.path, before: file.created ? null : before, after, tooLarge }
+    // A modified file whose saved copy cannot be read has no known "before":
+    // showing it as empty would offer an undo that empties the file.
+    const beforeMissing = !file.created && before === null && !tooLarge
+    return { path: file.path, before: file.created ? null : before, after, tooLarge, beforeMissing }
+  }
+
+  /**
+   * Undoes part of the reply's change to one file: the renderer sends the
+   * file's content with the chosen hunks taken back, and the content it saw
+   * when it built that text. The write happens only if the file still holds
+   * exactly that content, so a later edit (by the user, a tool, or another
+   * undo) is never overwritten by a stale view. The content replaced is saved
+   * beside the reply's outputs first, so this undo is itself reversible. The
+   * record stays: the rest of the change can still be reviewed or undone.
+   */
+  async revertPart(replyId: string, path: string, expected: string, next: string): Promise<void> {
+    const { reply, file } = this.entry(replyId, path)
+    const info = await stat(file.path).catch(() => null)
+    if (!info?.isFile()) throw new Error(`${file.path} no longer exists, so there is nothing to undo.`)
+    if (info.size > MAX_DIFF_BYTES) throw new Error(`${file.path} is too large to change from the review.`)
+    // The hunks were built from text; a file that is not UTF-8 would be rewritten
+    // with replacement characters everywhere, not only in the hunk taken back.
+    const raw = await readFile(file.path)
+    const current = raw.toString('utf8')
+    if (!Buffer.from(current, 'utf8').equals(raw)) {
+      throw new Error(`${file.path} is not UTF-8 text, so part of the change cannot be taken back. Undo the whole file instead.`)
+    }
+    if (!file.created) {
+      const original = file.backupPath ? await readFile(file.backupPath).catch(() => null) : null
+      if (!original) throw new Error(`The saved copy of ${file.path} is missing, so part of the change cannot be taken back.`)
+      if (!Buffer.from(original.toString('utf8'), 'utf8').equals(original)) {
+        throw new Error(`The previous version of ${file.path} is not UTF-8 text, so part of the change cannot be taken back. Undo the whole file instead.`)
+      }
+    }
+    if (current !== expected) {
+      throw new Error(`Conflict: ${file.path} changed after the diff was shown. Review the current diff and try again.`)
+    }
+    const saved = join(reply.outputDir, 'backups', `${new Date().toISOString().replace(/[:.]/g, '-')}-partial-undo-${basename(file.path)}`)
+    await privateDir(dirname(saved))
+    await copyFile(file.path, saved)
+    await writeFile(file.path, next, 'utf8')
+    this.log.info(`Undid part of the reply's change to ${file.path}; the content replaced was saved at ${saved}`)
   }
 
   /**

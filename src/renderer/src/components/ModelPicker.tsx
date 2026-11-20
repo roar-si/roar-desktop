@@ -77,6 +77,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
         <Search className="size-3.5 shrink-0 text-subtle" />
         <input
           autoFocus
+          data-autofocus
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
@@ -122,23 +123,25 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
   )
 }
 
-/** The model switcher in the top bar. */
+/** A session's model switcher, in its composer toolbar. */
 export function ModelPicker({ value, onChange }: { value: ModelRef | null; onChange: (ref: ModelRef) => void }) {
   const providers = useApp((state) => state.providers)
   const current = findModel(providers, value)
   return (
     <Popover
+      side="top"
       trigger={(props) => (
         <button
           type="button"
           {...props}
           data-testid="model-picker"
-          className="flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-lg px-2.5 text-[13px] transition-colors hover:bg-hover"
+          title={current ? `${modelDisplayName(current.model)} · ${current.provider.name}` : undefined}
+          className="flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-fg"
         >
           {current ? (
             <>
-              <span className="truncate font-medium">{modelDisplayName(current.model)}</span>
-              <span className="hidden shrink-0 text-subtle sm:inline">· {current.provider.name}</span>
+              <span className="truncate font-medium text-fg">{modelDisplayName(current.model)}</span>
+              <span className="hidden shrink-0 truncate text-subtle @[34rem]:inline">· {current.provider.name}</span>
             </>
           ) : (
             <span className="font-medium text-accent">{value ? 'Model unavailable — choose another' : 'Select a model'}</span>

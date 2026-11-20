@@ -44,7 +44,7 @@ describe('the review journal', () => {
     const second = await backup('a-2.txt', 'v2')
     journal.record('r1', outputs, { path: file, backupPath: second, created: false })
     expect(journal.list('r1')).toEqual([{ path: file, backupPath, created: false }])
-    expect(await journal.diff('r1', file)).toEqual({ path: file, before: 'v1', after: 'v2', tooLarge: false })
+    expect(await journal.diff('r1', file)).toEqual({ path: file, before: 'v1', after: 'v2', tooLarge: false, beforeMissing: false })
   })
 
   it('reports a created file with no previous content', async () => {
@@ -53,7 +53,7 @@ describe('the review journal', () => {
     await writeFile(file, 'fresh')
     journal.record('r2', outputs, { path: file, created: true })
     expect(journal.review('r2')).toEqual({ id: 'r2', files: [{ path: file, created: true }] })
-    expect(await journal.diff('r2', file)).toEqual({ path: file, before: null, after: 'fresh', tooLarge: false })
+    expect(await journal.diff('r2', file)).toEqual({ path: file, before: null, after: 'fresh', tooLarge: false, beforeMissing: false })
   })
 
   it('returns undefined for a reply that changed nothing, and refuses unknown replies and paths', async () => {
@@ -114,5 +114,62 @@ describe('the review journal', () => {
     journal.record('r6', outputs, { path: file, backupPath: foreign, created: false })
     await expect(journal.undo('r6', file)).rejects.toThrow(/not inside the reply/)
     await rm(outside, { recursive: true, force: true })
+  })
+
+  it('takes back part of a change only when the file still holds the content the diff showed', async () => {
+    const journal = new ReviewJournal(logger)
+    const file = join(work, 'partial.txt')
+    await writeFile(file, 'a\nB\nc\nD\n')
+    const backupPath = await backup('partial-1.txt', 'a\nb\nc\nd\n')
+    journal.record('r8', outputs, { path: file, backupPath, created: false })
+
+    // The first hunk is taken back; the second stays.
+    await journal.revertPart('r8', file, 'a\nB\nc\nD\n', 'a\nb\nc\nD\n')
+    expect(await readFile(file, 'utf8')).toBe('a\nb\nc\nD\n')
+    const saved = (await readdir(join(outputs, 'backups'))).filter((name) => name.includes('partial-undo-partial.txt'))
+    expect(saved).toHaveLength(1)
+    expect(await readFile(join(outputs, 'backups', saved[0]!), 'utf8')).toBe('a\nB\nc\nD\n')
+
+    // The record stays, so the remaining change can still be reviewed and undone.
+    expect(await journal.diff('r8', file)).toEqual({ path: file, before: 'a\nb\nc\nd\n', after: 'a\nb\nc\nD\n', tooLarge: false, beforeMissing: false })
+
+    // A stale view (built from the content before the first partial undo) is refused, and nothing is written.
+    await expect(journal.revertPart('r8', file, 'a\nB\nc\nD\n', 'whatever')).rejects.toThrow(/^Conflict: /)
+    expect(await readFile(file, 'utf8')).toBe('a\nb\nc\nD\n')
+
+    expect(await journal.undo('r8', file)).toBe('restored')
+    expect(await readFile(file, 'utf8')).toBe('a\nb\nc\nd\n')
+  })
+
+  it('refuses a partial undo of a missing file or an unrecorded path', async () => {
+    const journal = new ReviewJournal(logger)
+    const file = join(work, 'vanished.txt')
+    journal.record('r9', outputs, { path: file, created: true })
+    await expect(journal.revertPart('r9', file, '', 'x')).rejects.toThrow(/no longer exists/)
+    await expect(journal.revertPart('r9', join(work, 'elsewhere.txt'), '', 'x')).rejects.toThrow(/not one of this reply/)
+    await expect(stat(file)).rejects.toThrow()
+  })
+
+  it('refuses a partial undo of a file that is not UTF-8, leaving its bytes untouched', async () => {
+    const journal = new ReviewJournal(logger)
+    const file = join(work, 'latin1.txt')
+    // "café\nnew\n" in Latin-1: the é is the single byte 0xE9, invalid as UTF-8.
+    const bytes = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a, 0x6e, 0x65, 0x77, 0x0a])
+    await writeFile(file, bytes)
+    const backupPath = await backup('latin1-1.txt', 'plain\n')
+    journal.record('r10', outputs, { path: file, backupPath, created: false })
+    const lossy = bytes.toString('utf8')
+    await expect(journal.revertPart('r10', file, lossy, 'plain\n')).rejects.toThrow(/not UTF-8/)
+    expect((await readFile(file)).equals(bytes)).toBe(true)
+  })
+
+  it('reports a modified file whose saved copy is gone, and refuses a partial undo of it', async () => {
+    const journal = new ReviewJournal(logger)
+    const file = join(work, 'no-copy.txt')
+    await writeFile(file, 'current\n')
+    journal.record('r11', outputs, { path: file, backupPath: join(outputs, 'backups', 'does-not-exist.txt'), created: false })
+    expect(await journal.diff('r11', file)).toEqual({ path: file, before: null, after: 'current\n', tooLarge: false, beforeMissing: true })
+    await expect(journal.revertPart('r11', file, 'current\n', '')).rejects.toThrow(/saved copy .* is missing/)
+    expect(await readFile(file, 'utf8')).toBe('current\n')
   })
 })
