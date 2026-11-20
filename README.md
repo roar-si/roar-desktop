@@ -31,16 +31,18 @@ Each provider is configured in **Settings → Providers & models**:
 
 ## Agent mode
 
-With **Agent** switched on (the button in the message box; new chats start with it on, see **Settings → General**), the model works directly on your computer through tools. It runs with your user account's full permissions, across the whole disk, with no confirmation steps.
+With **Agent** switched on (the button in the message box; new chats start with it on, see **Settings → General**), the model works directly on your computer through tools. It runs with your user account's permissions, reads anywhere, and by default creates and changes files only inside the chat's workspace; a shell command that could destroy data waits for your approval. See *Permissions and control* below, and **Settings → General → Agent workspace** to allow writes anywhere.
 
 | Tool | What it does |
 |---|---|
 | `read_file` | Reads any file by absolute or relative path (line-numbered, paged with `offset`/`limit`; a page also stops at the result budget and says where to continue). |
-| `write_file` | Creates or overwrites a file anywhere; parent folders are created. The previous version of an overwritten file is saved first. |
+| `write_file` | Creates or overwrites a file inside the workspace; parent folders are created. The previous version of an overwritten file is saved first. |
 | `edit_file` | Exact-text replacement (unique match or `replace_all`; CRLF files handled). The previous version is saved first. |
 | `list_directory`, `glob`, `grep` | Browse and search anywhere on disk; `glob` and `grep` page long result lists with `offset`. |
+| `search_repo` | Finds the files most relevant to a question about a codebase without an exact pattern: query words (camelCase is split) are matched at word boundaries in paths and contents, a word in the path counts for more, and files containing several different words rank first. Returns a short ranked list with the most telling line of each file. Lexical relevance, not embeddings — local, fast and deterministic, and the result says so. |
 | `run_command` | Runs any command or multi-line script in a chosen shell, with a timeout, or in the background. |
 | `command_output`, `stop_command` | Read output from and stop background commands (servers, watchers). |
+| `update_plan` | Records the task's steps and each one's status (`pending`, `in_progress`, `done`, `blocked`). The user sees it as a checklist at the top of the reply, and the tool returns the current plan to the model. |
 | `web_search` | Searches the web, news, Wikipedia, GitHub, Stack Overflow, Hacker News or arXiv, with domain, recency and language filters and paging. |
 | `web_fetch` | Fetches any URL: pages as clean Markdown of the main content, PDFs as text page by page, JSON pretty-printed, binaries saved to disk. Any method, headers and body; long content is paged with `offset`; `save_to` downloads any file. |
 | `web_scrape` | Extracts structured JSON from a page or feed with CSS selectors and per-field sub-selectors, or its metadata, links, headings, images, tables and feeds. |
@@ -68,6 +70,17 @@ Shells are detected at startup, and only the ones installed are offered to the m
 - `cmd` built-ins print in the system OEM code page when no console is attached, so characters outside that code page show as `?`. Program output (git, node, …) is decoded as UTF-8. Use PowerShell for full Unicode.
 - **Azure Cloud Shell** connects with your existing Azure sign-in on this computer (`az login` or `Connect-AzAccount`). It keeps one session open, so the working directory and variables persist between commands. Cloud Shell must have been opened once at [shell.azure.com](https://shell.azure.com) to choose its settings.
 - Stopping a reply ends the running command and every process it started. Background commands end when Roar quits.
+
+### Permissions and control
+
+The boundaries are enforced by the runtime, before a tool touches anything — not by asking the model to cooperate. A call that fails one comes back to the model as an error, and nothing happens.
+
+- **Workspace boundary** (*Settings → General → Agent workspace*). In **Project folder** mode (the default) `write_file`, `edit_file` and the file-creating forms of commands are limited to the chat's working directory, and a path that escapes it through a symbolic link is refused too. `run_command`'s working directory must be inside it. Reads elsewhere are allowed — the agent often needs documentation, installed packages and configuration. **Anywhere** lifts the write boundary for the whole disk.
+- **Credential files are off limits in every mode.** `.env` files (except `.env.example`-style templates), private-key extensions (`.pem`, `.key`, `.p12`, …), `secrets.json`, `credentials.json`, `.git-credentials`, `.netrc`, `.npmrc`, `.ssh` contents (except `config`, `known_hosts`, `known_hosts.old`, `authorized_keys` and `*.pub` public keys), `.gnupg` contents, AWS `credentials`/`config` and Docker `config.json` are refused to every tool, and recursive search skips them. Values shaped like credentials in command output — provider keys, GitHub and Slack tokens, AWS keys, JWTs, `Bearer` headers, `password=`/`api_key=` assignments and whole private-key blocks — are replaced with a marker that names what was hidden, so the model can tell that something leaked without seeing it. Env-var references (`process.env.X`) are left alone.
+- **Destructive commands wait for you.** With *Confirm destructive commands* on (the default), a `run_command` that could destroy data is held and shown in a dialog with its command, working directory, shell and the risks found — recursive deletes, `git reset --hard`, `git clean -f`, forced pushes, `DROP`/`TRUNCATE`, cloud resource deletion, publishing, `rm -rf`, disk formatting, piping a download into a shell, and similar. The dialog starts on **Deny**; Escape or the backdrop denies. If you do not answer within two minutes the command is declined, and stopping the reply declines every pending request. A denial is reported to the model as a refused tool call with the reason, and it is told not to retry it.
+- **Every reply is reviewable.** Each file a `write_file` or `edit_file` call changed is recorded with the copy from before the reply (a command's own file changes appear in the verification panel, but have no saved copy to undo). Below the reply's verification panel, the change review lists the files; each expands to a diff (created files show no previous content), and **Undo** restores the previous version or, for a created file, moves it out of the workspace into the reply's own output folder rather than deleting it — and saves the content the undo replaced, so the undo can itself be reverted by hand. Review controls cover the fifty most recent replies of the running app, and a file larger than 2 MB is reported as too large to display.
+- **The plan is visible.** For multi-step work the agent calls `update_plan`, and the checklist — with its done count and the step in progress — is shown at the top of the reply while the work runs, and stays there afterwards.
+- **Limitation, stated plainly.** The workspace boundary applies to the file tools and to a command's working directory, not to the contents of a command. A shell command can still name a path outside the workspace (`cat ~/notes.txt`, `cp … ..`), and Roar does not sandbox the processes it starts. The boundary is a strong guard against incidental damage from the agent's normal work, not a security sandbox against a hostile model; the credential-file rules and output redaction still hold, but choose **Project folder** working directories and review commands accordingly.
 
 ### How the agent works with its context
 
@@ -230,6 +243,7 @@ Folding works between turns. Within one long agent reply, the oldest tool result
 - Personas (reusable system prompts), a per-chat system prompt, temperature, top-p and max tokens.
 - Automatic chat titles, full-text search, pinning, renaming, Markdown/JSON export, JSON import.
 - Automatic context folding at 512K tokens (originals kept; the agent can unfold or search them) and a one-line session recap after each turn.
+- Agent work you can follow and undo: a live step checklist, a diff for every file a reply changed with keep/undo, and a dialog approving each destructive command.
 - Command palette (Ctrl+K), keyboard shortcuts, light and dark themes, five accent colours, adjustable text size.
 - Token usage, latency and tokens-per-second for every reply.
 
@@ -240,6 +254,7 @@ Folding works between turns. Within one long agent reply, the oldest tool result
 - Remote images in model output are not loaded, so a response cannot leak conversation data through an image URL. Links open in your browser.
 - For a provider with no key, Anthropic requests carry no credential. Roar never falls back to credentials found on the machine.
 - Logs never contain keys or message content. For agent tool calls they record the tool, outcome, duration and size only.
+- The agent runs with your permissions but not unchecked: file writes stay inside the chat's workspace by default, credential files are refused to every tool in every mode, credential-shaped values in command output are redacted, and destructive commands wait for your approval (see *Permissions and control*). These are enforced in the main process, before the tool runs.
 - Tool results the agent saved and its memory stay in the app data folder, in folders created owner-only; nothing is uploaded anywhere except as part of the conversation sent to the chat's own provider.
 - Verification logs and screenshots open from a reply only when the file, with links resolved, is inside the agent's own output folder. Browser probes load pages in a separate in-memory session, never the app's own.
 
@@ -272,7 +287,7 @@ Everything is stored locally in the app data folder (shown in **Settings → Dat
 - `conversations/`: one file per chat.
 - `attachments/`
 - `search/`: the built-in search service's generated settings, secret and caches. Deleting it resets the service; it is recreated on the next launch.
-- `agent/outputs/`: per chat, complete tool results that were too long to show the model in full or were cleared from its context, and previous versions of files the agent changed. Removed with the chat.
+- `agent/outputs/`: per chat, complete tool results that were too long to show the model in full or were cleared from its context, previous versions of files the agent changed, and files moved out of the workspace when their creation was undone (`undone/`). Removed with the chat.
 - `agent/memory/`: the agent's memory folders, one per project plus `general` for chats outside projects.
 - `agent/verification/`: the last check results of each project, keyed by the exact state they describe, so a later reply starting from that state has a baseline. Verification logs and screenshots live with each chat under `agent/outputs/<chat>/verification/`.
 - `logs/`

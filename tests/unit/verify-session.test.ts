@@ -417,6 +417,25 @@ describe('the completion gate', () => {
     }
   })
 
+  it('asks the caller to authorize each agent command in the folder it will run in', async () => {
+    // The command's `.` is resolved against the project root, not the `path`
+    // argument (here a subfolder), so the folder shown for approval is the one
+    // the command actually runs in.
+    const verification = session()
+    await verification.begin()
+    const seen: string[] = []
+    const result = await verification.runTool(
+      { path: join(project, 'src'), checks: [], commands: [{ name: 'where', command: 'node -e "console.log(process.cwd())"', cwd: '.' }] },
+      never,
+      undefined,
+      async (check) => {
+        seen.push(check.cwd)
+      }
+    )
+    expect(seen).toEqual([project])
+    expect(result.verification?.checks[0]).toMatchObject({ name: 'where', cwd: project, source: 'agent', status: 'passed' })
+  })
+
   it.runIf(git !== null)('reruns a check that could not run once its environment is fixed, though no tracked file changed', async () => {
     const dir = await makeProject({ git: false })
     try {

@@ -261,6 +261,28 @@ export const verificationRunSchema = z.object({
 })
 export type VerificationRun = z.infer<typeof verificationRunSchema>
 
+/**
+ * A file the agent changed in a reply, with the saved copy of its previous
+ * content. The app validates the path against its own record of the reply, so
+ * a review control can only touch files the agent actually wrote.
+ */
+export const reviewFileSchema = z.object({
+  path: z.string().min(1).max(4096),
+  /** Copy of the previous content under the app's agent output folder; absent for a new file. */
+  backupPath: z.string().max(4096).optional(),
+  /** The tool created this file, so undoing removes it. */
+  created: z.boolean()
+})
+export type ReviewFile = z.infer<typeof reviewFileSchema>
+
+/** The agent's changes in a reply, as presented for keep/undo review. */
+export const replyReviewSchema = z.object({
+  /** The id of the reply; review controls act on this reply's recorded changes only. */
+  id: z.string().min(1).max(128),
+  files: z.array(reviewFileSchema).max(500)
+})
+export type ReplyReview = z.infer<typeof replyReviewSchema>
+
 /** The verification status of a whole reply, computed by Roar from evidence when the reply ends. */
 export const verificationSummarySchema = z.object({
   status: verificationStatusSchema,
@@ -278,7 +300,9 @@ export const verificationSummarySchema = z.object({
   /** Success the reply's text claims that the evidence does not support. */
   unsupportedClaims: z.array(z.string().max(300)).max(10).optional(),
   /** Why parts could not be verified. */
-  notes: z.array(z.string().max(1000)).max(20).optional()
+  notes: z.array(z.string().max(1000)).max(20).optional(),
+  /** The reply's file changes, so each diff can be reviewed and kept or undone. */
+  review: replyReviewSchema.optional()
 })
 export type VerificationSummary = z.infer<typeof verificationSummarySchema>
 
@@ -473,6 +497,16 @@ export const settingsSchema = z.object({
   verifyChanges: z.boolean(),
   /** `builtin` runs the SearXNG service that ships with Roar; `custom` uses `searxngUrl`. */
   searchBackend: searchBackendSchema,
+  /**
+   * How far the agent's file tools and command working directories may reach:
+   * `workspace` limits file writes and command working directories to the
+   * chat's project folder (or the home folder when it has none); `unrestricted`
+   * lets them reach the whole disk. Reads outside the workspace stay available
+   * in both modes, except for credential files, which are always refused.
+   */
+  agentScope: z.enum(['workspace', 'unrestricted']),
+  /** Ask before running a command that can destroy data outside version control. */
+  confirmDestructive: z.boolean(),
   /** A SearXNG instance (with JSON output enabled) used when `searchBackend` is `custom`; empty falls back to the built-in sources. */
   searxngUrl: z
     .string()
@@ -496,6 +530,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoRecap: true,
   verifyChanges: true,
   searchBackend: 'builtin',
+  agentScope: 'workspace',
+  confirmDestructive: true,
   searxngUrl: ''
 }
 
@@ -559,6 +595,29 @@ export const chatRequestSchema = z.object({
 })
 export type ChatRequest = z.infer<typeof chatRequestSchema>
 
+/**
+ * A command the agent wants to run that could destroy data: deleting files
+ * recursively, resetting a repository, dropping a database, and similar. The
+ * app holds the command until the user answers; a denial, a timeout or a stop
+ * keeps it from running.
+ */
+export const approvalRequestSchema = z.object({
+  /** Identifies this question; the answer comes back through `chat:approve`. */
+  id: z.string().min(1).max(128),
+  /** The tool that asked: currently always `run_command`. */
+  tool: z.enum(['run_command']),
+  /** The command exactly as the model wrote it. */
+  command: z.string().max(20_000),
+  /** Where it would run. */
+  cwd: z.string().max(4096),
+  shell: z.string().max(64).optional(),
+  /** Why it is held, one short phrase per matched risk. */
+  risks: z.array(z.string().max(300)).min(1).max(20),
+  /** When the app denies it on its own if unanswered. */
+  expiresAt: z.number()
+})
+export type ApprovalRequest = z.infer<typeof approvalRequestSchema>
+
 export type ChatEvent = { requestId: string } & (
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
@@ -574,6 +633,10 @@ export type ChatEvent = { requestId: string } & (
   | { type: 'gate'; cycle: number; message: string; run?: VerificationRun; native?: NativeTurnRecord }
   /** What verification is doing right now, or null when it is idle. Not persisted. */
   | { type: 'verify_status'; text: string | null }
+  /** A destructive command is waiting for the user's answer. */
+  | { type: 'approval'; request: ApprovalRequest }
+  /** The answer to an `approval` event: the command may run, or was refused (`reason` says why). */
+  | { type: 'approval_done'; id: string; approved: boolean; reason?: string }
   /**
    * Tool results the model's context no longer carries in full: each is now a
    * note naming the file that holds it. Estimated request tokens before and after.

@@ -563,7 +563,18 @@ export class VerificationSession {
 
   /* ───────────── The verify tool ───────────── */
 
-  async runTool(input: VerifyInput, signal: AbortSignal, progress?: Progress): Promise<{ output: string; isError: boolean; verification?: VerificationRun }> {
+  /**
+   * Plans and runs the verify tool's work. `authorize` is called for each
+   * command the agent defined, just before any of them runs and with the
+   * command already resolved to the absolute folder it will run in — so the
+   * directory the caller approves is exactly the directory that is used.
+   */
+  async runTool(
+    input: VerifyInput,
+    signal: AbortSignal,
+    progress?: Progress,
+    authorize?: (check: PlannedCheck) => Promise<void>
+  ): Promise<{ output: string; isError: boolean; verification?: VerificationRun }> {
     this.locator.clear()
     await this.prepareDetection()
     const relevant = await this.relevantByRoot(signal)
@@ -665,6 +676,15 @@ export class VerificationSession {
       return {
         output: `No checks were found to run.\n${explain}\n${notes.join('\n')}\nPass commands (a command whose exit code shows the change works) or probes, or list the project's checks in .roar/verify.json.`.trim(),
         isError: true
+      }
+    }
+    // Hold the agent's own commands until each one is approved, using the
+    // absolute `cwd` recorded above rather than re-deriving it from the input.
+    if (authorize) {
+      for (const check of items[0]?.checks ?? []) {
+        if (check.source !== 'agent') continue
+        if (signal.aborted) throw new ToolError('The run was stopped.')
+        await authorize(check)
       }
     }
     const run = await this.execute(items, 'agent', signal, progress)

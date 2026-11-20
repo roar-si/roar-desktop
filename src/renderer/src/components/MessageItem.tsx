@@ -17,6 +17,8 @@ import type { SiblingInfo } from '@shared/tree'
 import { cn, formatDuration, formatTokens } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
+import { AgentPlan } from './AgentPlan'
+import { ChangeReview } from './ChangeReview'
 import { MessageAttachments } from './Attachments'
 import { Markdown, useCopy } from './Markdown'
 import { ModelMenu } from './ModelPicker'
@@ -264,6 +266,10 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
         <span className="font-medium text-muted">{message.modelLabel ?? 'Assistant'}</span>
       </div>
 
+      {/* The plan stays at the top, where it was when the model wrote it, so it
+          reads as the shape of the work rather than a summary of the output. */}
+      <AgentPlan rounds={rounds} live={streaming} />
+
       {rounds.map((round, index) => (
         <div key={index}>
           {round.reasoning ? <Reasoning text={round.reasoning} live={false} /> : null}
@@ -292,6 +298,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
       {verifying ? <VerifyingLine text={verifying} /> : null}
 
       {message.verification ? <VerificationPanel summary={message.verification} /> : null}
+      {message.verification?.review && !streaming ? <ChangeReview review={message.verification.review} /> : null}
 
       {message.status === 'error' ? (
         <Notice tone="error">

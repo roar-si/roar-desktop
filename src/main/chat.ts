@@ -1,10 +1,11 @@
 import type { TestResult } from '@shared/ipc'
 import { contextBudget, digestText, messageBody, modelToolOutput, type ContextBudget } from '@shared/context'
-import { DEFAULT_PARAMS, type ChatEvent, type ChatRequest, type ModelInfo, type ProviderConfig, type Usage, type VerificationSummary } from '@shared/schemas'
-import type { AgentRuntime, AgentSession, ToolContext, ToolOutcome } from './agent'
+import { DEFAULT_PARAMS, type ApprovalRequest, type ChatEvent, type ChatRequest, type ModelInfo, type ProviderConfig, type Usage, type VerificationSummary } from '@shared/schemas'
+import type { AgentPolicy, AgentRuntime, AgentSession, ApprovalAnswer, ApprovalAsk, ToolContext, ToolOutcome } from './agent'
 import { CLEAR_TARGET_RATIO, clearOldToolResults } from './agent/clearing'
 import { foldSystemBlock, type FoldArchive } from './agent/folds'
 import { resultLimit, saveToolOutput } from './agent/output'
+import type { ChangeDiff, UndoAction } from './agent/review'
 import type { VerificationSession } from './agent/verify/session'
 import type { Logger } from './logger'
 import { adapterFor } from './providers'
@@ -27,6 +28,8 @@ const FLUSH_INTERVAL_MS = 24
 const MAX_FOLDED_ATTACHMENT_CHARS = 20_000
 /** Read-only calls of one turn that run at the same time. */
 const MAX_PARALLEL_TOOLS = 8
+/** How long a destructive command waits for the user's answer before the app refuses it. */
+const APPROVAL_TIMEOUT_MS = 120_000
 
 /** Shown to the model for a tool call that never produced a result (the run was stopped). */
 const INTERRUPTED_OUTPUT = 'The tool did not finish: the user stopped the run.'
@@ -77,6 +80,9 @@ function userMessage(error: unknown): { message: string; status?: number } {
  */
 export class ChatManager {
   private readonly active = new Map<string, AbortController>()
+  /** Destructive commands waiting for the user's answer, by approval id. */
+  private readonly approvals = new Map<string, { requestId: string; answer: (approved: boolean, reason?: string) => void }>()
+  private approvalSequence = 0
 
   constructor(
     private readonly config: ConfigStore,
@@ -275,8 +281,11 @@ export class ChatManager {
       const limit = resultLimit(input.model?.contextWindow)
       const manageContext = request.agent?.manageContext !== false
       let session: AgentSession | null = null
+      let policy: AgentPolicy | null = null
       if (agent && request.agent) {
         session = await agent.session(request.agent, requestId)
+        const settings = this.config.getSettings()
+        policy = { scope: settings.agentScope, confirmDestructive: settings.confirmDestructive }
         input.tools = await agent.definitions(archives.length > 0)
         const enforce = request.agent.verify !== false
         verification = agent.verification(session, { enforce, label: requestId })
@@ -285,7 +294,9 @@ export class ChatManager {
           contextWindow: input.model?.contextWindow,
           clearAt: manageContext ? budget.threshold : undefined,
           resultLimit: limit,
-          verifyGate: enforce
+          verifyGate: enforce,
+          scope: policy.scope,
+          confirmDestructive: policy.confirmDestructive
         })
         input.system = input.system.trim().length > 0 ? `${prompt}\n\n${input.system}` : prompt
       }
@@ -293,9 +304,19 @@ export class ChatManager {
         const block = foldSystemBlock(archives, agent !== null)
         input.system = input.system.trim().length > 0 ? `${input.system}\n\n${block}` : block
       }
-      const toolContext: ToolContext | null = session
-        ? { cwd: session.cwd, signal: controller.signal, folds: archives, outputDir: session.outputDir, resultLimit: limit, ...(verification ? { verification, progress } : {}) }
-        : null
+      const toolContext: ToolContext | null =
+        session && policy
+          ? {
+              cwd: session.cwd,
+              signal: controller.signal,
+              folds: archives,
+              outputDir: session.outputDir,
+              resultLimit: limit,
+              policy,
+              approve: (ask) => this.requestApproval(requestId, ask, send, controller.signal),
+              ...(verification ? { verification, progress } : {})
+            }
+          : null
 
       let turns = 0
       let toolCalls = 0
@@ -385,7 +406,71 @@ export class ChatManager {
         this.log.warn(`chat ${requestId} failed (${protocol}, ${request.modelId}, status ${failure.status ?? 'n/a'})`, failure.message)
       }
     } finally {
+      this.cancelApprovals(requestId)
       this.active.delete(requestId)
+    }
+  }
+
+  /**
+   * Asks the user to approve a destructive command. Resolves false when the
+   * reply is stopped, when the user denies it, or when they do not answer in
+   * time, so the command is never run by default.
+   */
+  private requestApproval(requestId: string, ask: ApprovalAsk, send: (event: ChatEvent) => void, signal: AbortSignal): Promise<ApprovalAnswer> {
+    if (signal.aborted) return Promise.resolve({ approved: false, reason: 'the run was stopped' })
+    this.approvalSequence++
+    const id = `approval-${Date.now().toString(36)}-${this.approvalSequence}`
+    const request: ApprovalRequest = {
+      id,
+      tool: ask.tool,
+      command: ask.command,
+      cwd: ask.cwd,
+      ...(ask.shell ? { shell: ask.shell } : {}),
+      risks: ask.risks,
+      expiresAt: Date.now() + APPROVAL_TIMEOUT_MS
+    }
+    return new Promise<ApprovalAnswer>((resolve) => {
+      const finish = (approved: boolean, reason?: string): void => {
+        if (!this.approvals.has(id)) return
+        this.approvals.delete(id)
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+        send({ requestId, type: 'approval_done', id, approved, ...(reason ? { reason } : {}) })
+        resolve({ approved, ...(reason ? { reason } : {}) })
+      }
+      const timer = setTimeout(() => finish(false, 'no answer within two minutes'), APPROVAL_TIMEOUT_MS)
+      const onAbort = (): void => finish(false, 'the run was stopped')
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.approvals.set(id, { requestId, answer: finish })
+      send({ requestId, type: 'approval', request })
+      this.log.info(`chat ${requestId}: waiting for approval of a destructive command (${ask.risks.join('; ')})`)
+    })
+  }
+
+  /** Answers a pending approval from the renderer. Unknown ids are ignored. */
+  approve(requestId: string, approvalId: string, approved: boolean): boolean {
+    const pending = this.approvals.get(approvalId)
+    if (!pending || pending.requestId !== requestId) return false
+    pending.answer(approved, approved ? undefined : 'the user denied it')
+    return true
+  }
+
+  /** The content before and after one of a reply's recorded file changes. */
+  changeDiff(reviewId: string, path: string): Promise<ChangeDiff> {
+    if (!this.agent) throw new Error('Agent mode is not available in this build.')
+    return this.agent.review.diff(reviewId, path)
+  }
+
+  /** Returns one of a reply's recorded files to its content before the reply. */
+  undoChange(reviewId: string, path: string): Promise<UndoAction> {
+    if (!this.agent) throw new Error('Agent mode is not available in this build.')
+    return this.agent.review.undo(reviewId, path)
+  }
+
+  /** Refuses every pending approval of one reply, so nothing it asked for runs. */
+  private cancelApprovals(requestId: string): void {
+    for (const [id, pending] of [...this.approvals]) {
+      if (pending.requestId === requestId) pending.answer(false, 'the reply ended')
     }
   }
 
@@ -397,7 +482,12 @@ export class ChatManager {
     context: { stopped?: boolean; failed?: boolean }
   ): Promise<VerificationSummary | undefined> {
     try {
-      return await verification.summary(text, context)
+      const summary = await verification.summary(text, context)
+      // The reply's file changes go with its evidence, so the user can review
+      // each diff and keep or undo it.
+      const review = this.agent?.review.review(requestId)
+      if (summary && review) summary.review = review
+      return summary
     } catch (error) {
       this.log.warn(`chat ${requestId}: could not compute the verification status`, error)
       return undefined
@@ -436,6 +526,8 @@ export class ChatManager {
         outcome = { output: error instanceof Error ? error.message : String(error), isError: true }
       }
       const recognized = observed ? await observed.afterTool(call, outcome) : undefined
+      // Every file the reply changed is recorded for its keep/undo review.
+      if (outcome.change && context.outputDir) agent.review.record(requestId, context.outputDir, outcome.change)
       const evidence = outcome.verification ?? recognized
       const durationMs = Date.now() - started
       const outputPath = outcome.outputPath
@@ -515,10 +607,12 @@ export class ChatManager {
 
   stop(requestId: string): void {
     this.active.get(requestId)?.abort()
+    this.cancelApprovals(requestId)
   }
 
   stopAll(): void {
     for (const controller of this.active.values()) controller.abort()
+    for (const pending of [...this.approvals.values()]) pending.answer(false, 'the app is closing')
   }
 
   /** Runs a request to completion and returns the text (used for chat titles). */

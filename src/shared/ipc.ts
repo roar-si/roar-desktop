@@ -66,6 +66,9 @@ export const IPC = {
   chatStart: 'chat:start',
   chatStop: 'chat:stop',
   chatComplete: 'chat:complete',
+  chatApprove: 'chat:approve',
+  chatChangeDiff: 'chat:change-diff',
+  chatUndoChange: 'chat:undo-change',
   chatEvent: 'chat:event',
   previewCreate: 'preview:create',
   menuCommand: 'menu:command'
@@ -198,6 +201,12 @@ export interface RoarApi {
     start(request: ChatRequest): Promise<void>
     stop(requestId: string): Promise<void>
     complete(request: ChatRequest): Promise<string>
+    /** Answers a destructive command's approval request. */
+    approve(requestId: string, approvalId: string, approved: boolean): Promise<boolean>
+    /** The content before and after one of a reply's recorded file changes. */
+    changeDiff(reviewId: string, path: string): Promise<ChangeDiff>
+    /** Returns one of a reply's recorded files to its content before the reply. */
+    undoChange(reviewId: string, path: string): Promise<UndoAction>
     onEvent(listener: (event: ChatEvent) => void): () => void
   }
   preview: {
@@ -208,3 +217,16 @@ export interface RoarApi {
 }
 
 export type { ModelInfo }
+
+/** One side of a file change under review. */
+export interface ChangeDiff {
+  path: string
+  /** The content before the reply changed it; null when the file did not exist. */
+  before: string | null
+  /** The content now; null when the file no longer exists. */
+  after: string | null
+  /** A side was larger than the review limit, so it was not loaded. */
+  tooLarge: boolean
+}
+
+export type UndoAction = 'restored' | 'removed'

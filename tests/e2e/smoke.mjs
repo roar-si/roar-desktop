@@ -1,6 +1,6 @@
 // End-to-end check of the built app: drives the real Electron window against
 // the local mock providers. Run with `npm run test:e2e` (builds first).
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -346,6 +346,108 @@ async function main() {
     }
     assert(roundsSaved, 'agent steps were saved with the chat')
     log('agent mode read, wrote and ran commands from the chat; steps were shown and saved')
+
+    // ── Control: destructive commands are held for a decision, and a refusal is reported ──
+    await page.getByTestId('new-chat').click()
+    await chooseModel(page, 'mock-gpt')
+    await send(page, `agent: ${JSON.stringify([{ name: 'run_command', input: { command: 'rm -rf build' } }])}`)
+    const approval = page.getByRole('dialog')
+    await approval.getByText('Run this command?').waitFor({ timeout: 30_000 })
+    await approval.getByText('deletes a directory tree').waitFor({ timeout: 5_000 })
+    assert((await approval.getByRole('button', { name: 'Deny' }).getAttribute('data-autofocus')) !== null, 'Deny is the default action')
+    await page.screenshot({ path: join(artifacts, '12-approval.png') })
+    await approval.getByRole('button', { name: 'Deny' }).click()
+    await page.getByText('Command not run: the user denied it.', { exact: false }).waitFor({ timeout: 15_000 })
+    const deniedCard = page.locator('[data-tool="run_command"]').last()
+    await deniedCard.getByRole('button').click()
+    await deniedCard.getByText('was not run: the user denied it', { exact: false }).waitFor({ timeout: 15_000 })
+    await page.getByTestId('send-button').waitFor({ timeout: 20_000 })
+    log('a destructive command was held for approval; denying it stopped the command and told the model why')
+
+    await page.getByTestId('new-chat').click()
+    await chooseModel(page, 'mock-gpt')
+    await send(page, `agent: ${JSON.stringify([{ name: 'run_command', input: { command: 'git reset --hard' } }])}`)
+    const approved = page.getByRole('dialog')
+    await approved.getByText('Run this command?').waitFor({ timeout: 30_000 })
+    await approved.getByRole('button', { name: 'Run command' }).click()
+    await approved
+      .waitFor({ state: 'detached', timeout: 20_000 })
+      .catch(async () => {
+        const open = await page.getByRole('dialog').allTextContents().catch(() => [])
+        await page.screenshot({ path: join(artifacts, 'debug-approval-stuck.png') })
+        throw new Error(`the approval dialog stayed open after approval: ${JSON.stringify(open)}`)
+      })
+    const approvedCard = page.locator('[data-tool="run_command"]').last()
+    await approvedCard.getByRole('button').click()
+    // The command really ran: its card carries a shell outcome line, which only
+    // a call that reached the shell can produce.
+    await approvedCard.getByText(/not a git repository|exit code \d/).last().waitFor({ timeout: 20_000 })
+    await page.getByTestId('send-button').waitFor({ timeout: 20_000 })
+    log('approving the held command ran it, and its real result reached the reply')
+
+    // ── Control: the write boundary, the plan, and the reply's change review ──
+    await page.getByTestId('new-chat').click()
+    await chooseModel(page, 'mock-gpt')
+    const outsideFile = join(projectDir, '..', 'roar-outside.txt')
+    await send(page, `agent: ${JSON.stringify([{ name: 'write_file', input: { path: outsideFile, content: 'nope' } }])}`)
+    const refusedCard = page.locator('[data-tool="write_file"]').last()
+    await refusedCard.getByRole('button').click()
+    await refusedCard.getByText("outside the chat's workspace", { exact: false }).waitFor({ timeout: 20_000 })
+    assert(
+      await access(outsideFile).then(
+        () => false,
+        () => true
+      ),
+      'a file outside the workspace was refused and never written'
+    )
+    await page.getByTestId('send-button').waitFor({ timeout: 20_000 })
+    log('a write outside the workspace was refused by the runtime and reported to the model')
+
+    await page.getByTestId('new-chat').click()
+    await chooseModel(page, 'mock-gpt')
+    const reviewCalls = [
+      {
+        name: 'update_plan',
+        input: {
+          steps: [
+            { step: 'Inspect the notes', status: 'done' },
+            { step: 'Write the summary', status: 'in_progress' }
+          ]
+        }
+      },
+      { name: 'write_file', input: { path: 'review-me.txt', content: 'written for review' } }
+    ]
+    await send(page, `agent: ${JSON.stringify(reviewCalls)}`)
+    await waitForText(page, 'Tool said:', 30_000)
+    const plan = page.getByTestId('message-list').getByTestId('agent-plan').last()
+    await plan.waitFor({ timeout: 20_000 })
+    assert((await plan.textContent()).includes('1/2'), `the plan shows its progress (got: ${await plan.textContent()})`)
+    assert((await plan.textContent()).includes('Write the summary'), 'the plan lists its steps')
+    const review = page.getByTestId('message-list').getByTestId('change-review').last()
+    await review.waitFor({ timeout: 30_000 })
+    const changed = review.getByTestId('review-file').filter({ hasText: 'review-me.txt' })
+    await changed.getByRole('button', { name: /review-me\.txt/ }).click()
+    await changed.getByText('written for review', { exact: false }).waitFor({ timeout: 15_000 })
+    await page.screenshot({ path: join(artifacts, '13-change-review.png') })
+    await changed.getByRole('button', { name: 'Undo' }).click()
+    await page.getByText('Undid the creation of', { exact: false }).waitFor({ timeout: 15_000 })
+    assert(
+      await access(join(projectDir, 'review-me.txt')).then(
+        () => false,
+        () => true
+      ),
+      'undoing a creation moved the file out of the workspace'
+    )
+    const outputsRoot = join(userData, 'agent', 'outputs')
+    const undoneIds = await readdir(outputsRoot)
+    const undoneContents = await Promise.all(undoneIds.map((id) => readdir(join(outputsRoot, id, 'undone')).catch(() => [])))
+    assert(
+      undoneContents.flat().some((name) => name.endsWith('review-me.txt')),
+      'the undone file was kept in the reply\'s output folder, not deleted'
+    )
+    await page.getByTestId('send-button').waitFor({ timeout: 20_000 })
+    log('the plan was shown at the top of the reply, and its file change was reviewable and undoable')
+
 
     // ── Agent web tools, through Chromium's network stack in the main process ──
     await page.getByTestId('new-chat').click()

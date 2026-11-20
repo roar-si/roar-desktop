@@ -1,4 +1,4 @@
-import { ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, LoaderCircle, Network, Scan, Search, ShieldCheck, SquareTerminal, Terminal, Wrench } from 'lucide-react'
+import { ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, LoaderCircle, Network, Scan, Search, SearchCode, ShieldCheck, SquareTerminal, Terminal, Wrench } from 'lucide-react'
 import { memo, useState, type ReactNode } from 'react'
 import type { ToolCall } from '@shared/schemas'
 import { cn } from '@/lib/utils'
@@ -14,6 +14,7 @@ const ICONS: Record<string, typeof Terminal> = {
   list_directory: FolderOpen,
   glob: Search,
   grep: Search,
+  search_repo: SearchCode,
   web_search: Search,
   web_fetch: Globe,
   web_scrape: Scan,
@@ -31,6 +32,7 @@ const LABELS: Record<string, string> = {
   list_directory: 'List',
   glob: 'Find',
   grep: 'Search',
+  search_repo: 'Search repo',
   web_search: 'Web search',
   web_fetch: 'Fetch',
   web_scrape: 'Scrape',
@@ -61,6 +63,8 @@ function summary(call: ToolCall): string {
       return `${str(input['pattern'])}${input['path'] ? `  in ${str(input['path'])}` : ''}`
     case 'grep':
       return `/${str(input['pattern'])}/${input['path'] ? `  in ${str(input['path'])}` : ''}${input['glob'] ? `  (${str(input['glob'])})` : ''}`
+    case 'search_repo':
+      return `${str(input['query'])}${input['path'] ? `  in ${str(input['path'])}` : ''}${input['glob'] ? `  (${str(input['glob'])})` : ''}`
     case 'command_output':
     case 'stop_command':
       return str(input['id'])
@@ -188,9 +192,13 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
 })
 
 export function ToolCallList({ calls }: { calls: ToolCall[] }) {
+  // The plan is shown as its own checklist at the top of the reply, so its call cards would only repeat it.
+  // A failed call is shown: it has no checklist entry, and the error is the only sign anything went wrong.
+  const visible = calls.filter((call) => call.name !== 'update_plan' || call.isError)
+  if (visible.length === 0) return null
   return (
     <div className="my-2.5 flex flex-col gap-1.5">
-      {calls.map((call) => (
+      {visible.map((call) => (
         <ToolCallCard key={call.id} call={call} />
       ))}
     </div>

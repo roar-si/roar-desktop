@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ApprovalDialog } from './components/ApprovalDialog'
 import { ChatView } from './components/ChatView'
 import { CommandPalette } from './components/CommandPalette'
 import { PreviewPanel } from './components/PreviewPanel'
@@ -143,6 +144,7 @@ export function App() {
       <FilesPanel />
       <SettingsModal />
       <CommandPalette />
+      <ApprovalDialog />
       <EditApprovalModal />
       {projectDialog ? <ProjectDialog project={projectDialog.project} onClose={closeProjectDialog} /> : null}
       <ConfirmDialog />

@@ -303,4 +303,20 @@ describe('timeouts, stopping and background commands', () => {
     }
     expect(output).toContain('finished with exit code 3')
   }, 60_000)
+
+  it('redacts credential-shaped values in a background command\'s output', async () => {
+    const started = await call('run_command', { command: 'echo "token: ghp_abcdefghijklmnopqrstuvwxyz0123456789"', background: true })
+    const id = /as (bg\d+)/.exec(started.output)![1]
+    const first = await call('command_output', { id, wait_ms: 30_000 })
+    expect(first.output).toContain('[REDACTED GITHUB TOKEN]')
+    expect(first.output).not.toContain('ghp_abcdefghijklmnop')
+    // Wait for the process to exit: until it does, its working directory stays
+    // open and the suite's temp folder cannot be removed on Windows.
+    let seen = first
+    for (let attempt = 0; attempt < 20 && seen.output.includes('running'); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      seen = await call('command_output', { id })
+    }
+    expect(seen.output).not.toContain('running')
+  }, 60_000)
 })

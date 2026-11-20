@@ -19,7 +19,8 @@ import {
   type Conversation,
   type ConversationMeta,
   type Message,
-  type ModelRef
+  type ModelRef,
+  type ApprovalRequest
 } from '@shared/schemas'
 import { buildChildIndex, collectSubtree, deepestLeaf, pathTo, siblingsOf } from '@shared/tree'
 import { analysisChatMessage, analysisSystemPrompt } from '@/lib/analysisFormat'
@@ -48,6 +49,12 @@ interface ActiveStream {
   reasoning: string
 }
 
+/** A destructive command waiting for the user, and the reply that asked. */
+export interface PendingApproval {
+  requestId: string
+  request: ApprovalRequest
+}
+
 interface ChatStore {
   metas: ConversationMeta[]
   conversations: Record<string, Conversation>
@@ -59,6 +66,8 @@ interface ChatStore {
   compacting: Record<string, boolean>
   /** conversationId → what verification is running right now (checks take a while). */
   verifying: Record<string, string>
+  /** Destructive commands waiting for the user's answer, oldest first. */
+  approvals: PendingApproval[]
   /**
    * Bumped whenever a conversation's message tree changes shape (messages added
    * or removed, or a conversation replaced from disk). Streamed text does not
@@ -75,6 +84,8 @@ interface ChatStore {
   /** Opens a fresh chat that asks the model to explain a static analysis report. */
   startAnalysisChat(report: AnalysisReport): Promise<void>
   stop(conversationId: string): void
+  /** Answers a destructive command's approval request. */
+  approve(approvalId: string, approved: boolean): void
   regenerate(conversationId: string, assistantId: string, model?: ModelRef): Promise<void>
   editAndResend(conversationId: string, userMessageId: string, text: string): Promise<void>
   selectSibling(conversationId: string, messageId: string, step: -1 | 1): void
@@ -263,6 +274,13 @@ export const useChat = create<ChatStore>((set, get) => {
     flushStreams()
     streams.delete(stream.requestId)
     setVerifying(stream.conversationId, null)
+    // A stop or failure must not leave an approval dialog for this stream's
+    // command that can no longer run. Another chat may still be streaming with
+    // its own approval pending, so only this stream's entries are removed.
+    set((state) => {
+      const remaining = state.approvals.filter((item) => item.requestId !== stream.requestId)
+      return remaining.length === state.approvals.length ? state : { approvals: remaining }
+    })
     const durationMs = Date.now() - stream.startedAt
     const firstTokenMs = stream.firstTokenAt === null ? undefined : stream.firstTokenAt - stream.startedAt
     patchMessage(stream.conversationId, stream.messageId, (message) => patch({ ...message, durationMs, firstTokenMs }))
@@ -358,6 +376,15 @@ export const useChat = create<ChatStore>((set, get) => {
         break
       case 'verify_status':
         setVerifying(stream.conversationId, event.text)
+        break
+      case 'approval':
+        set((state) => ({
+          approvals: [...state.approvals.filter((item) => item.request.id !== event.request.id), { requestId: event.requestId, request: event.request }]
+        }))
+        break
+      case 'approval_done':
+        set((state) => ({ approvals: state.approvals.filter((item) => item.request.id !== event.id) }))
+        if (!event.approved) useApp.getState().toast('info', `Command not run: ${event.reason ?? 'not approved'}.`)
         break
       case 'context':
         // Recorded on the calls themselves, so every later request sends the same notes.
@@ -681,6 +708,7 @@ export const useChat = create<ChatStore>((set, get) => {
     streaming: {},
     compacting: {},
     verifying: {},
+    approvals: [],
     structure: 0,
 
     async init() {
@@ -850,6 +878,15 @@ export const useChat = create<ChatStore>((set, get) => {
       if (requestId) void api.chat.stop(requestId).catch((error) => logError('chat.stop', error))
     },
 
+    approve(approvalId, approved) {
+      const pending = get().approvals.find((item) => item.request.id === approvalId)
+      if (!pending) return
+      void api.chat.approve(pending.requestId, approvalId, approved).catch((error) => {
+        logError('chat.approve', error)
+        useApp.getState().toast('error', `Could not answer the approval: ${errorMessage(error)}`)
+      })
+    },
+
     async regenerate(conversationId, assistantId, model) {
       const conversation = get().conversations[conversationId]
       const parentId = conversation?.messages[assistantId]?.parentId
@@ -986,7 +1023,7 @@ export const useChat = create<ChatStore>((set, get) => {
       recappedLeaves.clear()
       compactAttempts.clear()
       await api.conversations.removeAll()
-      set({ conversations: {}, metas: [], activeId: null, draft: defaultDraft(), compacting: {}, verifying: {} })
+      set({ conversations: {}, metas: [], activeId: null, draft: defaultDraft(), compacting: {}, verifying: {}, approvals: [] })
     }
   }
 })

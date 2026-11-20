@@ -181,8 +181,31 @@ function GeneralTab() {
       <Row title="Session recap" description="After each reply, a one-line recap of the session is shown above the message box.">
         <Toggle label="Session recap" checked={settings.autoRecap} onChange={(autoRecap) => void update({ autoRecap })} />
       </Row>
-      <Row title="Agent mode for new chats" description="The model can read and write files anywhere and run commands in any installed shell. Switch it per chat from the composer.">
+      <Row title="Agent mode for new chats" description="The model can use its file tools and run commands in any installed shell, within the workspace set below. Switch it per chat from the composer.">
         <Toggle label="Agent mode for new chats" checked={settings.agentByDefault} onChange={(agentByDefault) => void update({ agentByDefault })} />
+      </Row>
+      <Row
+        title="Agent workspace"
+        description={
+          settings.agentScope === 'workspace'
+            ? 'The agent may only create and change files inside its working folder. Reads elsewhere stay available, except for credential files; shell commands can still reach any path.'
+            : 'The agent may create and change files anywhere on this computer. Credential files stay off limits.'
+        }
+      >
+        <Segmented
+          value={settings.agentScope}
+          onChange={(agentScope) => void update({ agentScope })}
+          options={[
+            { value: 'workspace', label: 'Project folder' },
+            { value: 'unrestricted', label: 'Anywhere' }
+          ]}
+        />
+      </Row>
+      <Row
+        title="Confirm destructive commands"
+        description="A shell command that could delete or overwrite data waits for your approval, and is declined if you do not answer within two minutes."
+      >
+        <Toggle label="Confirm destructive commands" checked={settings.confirmDestructive} onChange={(confirmDestructive) => void update({ confirmDestructive })} />
       </Row>
       <Row
         title="Verify agent changes"

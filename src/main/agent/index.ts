@@ -1,6 +1,7 @@
 import { existsSync, statSync } from 'node:fs'
 import { arch, homedir, release, type as osType, version as osVersion } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import { clipMiddle } from '@shared/context'
 import type { AgentRequest, VerificationRun } from '@shared/schemas'
@@ -10,9 +11,13 @@ import { CloudShell, type SocketFactory, type TokenSource } from './cloudshell'
 import { ToolError, editFileTool, globTool, grepTool, listDirectoryTool, readFileTool, resolvePath, writeFileTool } from './files'
 import { executeFoldTool, foldDefinitions, foldInputs, type FoldArchive, type FoldToolBudget } from './folds'
 import { MAX_RESULT_CHARS, conversationDir, previewOutput, privateDir, saveToolOutput } from './output'
+import { commandRisks, redactSecrets, secretPathReason, workspaceViolation, type AgentScope } from './policy'
 import { BackgroundRegistry, runProcess, type BackgroundSnapshot, type ProcessOutcome } from './process'
+import { ReviewJournal, type ToolChange } from './review'
+import { searchRepoTool } from './search'
 import { ShellRegistry, findOnPath, type ShellId, type ShellInfo } from './shells'
 import { bool, int, object, str } from './toolSchema'
+import type { PlannedCheck } from './verify/detect'
 import type { PageInspector } from './verify/probes'
 import { VerificationSession, type CommandRecord, type Progress } from './verify/session'
 import { VerificationStore } from './verify/store'
@@ -33,6 +38,31 @@ export interface ToolOutcome {
   verification?: VerificationRun
   /** What a foreground run_command did, for recognizing checks in it. */
   command?: CommandRecord
+  /** A file this call wrote or changed, for the reply's keep/undo review. */
+  change?: ToolChange
+}
+
+/** A command held for the user's approval. */
+export interface ApprovalAsk {
+  tool: 'run_command'
+  command: string
+  cwd: string
+  shell?: string
+  risks: string[]
+}
+
+export interface ApprovalAnswer {
+  approved: boolean
+  /** Why it was refused, when it was not approved by the user. */
+  reason?: string
+}
+
+/** The agent's permissions for one reply, read from the user's settings. */
+export interface AgentPolicy {
+  /** `workspace` limits writes and command working directories to the chat's folder. */
+  scope: AgentScope
+  /** Hold a command that could destroy data until the user approves it. */
+  confirmDestructive: boolean
 }
 
 export interface ToolContext {
@@ -48,6 +78,10 @@ export interface ToolContext {
   verification?: VerificationSession
   /** Reports what a long-running verification is doing. */
   progress?: Progress
+  /** What the agent may write and where commands may run. */
+  policy?: AgentPolicy
+  /** Asks the user to approve a destructive command; absent means such commands are refused. */
+  approve?: (ask: ApprovalAsk) => Promise<ApprovalAnswer>
 }
 
 /** Where the agent keeps files of its own: per-conversation outputs and per-project memory. */
@@ -77,13 +111,29 @@ export interface ContextFacts {
   resultLimit: number
   /** Roar runs the checks itself when a reply ends with unverified changes. */
   verifyGate?: boolean
+  /** How far the agent's writes may reach; stated in the prompt. */
+  scope?: AgentScope
+  /** Destructive commands wait for the user's approval. */
+  confirmDestructive?: boolean
 }
 
 /**
  * Tools that only read. Calls to them in one turn run concurrently; every other
  * call is a barrier that runs alone, in the order the model gave.
  */
-const READ_ONLY_TOOLS = new Set(['read_file', 'list_directory', 'glob', 'grep', 'command_output', 'web_search', 'web_scrape', 'unfold_context', 'search_context'])
+const READ_ONLY_TOOLS = new Set([
+  'read_file',
+  'list_directory',
+  'glob',
+  'grep',
+  'search_repo',
+  'command_output',
+  'web_search',
+  'web_scrape',
+  'update_plan',
+  'unfold_context',
+  'search_context'
+])
 
 function localDate(time: number): string {
   const date = new Date(time)
@@ -94,6 +144,15 @@ function formatDuration(ms: number): string {
   return ms < 1000 ? `${ms} ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s`
 }
 
+/** What the model sees after recording its plan: the checklist it now owns. */
+function formatPlan(steps: Array<{ step: string; status: 'pending' | 'in_progress' | 'done' | 'blocked' }>): string {
+  const mark = { pending: '[ ]', in_progress: '[~]', done: '[x]', blocked: '[!]' } as const
+  const count = (status: string): number => steps.filter((step) => step.status === status).length
+  const done = count('done')
+  const lines = steps.map((step) => `${mark[step.status]} ${step.step}${step.status === 'in_progress' ? '  (in progress)' : step.status === 'blocked' ? '  (blocked)' : ''}`)
+  return `Plan updated: ${done} of ${steps.length} done${count('blocked') > 0 ? `, ${count('blocked')} blocked` : ''}.\n${lines.join('\n')}\n\nThe user sees this plan at the top of your reply. Keep it current as you work.`
+}
+
 /* ───────────── Tool input schemas ───────────── */
 
 const pathField = z.string().min(1)
@@ -102,6 +161,23 @@ const inputs = {
   write_file: z.object({ path: pathField, content: z.string() }),
   edit_file: z.object({ path: pathField, old_string: z.string(), new_string: z.string(), replace_all: z.boolean().optional() }),
   list_directory: z.object({ path: pathField.optional() }),
+  search_repo: z.object({
+    query: z.string().min(1).max(1000),
+    path: pathField.optional(),
+    glob: z.string().min(1).optional(),
+    limit: z.number().int().min(1).max(100).optional()
+  }),
+  update_plan: z.object({
+    steps: z
+      .array(
+        z.object({
+          step: z.string().min(1).max(500),
+          status: z.enum(['pending', 'in_progress', 'done', 'blocked'])
+        })
+      )
+      .min(1)
+      .max(50)
+  }),
   glob: z.object({ pattern: z.string().min(1), path: pathField.optional(), offset: z.number().int().min(0).optional() }),
   grep: z.object({
     pattern: z.string().min(1),
@@ -167,6 +243,42 @@ function definitions(shells: ShellInfo[], fallback: ShellInfo): ToolDefinition[]
       name: 'list_directory',
       description: 'List the entries of a directory (folders first, with file sizes). Defaults to the working directory.',
       parameters: object({ path: str(pathHelp) }, [])
+    },
+    {
+      name: 'search_repo',
+      description:
+        'Find the files most relevant to a question about this codebase, without an exact pattern: query words are matched in file paths and contents, and files containing several different words rank first. Returns a short ranked list with a line from each file. Use it to orient yourself in an unfamiliar repository; use grep for exact patterns and glob for file names.',
+      parameters: object(
+        {
+          query: str('Words describing what you are looking for, such as "agent tool approval".'),
+          path: str(`Folder to search. Defaults to the working directory. ${pathHelp}`),
+          glob: str('Only consider files whose path matches this glob, such as "src/**/*.ts".'),
+          limit: int('Maximum files to report (default 15).')
+        },
+        ['query']
+      )
+    },
+    {
+      name: 'update_plan',
+      description:
+        'Record or update your plan for the task: the steps you intend to take and each one\'s status. The user sees it as a checklist at the top of your reply. Use it for work with several steps (more than a couple of tool calls), and update it as you go — put the step you are working on in_progress, and mark steps done or blocked truthfully. Keep it short (2–8 steps).',
+      parameters: object(
+        {
+          steps: {
+            type: 'array',
+            description: 'The plan in order.',
+            items: {
+              type: 'object',
+              properties: {
+                step: { type: 'string', description: 'One short sentence: what this step accomplishes.' },
+                status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'blocked'], description: 'Where this step stands.' }
+              },
+              required: ['step', 'status']
+            }
+          }
+        },
+        ['steps']
+      )
     },
     {
       name: 'glob',
@@ -287,11 +399,15 @@ function azureTokens(shells: ShellRegistry): TokenSource {
 /* ───────────── Runtime ───────────── */
 
 /**
- * Gives a model full use of this computer: files anywhere on disk and every
- * shell that is installed, plus Azure Cloud Shell.
+ * Gives a model the use of this computer: files, every shell that is
+ * installed, and Azure Cloud Shell. Writes and command working directories are
+ * bounded by the reply's `ToolContext.policy`, and credential files are refused
+ * in every mode.
  */
 export class AgentRuntime {
   readonly shells: ShellRegistry
+  /** The reply's recorded file changes, for the keep/undo review. */
+  readonly review: ReviewJournal
   private readonly background = new BackgroundRegistry()
   private readonly cloudShell: CloudShell
   readonly web: WebTools
@@ -307,6 +423,7 @@ export class AgentRuntime {
     private readonly pages?: PageInspector
   ) {
     this.verificationStore = paths?.verification ? new VerificationStore(paths.verification) : undefined
+    this.review = new ReviewJournal(log)
     this.shells = new ShellRegistry(log)
     this.cloudShell = new CloudShell(azureTokens(this.shells), fetchImpl, socketFactory, log)
     this.web = new WebTools(fetchImpl, log, { settings: () => ({ searxngUrl: process.env['ROAR_SEARXNG_URL'] ?? '' }), ...webOptions })
@@ -380,9 +497,13 @@ export class AgentRuntime {
     const shellLines = shells.map((shell) => `- ${shell.id}${shell.id === fallback.id ? ' (default)' : ''}: ${shell.label}${shell.detail ? ` — ${shell.detail}` : ''}`)
     const date = session?.startedAt !== undefined ? `${localDate(session.startedAt)} (the day this conversation started; a shell command gives the current time)` : localDate(Date.now())
     const tokens = (value: number): string => value.toLocaleString('en-US')
+    const scope = facts.scope
+    const confirmDestructive = facts.confirmDestructive === true
 
     const lines = [
-      'You are an agent running inside Roar on the user\'s own computer, with full access to it through your tools. You can read, create, edit, move and delete any file or folder anywhere on disk, run any program or command in any of the shells below, and search, read, scrape and crawl the web.',
+      scope === 'workspace'
+        ? 'You are an agent running inside Roar on the user\'s own computer. You can read files anywhere, and create or change files inside the workspace below; you can run programs and commands in any of the shells below, and search, read, scrape and crawl the web.'
+        : 'You are an agent running inside Roar on the user\'s own computer, with full access to it through your tools. You can read, create, edit, move and delete any file or folder anywhere on disk, run any program or command in any of the shells below, and search, read, scrape and crawl the web.',
       '',
       '# Environment',
       `- Operating system: ${platform}`,
@@ -395,11 +516,24 @@ export class AgentRuntime {
       ...shellLines,
       '',
       '# How tools behave',
-      '- Calls in one turn that only read (read_file, list_directory, glob, grep, command_output, web_search, web_scrape, web_fetch and web_crawl without a save location, and the context tools) run at the same time. Calls that change something run one at a time, in the order given, after the reads listed before them.',
+      '- Calls in one turn that only read (read_file, list_directory, glob, grep, search_repo, command_output, web_search, web_scrape, web_fetch and web_crawl without a save location, update_plan, and the context tools) run at the same time. Calls that change something run one at a time, in the order given, after the reads listed before them.',
       `- A result longer than ${tokens(facts.resultLimit)} characters is saved in full to a file: you see its beginning and end and the file's path, and can read or search that file like any other.`,
       '- write_file and edit_file save the previous version of a file they change, and the result names the copy. edit_file needs the exact current text of the file.',
-      '- Commands get no interactive input. Start servers, watchers and other long-running processes with background: true and read them with command_output.'
+      '- Commands get no interactive input. Start servers, watchers and other long-running processes with background: true and read them with command_output.',
+      '- Files that hold credentials — .env files (except .env.example and similar templates), private keys, secrets.json, credentials.json, .ssh and .gnupg contents, .git-credentials and .netrc — are refused to every tool, and recursive searches skip them. Values shaped like tokens are redacted from command output. Never work around this by copying a secret with a shell command; ask the user instead.'
     ]
+
+    if (scope === 'workspace') {
+      lines.push(
+        `- The workspace is ${cwd}. create, write_file and edit_file may only change files inside it, and run_command's working directory must be inside it. A path that leaves the workspace through a symbolic link is refused too. Reads anywhere are allowed (documentation, installed packages, configuration), except the credential files above.`,
+        '- A command can still reference paths outside the workspace, so treat the boundary as a rule you follow, and keep commands to work inside the workspace unless the user asks for more.'
+      )
+    }
+    if (confirmDestructive) {
+      lines.push(
+        '- A command that can destroy data — recursive deletes, a hard repository reset, dropping a database, deleting cloud resources, publishing — is held for the user to approve, and may be denied. When it is denied, do not retry the same command; explain what you need or find a reversible approach.'
+      )
+    }
 
     lines.push(
       '',
@@ -435,6 +569,7 @@ export class AgentRuntime {
       '',
       '# Working style',
       '- Do the work with your tools rather than telling the user what to run.',
+      '- For work with several steps, call update_plan first and keep it current: the user watches it, and it keeps you honest about what remains.',
       '- Continue until the task is done, then summarize what you did and what changed.'
     )
     return lines.join('\n')
@@ -447,6 +582,14 @@ export class AgentRuntime {
    */
   async execute(call: ToolCallRequest, context: ToolContext): Promise<ToolOutcome> {
     const outcome = await this.run(call, context)
+    // Command output is the place credentials leak (env, config dumps, echoed
+    // headers). Background output, recognized checks and the verify tool's own
+    // commands are command output too, so they are redacted in every path, not
+    // only when a `command` record is present; what the model sees and what is
+    // saved are both redacted.
+    const runsCommands = call.name === 'run_command' || call.name === 'command_output' || call.name === 'stop_command' || call.name === 'verify'
+    if (runsCommands || outcome.command) outcome.output = redactSecrets(outcome.output)
+    if (outcome.command) outcome.command.output = redactSecrets(outcome.command.output)
     const limit = context.resultLimit ?? MAX_RESULT_CHARS
     if (outcome.output.length <= limit) return outcome
     if (!context.outputDir) return { ...outcome, output: clipMiddle(outcome.output, limit) }
@@ -491,16 +634,38 @@ export class AgentRuntime {
       }
       case 'write_file': {
         const args = input as z.infer<typeof inputs.write_file>
-        return ok(await writeFileTool(resolvePath(args.path, cwd), args.content, backups))
+        const target = resolvePath(args.path, cwd)
+        await this.assertWritable(target, context)
+        const result = await writeFileTool(target, args.content, backups)
+        return { output: result.output, isError: false, change: { path: target, created: result.created, ...(result.backupPath ? { backupPath: result.backupPath } : {}) } }
       }
       case 'edit_file': {
         const args = input as z.infer<typeof inputs.edit_file>
-        return ok(await editFileTool(resolvePath(args.path, cwd), args.old_string, args.new_string, args.replace_all ?? false, backups))
+        const target = resolvePath(args.path, cwd)
+        await this.assertWritable(target, context)
+        const result = await editFileTool(target, args.old_string, args.new_string, args.replace_all ?? false, backups)
+        return { output: result.output, isError: false, change: { path: target, created: result.created, ...(result.backupPath ? { backupPath: result.backupPath } : {}) } }
       }
       case 'list_directory': {
         const args = input as z.infer<typeof inputs.list_directory>
         return ok(await listDirectoryTool(resolvePath(args.path ?? '.', cwd)))
       }
+      case 'search_repo': {
+        const args = input as z.infer<typeof inputs.search_repo>
+        return ok(
+          await searchRepoTool(
+            {
+              query: args.query,
+              root: resolvePath(args.path ?? '.', cwd),
+              ...(args.glob ? { glob: args.glob } : {}),
+              ...(args.limit !== undefined ? { limit: args.limit } : {})
+            },
+            signal
+          )
+        )
+      }
+      case 'update_plan':
+        return ok(formatPlan((input as z.infer<typeof inputs.update_plan>).steps))
       case 'glob': {
         const args = input as z.infer<typeof inputs.glob>
         return ok(await globTool(args.pattern, resolvePath(args.path ?? '.', cwd), signal, args.offset ?? 0))
@@ -546,6 +711,7 @@ export class AgentRuntime {
         return this.web.search(input as z.infer<typeof inputs.web_search>, signal)
       case 'web_fetch': {
         const args = input as z.infer<typeof inputs.web_fetch>
+        if (args.save_to) await this.assertWritable(resolvePath(args.save_to, cwd), context)
         // A default page fits one result (leaving room for the headers), so long
         // pages are read with offset rather than saved to a file.
         const pageChars = Math.min(WEB_PAGE_CHARS, Math.max(1_000, (context.resultLimit ?? MAX_RESULT_CHARS) - 3_000))
@@ -553,16 +719,25 @@ export class AgentRuntime {
       }
       case 'web_scrape':
         return this.web.scrape(input as z.infer<typeof inputs.web_scrape>, signal)
-      case 'web_crawl':
-        return this.web.crawl(input as z.infer<typeof inputs.web_crawl>, (path) => resolvePath(path, cwd), signal)
+      case 'web_crawl': {
+        const args = input as z.infer<typeof inputs.web_crawl>
+        if (args.save_dir) await this.assertWritable(resolvePath(args.save_dir, cwd), context)
+        return this.web.crawl(args, (path) => resolvePath(path, cwd), signal)
+      }
       case 'verify': {
+        const args = input as z.infer<typeof inputs.verify>
+        // A `file:` probe of a credential file is refused here. The commands
+        // the model defines are held to the run_command rules by the session
+        // itself, once it has resolved each command's absolute folder, so the
+        // directory that is approved is exactly the directory that runs.
+        this.refuseSecretProbes(args)
         // A call outside the chat loop (no reply to track) still verifies, without the gate.
         let verification = context.verification
         if (!verification) {
           verification = this.verification({ cwd, outputDir: context.outputDir ?? conversationDir(this.paths?.outputs, undefined, `verify-${Date.now()}`) }, { enforce: false })
           await verification.begin()
         }
-        return verification.runTool(input as z.infer<typeof inputs.verify>, signal, context.progress)
+        return verification.runTool(args, signal, context.progress, (check) => this.authorizeCheck(check, signal, context))
       }
       case 'unfold_context':
         return executeFoldTool('unfold_context', input as z.infer<typeof inputs.unfold_context>, context.folds, this.foldBudget(context))
@@ -587,12 +762,80 @@ export class AgentRuntime {
     throw new ToolError(`The shell "${requested}" is not available on this computer. Available: ${shells.map((candidate) => candidate.id).join(', ')}.`)
   }
 
+  /** Refuses a file tool write outside the workspace, or to a credential file. */
+  private async assertWritable(path: string, context: ToolContext): Promise<void> {
+    const secret = secretPathReason(path)
+    if (secret) throw new ToolError(`${path} is not available to the agent: ${secret}. Credential files are protected in every mode.`)
+    const scope = context.policy?.scope ?? 'workspace'
+    const violation = await workspaceViolation(path, context.cwd, scope)
+    if (violation) {
+      throw new ToolError(
+        `${path} cannot be written: ${violation}. Writes stay inside the workspace in this mode. The user can allow writes anywhere in Settings → General → Agent workspace.`
+      )
+    }
+  }
+
+  /** Holds a destructive command until the user approves it; refuses when no one can. */
+  private async confirmCommand(command: string, shell: { id: string }, cwd: string, context: ToolContext): Promise<void> {
+    if (context.policy?.confirmDestructive !== true) return
+    const risks = commandRisks(command)
+    if (risks.length === 0) return
+    const ask: ApprovalAsk = { tool: 'run_command', command, cwd, shell: shell.id, risks }
+    if (!context.approve) {
+      throw new ToolError(
+        `This command was not run because it can destroy data (${risks.join('; ')}) and there is no one to approve it here. Use a reversible approach, or ask the user to run it themselves.`
+      )
+    }
+    const answer = await context.approve(ask)
+    if (answer.approved) return
+    const reason = answer.reason ?? 'the user did not approve it'
+    throw new ToolError(`This command was not run: ${reason}. Do not run it again; find a reversible approach or ask the user what they want.`)
+  }
+
+  /**
+   * Applies the run_command rules to one command the verify tool defined, with
+   * the absolute folder the session resolved for it: a working directory
+   * outside the workspace is refused, and a destructive command waits for the
+   * user's approval. The checks planned from the project itself are not
+   * passed through here — the model did not define them.
+   */
+  private async authorizeCheck(check: PlannedCheck, signal: AbortSignal, context: ToolContext): Promise<void> {
+    if (signal.aborted) throw new ToolError('The run was stopped.')
+    // The folder is checked whether or not it exists yet: a check that runs
+    // earlier in the same call could create it, and a path outside the
+    // workspace is refused before anything has a chance to.
+    const violation = await workspaceViolation(check.cwd, context.cwd, context.policy?.scope ?? 'workspace')
+    if (violation) throw new ToolError(`The verify check "${check.name}" cannot run in ${check.cwd}: ${violation}.`)
+    if (context.policy?.confirmDestructive !== true || commandRisks(check.command).length === 0) return
+    // Resolving the shell can fail (an unavailable shell is reported by the
+    // check itself, which records "could not run"); approval is only needed
+    // when the command would actually be held.
+    const shell = await this.resolveShell(check.shell).catch(() => undefined)
+    await this.confirmCommand(check.command, shell ?? { id: check.shell ?? 'default' }, check.cwd, context)
+  }
+
+  /** Refuses a `file:` probe that would read a credential file. */
+  private refuseSecretProbes(args: z.infer<typeof inputs.verify>): void {
+    if (args.plan_only) return
+    for (const probe of args.probes ?? []) {
+      let path: string
+      try {
+        path = fileURLToPath(probe.url)
+      } catch {
+        continue // An http(s) URL is not a local file.
+      }
+      const secret = secretPathReason(path)
+      if (secret) throw new ToolError(`The probe ${probe.name ?? probe.url} cannot read ${path}: ${secret}. Credential files are protected in every mode.`)
+    }
+  }
+
   private async runCommand(args: z.infer<typeof inputs.run_command>, context: ToolContext): Promise<ToolOutcome> {
     const shell = await this.resolveShell(args.shell)
     const timeoutMs = args.timeout_ms ?? DEFAULT_TIMEOUT_MS
 
     if (shell.id === 'azure-cloud-shell') {
       if (args.background) throw new ToolError('Azure Cloud Shell commands run in one shared remote session; use `nohup … &` inside the command for background work.')
+      await this.confirmCommand(args.command, shell, args.cwd ?? context.cwd, context)
       const outcome = await this.cloudShell.run(args.cwd ? `cd ${JSON.stringify(args.cwd)} && ${args.command}` : args.command, timeoutMs, context.signal)
       const status = outcome.timedOut
         ? `timed out after ${formatDuration(timeoutMs)}; interrupted with Ctrl+C`
@@ -609,6 +852,9 @@ export class AgentRuntime {
       if (error instanceof ToolError) throw error
       throw new ToolError(`The working directory ${cwd} does not exist.`)
     }
+    const violation = await workspaceViolation(cwd, context.cwd, context.policy?.scope ?? 'workspace')
+    if (violation) throw new ToolError(`The command's working directory cannot be used: ${violation}.`)
+    await this.confirmCommand(args.command, shell, cwd, context)
 
     const { spec, cleanup } = await this.shells.invocation(shell, args.command, cwd)
     if (args.background) {

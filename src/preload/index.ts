@@ -81,6 +81,9 @@ const api: RoarApi = {
     start: (request) => ipcRenderer.invoke(IPC.chatStart, request),
     stop: (requestId) => ipcRenderer.invoke(IPC.chatStop, requestId),
     complete: (request) => ipcRenderer.invoke(IPC.chatComplete, request),
+    approve: (requestId, approvalId, approved) => ipcRenderer.invoke(IPC.chatApprove, requestId, approvalId, approved),
+    changeDiff: (reviewId, path) => ipcRenderer.invoke(IPC.chatChangeDiff, reviewId, path),
+    undoChange: (reviewId, path) => ipcRenderer.invoke(IPC.chatUndoChange, reviewId, path),
     onEvent: (listener) => {
       const handler = (_event: IpcRendererEvent, payload: ChatEvent): void => listener(payload)
       ipcRenderer.on(IPC.chatEvent, handler)

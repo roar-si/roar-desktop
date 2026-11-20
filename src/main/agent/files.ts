@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { MAX_RESULT_CHARS } from './output'
+import { secretPathReason } from './policy'
 
 /** A failure the model should see as the tool's result. */
 export class ToolError extends Error {
@@ -77,12 +78,23 @@ function formatSize(bytes: number): string {
 
 /* ───────────── read_file ───────────── */
 
+/** Refuses a credential file before it is opened. */
+function assertNotSecret(path: string): void {
+  const reason = secretPathReason(path)
+  if (reason) {
+    throw new ToolError(
+      `${path} is not available to the agent: ${reason}. Credential files are protected. If the user wants you to work with a value in it, ask them to describe what it holds, or read a template such as .env.example instead.`
+    )
+  }
+}
+
 /**
  * Reads a page of a text file. A page ends at `limit` lines or at `maxChars`
  * characters, whichever comes first, so one read always fits the context it
  * goes into; the result says where to continue.
  */
 export async function readFileTool(path: string, offset: number | undefined, limit: number | undefined, maxChars = MAX_RESULT_CHARS): Promise<string> {
+  assertNotSecret(path)
   let info
   try {
     info = await stat(path)
@@ -144,28 +156,38 @@ export async function readFileTool(path: string, offset: number | undefined, lim
 
 /**
  * Copies a file the agent is about to change into `backupDir`, so the change
- * can be undone by the user or by the agent itself. Returns a sentence for the
- * tool result naming the copy, or saying why there is none.
+ * can be undone by the user or by the agent itself. Returns the copy's path and
+ * a sentence for the tool result naming it.
  */
-async function backUp(path: string, backupDir: string | undefined): Promise<string> {
-  if (!backupDir) return ''
+async function backUp(path: string, backupDir: string | undefined): Promise<{ note: string; path?: string }> {
+  if (!backupDir) return { note: '' }
   try {
     const info = await stat(path)
-    if (!info.isFile()) return ''
-    if (info.size > MAX_BACKUP_BYTES) return ` The previous version (${formatSize(info.size)}) was not saved: larger than ${formatSize(MAX_BACKUP_BYTES)}.`
+    if (!info.isFile()) return { note: '' }
+    if (info.size > MAX_BACKUP_BYTES) return { note: ` The previous version (${formatSize(info.size)}) was not saved: larger than ${formatSize(MAX_BACKUP_BYTES)}.` }
     await mkdir(backupDir, { recursive: true, mode: 0o700 })
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     const target = join(backupDir, `${stamp}-${randomBytes(2).toString('hex')}-${basename(path)}`)
     await copyFile(path, target)
-    return ` Previous version saved at ${target}.`
+    return { note: ` Previous version saved at ${target}.`, path: target }
   } catch (error) {
-    return ` The previous version could not be saved (${error instanceof Error ? error.message : String(error)}).`
+    return { note: ` The previous version could not be saved (${error instanceof Error ? error.message : String(error)}).` }
   }
 }
 
 /* ───────────── write_file ───────────── */
 
-export async function writeFileTool(path: string, content: string, backupDir?: string): Promise<string> {
+/** What a write or edit did, beyond the text the model sees. */
+export interface FileWriteResult {
+  output: string
+  /** The copy of the previous content, when one was kept. */
+  backupPath?: string
+  /** The file did not exist before this write. */
+  created: boolean
+}
+
+export async function writeFileTool(path: string, content: string, backupDir?: string): Promise<FileWriteResult> {
+  assertNotSecret(path)
   let existed = false
   try {
     const info = await stat(path)
@@ -175,7 +197,7 @@ export async function writeFileTool(path: string, content: string, backupDir?: s
     if (error instanceof ToolError) throw error
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') describeFsError(error, path)
   }
-  const saved = existed ? await backUp(path, backupDir) : ''
+  const saved = existed ? await backUp(path, backupDir) : { note: '' }
   try {
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, content, 'utf8')
@@ -184,7 +206,11 @@ export async function writeFileTool(path: string, content: string, backupDir?: s
   }
   const bytes = Buffer.byteLength(content, 'utf8')
   const lines = content.length === 0 ? 0 : content.split('\n').length
-  return `${existed ? 'Overwrote' : 'Created'} ${path} (${lines} line${lines === 1 ? '' : 's'}, ${formatSize(bytes)}).${saved}`
+  return {
+    output: `${existed ? 'Overwrote' : 'Created'} ${path} (${lines} line${lines === 1 ? '' : 's'}, ${formatSize(bytes)}).${saved.note}`,
+    created: !existed,
+    ...(saved.path ? { backupPath: saved.path } : {})
+  }
 }
 
 /* ───────────── edit_file ───────────── */
@@ -207,22 +233,23 @@ function snippetAround(content: string, index: number, length: number): string {
   return shown.join('\n')
 }
 
-export async function editFileTool(path: string, oldString: string, newString: string, replaceAll: boolean, backupDir?: string): Promise<string> {
+export async function editFileTool(path: string, oldString: string, newString: string, replaceAll: boolean, backupDir?: string): Promise<FileWriteResult> {
+  assertNotSecret(path)
   if (oldString === newString) throw new ToolError('old_string and new_string are identical; there is nothing to change.')
   let content: string
   try {
     content = await readFile(path, 'utf8')
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT' && oldString === '') {
-      await writeFileTool(path, newString)
-      return `Created ${path} with the new content.`
+      const written = await writeFileTool(path, newString, backupDir)
+      return { ...written, output: `Created ${path} with the new content.${written.backupPath ? ` Previous version saved at ${written.backupPath}.` : ''}` }
     }
     describeFsError(error, path)
   }
   if (oldString === '') {
     if (content.length > 0) throw new ToolError(`${path} already has content. Give the exact text to replace in old_string, or use write_file to replace the whole file.`)
-    await writeFileTool(path, newString)
-    return `Wrote the new content into the empty file ${path}.`
+    const written = await writeFileTool(path, newString, backupDir)
+    return { ...written, output: `Wrote the new content into the empty file ${path}.${written.backupPath ? ` Previous version saved at ${written.backupPath}.` : ''}` }
   }
 
   let target = oldString
@@ -248,8 +275,12 @@ export async function editFileTool(path: string, oldString: string, newString: s
   } catch (error) {
     describeFsError(error, path)
   }
-  const summary = `Edited ${path}: replaced ${count} occurrence${count === 1 ? '' : 's'}.${saved}`
-  return `${summary}\n\n${snippetAround(updated, first, replacement.length)}`
+  const summary = `Edited ${path}: replaced ${count} occurrence${count === 1 ? '' : 's'}.${saved.note}`
+  return {
+    output: `${summary}\n\n${snippetAround(updated, first, replacement.length)}`,
+    created: false,
+    ...(saved.path ? { backupPath: saved.path } : {})
+  }
 }
 
 /* ───────────── list_directory ───────────── */
@@ -307,8 +338,9 @@ export async function globTool(pattern: string, base: string, signal: AbortSigna
       exclude: wantsNoise ? undefined : (name: string) => NOISE_DIRS.has(basename(name))
     })) {
       if (signal.aborted) break
-      total++
       const full = resolve(split.cwd, match)
+      if (secretPathReason(full)) continue
+      total++
       const mtime = await stat(full).then((info) => info.mtimeMs, () => 0)
       matches.push({ path: full, mtime })
     }
@@ -339,7 +371,8 @@ export interface GrepOptions {
   multiline: boolean
 }
 
-async function* walk(root: string, signal: AbortSignal): AsyncGenerator<string> {
+/** Every file under `root`, skipping noise folders, symbolic links and unreadable folders. */
+export async function* walk(root: string, signal: AbortSignal): AsyncGenerator<string> {
   const pending = [root]
   while (pending.length > 0) {
     if (signal.aborted) return
@@ -372,6 +405,7 @@ function globMatches(file: string, root: string, pattern: string): boolean {
 }
 
 export async function grepTool(options: GrepOptions, signal: AbortSignal): Promise<string> {
+  assertNotSecret(options.path)
   let regex: RegExp
   try {
     regex = new RegExp(options.pattern, `${options.caseInsensitive ? 'i' : ''}${options.multiline ? 'gms' : ''}`)
@@ -395,6 +429,7 @@ export async function grepTool(options: GrepOptions, signal: AbortSignal): Promi
 
   for await (const file of files) {
     if (signal.aborted || truncated) break
+    if (secretPathReason(file)) continue
     if (options.glob && !globMatches(file, root, options.glob)) continue
     let content: string
     try {
