@@ -17,6 +17,7 @@ import {
   type Attachment,
   type ChatEvent
 } from '@shared/schemas'
+import { leavesBase } from './agent/verify/paths'
 import { AnalysisError, analyzeBinary, digestProject } from './analysis'
 import type { ChatManager } from './chat'
 import { newInstructionFile, type InstructionSet } from './codebase/instructions'
@@ -144,7 +145,7 @@ export function registerIpc(deps: IpcDependencies): void {
     const [base, target] = await Promise.all([realpath(deps.agentOutputs).catch(() => null), realpath(path).catch(() => null)])
     if (!base || !target) throw new EvidenceError('The file no longer exists.')
     const rel = relative(base, target)
-    if (rel === '' || rel.startsWith('..') || isAbsolute(rel) || !(await stat(target)).isFile()) throw new EvidenceError('This file cannot be opened from here.')
+    if (rel === '' || leavesBase(rel) || !(await stat(target)).isFile()) throw new EvidenceError('This file cannot be opened from here.')
     const failure = await shell.openPath(target)
     if (failure) throw new EvidenceError(failure)
   })

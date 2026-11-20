@@ -1,11 +1,11 @@
 import { createRequire } from 'node:module'
 import type { AsyncSubscription, Event } from '@parcel/watcher'
-import { IGNORED_DIRS } from '../workspace'
+import { builtinExcludedGlobs } from './exclusions'
 
 /**
  * File-change notifications for a workspace, from `@parcel/watcher` (the
  * native watcher VS Code uses: FSEvents, ReadDirectoryChangesW, inotify).
- * Dependency and VCS folders are not watched at all, which keeps large
+ * Folders the index always leaves out are not watched at all, which keeps large
  * repositories within the operating system's watch limits.
  */
 
@@ -38,7 +38,7 @@ export async function watchWorkspace(
         if (error) onError(error)
         else if (events.length > 0) onEvents(events.map((event) => ({ path: event.path, type: event.type })))
       },
-      { ignore: [...IGNORED_DIRS].map((name) => `**/${name}`) }
+      { ignore: builtinExcludedGlobs() }
     )
     return { watch: { close: () => subscription.unsubscribe() } }
   } catch (error) {

@@ -26,6 +26,11 @@ export class VectorIndex {
   private readonly slots = new Map<number, number>()
   private readonly free: number[] = []
 
+  /** Dimensions of the vectors held, or 0 when empty. */
+  get dimensions(): number {
+    return this.slots.size > 0 ? this.dims : 0
+  }
+
   get size(): number {
     return this.slots.size
   }

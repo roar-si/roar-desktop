@@ -80,8 +80,17 @@ export class CodebaseService {
 
   /* ───────────── Embeddings ───────────── */
 
+  /**
+   * What the embedder depends on. For a provider that includes its current
+   * endpoint, protocol, enabled state and credentials, so editing the provider
+   * (not only the Codebase settings) takes effect at once.
+   */
   private choiceKey(settings: AppSettings): string {
-    return settings.embeddingSource === 'provider' ? `provider:${settings.embeddingProvider?.providerId ?? ''}:${settings.embeddingProvider?.model ?? ''}` : settings.embeddingSource
+    if (settings.embeddingSource !== 'provider') return settings.embeddingSource
+    const chosen = settings.embeddingProvider
+    const provider = chosen ? this.options.provider(chosen.providerId) : null
+    const details = provider ? createHash('sha256').update(JSON.stringify([provider.baseUrl, provider.protocol, provider.enabled, provider.apiKey, provider.headers])).digest('hex') : 'missing'
+    return `provider:${chosen?.providerId ?? ''}:${chosen?.model ?? ''}:${details}`
   }
 
   /** The embedder the settings call for, or the reason there is none. Shared by every workspace. */
@@ -259,10 +268,14 @@ export class CodebaseService {
     void this.open(root).catch((error) => this.options.log.warn(`codebase: could not open ${root}`, error))
   }
 
-  /** The project instructions of the workspace that contains `cwd`, or null outside any workspace. */
+  /**
+   * The project instructions of the workspace that contains `cwd`, or null
+   * outside every workspace: a folder that is not a project folder or opened
+   * in Roar is never registered, watched or indexed.
+   */
   async instructionsFor(cwd: string): Promise<InstructionSet | null> {
-    const root = this.rootFor(cwd) ?? cwd
-    if (ineligible(root)) return null
+    const root = this.rootFor(cwd)
+    if (!root || ineligible(root)) return null
     const workspace = this.workspace(root)
     void this.startWatching(workspace)
     return workspace.instructions
@@ -283,6 +296,8 @@ export class CodebaseService {
 
   /** Brings an index up to date now (also resumes a stopped one, and builds a deleted one again). */
   async sync(root: string): Promise<CodebaseStatus> {
+    // A sync also retries the embedder: the model may have been installed since it failed to open.
+    this.embedderChoice = null
     if (!this.workspaces.get(pathKey(root))?.index) return this.open(root)
     const index = this.requireIndex(root)
     index.resetSemantic()
@@ -297,6 +312,7 @@ export class CodebaseService {
   }
 
   async rebuild(root: string): Promise<CodebaseStatus> {
+    this.embedderChoice = null
     if (!this.workspaces.get(pathKey(root))?.index) return this.open(root)
     const index = this.requireIndex(root)
     index.resetSemantic()
@@ -307,9 +323,11 @@ export class CodebaseService {
   /** Deletes a workspace's index from disk. Indexing starts again when the folder is next opened. */
   async remove(root: string): Promise<void> {
     const workspace = this.workspaces.get(pathKey(root))
-    if (workspace?.index) {
-      await workspace.index.close()
+    const index = workspace?.index
+    if (workspace && index) {
+      // Taken out of service before it closes, so no new search is handed an index that is closing.
       workspace.index = null
+      await index.close()
     }
     await rm(join(this.options.dataDir, indexKey(root)), { recursive: true, force: true })
     // Not indexed until the folder is opened again or synced.
@@ -342,9 +360,10 @@ export class CodebaseService {
     if ('codebaseIndexing' in patch) {
       if (patch.codebaseIndexing === false) {
         for (const workspace of this.workspaces.values()) {
-          if (!workspace.index) continue
-          await workspace.index.close()
+          const index = workspace.index
+          if (!index) continue
           workspace.index = null
+          await index.close()
           this.unindexed(workspace.root, 'disabled', null)
         }
       } else {
@@ -362,12 +381,18 @@ export class CodebaseService {
     }
   }
 
+  /** Stops watching and closes every index (each database is checkpointed and closed). */
   async dispose(): Promise<void> {
-    for (const workspace of this.workspaces.values()) {
-      await workspace.watch?.close().catch(() => undefined)
-      await workspace.index?.close().catch(() => undefined)
-    }
+    const workspaces = [...this.workspaces.values()]
     this.workspaces.clear()
+    await Promise.all(
+      workspaces.map(async (workspace) => {
+        const index = workspace.index
+        workspace.index = null
+        await workspace.watch?.close().catch(() => undefined)
+        await index?.close().catch((error) => this.options.log.warn(`codebase: could not close the index of ${workspace.root}`, error))
+      })
+    )
     await this.local?.dispose()
   }
 }

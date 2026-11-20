@@ -8,6 +8,7 @@ import { asArray, asNumber, asRecord, endpoint, readJsonBody, request } from '..
 import { headers as openAiHeaders } from '../providers/openai'
 import { ProviderError, isAbortError } from '../providers/types'
 import type { ResolvedProvider } from '../store/config'
+import { sha256 } from './merkle'
 
 /**
  * Turns text into vectors for semantic search. The default runs a bundled
@@ -206,7 +207,9 @@ export class ProviderEmbedder implements Embedder {
     private readonly fetchImpl: typeof fetch,
     private readonly timeoutMs = PROVIDER_TIMEOUT_MS
   ) {
-    this.id = `provider:${provider.id}:${model}`
+    // The endpoint is part of the identity: the same provider entry pointed at another
+    // server is another model, and its vectors must not be mixed with the old ones.
+    this.id = `provider:${provider.id}:${sha256(provider.baseUrl).slice(0, 12)}:${model}`
     this.label = `${model} (${provider.name})`
   }
 

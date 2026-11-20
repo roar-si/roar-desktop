@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CodebaseStatus } from '@shared/schemas'
 import { EmbeddingError, LocalEmbedder, normalize, type Embedder } from '../../src/main/codebase/embeddings'
 import { IndexStore } from '../../src/main/codebase/store'
@@ -18,19 +18,25 @@ class HashEmbedder implements Embedder {
   calls = 0
   embedded = 0
   failWith: EmbeddingError | null = null
-  constructor(id = 'hash-1') {
+  /** While set, query embeddings wait for it: a search can be held mid-flight. */
+  gate: Promise<void> | null = null
+  constructor(
+    id = 'hash-1',
+    private readonly dims = 64
+  ) {
     this.id = id
   }
-  async embed(texts: string[]): Promise<Float32Array[]> {
+  async embed(texts: string[], kind: 'document' | 'query' = 'document'): Promise<Float32Array[]> {
     this.calls++
+    if (kind === 'query' && this.gate) await this.gate
     if (this.failWith) throw this.failWith
     this.embedded += texts.length
     return texts.map((text) => {
-      const vector = new Float32Array(64)
+      const vector = new Float32Array(this.dims)
       for (const word of text.toLowerCase().match(/[a-z]{3,}/g) ?? []) {
         let hash = 0
         for (const char of word) hash = (hash * 31 + char.charCodeAt(0)) >>> 0
-        vector[hash % 64]! += 1
+        vector[hash % this.dims]! += 1
       }
       return normalize(vector)
     })
@@ -49,12 +55,12 @@ async function put(rel: string, content: string): Promise<void> {
   await writeFile(path, content)
 }
 
-function open(choice: () => Promise<EmbedderChoice>, extra: { exclusions?: string; maxFiles?: number } = {}): WorkspaceIndex {
+function open(choice: () => Promise<EmbedderChoice>, extra: { exclusions?: string; maxFiles?: number; settings?: () => { exclusions: string } } = {}): WorkspaceIndex {
   index = new WorkspaceIndex({
     root,
     dir: data,
     log,
-    settings: () => ({ exclusions: extra.exclusions ?? '' }),
+    settings: extra.settings ?? (() => ({ exclusions: extra.exclusions ?? '' })),
     embedder: choice,
     onStatus: (status) => statuses.push(status),
     ...(extra.maxFiles ? { maxFiles: extra.maxFiles } : {})
@@ -310,6 +316,142 @@ describe('WorkspaceIndex: retrieval', () => {
     await workspace.sync()
     expect(first.embedded).toBe(before)
     expect((await workspace.search('createInvoice')).mode).toBe('hybrid')
+  })
+})
+
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+describe('WorkspaceIndex: fixes from review', () => {
+  it('never indexes a file in an excluded folder, even when a search re-checks recent changes', async () => {
+    const workspace = open(async () => ({ embedder: null, reason: 'off' }))
+    await workspace.open()
+    await workspace.sync()
+    await put('vendor/acme/Widget.php', '<?php\nfunction vendoredWidget() {}\n')
+    await put('tool.egg-info/helper.py', 'def vendoredWidget():\n    pass\n')
+    workspace.handleEvents([
+      { path: join(root, 'vendor', 'acme', 'Widget.php'), type: 'create' },
+      { path: join(root, 'tool.egg-info', 'helper.py'), type: 'create' }
+    ])
+    // Within the event pause, the search re-checks queued changes itself.
+    const result = await workspace.search('vendoredWidget')
+    expect(result.hits).toEqual([])
+    await pause(700)
+    expect((await workspace.status()).files.indexed).toBe(6)
+    expect((await workspace.findSymbol('vendoredWidget', { references: false, limit: 5, offset: 0 })).definitions).toEqual([])
+  })
+
+  it('lets a running search finish before the index closes, and refuses later ones', async () => {
+    const embedder = new HashEmbedder()
+    const workspace = open(async () => ({ embedder, reason: null }))
+    await workspace.open()
+    await workspace.sync()
+    let release = (): void => {}
+    embedder.gate = new Promise<void>((resolve) => (release = resolve))
+    const searching = workspace.search('createInvoice customer')
+    await pause(30)
+    const closing = workspace.close()
+    await pause(30)
+    release()
+    expect((await searching).hits[0]?.path).toBe('src/billing/invoice.ts')
+    await closing
+    await expect(workspace.search('createInvoice')).rejects.toThrow('closed')
+  })
+
+  it('lets running searches finish on the old database during a rebuild, and later ones wait for the new one', async () => {
+    const embedder = new HashEmbedder()
+    const workspace = open(async () => ({ embedder, reason: null }))
+    await workspace.open()
+    await workspace.sync()
+    let release = (): void => {}
+    embedder.gate = new Promise<void>((resolve) => (release = resolve))
+    const before = workspace.search('createInvoice customer')
+    await pause(30)
+    const rebuilding = workspace.rebuild()
+    await pause(30)
+    const during = workspace.findSymbol('createInvoice', { references: false, limit: 5, offset: 0 })
+    release()
+    embedder.gate = null
+    expect((await before).hits[0]?.path).toBe('src/billing/invoice.ts')
+    await expect(during).resolves.toBeDefined()
+    await rebuilding
+    expect((await workspace.status()).files.indexed).toBe(6)
+    expect((await workspace.findSymbol('createInvoice', { references: false, limit: 5, offset: 0 })).definitions).toHaveLength(1)
+  })
+
+  it('does not mix embeddings of another size: search says so and stays lexical', async () => {
+    let current: Embedder = new HashEmbedder('same-model', 64)
+    const workspace = open(async () => ({ embedder: current, reason: null }))
+    await workspace.open()
+    await workspace.sync()
+    current = new HashEmbedder('same-model', 32)
+    const result = await workspace.search('createInvoice customer')
+    expect(result.mode).toBe('lexical')
+    expect(result.note).toContain('32-dimension')
+    expect(result.note).toContain('rebuild')
+    expect(result.hits[0]?.path).toBe('src/billing/invoice.ts')
+  })
+
+  it('leaves the error state when a later job finishes, even one with nothing to do', async () => {
+    let fail = false
+    const workspace = open(async () => ({ embedder: null, reason: 'off' }), {
+      settings: () => {
+        if (fail) throw new Error('settings unavailable')
+        return { exclusions: '' }
+      }
+    })
+    await workspace.open()
+    fail = true
+    await workspace.sync()
+    expect((await workspace.status()).state).toBe('error')
+    fail = false
+    await put('src/fresh.ts', 'export const freshlyAdded = 1\n')
+    workspace.handleEvents([{ path: join(root, 'src', 'fresh.ts'), type: 'create' }])
+    // The search indexes the change itself, so the queued update finds nothing left to do.
+    expect((await workspace.search('freshlyAdded')).hits[0]?.path).toBe('src/fresh.ts')
+    await pause(700)
+    const status = await workspace.status()
+    expect(status.state).toBe('ready')
+    expect(status.error).toBeNull()
+  })
+
+  it('delivers the newest status last even when building statuses finishes out of order, and none after closing', async () => {
+    const workspace = open(async () => ({ embedder: null, reason: 'off' }))
+    await workspace.open()
+    await pause(50)
+    statuses.length = 0
+    let calls = 0
+    // The first status built is the slowest, as when the disk is briefly busy.
+    const bytes = vi.spyOn(IndexStore.prototype, 'bytes').mockImplementation(async () => {
+      await pause(++calls === 1 ? 150 : 0)
+      return 1
+    })
+    try {
+      workspace.setWatching(false, 'file events were interrupted')
+      workspace.setWatching(true, null)
+      await pause(300)
+      expect(statuses.at(-1)?.watching).toBe(true)
+      expect(statuses.filter((status) => status.watching === false)).toEqual([])
+
+      calls = 0
+      const delivered = statuses.length
+      workspace.setWatching(false, 'still building when the index closes')
+      await workspace.close()
+      await pause(300)
+      expect(statuses.length).toBe(delivered)
+    } finally {
+      bytes.mockRestore()
+    }
+  })
+
+  it('treats a folder named like ..cache as inside the workspace', async () => {
+    await put('..cache/tool.ts', 'export function cachedTool() {}\n')
+    const workspace = open(async () => ({ embedder: null, reason: 'off' }))
+    await workspace.open()
+    await workspace.sync()
+    await put('..cache/tool.ts', 'export function cachedTool() {}\nexport function renamedTool() {}\n')
+    workspace.handleEvents([{ path: join(root, '..cache', 'tool.ts'), type: 'update' }])
+    await pause(700)
+    expect((await workspace.findSymbol('renamedTool', { references: false, limit: 5, offset: 0 })).definitions.map((symbol) => symbol.path)).toEqual(['..cache/tool.ts'])
   })
 })
 

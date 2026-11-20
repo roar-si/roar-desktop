@@ -50,9 +50,18 @@ export function pathKey(path: string): string {
   return caseInsensitive ? normalized.toLowerCase() : normalized
 }
 
+/**
+ * Whether a path returned by `relative()` leaves its base: `..`, a path
+ * through `../`, or another drive or root. A folder named like `..cache`
+ * is inside.
+ */
+export function leavesBase(rel: string): boolean {
+  return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)
+}
+
 export function isInside(child: string, parent: string): boolean {
   const rel = relative(pathKey(parent), pathKey(child))
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  return rel === '' || !leavesBase(rel)
 }
 
 /** A path relative to `root` with forward slashes, or the absolute path when it is outside. */

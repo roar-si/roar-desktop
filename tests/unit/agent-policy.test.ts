@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { commandRisks, redactSecrets, secretPathReason, workspaceViolation } from '../../src/main/agent/policy'
+import { leavesBase } from '../../src/main/agent/verify/paths'
 
 let base: string
 let workspace: string
@@ -47,6 +48,13 @@ describe('workspace boundary', () => {
     expect(await workspaceViolation(join(outside, 'file.txt'), workspace, 'workspace')).toMatch(/outside the chat/)
     // A sibling whose name merely shares the prefix is not inside.
     expect(await workspaceViolation(`${workspace}-other/a.ts`, workspace, 'workspace')).toMatch(/outside the chat/)
+    // A folder whose name starts with two dots is inside; a path through .. is not.
+    expect(await workspaceViolation(join(workspace, '..cache', 'a.ts'), workspace, 'workspace')).toBeNull()
+    expect(await workspaceViolation(join(workspace, '..', 'a.ts'), workspace, 'workspace')).toMatch(/outside the chat/)
+    expect(leavesBase('..cache')).toBe(false)
+    expect(leavesBase('..')).toBe(true)
+    expect(leavesBase('../x')).toBe(true)
+    expect(leavesBase('..\\x')).toBe(true)
   })
 
   it('refuses a path that leaves the workspace through a symbolic link', async () => {

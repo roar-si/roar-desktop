@@ -1,5 +1,6 @@
 import { isAbsolute, relative, sep } from 'node:path'
 import type { Diagnostic } from '@shared/schemas'
+import { leavesBase } from './paths'
 
 /**
  * Reads what a check printed: test counts, failing tests, file:line
@@ -249,7 +250,7 @@ function relativeTo(file: string, root: string | undefined): string {
   const clean = file.trim().replace(/^file:\/\/\/?/, '')
   if (!root || !isAbsolute(clean)) return clean.split('\\').join('/')
   const rel = relative(root, clean)
-  return rel.startsWith('..') || isAbsolute(rel) ? clean : rel.split(sep).join('/')
+  return leavesBase(rel) ? clean : rel.split(sep).join('/')
 }
 
 function severity(word: string): 'error' | 'warning' {

@@ -12,6 +12,7 @@ import { CodebaseService, embeddingBundleRoot } from './codebase/service'
 import { openExternalSafely, registerIpc } from './ipc'
 import { log } from './logger'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
+import { holdQuitForCleanup } from './shutdown'
 import { SearchController, SearchService, resolveBundleRoot, searchPaths } from './search'
 import { AttachmentStore } from './store/attachments'
 import { ConfigStore, type Vault, type WindowState } from './store/config'
@@ -344,12 +345,19 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== 'darwin') app.quit()
   })
 
-  app.on('before-quit', () => {
-    chat?.stopAll()
-    agent?.dispose()
-    search?.dispose()
-    void codebase?.dispose()
-  })
+  // Quitting waits (at most a few seconds) for running work to stop and the
+  // codebase indexes to close: watchers end, jobs stop, databases close.
+  holdQuitForCleanup(
+    app,
+    async () => {
+      chat?.stopAll()
+      agent?.dispose()
+      search?.dispose()
+      await codebase?.dispose()
+    },
+    5000,
+    (error) => log.warn('Cleanup before quitting did not finish cleanly', error)
+  )
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0 && config) createWindow(config)

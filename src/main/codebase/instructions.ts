@@ -6,6 +6,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import type { InstructionCreateRequest } from '@shared/ipc'
 import type { AppliedInstruction, ChatRequestMessage, InstructionActivation, InstructionExplanation, InstructionReport, InstructionSourceInfo } from '@shared/schemas'
 import { resolvePath } from '../agent/files'
+import { leavesBase } from '../agent/verify/paths'
 import type { Logger } from '../logger'
 import { ExclusionRules } from './exclusions'
 import { sha256 } from './merkle'
@@ -91,7 +92,7 @@ function inside(path: string, scope: string): boolean {
 function toRelative(root: string, absolute: string): string | null {
   const rel = relative(root, absolute)
   if (rel === '') return ''
-  if (rel.startsWith('..') || /^[a-zA-Z]:/.test(rel) || rel.startsWith(sep)) return null
+  if (leavesBase(rel)) return null
   return rel.split(sep).join('/')
 }
 
@@ -553,7 +554,7 @@ export function mentionedPaths(text: string, root: string): string[] {
   const found: string[] = []
   for (const match of text.matchAll(MENTIONED_PATH)) {
     const candidate = match[1]!.replace(/^\.\//, '').replace(/\/+$/, '')
-    if (candidate.startsWith('..') || found.includes(candidate)) continue
+    if (leavesBase(candidate) || found.includes(candidate)) continue
     if (existsSync(join(root, ...candidate.split('/')))) found.push(candidate)
     if (found.length >= 50) break
   }

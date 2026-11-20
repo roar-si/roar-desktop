@@ -9,6 +9,7 @@ import {
   InstructionSet,
   MAX_TOTAL_CHARS,
   appliedRecord,
+  callPaths,
   conversationContext,
   instructionsBlock,
   mentionedPaths,
@@ -225,6 +226,11 @@ describe('frontmatter, templates and context', () => {
       root
     )
     expect(context).toEqual({ touched: ['src/billing/invoice.ts', 'src/api/a.ts', 'web'], requested: ['.roar/rules/release.md'] })
+    // A folder named like ..cache is inside the workspace; ../ is not.
+    await put('..cache/notes.md', 'x\n')
+    expect(mentionedPaths('see ..cache/notes.md and ../outside.md', root)).toEqual(['..cache/notes.md'])
+    expect(callPaths('read_file', { path: join(root, '..cache', 'notes.md') }, root, root)).toEqual(['..cache/notes.md'])
+    expect(callPaths('read_file', { path: join(root, '..', 'outside.md') }, root, root)).toEqual([])
   })
 })
 

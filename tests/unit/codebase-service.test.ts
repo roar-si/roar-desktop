@@ -1,5 +1,6 @@
+import { existsSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { DEFAULT_SETTINGS, type AppSettings, type CodebaseStatus } from '../../src/shared/schemas'
@@ -166,6 +167,79 @@ describe('CodebaseService', () => {
     expect(statuses.some((status) => status.root === tmpdir())).toBe(false)
   })
 
+  it('never registers, watches or indexes a folder outside every workspace', async () => {
+    service = makeService(true)
+    const outside = await mkdtemp(join(tmpdir(), 'roar-outside-'))
+    try {
+      await writeFile(join(outside, 'AGENTS.md'), 'Not a project.\n')
+      expect(await service.instructionsFor(outside)).toBeNull()
+      service.prepare(outside)
+      expect(service.rootFor(outside)).toBeNull()
+      const found = await service.indexFor(outside)
+      expect('reason' in found && found.reason).toContain('not inside a project folder')
+      expect(statuses.some((status) => status.root === outside)).toBe(false)
+    } finally {
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('answers for a workspace with nothing to index instead of calling it still being built', async () => {
+    await rm(join(root, 'src'), { recursive: true })
+    await rm(join(root, 'AGENTS.md'))
+    await writeFile(join(root, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1]))
+    service = makeService(false)
+    await service.open(root)
+    expect((await ready()).files.indexed).toBe(0)
+    const found = await service.indexFor(root)
+    expect(found.index).not.toBeNull()
+  })
+
+  it('tries the embedder again on Sync, so a model installed later is used', async () => {
+    service = makeService(false)
+    settings = { ...settings, codebaseIndexing: false, embeddingSource: 'local' }
+    expect((await service.embedder()).reason).toContain('not installed')
+    await mkdir(join(data, 'no-bundle'), { recursive: true })
+    await writeFile(join(data, 'no-bundle', 'manifest.json'), JSON.stringify({ model: { id: 'test-model', commit: '0123456789abcdef', dimensions: 384, onnx: 'model.onnx', pooling: 'cls' } }))
+    await service.sync(root)
+    expect((await service.embedder()).embedder?.id).toBe('local:test-model@0123456789ab')
+  })
+
+  it('follows edits to the embedding provider itself, not only to the Codebase settings', async () => {
+    let current = provider('openai')
+    service = new CodebaseService({
+      dataDir: join(data, 'index'),
+      bundleDir: join(data, 'no-bundle'),
+      log: silent,
+      fetch: globalThis.fetch,
+      settings: () => settings,
+      provider: () => current,
+      workspaceRoots: () => [root],
+      onStatus: () => {},
+      watch: false
+    })
+    settings = { ...settings, embeddingSource: 'provider', embeddingProvider: { providerId: 'emb', model: 'nomic-embed-text' } }
+    const first = (await service.embedder()).embedder!
+    expect((await service.embedder()).embedder).toBe(first)
+    current = { ...current, baseUrl: 'http://127.0.0.1:10/v1' }
+    const moved = (await service.embedder()).embedder!
+    // Another server is another model: its vectors are kept apart from the first one's.
+    expect(moved.id).not.toBe(first.id)
+    current = { ...current, apiKey: 'new-key' }
+    const rekeyed = (await service.embedder()).embedder!
+    expect(rekeyed).not.toBe(moved)
+    expect(rekeyed.id).toBe(moved.id)
+  })
+
+  it('closes every index database when disposed', async () => {
+    service = makeService(false)
+    await service.open(root)
+    await ready()
+    const dir = join(data, 'index', indexKey(root))
+    await service.dispose()
+    expect(existsSync(join(dir, 'index.db'))).toBe(true)
+    expect((await readdir(dir)).filter((name) => name.endsWith('-wal') || name.endsWith('-shm'))).toEqual([])
+  })
+
   it('lists stored indexes and deletes one', async () => {
     service = makeService(false)
     await service.open(root)
@@ -223,6 +297,16 @@ describe('the agent tools over the index', () => {
     const missing = await call('find_symbol', { name: 'x' }, tmpdir())
     expect(missing.isError).toBe(true)
     expect(missing.output).toContain('Use grep instead')
+  })
+
+  it('search_repo keeps a folder named like ..tools as the search scope', async () => {
+    await put('..tools/helper.ts', 'export function toolHelper() {\n  return 1\n}\n')
+    statuses.length = 0
+    await service.sync(root)
+    await ready()
+    const result = await call('search_repo', { query: 'createInvoice toolHelper', path: '..tools' })
+    expect(result.output).toContain('..tools/helper.ts')
+    expect(result.output).not.toContain('src/billing/invoice.ts')
   })
 
   it('load_instructions accepts known files and names the rest', async () => {

@@ -76,6 +76,28 @@ async function send(page, text) {
   await page.keyboard.press('Enter')
 }
 
+/**
+ * The editor shows `line` selected and in view, and keeps it there: the check
+ * waits long enough for any later render to have moved the view again.
+ */
+async function expectEditorAtLine(page, line) {
+  const editor = page.getByTestId('file-editor')
+  await editor.waitFor({ timeout: 10_000 })
+  await page.waitForTimeout(700)
+  const view = await editor.evaluate((area) => ({
+    scrollTop: area.scrollTop,
+    clientHeight: area.clientHeight,
+    lineHeight: Number.parseFloat(getComputedStyle(area).lineHeight),
+    paddingTop: Number.parseFloat(getComputedStyle(area).paddingTop),
+    selectedLine: area.value.slice(0, area.selectionStart).split('\n').length,
+    selectedText: area.value.slice(area.selectionStart, area.selectionEnd)
+  }))
+  const top = view.paddingTop + (line - 1) * view.lineHeight
+  assert(view.selectedLine === line, `line ${line} is selected (selection is on line ${view.selectedLine})`)
+  assert(view.selectedText.length > 0, 'the line is highlighted')
+  assert(view.scrollTop > 0 && top >= view.scrollTop && top + view.lineHeight <= view.scrollTop + view.clientHeight, `line ${line} is in view (scrollTop ${view.scrollTop}, line top ${top}, height ${view.clientHeight})`)
+}
+
 async function waitForText(page, text, timeout = 20_000) {
   await page.getByTestId('message-list').getByText(text, { exact: false }).last().waitFor({ timeout })
 }
@@ -333,6 +355,28 @@ async function main() {
     await panel.getByTestId('folder-search').fill('')
     await panel.getByTestId('search-mode-text').click()
     log('codebase search showed file, lines and signals, and found a file created outside the app')
+
+    // Opening a result, from either search, keeps the editor at its line.
+    const longFile = Array.from({ length: 420 }, (_, i) => `export const filler${i} = ${i}`)
+    longFile.splice(359, 0, 'export function farAwayTarget(input: string): string {', '  return input.trim()', '}')
+    await writeFile(join(projectDir, 'src', 'long.ts'), `${longFile.join('\n')}\n`)
+    await panel.getByTestId('search-mode-codebase').click()
+    await panel.getByTestId('folder-search').fill('farAwayTarget')
+    const codeHit = panel.getByTestId('code-hit').filter({ hasText: 'src/long.ts:' }).first()
+    await codeHit.waitFor({ timeout: 20_000 })
+    const hitLine = Number(/src\/long\.ts:(\d+)-/.exec(await codeHit.textContent())[1])
+    assert(hitLine > 300, `the result is far down the file (line ${hitLine})`)
+    await codeHit.click()
+    await expectEditorAtLine(page, hitLine)
+    await panel.getByTestId('files-tab-tree').click()
+    await panel.getByTestId('search-mode-text').click()
+    await panel.getByTestId('folder-search').fill('farAwayTarget')
+    await panel.getByRole('button').filter({ hasText: 'src/long.ts:360' }).first().click({ timeout: 20_000 })
+    await expectEditorAtLine(page, 360)
+    await page.screenshot({ path: join(artifacts, '08f-editor-at-line.png') })
+    await panel.getByTestId('files-tab-tree').click()
+    await panel.getByTestId('folder-search').fill('')
+    log(`opening a search result kept the editor at its line (codebase result at ${hitLine}, text result at 360)`)
 
     // Deleting the index needs confirmation; syncing builds it again.
     await chip.click()
@@ -642,8 +686,23 @@ async function main() {
     log('switching agent mode off sends plain chat requests')
 
     assert(session.consoleErrors.length === 0, `no renderer errors (got: ${session.consoleErrors.join(' | ')})`)
+    // Leave the index busy embedding a large file, so quitting has to stop that work and close the database.
+    const busy = Array.from(
+      { length: 160 },
+      (_, i) => `/**\n * Step ${i} of the batch: ${'scales the value, offsets it and keeps the running total in range. '.repeat(5)}\n */\nexport function busyWork${i}(value: number): number {\n  return value * ${i} + ${i * 7}\n}\n`
+    )
+    await writeFile(join(projectDir, 'src', 'busy.ts'), busy.join('\n'))
+    await page.waitForTimeout(2000)
     await session.app.close()
     session = null
+    // Quitting waits for the indexes to close: no database is left with its write-ahead log.
+    const indexDirs = await readdir(join(userData, 'index')).catch(() => [])
+    assert(indexDirs.length > 0, 'the project folder has an index on disk')
+    for (const name of indexDirs) {
+      const files = await readdir(join(userData, 'index', name)).catch(() => [])
+      assert(files.includes('index.db') && !files.some((file) => file.endsWith('-wal') || file.endsWith('-shm')), `index ${name} was closed cleanly on quit (files: ${files.join(', ')})`)
+    }
+    log('quitting while the index was busy embedding finished, and left every index database closed cleanly')
 
     const secrets = await readFile(join(userData, 'secrets.json'), 'utf8')
     const config = await readFile(join(userData, 'config.json'), 'utf8')

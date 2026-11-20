@@ -17,14 +17,21 @@ export function FileEditor() {
   const analyzeFile = useWorkspace((state) => state.analyzeFile)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
+  // A newly opened file starts at its top, unless it was opened at a line (the effect below).
   useEffect(() => {
     const area = textareaRef.current
-    if (!area) return
-    if (revealLine === null) {
-      area.scrollTop = 0
+    if (area && useWorkspace.getState().revealLine === null) area.scrollTop = 0
+  }, [openFile?.path])
+
+  // A search result's line is scrolled into view and selected, once. Clearing the request
+  // re-runs only this effect, which then does nothing, so the position stays where it is.
+  useEffect(() => {
+    if (revealLine === null) return
+    const area = textareaRef.current
+    if (!area) {
+      useWorkspace.setState({ revealLine: null })
       return
     }
-    // Scroll a search result's line into view and select it, once.
     const lines = area.value.split('\n')
     const line = Math.min(Math.max(revealLine, 1), lines.length)
     const start = lines.slice(0, line - 1).reduce((sum, text) => sum + text.length + 1, 0)

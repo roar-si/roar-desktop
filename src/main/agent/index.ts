@@ -1,6 +1,6 @@
 import { existsSync, statSync } from 'node:fs'
 import { arch, homedir, release, type as osType, version as osVersion } from 'node:os'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import { clipMiddle } from '@shared/context'
@@ -22,6 +22,7 @@ import { ShellRegistry, findOnPath, type ShellId, type ShellInfo } from './shell
 import { bool, int, object, str, strings } from './toolSchema'
 import type { PlannedCheck } from './verify/detect'
 import type { PageInspector } from './verify/probes'
+import { leavesBase } from './verify/paths'
 import { VerificationSession, type CommandRecord, type Progress } from './verify/session'
 import { VerificationStore } from './verify/store'
 import { verifyDefinition, verifyInputs } from './verify/tool'
@@ -977,7 +978,7 @@ export class AgentRuntime {
 /** `path` relative to `root` with forward slashes, or undefined when it is the root itself. */
 function relativeInside(root: string, path: string): string | undefined {
   const rel = relative(root, path)
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return undefined
+  if (rel === '' || leavesBase(rel)) return undefined
   return rel.split(sep).join('/')
 }
 

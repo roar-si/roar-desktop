@@ -4,6 +4,7 @@ import picomatch from 'picomatch'
 import type { CodebaseIndexState, CodebaseSearchHit, CodebaseSearchResponse, CodebaseStatus } from '@shared/schemas'
 import type { Logger } from '../logger'
 import { privateDir } from '../agent/output'
+import { leavesBase } from '../agent/verify/paths'
 import { chunkFile, parserFailure, type Chunk } from './chunker'
 import { EmbeddingError, type Embedder } from './embeddings'
 import { EXCLUSION_LABELS, ExclusionRules, MAX_INDEXED_FILE_BYTES, contentExclusion, indexableText, isIgnoreFile, type ExclusionReason } from './exclusions'
@@ -123,9 +124,15 @@ export class WorkspaceIndex {
   private controller = new AbortController()
   private statusTimer: NodeJS.Timeout | null = null
   private lastStatusAt = 0
+  /** Numbers each status request, so a slower, older one is never delivered after a newer one. */
+  private statusSequence = 0
   private closed = false
   /** Indexed paths, for path matching; dropped whenever the set of files changes. */
   private pathCache: string[] | null = null
+  /** Searches in progress: closing or rebuilding waits for them, so none runs on a closed database. */
+  private readonly queries = new Set<Promise<unknown>>()
+  /** Set while the database is being replaced; searches wait for the new one. */
+  private swapping: Promise<void> | null = null
 
   constructor(private readonly options: WorkspaceIndexOptions) {
     this.root = options.root
@@ -178,17 +185,21 @@ export class WorkspaceIndex {
       if (this.closed) return
       const signal = this.controller.signal
       if (signal.aborted) return
+      let failed = false
       try {
         await job(signal)
         this.error = null
       } catch (error) {
-        if (isAbort(error) || signal.aborted) return
-        this.error = error instanceof Error ? error.message : String(error)
-        this.state = 'error'
-        this.options.log.warn(`codebase: ${name} failed for ${this.root}`, error)
+        if (!isAbort(error) && !signal.aborted) {
+          failed = true
+          this.error = error instanceof Error ? error.message : String(error)
+          this.state = 'error'
+          this.options.log.warn(`codebase: ${name} failed for ${this.root}`, error)
+        }
       } finally {
-        // A stopped job may have written its own state after the stop; the stop decides.
-        if (this.state !== 'error' || signal.aborted) this.settle()
+        // Only a failure leaves the error state; a job that finished (even one with nothing
+        // to do) or was stopped settles it, whatever an earlier job left behind.
+        if (!failed) this.settle()
         this.emit(true)
       }
     })
@@ -232,10 +243,19 @@ export class WorkspaceIndex {
     await this.jobs
     this.paused = false
     this.controller = new AbortController()
-    this.store?.close()
-    this.store = null
-    await removeDatabase(this.databasePath)
-    this.store = new IndexStore(this.databasePath)
+    // New searches wait for the new database; the ones running finish on the old one first.
+    let release = (): void => {}
+    this.swapping = new Promise<void>((resolve) => (release = resolve))
+    try {
+      await this.settleQueries()
+      this.store?.close()
+      this.store = null
+      await removeDatabase(this.databasePath)
+      this.store = new IndexStore(this.databasePath)
+    } finally {
+      this.swapping = null
+      release()
+    }
     this.vectors.clear()
     this.vectorModel = null
     this.snapshot = null
@@ -312,6 +332,28 @@ export class WorkspaceIndex {
     store.removeFiles(paths)
   }
 
+  /** Why a folder is left out: itself or any folder above it. Loads the ignore files on the way. */
+  private async folderExclusion(dir: string): Promise<ExclusionReason | null> {
+    if (dir === '') return null
+    const parts = dir.split('/')
+    for (let depth = 1; depth <= parts.length; depth++) {
+      await this.rules.enterDirectory(parts.slice(0, depth - 1).join('/'))
+      const reason = this.rules.directory(parts.slice(0, depth).join('/'))
+      if (reason) return reason
+    }
+    return null
+  }
+
+  /** Why a file is left out by its path: a folder on the way (as a scan would never enter it), or its own name. */
+  private async fileExclusion(rel: string, size: number): Promise<ExclusionReason | null> {
+    const slash = rel.lastIndexOf('/')
+    const dir = slash === -1 ? '' : rel.slice(0, slash)
+    const reason = await this.folderExclusion(dir)
+    if (reason) return reason
+    await this.rules.enterDirectory(dir)
+    return this.rules.file(rel, size)
+  }
+
   /**
    * Indexes one file from disk. Returns whether its content was (re)indexed;
    * an unchanged hash only refreshes the manifest. Files that turn out to be
@@ -331,7 +373,8 @@ export class WorkspaceIndex {
       this.forgetFiles([rel])
       return false
     }
-    const byPath = this.rules.file(rel, info.size)
+    // Every way into the index (a scan, a file event, a search re-checking its results) passes here.
+    const byPath = await this.fileExclusion(rel, info.size)
     if (byPath) {
       this.forgetFiles([rel])
       return false
@@ -430,6 +473,10 @@ export class WorkspaceIndex {
         let vectors: Float32Array[]
         try {
           vectors = await embedder.embed(texts, 'document', signal)
+          const held = this.vectors.dimensions
+          if (held !== 0 && vectors[0] && vectors[0].length !== held) {
+            throw new EmbeddingError(`${embedder.label} now returns ${vectors[0].length}-dimension embeddings, but this index holds ${held}-dimension ones. Rebuild the index to embed it again.`, false)
+          }
         } catch (error) {
           if (isAbort(error) || signal.aborted) throw error
           // Unknown errors are treated as transient: they are retried, with a growing pause.
@@ -493,8 +540,9 @@ export class WorkspaceIndex {
   handleEvents(events: WatchEvent[]): void {
     if (this.closed) return
     for (const event of events) {
-      const rel = relative(this.root, event.path).split(sep).join('/')
-      if (rel === '' || rel.startsWith('..')) continue
+      const raw = relative(this.root, event.path)
+      if (raw === '' || leavesBase(raw)) continue
+      const rel = raw.split(sep).join('/')
       if (isIgnoreFile(rel)) this.fullSyncWanted = true
       this.changed.add(rel)
     }
@@ -541,19 +589,9 @@ export class WorkspaceIndex {
       this.forgetFiles([rel, ...this.db.pathsUnder(rel)])
       return
     }
-    // Every folder on the way must be one the scan would enter.
-    const parts = rel.split('/')
-    for (let depth = 1; depth < parts.length; depth++) {
-      const dir = parts.slice(0, depth).join('/')
-      await this.rules.enterDirectory(depth === 1 ? '' : parts.slice(0, depth - 1).join('/'))
-      if (this.rules.directory(dir)) {
-        this.forgetFiles([rel])
-        return
-      }
-    }
-    await this.rules.enterDirectory(parts.slice(0, -1).join('/'))
     if (info.isDirectory()) {
-      if (this.rules.directory(rel)) return
+      // A folder the scan would not enter (itself or one above it) adds nothing.
+      if (await this.folderExclusion(rel)) return
       // A folder appeared (or was renamed into place): the manifest comparison finds its files.
       this.fullSyncWanted = true
       queueMicrotask(() => void this.sync())
@@ -600,8 +638,32 @@ export class WorkspaceIndex {
     return (path) => (under === '' || path === under || path.startsWith(`${under}/`)) && (!glob || glob(path))
   }
 
+  /**
+   * Runs a search so that closing or rebuilding the index waits for it: it
+   * never reads or writes a database that is being closed or replaced.
+   */
+  private async track<T>(work: () => Promise<T>): Promise<T> {
+    if (this.swapping) await this.swapping
+    if (this.closed || !this.store) throw new Error('The index was closed while searching; search again.')
+    const running = work()
+    this.queries.add(running)
+    try {
+      return await running
+    } finally {
+      this.queries.delete(running)
+    }
+  }
+
+  private async settleQueries(): Promise<void> {
+    while (this.queries.size > 0) await Promise.allSettled([...this.queries])
+  }
+
   /** Hybrid search: semantic similarity, BM25 keywords, symbol names and paths, fused; results re-checked against disk. */
-  async search(query: string, options: SearchOptions = {}): Promise<CodebaseSearchResponse> {
+  search(query: string, options: SearchOptions = {}): Promise<CodebaseSearchResponse> {
+    return this.track(() => this.runSearch(query, options))
+  }
+
+  private async runSearch(query: string, options: SearchOptions): Promise<CodebaseSearchResponse> {
     const started = Date.now()
     const limit = options.limit ?? 10
     let refreshed = 0
@@ -667,6 +729,10 @@ export class WorkspaceIndex {
     else {
       try {
         const [vector] = await embedder.embed([query], 'query', options.signal ?? new AbortController().signal)
+        const held = this.vectors.dimensions
+        if (held !== 0 && vector!.length !== held) {
+          throw new EmbeddingError(`${embedder.label} returns ${vector!.length}-dimension embeddings, but this index holds ${held}-dimension ones; rebuild the index to embed it again`, false)
+        }
         const filtered = Boolean(options.under || options.glob)
         const found = this.vectors.search(
           vector!,
@@ -736,7 +802,11 @@ export class WorkspaceIndex {
   }
 
   /** Definitions of a symbol and, optionally, the lines that mention it (identifier occurrences, not type-aware references). */
-  async findSymbol(name: string, options: { references: boolean; limit: number; offset: number; under?: string; glob?: string }): Promise<SymbolResult> {
+  findSymbol(name: string, options: { references: boolean; limit: number; offset: number; under?: string; glob?: string }): Promise<SymbolResult> {
+    return this.track(() => this.runFindSymbol(name, options))
+  }
+
+  private async runFindSymbol(name: string, options: { references: boolean; limit: number; offset: number; under?: string; glob?: string }): Promise<SymbolResult> {
     const accept = this.filterFor(options)
     const collect = (): Omit<SymbolResult, 'refreshed'> => {
       const store = this.db
@@ -777,9 +847,9 @@ export class WorkspaceIndex {
 
   /* ───────────── Status ───────────── */
 
-  /** Whether the index has content to search (a first sync may still be running). */
+  /** Whether the index can answer: a sync has finished (even one that found nothing to index), or files are indexed already. */
   get searchable(): boolean {
-    return this.store !== null && this.db.counts(null).indexed > 0
+    return this.store !== null && (this.lastSyncAt !== null || this.db.counts(null).indexed > 0)
   }
 
   async status(): Promise<CodebaseStatus> {
@@ -817,8 +887,13 @@ export class WorkspaceIndex {
     const now = Date.now()
     const send = (): void => {
       this.lastStatusAt = Date.now()
+      // Building a status is asynchronous, so two can finish out of order: only the
+      // newest one requested is delivered, never an older one after it.
+      const sequence = ++this.statusSequence
       void this.status().then(
-        (status) => this.options.onStatus(status),
+        (status) => {
+          if (sequence === this.statusSequence && !this.closed) this.options.onStatus(status)
+        },
         () => undefined
       )
     }
@@ -842,6 +917,8 @@ export class WorkspaceIndex {
     if (this.statusTimer) clearTimeout(this.statusTimer)
     if (this.retryTimer) clearTimeout(this.retryTimer)
     await this.jobs
+    // Searches that started before closing finish first; new ones are refused.
+    await this.settleQueries()
     this.store?.close()
     this.store = null
   }

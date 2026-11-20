@@ -35,6 +35,11 @@ export const EXCLUSION_LABELS: Record<ExclusionReason, string> = {
   unreadable: 'unreadable files'
 }
 
+/** Folder names the index always leaves out, as watcher globs (dependency, build and VCS folders). */
+export function builtinExcludedGlobs(): string[] {
+  return [...IGNORED_DIRS, ...EXTRA_DIRS, '*.egg-info'].map((name) => `**/${name}`)
+}
+
 /** Source files larger than this are almost always generated or data. */
 export const MAX_INDEXED_FILE_BYTES = 1024 * 1024
 
