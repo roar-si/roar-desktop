@@ -21,6 +21,7 @@ import { MessageAttachments } from './Attachments'
 import { Markdown, useCopy } from './Markdown'
 import { ModelMenu } from './ModelPicker'
 import { ToolCallList } from './ToolCalls'
+import { GateCard, VerificationPanel, VerifyingLine } from './Verification'
 import { Button, IconButton } from './ui'
 
 interface MessageItemProps {
@@ -253,6 +254,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
   const reasoning = message.reasoning ?? ''
   const rounds = message.rounds ?? []
   const toolRunning = rounds.some((round) => round.calls.some((call) => call.output === undefined))
+  const verifying = useChat((state) => (streaming ? state.verifying[conversationId] : undefined))
   const summary = usageSummary(message)
 
   return (
@@ -266,7 +268,8 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
         <div key={index}>
           {round.reasoning ? <Reasoning text={round.reasoning} live={false} /> : null}
           {round.text.trim().length > 0 ? <Markdown content={round.text} /> : null}
-          <ToolCallList calls={round.calls} />
+          {round.gate ? <GateCard gate={round.gate} /> : null}
+          {round.calls.length > 0 ? <ToolCallList calls={round.calls} /> : null}
         </div>
       ))}
 
@@ -274,7 +277,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
 
       {hasContent ? (
         <Markdown content={message.content} streaming={streaming} />
-      ) : streaming && reasoning.length === 0 && !toolRunning ? (
+      ) : streaming && reasoning.length === 0 && !toolRunning && !verifying ? (
         <div className="flex h-7 items-center gap-1" aria-label="Waiting for the response">
           {[0, 1, 2].map((dot) => (
             <span
@@ -285,6 +288,10 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
           ))}
         </div>
       ) : null}
+
+      {verifying ? <VerifyingLine text={verifying} /> : null}
+
+      {message.verification ? <VerificationPanel summary={message.verification} /> : null}
 
       {message.status === 'error' ? (
         <Notice tone="error">

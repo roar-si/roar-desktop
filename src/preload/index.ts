@@ -13,6 +13,7 @@ const api: RoarApi = {
     info: () => ipcRenderer.invoke(IPC.appInfo),
     openExternal: (url) => ipcRenderer.invoke(IPC.appOpenExternal, url),
     openLogs: () => ipcRenderer.invoke(IPC.appOpenLogs),
+    openEvidence: (path) => ipcRenderer.invoke(IPC.appOpenEvidence, path),
     copyText: (text) => ipcRenderer.invoke(IPC.appCopyText, text),
     setTheme: (theme, source) => ipcRenderer.invoke(IPC.appSetTheme, theme, source),
     log: (level, message) => ipcRenderer.send(IPC.appLog, level, message)

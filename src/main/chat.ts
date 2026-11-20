@@ -1,10 +1,11 @@
 import type { TestResult } from '@shared/ipc'
 import { contextBudget, digestText, messageBody, modelToolOutput, type ContextBudget } from '@shared/context'
-import { DEFAULT_PARAMS, type ChatEvent, type ChatRequest, type ModelInfo, type ProviderConfig, type Usage } from '@shared/schemas'
-import type { AgentRuntime, AgentSession, ToolContext } from './agent'
+import { DEFAULT_PARAMS, type ChatEvent, type ChatRequest, type ModelInfo, type ProviderConfig, type Usage, type VerificationSummary } from '@shared/schemas'
+import type { AgentRuntime, AgentSession, ToolContext, ToolOutcome } from './agent'
 import { CLEAR_TARGET_RATIO, clearOldToolResults } from './agent/clearing'
 import { foldSystemBlock, type FoldArchive } from './agent/folds'
 import { resultLimit, saveToolOutput } from './agent/output'
+import type { VerificationSession } from './agent/verify/session'
 import type { Logger } from './logger'
 import { adapterFor } from './providers'
 import {
@@ -106,6 +107,16 @@ export class ChatManager {
       // same note in place of any result that was cleared from the context.
       const rounds = message.role === 'assistant' ? (message.rounds ?? []) : []
       rounds.forEach((round, roundIndex) => {
+        // A verification gate: the turn the model ended, then Roar's message
+        // back to it. A turn without text is left out, exactly as it was when
+        // the gate first ran, so every replay sends the same messages.
+        if (round.gate) {
+          if (round.text.trim().length > 0) {
+            messages.push({ role: 'assistant', content: round.text, attachments: [], ...(round.native ? { native: round.native } : {}) })
+          }
+          messages.push({ role: 'user', content: round.gate.message, attachments: [] })
+          if (round.calls.length === 0) return
+        }
         messages.push({
           role: 'assistant',
           content: round.text,
@@ -245,6 +256,9 @@ export class ChatManager {
 
     const started = Date.now()
     let protocol = 'unknown'
+    /** The reply's verification, in agent mode. */
+    let verification: VerificationSession | null = null
+    const progress = (status: string | null): void => send({ requestId, type: 'verify_status', text: status })
     try {
       const provider = this.resolve(request.providerId)
       protocol = provider.protocol
@@ -264,10 +278,14 @@ export class ChatManager {
       if (agent && request.agent) {
         session = await agent.session(request.agent, requestId)
         input.tools = await agent.definitions(archives.length > 0)
+        const enforce = request.agent.verify !== false
+        verification = agent.verification(session, { enforce, label: requestId })
+        await verification.begin()
         const prompt = await agent.systemPrompt(session.cwd, session, {
           contextWindow: input.model?.contextWindow,
           clearAt: manageContext ? budget.threshold : undefined,
-          resultLimit: limit
+          resultLimit: limit,
+          verifyGate: enforce
         })
         input.system = input.system.trim().length > 0 ? `${prompt}\n\n${input.system}` : prompt
       }
@@ -276,13 +294,14 @@ export class ChatManager {
         input.system = input.system.trim().length > 0 ? `${input.system}\n\n${block}` : block
       }
       const toolContext: ToolContext | null = session
-        ? { cwd: session.cwd, signal: controller.signal, folds: archives, outputDir: session.outputDir, resultLimit: limit }
+        ? { cwd: session.cwd, signal: controller.signal, folds: archives, outputDir: session.outputDir, resultLimit: limit, ...(verification ? { verification, progress } : {}) }
         : null
 
       let turns = 0
       let toolCalls = 0
       let rounds = 0
       let clearedResults = 0
+      let gateCycles = 0
       const clearing = { warned: false }
       for (;;) {
         if (agent && session && manageContext) clearedResults += await this.clearContext(requestId, input, session, budget, send, clearing)
@@ -295,7 +314,38 @@ export class ChatManager {
         turns++
         if (!agent || !toolContext || !result.toolCalls || result.toolCalls.length === 0) {
           flush()
-          send({ requestId, type: 'done', finishReason: result.finishReason, detail: result.detail, ...(result.native ? { native: result.native } : {}) })
+          // The model ended its turn. Before the reply is done, Roar checks the
+          // evidence for its final state; work that is not established goes
+          // back to the model with the results, instead of being reported done.
+          if (verification && result.finishReason === 'stop') {
+            const decision = await verification.gate(turnText, controller.signal, progress)
+            if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError')
+            if (decision.action === 'continue') {
+              gateCycles = decision.cycle
+              send({
+                requestId,
+                type: 'gate',
+                cycle: decision.cycle,
+                message: decision.message,
+                ...(decision.run ? { run: decision.run } : {}),
+                ...(result.native ? { native: result.native } : {})
+              })
+              if (turnText.trim().length > 0) {
+                input.messages.push({ role: 'assistant', content: turnText, attachments: [], ...(result.native ? { native: result.native } : {}) })
+              }
+              input.messages.push({ role: 'user', content: decision.message, attachments: [] })
+              continue
+            }
+          }
+          const summary = verification ? await this.verificationSummary(requestId, verification, turnText, {}) : undefined
+          send({
+            requestId,
+            type: 'done',
+            finishReason: result.finishReason,
+            detail: result.detail,
+            ...(result.native ? { native: result.native } : {}),
+            ...(summary ? { verification: summary } : {})
+          })
           break
         }
 
@@ -316,21 +366,41 @@ export class ChatManager {
       }
       this.log.info(
         `chat ${requestId} done (${protocol}, ${request.modelId}, ${Date.now() - started}ms${
-          agent ? `, agent: ${turns} turns, ${toolCalls} tool calls${clearedResults > 0 ? `, ${clearedResults} results cleared from context` : ''}` : ''
+          agent
+            ? `, agent: ${turns} turns, ${toolCalls} tool calls${clearedResults > 0 ? `, ${clearedResults} results cleared from context` : ''}${gateCycles > 0 ? `, sent back ${gateCycles}x by verification` : ''}`
+            : ''
         })`
       )
     } catch (error) {
       flush()
-      if (controller.signal.aborted || isAbortError(error)) {
-        send({ requestId, type: 'done', finishReason: 'aborted' })
+      const stopped = controller.signal.aborted || isAbortError(error)
+      // What the evidence establishes is reported however the reply ended.
+      const summary = verification ? await this.verificationSummary(requestId, verification, turnText, stopped ? { stopped: true } : { failed: true }) : undefined
+      if (stopped) {
+        send({ requestId, type: 'done', finishReason: 'aborted', ...(summary ? { verification: summary } : {}) })
         this.log.info(`chat ${requestId} stopped by user`)
       } else {
         const failure = userMessage(error)
-        send({ requestId, type: 'error', ...failure })
+        send({ requestId, type: 'error', ...failure, ...(summary ? { verification: summary } : {}) })
         this.log.warn(`chat ${requestId} failed (${protocol}, ${request.modelId}, status ${failure.status ?? 'n/a'})`, failure.message)
       }
     } finally {
       this.active.delete(requestId)
+    }
+  }
+
+  /** The reply's verification status; a failure to compute it never fails the reply. */
+  private async verificationSummary(
+    requestId: string,
+    verification: VerificationSession,
+    text: string,
+    context: { stopped?: boolean; failed?: boolean }
+  ): Promise<VerificationSummary | undefined> {
+    try {
+      return await verification.summary(text, context)
+    } catch (error) {
+      this.log.warn(`chat ${requestId}: could not compute the verification status`, error)
+      return undefined
     }
   }
 
@@ -353,18 +423,33 @@ export class ChatManager {
       if (context.signal.aborted) return
       const call = calls[index]!
       const started = Date.now()
-      let outcome: { output: string; isError: boolean; outputPath?: string }
+      // Calls that can change something are observed by verification: what
+      // they changed, and any check a command ran.
+      const observed = context.verification && !agent.isConcurrencySafe(call) ? context.verification : undefined
+      let outcome: ToolOutcome
       try {
+        await observed?.beforeTool(call)
         outcome = await agent.execute(call, context)
       } catch (error) {
         // `execute` reports failures as results; this guards a group of parallel calls.
         this.log.warn(`chat ${requestId} tool ${call.name} threw`, error)
         outcome = { output: error instanceof Error ? error.message : String(error), isError: true }
       }
+      const recognized = observed ? await observed.afterTool(call, outcome) : undefined
+      const evidence = outcome.verification ?? recognized
       const durationMs = Date.now() - started
       const outputPath = outcome.outputPath
       results[index] = { id: call.id, name: call.name, output: outcome.output, isError: outcome.isError, ref: { round, call: index }, ...(outputPath ? { outputPath } : {}) }
-      send({ requestId, type: 'tool_result', id: call.id, output: outcome.output, isError: outcome.isError, durationMs, ...(outputPath ? { outputPath } : {}) })
+      send({
+        requestId,
+        type: 'tool_result',
+        id: call.id,
+        output: outcome.output,
+        isError: outcome.isError,
+        durationMs,
+        ...(outputPath ? { outputPath } : {}),
+        ...(evidence ? { verification: evidence } : {})
+      })
       // An audit line per call: which tool, how it ended, how long, how much. Never its content.
       this.log.info(
         `chat ${requestId} tool ${call.name} ${outcome.isError ? 'error' : 'ok'} ${durationMs}ms ${outcome.output.length} chars${outputPath ? ' (full result saved to a file)' : ''}`

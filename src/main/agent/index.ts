@@ -3,7 +3,7 @@ import { arch, homedir, release, type as osType, version as osVersion } from 'no
 import { join } from 'node:path'
 import { z } from 'zod'
 import { clipMiddle } from '@shared/context'
-import type { AgentRequest } from '@shared/schemas'
+import type { AgentRequest, VerificationRun } from '@shared/schemas'
 import type { Logger } from '../logger'
 import type { ToolCallRequest, ToolDefinition } from '../providers/types'
 import { CloudShell, type SocketFactory, type TokenSource } from './cloudshell'
@@ -13,6 +13,10 @@ import { MAX_RESULT_CHARS, conversationDir, previewOutput, privateDir, saveToolO
 import { BackgroundRegistry, runProcess, type BackgroundSnapshot, type ProcessOutcome } from './process'
 import { ShellRegistry, findOnPath, type ShellId, type ShellInfo } from './shells'
 import { bool, int, object, str } from './toolSchema'
+import type { PageInspector } from './verify/probes'
+import { VerificationSession, type CommandRecord, type Progress } from './verify/session'
+import { VerificationStore } from './verify/store'
+import { verifyDefinition, verifyInputs } from './verify/tool'
 import { WebTools, webDefinitions, webInputs, type WebOptions } from './web'
 
 const DEFAULT_TIMEOUT_MS = 120_000
@@ -25,6 +29,10 @@ export interface ToolOutcome {
   isError: boolean
   /** The complete result, when it was longer than the model is shown. */
   outputPath?: string
+  /** Verification evidence the call produced (the verify tool, or a check recognized in a command). */
+  verification?: VerificationRun
+  /** What a foreground run_command did, for recognizing checks in it. */
+  command?: CommandRecord
 }
 
 export interface ToolContext {
@@ -36,12 +44,18 @@ export interface ToolContext {
   outputDir?: string
   /** Characters of one result the model is shown (default MAX_RESULT_CHARS). */
   resultLimit?: number
+  /** The reply's verification: what changed, and the evidence recorded about it. */
+  verification?: VerificationSession
+  /** Reports what a long-running verification is doing. */
+  progress?: Progress
 }
 
 /** Where the agent keeps files of its own: per-conversation outputs and per-project memory. */
 export interface AgentPaths {
   outputs: string
   memory: string
+  /** The last known check results of each project, kept across conversations as baselines. */
+  verification?: string
 }
 
 /** The folders and settings one agent run works with. */
@@ -61,6 +75,8 @@ export interface ContextFacts {
   /** Request size at which old tool results are cleared, or undefined when that is off. */
   clearAt?: number
   resultLimit: number
+  /** Roar runs the checks itself when a reply ends with unverified changes. */
+  verifyGate?: boolean
 }
 
 /**
@@ -108,6 +124,7 @@ const inputs = {
   command_output: z.object({ id: z.string().min(1), wait_ms: z.number().int().min(0).optional() }),
   stop_command: z.object({ id: z.string().min(1) }),
   ...webInputs,
+  ...verifyInputs,
   ...foldInputs
 } as const
 type ToolName = keyof typeof inputs
@@ -207,7 +224,8 @@ function definitions(shells: ShellInfo[], fallback: ShellInfo): ToolDefinition[]
       description: 'Stop a background command (and every process it started).',
       parameters: object({ id: str('The id run_command returned.') }, ['id'])
     },
-    ...webDefinitions()
+    ...webDefinitions(),
+    verifyDefinition()
   ]
 }
 
@@ -277,14 +295,18 @@ export class AgentRuntime {
   private readonly background = new BackgroundRegistry()
   private readonly cloudShell: CloudShell
   readonly web: WebTools
+  private readonly verificationStore: VerificationStore | undefined
 
   constructor(
     private readonly log: Logger,
-    fetchImpl: typeof fetch,
+    private readonly fetchImpl: typeof fetch,
     socketFactory: SocketFactory = (url) => new WebSocket(url) as unknown as ReturnType<SocketFactory>,
     webOptions: Partial<WebOptions> = {},
-    private readonly paths?: AgentPaths
+    private readonly paths?: AgentPaths,
+    /** Loads pages for browser probes (the desktop app's hidden windows). */
+    private readonly pages?: PageInspector
   ) {
+    this.verificationStore = paths?.verification ? new VerificationStore(paths.verification) : undefined
     this.shells = new ShellRegistry(log)
     this.cloudShell = new CloudShell(azureTokens(this.shells), fetchImpl, socketFactory, log)
     this.web = new WebTools(fetchImpl, log, { settings: () => ({ searxngUrl: process.env['ROAR_SEARXNG_URL'] ?? '' }), ...webOptions })
@@ -301,6 +323,18 @@ export class AgentRuntime {
       memoryScope: scope,
       startedAt: request.startedAt
     }
+  }
+
+  /**
+   * The verification of one reply: it observes what the reply changes, runs
+   * checks, and reports what the evidence establishes. `enforce` makes Roar run
+   * the checks itself when the reply ends with unverified changes.
+   */
+  verification(session: Pick<AgentSession, 'cwd' | 'outputDir'>, options: { enforce: boolean; maxGateCycles?: number; label?: string }): VerificationSession {
+    return new VerificationSession(
+      { shells: this.shells, fetch: this.fetchImpl, log: this.log, ...(this.pages ? { pages: this.pages } : {}), ...(this.verificationStore ? { store: this.verificationStore } : {}) },
+      { cwd: session.cwd, outputDir: session.outputDir, enforce: options.enforce, ...(options.maxGateCycles !== undefined ? { maxGateCycles: options.maxGateCycles } : {}), ...(options.label ? { label: options.label } : {}) }
+    )
   }
 
   /** Whether a call only reads, so it can run alongside the other reads of its turn. */
@@ -367,6 +401,19 @@ export class AgentRuntime {
       '- Commands get no interactive input. Start servers, watchers and other long-running processes with background: true and read them with command_output.'
     ]
 
+    lines.push(
+      '',
+      '# Verification',
+      "- verify runs the checks that establish whether work is correct — the project's type-check, lint, build and tests, your own commands, and HTTP or browser probes of a running app — and records each result with its exit status, counts, file:line diagnostics and full log, tied to the exact state of the project. Running it before you change anything records a baseline, so failures afterwards are reported as new or as already there.",
+      '- A test, type-check, lint or build you run with run_command is recorded as evidence too, when its exit code is its own (no pipes or command sequences).'
+    )
+    if (facts.verifyGate) {
+      lines.push(
+        '- When your turn ends with changed code or build configuration, Roar checks the final state of each changed project. Checks without a passing result on that state are run, and if any fail or cannot run — or your reply states a success no passing check supports — you get the results back to continue.'
+      )
+    }
+    lines.push('- The user sees each reply marked verified, partially verified, failed, blocked or unverified, from that evidence. In your summary, name the checks that ran and their results, and say plainly what was not verified.')
+
     lines.push('', '# Context')
     if (facts.contextWindow) lines.push(`- Your context window is ${tokens(facts.contextWindow)} tokens.`)
     if (facts.clearAt !== undefined) {
@@ -405,7 +452,7 @@ export class AgentRuntime {
     if (!context.outputDir) return { ...outcome, output: clipMiddle(outcome.output, limit) }
     try {
       const path = await saveToolOutput(context.outputDir, call.id, call.name, outcome.output)
-      return { output: previewOutput(outcome.output, path, limit), isError: outcome.isError, outputPath: path }
+      return { ...outcome, output: previewOutput(outcome.output, path, limit), outputPath: path }
     } catch (error) {
       this.log.warn(`Could not save the full result of ${call.name}`, error)
       const reason = error instanceof Error ? error.message : String(error)
@@ -508,6 +555,15 @@ export class AgentRuntime {
         return this.web.scrape(input as z.infer<typeof inputs.web_scrape>, signal)
       case 'web_crawl':
         return this.web.crawl(input as z.infer<typeof inputs.web_crawl>, (path) => resolvePath(path, cwd), signal)
+      case 'verify': {
+        // A call outside the chat loop (no reply to track) still verifies, without the gate.
+        let verification = context.verification
+        if (!verification) {
+          verification = this.verification({ cwd, outputDir: context.outputDir ?? conversationDir(this.paths?.outputs, undefined, `verify-${Date.now()}`) }, { enforce: false })
+          await verification.begin()
+        }
+        return verification.runTool(input as z.infer<typeof inputs.verify>, signal, context.progress)
+      }
       case 'unfold_context':
         return executeFoldTool('unfold_context', input as z.infer<typeof inputs.unfold_context>, context.folds, this.foldBudget(context))
       case 'search_context':
@@ -570,7 +626,21 @@ export class AgentRuntime {
     } finally {
       await cleanup()
     }
-    return { output: describeOutcome(outcome, shell, timeoutMs), isError: outcome.exitCode !== 0 }
+    return {
+      output: describeOutcome(outcome, shell, timeoutMs),
+      isError: outcome.exitCode !== 0,
+      command: {
+        command: args.command,
+        cwd,
+        shell: shell.id,
+        exitCode: outcome.exitCode,
+        signal: outcome.signal,
+        timedOut: outcome.timedOut,
+        aborted: outcome.aborted,
+        durationMs: outcome.durationMs,
+        output: outcome.output.replace(/\r\n?/g, '\n')
+      }
+    }
   }
 
   /** Ends every background process; called when the app quits. */

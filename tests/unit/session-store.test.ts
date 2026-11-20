@@ -520,8 +520,8 @@ describe('agent state in the chat store', () => {
 
     expect(await useChat.getState().send('continue', [])).toBe(true)
     const request = started.at(-1)!
-    // The run knows its conversation, the memory scope, and a start date that never changes.
-    expect(request.agent).toEqual({ cwd: null, conversationId: 'c9', projectId: null, startedAt: 5, manageContext: true })
+    // The run knows its conversation, the memory scope, a start date that never changes, and whether to verify.
+    expect(request.agent).toEqual({ cwd: null, conversationId: 'c9', projectId: null, startedAt: 5, manageContext: true, verify: true })
 
     const roundNative = { protocol: 'openai' as const, providerId: 'p1', modelId: 'm1', data: { role: 'assistant', content: null, reasoning_content: 'why' } }
     const finalNative = { protocol: 'openai' as const, providerId: 'p1', modelId: 'm1', prefix: 'abc', data: { role: 'assistant', content: 'All set.' } }
@@ -569,5 +569,53 @@ describe('agent state in the chat store', () => {
     await useChat.getState().open('c9')
     expect(await useChat.getState().send('continue', [])).toBe(true)
     expect(started.at(-1)!.agent?.manageContext).toBe(false)
+  }, 20_000)
+
+  it('records verification: evidence on calls, gate rounds, live status and the reply status, and replays gate rounds', async () => {
+    saved = [agentConversation()]
+    await useChat.getState().open('c9')
+    expect(await useChat.getState().send('fix it', [])).toBe(true)
+    const request = started.at(-1)!
+    const id = request.requestId
+    const check = { id: '/p::test', name: 'test', kind: 'test' as const, source: 'project' as const, root: '/p', command: 'npm test', status: 'failed' as const, startedAt: 1, durationMs: 9, summary: 'exit code 1' }
+    const run = { id: 'v1', trigger: 'gate' as const, startedAt: 1, durationMs: 9, roots: [{ root: '/p', tracking: 'git' as const, changedFiles: ['src/a.ts'] }], checks: [check], status: 'failed' as const }
+    emit!({ requestId: id, type: 'round', calls: [{ id: 'w1', name: 'verify', input: {} }] })
+    emit!({ requestId: id, type: 'tool_result', id: 'w1', output: 'Status: failed.', isError: true, verification: { ...run, id: 'v0', trigger: 'agent' } })
+    emit!({ requestId: id, type: 'text', delta: 'All done.' })
+    emit!({ requestId: id, type: 'verify_status', text: 'Verifying /p — test: npm test (1/1)' })
+    await until(() => useChat.getState().verifying.c9 !== undefined)
+    emit!({ requestId: id, type: 'verify_status', text: null })
+    emit!({ requestId: id, type: 'gate', cycle: 1, message: '[Roar verification] test fails', run })
+    emit!({ requestId: id, type: 'text', delta: 'The failure predates my change.' })
+    const verification = { status: 'failed' as const, headline: 'Failed: test fails on the final state.', changedFiles: [], changedCount: 0, checks: [{ ...check, fresh: true }], gateCycles: 1, runs: 2 }
+    emit!({ requestId: id, type: 'done', finishReason: 'stop', verification })
+    await until(() => useChat.getState().streaming.c9 === undefined)
+
+    expect(useChat.getState().verifying.c9).toBeUndefined()
+    const conversation = useChat.getState().conversations.c9!
+    const reply = conversation.messages[conversation.leafId!]!
+    expect(reply.content).toBe('The failure predates my change.')
+    expect(reply.verification).toEqual(verification)
+    expect(reply.rounds!.map((round) => [round.text, round.calls.length, round.gate?.cycle])).toEqual([
+      ['', 1, undefined],
+      ['All done.', 0, 1]
+    ])
+    expect(reply.rounds![0]!.calls[0]!.verification?.id).toBe('v0')
+    expect(reply.rounds![1]!.gate).toEqual({ cycle: 1, message: '[Roar verification] test fails', run })
+    await until(() => saved.find((item) => item.id === 'c9')?.messages[reply.id]?.verification !== undefined)
+    expect(() => conversationSchema.parse(saved.find((item) => item.id === 'c9'))).not.toThrow()
+
+    expect(await useChat.getState().send('again', [])).toBe(true)
+    const next = started.at(-1)!
+    expect(() => chatRequestSchema.parse(next)).not.toThrow()
+    expect(next.messages.find((item) => item.id === reply.id)!.rounds![1]!.gate?.message).toBe('[Roar verification] test fails')
+  }, 20_000)
+
+  it('turns automatic verification off with its setting', async () => {
+    useApp.setState({ settings: { ...DEFAULT_SETTINGS, autoTitle: false, verifyChanges: false } })
+    saved = [agentConversation()]
+    await useChat.getState().open('c9')
+    expect(await useChat.getState().send('continue', [])).toBe(true)
+    expect(started.at(-1)!.agent?.verify).toBe(false)
   }, 20_000)
 })

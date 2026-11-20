@@ -24,6 +24,7 @@ export const IPC = {
   appInfo: 'app:info',
   appOpenExternal: 'app:open-external',
   appOpenLogs: 'app:open-logs',
+  appOpenEvidence: 'app:open-evidence',
   appCopyText: 'app:copy-text',
   appSetTheme: 'app:set-theme',
   appLog: 'app:log',
@@ -122,6 +123,8 @@ export interface RoarApi {
     info(): Promise<AppInfo>
     openExternal(url: string): Promise<void>
     openLogs(): Promise<void>
+    /** Opens a verification log or screenshot the agent saved (only files in its own output folder). */
+    openEvidence(path: string): Promise<void>
     copyText(text: string): Promise<void>
     setTheme(theme: 'light' | 'dark', source: AppSettings['theme']): Promise<void>
     log(level: LogLevel, message: string): void

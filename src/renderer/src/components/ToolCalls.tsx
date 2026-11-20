@@ -1,7 +1,8 @@
-import { ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, LoaderCircle, Network, Scan, Search, SquareTerminal, Terminal, Wrench } from 'lucide-react'
+import { ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, LoaderCircle, Network, Scan, Search, ShieldCheck, SquareTerminal, Terminal, Wrench } from 'lucide-react'
 import { memo, useState, type ReactNode } from 'react'
 import type { ToolCall } from '@shared/schemas'
 import { cn } from '@/lib/utils'
+import { RunDetails } from './Verification'
 
 const ICONS: Record<string, typeof Terminal> = {
   run_command: Terminal,
@@ -16,7 +17,8 @@ const ICONS: Record<string, typeof Terminal> = {
   web_search: Search,
   web_fetch: Globe,
   web_scrape: Scan,
-  web_crawl: Network
+  web_crawl: Network,
+  verify: ShieldCheck
 }
 
 const LABELS: Record<string, string> = {
@@ -32,7 +34,8 @@ const LABELS: Record<string, string> = {
   web_search: 'Web search',
   web_fetch: 'Fetch',
   web_scrape: 'Scrape',
-  web_crawl: 'Crawl'
+  web_crawl: 'Crawl',
+  verify: 'Verify'
 }
 
 function str(value: unknown): string {
@@ -71,6 +74,15 @@ function summary(call: ToolCall): string {
       return `${str(input['url'])}${input['selector'] ? `  ${str(input['selector'])}` : ''}`
     case 'web_crawl':
       return `${str(input['url'])}${typeof input['max_pages'] === 'number' ? `  (≤ ${input['max_pages']} pages)` : ''}`
+    case 'verify': {
+      const parts: string[] = [str(input['path']) || 'changed projects']
+      if (Array.isArray(input['checks'])) parts.push(input['checks'].map(String).join(', '))
+      if (Array.isArray(input['commands']) && input['commands'].length > 0) parts.push(`${input['commands'].length} command${input['commands'].length === 1 ? '' : 's'}`)
+      if (Array.isArray(input['probes']) && input['probes'].length > 0) parts.push(`${input['probes'].length} probe${input['probes'].length === 1 ? '' : 's'}`)
+      if (input['scope'] === 'related') parts.push('related tests')
+      if (input['plan_only'] === true) parts.push('plan only')
+      return parts.join('  ·  ')
+    }
     default:
       return JSON.stringify(input)
   }
@@ -161,6 +173,7 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
       {open ? (
         <div className="flex animate-fade-in flex-col gap-2.5 border-t border-line px-3 py-2.5">
           <InputDetails call={call} />
+          {call.verification ? <RunDetails run={call.verification} /> : null}
           {running ? <p className="text-[12px] text-subtle italic">Running…</p> : <Block label={call.isError ? 'Error' : 'Result'}>{call.output}</Block>}
           {call.outputPath ? (
             <p className="selectable font-mono text-[11.5px] break-all text-subtle">

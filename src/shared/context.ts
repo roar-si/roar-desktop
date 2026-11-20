@@ -78,6 +78,8 @@ export interface FoldableRound {
   text: string
   reasoning?: string
   calls: FoldableCall[]
+  /** Roar's verification message back to the model, which is part of its context. */
+  gate?: { message: string }
 }
 
 export interface FoldableAttachment {
@@ -109,6 +111,7 @@ export function estimateMessageTokens(message: FoldableMessage): number {
   for (const round of message.rounds ?? []) {
     tokens += estimateTextTokens(round.text)
     if (round.reasoning) tokens += estimateTextTokens(round.reasoning)
+    if (round.gate) tokens += 4 + estimateTextTokens(round.gate.message)
     for (const call of round.calls) {
       tokens += estimateTextTokens(call.name) + estimateTextTokens(safeJson(call.input))
       // A cleared result costs the model only the note that replaced it.
@@ -262,6 +265,7 @@ export function messageBody(message: FoldableMessage): string {
   for (const attachment of message.attachments ?? []) parts.push(`[attachment: ${attachment.name} (${attachment.kind})]`)
   for (const round of message.rounds ?? []) {
     if (round.text.trim().length > 0) parts.push(round.text)
+    if (round.gate) parts.push(`[verification]\n${round.gate.message}`)
     for (const call of round.calls) {
       parts.push(`[tool call ${call.name}] ${safeJson(call.input)}`)
       if (call.output !== undefined) parts.push(`[tool result${call.isError ? ' (error)' : ''}]\n${call.output}`)

@@ -45,6 +45,7 @@ With **Agent** switched on (the button in the message box; new chats start with 
 | `web_fetch` | Fetches any URL: pages as clean Markdown of the main content, PDFs as text page by page, JSON pretty-printed, binaries saved to disk. Any method, headers and body; long content is paged with `offset`; `save_to` downloads any file. |
 | `web_scrape` | Extracts structured JSON from a page or feed with CSS selectors and per-field sub-selectors, or its metadata, links, headings, images, tables and feeds. |
 | `web_crawl` | Crawls a site breadth-first (by host, domain or path, with include/exclude patterns and optional sitemap seeding) and can save every page as Markdown with an index. |
+| `verify` | Runs the checks that establish whether work is correct — the project's type-check, lint, build and tests, the agent's own commands, and HTTP or browser probes of a running app — and records the results as evidence (see *Verification*). |
 
 Tool calls work over all three protocols (OpenAI `tool_calls`, Anthropic `tool_use`, Gemini `functionCall`). Each step appears in the chat as an expandable card and is saved with the conversation. Relative paths and commands start in the chat's project folder, or in your home folder for chats outside a project. Paths can be written Windows-style, `~/…`, or as `/c/…` (Git Bash) and `/mnt/c/…` (WSL).
 
@@ -82,6 +83,66 @@ Roar gives the model composable tools and faithful observations, and leaves the 
 - **Audit trail.** Every call is shown as a card with its arguments, result, duration and any saved file, and is saved with the chat. The main-process log records each call's tool, outcome, duration and size, and every clearing — never arguments or content.
 
 Saved results and previous versions live in the app data folder under `agent/outputs/<chat>/`, created owner-only, and are deleted with the chat. Memory lives under `agent/memory/` and is kept when chats or projects are deleted.
+
+## Verification
+
+An agent's word that its work is done is not evidence. Roar establishes the work of every agent reply by running the project's own checks, records what they showed, and marks the reply with what that evidence supports — independently of what the model says.
+
+**What is checked.** Checks come from the project itself, found from its manifests:
+
+| Project | Checks |
+|---|---|
+| `package.json` | `typecheck`, `lint`, `format:check`, `build` and `test` scripts (and close variants), run with the project's package manager (npm, pnpm, yarn, bun — from `packageManager` or the lockfile, up to a workspace root); without scripts, installed `tsc`, `vue-tsc`, `svelte-check`, ESLint, Biome, Vitest or Jest. Watch-mode scripts and npm's placeholder `test` are skipped. |
+| Python (`pyproject.toml`, `setup.cfg`, `requirements*.txt`, …) | pytest (else `unittest` discovery), mypy or pyright, Ruff or flake8 — inside the project's `.venv`/`venv`, or through `uv`, Poetry or PDM when the project uses them. With none of these, the changed files are compiled to prove they parse. |
+| `Cargo.toml` | `cargo check --all-targets`, `cargo test` (`--workspace` for workspaces), Clippy when configured |
+| `go.mod` | `go vet`, `go build`, `go test` |
+| .NET (`.sln`, `.csproj`, …) | `dotnet build`, and `dotnet test` when a test project references a test framework |
+| Maven, Gradle | `test` through the wrapper when there is one |
+| `deno.json`, Composer, Bundler, SwiftPM, Mix | their tasks or test runners |
+| `Makefile` | `typecheck`, `lint`, `test`/`check` targets for what nothing else covers |
+
+A project can list its checks exactly in `.roar/verify.json`, which replaces detection (or adds to it with `"extend": true`):
+
+```json
+{
+  "checks": [
+    { "name": "unit", "kind": "test", "command": "npm run test:unit", "timeout_ms": 600000 },
+    { "name": "cli smoke", "command": "node bin/cli.js --version", "expect": "^\\d+\\.\\d+" }
+  ]
+}
+```
+
+`kind` is `typecheck`, `lint`, `format`, `build`, `test` or `run`; `cwd` (inside the project), `shell` and `expect` (a regular expression the output must match) are optional. A broken file is reported as such, and nothing else is run in its place.
+
+**When it runs.**
+
+- **The `verify` tool**, whenever the agent calls it: the planned checks (or a subset by name or kind), the agent's own commands, probes, and `plan_only` to see what would run and why. `scope: "related"` runs only the tests related to the changed files where the runner can tell (Vitest, Jest, pytest, Go), recorded as partial evidence.
+- **Commands the agent runs itself.** A `run_command` that is a planned check (`npm test` and `npm run test` count as the same) is recorded as that check; another test, type-check, lint or build command counts as partial evidence of its kind. Commands whose exit code may belong to something else — pipes, sequences, multi-line scripts — are not counted.
+- **When the reply ends** (*Verify agent changes* in Settings → General, on by default). If the reply changed code or build configuration, Roar checks each changed project's final state: every planned check without a passing result on exactly that state is run. If something fails, cannot run, has no check at all, or the reply states a success no passing check supports, the results go back to the model as a clearly labelled message, and the reply continues so it can fix them. The same state with the same problems is sent back once (ending again without changes is the model's answer), and at most three times per reply. The checks still run when nothing more will be sent back, so the reply's status rests on evidence.
+
+**Evidence is tied to the exact state.** A result describes the project as it was when the check ran: in a git repository, `git status` (every modified, added, deleted and untracked file, with size and modification time) plus HEAD; elsewhere, a bounded scan of the folder. Any later change — by a file tool, a command, a code generator, the user — makes the result stale. Changes are observed on disk, not taken from the transcript, so files changed by commands are seen too; in a git repository each command is attributed the files it changed.
+
+**What a check's result holds.** Its exit code decides pass or fail. The output adds test counts, failing tests and file:line diagnostics for TypeScript, ESLint, Vitest, Jest, Mocha, Node's test runner, pytest, unittest, mypy, pyright, Ruff, flake8, Go, Cargo/rustc, .NET, Maven, Gradle and GCC/Clang. A check that could not run (a missing program, script or module) is *blocked*, not *failed*, and runs again at the end of the turn even without a code change (installing a dependency does not change a tracked file). A test command that finds no tests is reported as such, never as a pass. The complete output of every check is kept as a log.
+
+**New or already there.** A check run before the reply changes anything records a baseline; results of an earlier reply on the very same state serve as one too (kept per project under `agent/verification/`). Later failures are compared with it, by test name and by diagnostic without line numbers: *new* failures fail the reply, failures that were *already there* do not send the model back and leave the reply *partially verified*.
+
+**Probes of a running app.** An HTTP probe requests a URL and checks the status (any below 400, or an exact one) and expected text, retrying while a server starts (`wait_ms`). A browser probe loads the page in a hidden, isolated window — its own in-memory session, cleared before every page, permissions denied, popups blocked — and fails on a page that does not load, a 4xx/5xx status, console errors, a missing CSS selector or missing text. It records failed requests and saves a screenshot.
+
+**Requirements.** `verify` takes `criteria`: the task's requirements, each linked to the checks that establish it, reported *verified*, *failed* or *unverified*.
+
+**How a reply is marked.** Under every agent reply that changed files or verified anything, a panel shows Roar's verdict:
+
+| Status | Meaning |
+|---|---|
+| Verified | Every changed project passed all its checks on its final state. |
+| Partially verified | Some passed; others could not run or did not run, or only failures that were there before remain. |
+| Failed | A check fails on the final state. |
+| Blocked | The checks could not run. |
+| Unverified | Nothing establishes the final state (no checks, stale results, verification off), or the reply claims a success no check supports. |
+
+It lists every check (command, folder, exit code, counts, failures, diagnostics, whether it describes the final state, links to the log and screenshot), the changed files and what changed each, the requirements, and any success the reply's text claims without evidence. Each time the model was sent back is shown in the transcript with the checks that ran and the exact message it received. Stopped and failed replies are marked too. The verification status and gate messages are included in Markdown exports.
+
+Checks run non-interactively with `CI=true`, no colour codes and stdin closed (so test runners do not wait in watch mode and snapshot tests do not write new snapshots), each with a time limit (5 minutes for type-check, lint and format, 10 for builds, 15 for tests, adjustable per check), and stop with the reply. Logs and screenshots are kept with the conversation's agent files.
 
 ## Web search and research
 
@@ -180,6 +241,7 @@ Folding works between turns. Within one long agent reply, the oldest tool result
 - For a provider with no key, Anthropic requests carry no credential. Roar never falls back to credentials found on the machine.
 - Logs never contain keys or message content. For agent tool calls they record the tool, outcome, duration and size only.
 - Tool results the agent saved and its memory stay in the app data folder, in folders created owner-only; nothing is uploaded anywhere except as part of the conversation sent to the chat's own provider.
+- Verification logs and screenshots open from a reply only when the file, with links resolved, is inside the agent's own output folder. Browser probes load pages in a separate in-memory session, never the app's own.
 
 ## Development
 
@@ -212,6 +274,7 @@ Everything is stored locally in the app data folder (shown in **Settings → Dat
 - `search/`: the built-in search service's generated settings, secret and caches. Deleting it resets the service; it is recreated on the next launch.
 - `agent/outputs/`: per chat, complete tool results that were too long to show the model in full or were cleared from its context, and previous versions of files the agent changed. Removed with the chat.
 - `agent/memory/`: the agent's memory folders, one per project plus `general` for chats outside projects.
+- `agent/verification/`: the last check results of each project, keyed by the exact state they describe, so a later reply starting from that state has a baseline. Verification logs and screenshots live with each chat under `agent/outputs/<chat>/verification/`.
 - `logs/`
 
 To relocate the data folder, set `ROAR_USER_DATA`.

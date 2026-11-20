@@ -185,6 +185,12 @@ function GeneralTab() {
         <Toggle label="Agent mode for new chats" checked={settings.agentByDefault} onChange={(agentByDefault) => void update({ agentByDefault })} />
       </Row>
       <Row
+        title="Verify agent changes"
+        description="When an agent reply ends with changed code, Roar runs the project's type-check, lint, build and tests on the final state, and sends failures back to the model to fix. Every reply is marked verified, failed or unverified from the evidence either way."
+      >
+        <Toggle label="Verify agent changes" checked={settings.verifyChanges} onChange={(verifyChanges) => void update({ verifyChanges })} />
+      </Row>
+      <Row
         title="Web search results"
         description="The built-in service runs SearXNG privately on this computer. Choose an external server if you already run one."
       >

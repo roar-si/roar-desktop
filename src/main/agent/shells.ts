@@ -321,10 +321,23 @@ export class ShellRegistry {
     return this.devEnv
   }
 
-  /** Builds the process invocation that runs `command` in `shell`. */
-  async invocation(shell: ShellInfo, command: string, cwd: string): Promise<{ spec: SpawnSpec; cleanup: () => Promise<void> }> {
+  /**
+   * Builds the process invocation that runs `command` in `shell`. `extra` adds
+   * environment variables and folders put first on PATH (verification runs
+   * checks in CI mode, inside a project's virtual environment).
+   */
+  async invocation(
+    shell: ShellInfo,
+    command: string,
+    cwd: string,
+    extra: { env?: Record<string, string>; pathPrefix?: string[] } = {}
+  ): Promise<{ spec: SpawnSpec; cleanup: () => Promise<void> }> {
     let env = shell.id === 'vs-dev-cmd' || shell.id === 'vs-dev-powershell' ? await this.developerEnv() : await this.environment()
-    env = { ...env }
+    env = { ...env, ...extra.env }
+    if (extra.pathPrefix && extra.pathPrefix.length > 0) {
+      const key = pathKey(env)
+      env[key] = [...extra.pathPrefix, env[key] ?? ''].filter(Boolean).join(delimiter)
+    }
     let tempDir: string | null = null
     const cleanup = async (): Promise<void> => {
       if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)

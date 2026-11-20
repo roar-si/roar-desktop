@@ -25,6 +25,7 @@ export function toMarkdown(conversation: Conversation): string {
       lines.push(`## Assistant${message.modelLabel ? ` (${message.modelLabel})` : ''}`, '')
       for (const round of message.rounds ?? []) {
         if (round.text.trim().length > 0) lines.push(round.text.trim(), '')
+        if (round.gate) lines.push(`**Verification (check ${round.gate.cycle})**`, '', '````text', round.gate.message, '````', '')
         for (const call of round.calls) {
           const fence = '````'
           lines.push(`**Tool: ${call.name}**${call.isError ? ' (failed)' : ''}`, '', `${fence}json`, JSON.stringify(call.input, null, 2), fence, '')
@@ -35,6 +36,15 @@ export function toMarkdown(conversation: Conversation): string {
     }
     if (message.content.trim().length > 0) lines.push(message.content.trim(), '')
     if (message.error) lines.push(`> Error: ${message.error}`, '')
+    if (message.verification) {
+      const summary = message.verification
+      lines.push(`> **Verification: ${summary.status.replace('_', ' ')}** — ${summary.headline}`)
+      for (const check of summary.checks) {
+        lines.push(`> - ${check.name}: ${check.status}${check.fresh ? '' : ' (before the final changes)'} — ${check.summary}${check.command ? ` (\`${check.command}\`)` : ''}`)
+      }
+      for (const note of summary.notes ?? []) lines.push(`> - ${note}`)
+      lines.push('')
+    }
   }
   return `${lines.join('\n').trimEnd()}\n`
 }

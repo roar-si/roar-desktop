@@ -57,6 +57,8 @@ interface ChatStore {
   streaming: Record<string, string>
   /** conversationId → true while earlier messages are being folded into a summary. */
   compacting: Record<string, boolean>
+  /** conversationId → what verification is running right now (checks take a while). */
+  verifying: Record<string, string>
   /**
    * Bumped whenever a conversation's message tree changes shape (messages added
    * or removed, or a conversation replaced from disk). Streamed text does not
@@ -245,10 +247,22 @@ export const useChat = create<ChatStore>((set, get) => {
     flushHandle ??= window.requestAnimationFrame(flushStreams)
   }
 
+  const setVerifying = (conversationId: string, text: string | null): void => {
+    set((state) => {
+      if (text === null) {
+        if (!(conversationId in state.verifying)) return state
+        const { [conversationId]: _done, ...rest } = state.verifying
+        return { verifying: rest }
+      }
+      return { verifying: { ...state.verifying, [conversationId]: text } }
+    })
+  }
+
   const finishStream = (stream: ActiveStream, patch: (message: Message) => Message): void => {
     if (flushHandle !== null) window.cancelAnimationFrame(flushHandle)
     flushStreams()
     streams.delete(stream.requestId)
+    setVerifying(stream.conversationId, null)
     const durationMs = Date.now() - stream.startedAt
     const firstTokenMs = stream.firstTokenAt === null ? undefined : stream.firstTokenAt - stream.startedAt
     patchMessage(stream.conversationId, stream.messageId, (message) => patch({ ...message, durationMs, firstTokenMs }))
@@ -313,12 +327,37 @@ export const useChat = create<ChatStore>((set, get) => {
                     output: event.output,
                     isError: event.isError,
                     ...(event.outputPath ? { outputPath: event.outputPath } : {}),
-                    ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {})
+                    ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+                    ...(event.verification ? { verification: event.verification } : {})
                   }
                 : call
             )
           }))
         }))
+        break
+      case 'gate':
+        // The model ended its turn with work that was not established: that turn
+        // and Roar's message back to it form a round, and the next step starts empty.
+        if (flushHandle !== null) window.cancelAnimationFrame(flushHandle)
+        flushStreams()
+        patchMessage(stream.conversationId, stream.messageId, (message) => ({
+          ...message,
+          content: '',
+          reasoning: undefined,
+          rounds: [
+            ...(message.rounds ?? []),
+            {
+              text: message.content,
+              reasoning: message.reasoning || undefined,
+              calls: [],
+              gate: { cycle: event.cycle, message: event.message, ...(event.run ? { run: event.run } : {}) },
+              ...(event.native ? { native: event.native } : {})
+            }
+          ]
+        }))
+        break
+      case 'verify_status':
+        setVerifying(stream.conversationId, event.text)
         break
       case 'context':
         // Recorded on the calls themselves, so every later request sends the same notes.
@@ -333,11 +372,17 @@ export const useChat = create<ChatStore>((set, get) => {
           status: 'complete',
           finishReason: event.finishReason,
           finishDetail: event.detail,
-          ...(event.native ? { native: event.native } : {})
+          ...(event.native ? { native: event.native } : {}),
+          ...(event.verification ? { verification: event.verification } : {})
         }))
         break
       case 'error':
-        finishStream(stream, (message) => ({ ...settleCalls(message), status: 'error', error: event.message }))
+        finishStream(stream, (message) => ({
+          ...settleCalls(message),
+          status: 'error',
+          error: event.message,
+          ...(event.verification ? { verification: event.verification } : {})
+        }))
         break
     }
   }
@@ -616,7 +661,8 @@ export const useChat = create<ChatStore>((set, get) => {
               conversationId,
               projectId: current.projectId,
               startedAt: current.createdAt,
-              manageContext: app.settings.autoCompact
+              manageContext: app.settings.autoCompact,
+              verify: app.settings.verifyChanges
             }
           : undefined,
         context: folds.length > 0 ? { folds } : undefined
@@ -634,6 +680,7 @@ export const useChat = create<ChatStore>((set, get) => {
     draft: { model: null, systemPrompt: '', personaId: null, projectId: null, params: { ...DEFAULT_PARAMS }, agent: false },
     streaming: {},
     compacting: {},
+    verifying: {},
     structure: 0,
 
     async init() {
@@ -939,7 +986,7 @@ export const useChat = create<ChatStore>((set, get) => {
       recappedLeaves.clear()
       compactAttempts.clear()
       await api.conversations.removeAll()
-      set({ conversations: {}, metas: [], activeId: null, draft: defaultDraft(), compacting: {} })
+      set({ conversations: {}, metas: [], activeId: null, draft: defaultDraft(), compacting: {}, verifying: {} })
     }
   }
 })

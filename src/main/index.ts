@@ -5,6 +5,7 @@ import { IPC } from '@shared/ipc'
 import { AgentRuntime, type AgentPaths } from './agent'
 import { removeConversationFiles } from './agent/output'
 import { ElectronHttpClient } from './agent/web/electron'
+import { ElectronPageInspector } from './agent/verify/page'
 import { runNetworkSelfCheck } from './agent/web/selfcheck'
 import { ChatManager } from './chat'
 import { openExternalSafely, registerIpc } from './ipc'
@@ -198,7 +199,12 @@ async function bootstrap(): Promise<void> {
   const attachments = new AttachmentStore(join(dataDir, 'attachments'))
   // The agent's own files: complete tool results and previous file versions per
   // conversation (removed with it), and memory per project (kept).
-  const agentPaths: AgentPaths = { outputs: join(dataDir, 'agent', 'outputs'), memory: join(dataDir, 'agent', 'memory') }
+  const agentPaths: AgentPaths = {
+    outputs: join(dataDir, 'agent', 'outputs'),
+    memory: join(dataDir, 'agent', 'memory'),
+    // The last check results of each project, so a later reply starting from the same state has a baseline.
+    verification: join(dataDir, 'agent', 'verification')
+  }
   const conversations = new ConversationStore(join(dataDir, 'conversations'), attachments, log, (id) =>
     removeConversationFiles(agentPaths.outputs, id)
   )
@@ -253,7 +259,9 @@ async function bootstrap(): Promise<void> {
         githubToken: process.env['GITHUB_TOKEN'] || process.env['GH_TOKEN'] || undefined
       })
     },
-    agentPaths
+    agentPaths,
+    // Browser probes load pages in hidden, isolated windows.
+    new ElectronPageInspector()
   )
   agent = runtime
   // Shell discovery (vswhere, PATH lookups) runs ahead of the first agent request.
@@ -281,6 +289,7 @@ async function bootstrap(): Promise<void> {
     chat: manager,
     workspace,
     previews,
+    agentOutputs: agentPaths.outputs,
     search: {
       status: () => searchController.status(),
       restart: () => searchController.restart(),

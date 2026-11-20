@@ -122,6 +122,177 @@ export type Usage = z.infer<typeof usageSchema>
 export const finishReasonSchema = z.enum(['stop', 'length', 'refusal', 'content_filter', 'aborted', 'other'])
 export type FinishReason = z.infer<typeof finishReasonSchema>
 
+/* ───────────── Verification evidence ───────────── */
+
+/**
+ * How one check ended. `error`: it could not run (a missing tool, a missing
+ * script, a broken configuration). `no_tests`: a test command found nothing to
+ * run, which is not evidence that anything works.
+ */
+export const checkStatusSchema = z.enum(['passed', 'failed', 'error', 'timed_out', 'cancelled', 'no_tests'])
+export type CheckStatus = z.infer<typeof checkStatusSchema>
+
+/** What a check establishes. `run`: a command the agent defined; `probe`: an HTTP request or a page load. */
+export const checkKindSchema = z.enum(['typecheck', 'lint', 'build', 'test', 'format', 'run', 'probe'])
+export type CheckKind = z.infer<typeof checkKindSchema>
+
+export const diagnosticSchema = z.object({
+  file: z.string().max(4096).optional(),
+  line: z.number().int().nonnegative().optional(),
+  column: z.number().int().nonnegative().optional(),
+  severity: z.enum(['error', 'warning']),
+  code: z.string().max(64).optional(),
+  message: z.string().max(2000)
+})
+export type Diagnostic = z.infer<typeof diagnosticSchema>
+
+const failureList = z.array(z.string().max(1000)).max(50)
+
+/** One executed check and what it showed. */
+export const checkResultSchema = z.object({
+  /** Stable for the same check of the same project: `<root>::<name>`. */
+  id: z.string().min(1).max(5000),
+  name: z.string().min(1).max(200),
+  kind: checkKindSchema,
+  /**
+   * Where the check came from: found in the project's manifests, listed in
+   * .roar/verify.json, defined by the agent, or recognized in a command the
+   * agent ran itself.
+   */
+  source: z.enum(['detected', 'project', 'agent', 'command']),
+  /** The project folder it verifies. */
+  root: z.string().max(4096),
+  command: z.string().max(20_000).optional(),
+  cwd: z.string().max(4096).optional(),
+  shell: z.string().max(64).optional(),
+  url: z.string().max(4096).optional(),
+  /** Covers only part of what the full check covers (related tests, a subset the agent chose). */
+  partial: z.boolean().optional(),
+  status: checkStatusSchema,
+  exitCode: z.number().int().nullable().optional(),
+  startedAt: z.number(),
+  durationMs: z.number().nonnegative(),
+  /** One line: "12 passed, 1 failed", "3 errors", "HTTP 200". */
+  summary: z.string().max(2000),
+  tests: z
+    .object({
+      passed: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      skipped: z.number().int().nonnegative(),
+      total: z.number().int().nonnegative()
+    })
+    .partial()
+    .optional(),
+  diagnostics: z.array(diagnosticSchema).max(50).optional(),
+  /** Failing tests or assertions, by name. */
+  failures: failureList.optional(),
+  /** The end of the output, kept for checks that did not pass. */
+  excerpt: z.string().max(8000).optional(),
+  /** The complete output. */
+  outputPath: z.string().max(4096).optional(),
+  screenshotPath: z.string().max(4096).optional(),
+  /** Against an earlier result of the same check on the state before the changes. */
+  comparison: z
+    .object({
+      /** `run`: recorded earlier in this reply; `previous`: kept from an earlier reply on the same state. */
+      baseline: z.enum(['run', 'previous']),
+      baselineStatus: checkStatusSchema,
+      newFailures: failureList,
+      fixed: failureList,
+      persisting: failureList
+    })
+    .optional()
+})
+export type CheckResult = z.infer<typeof checkResultSchema>
+
+/**
+ * How well the work of a reply is established by evidence. `verified`: every
+ * changed project passed its checks in its final state. `partial`: some of it
+ * did, or only failures that predate the changes remain. `failed`: a check
+ * failed. `blocked`: checks could not run. `unverified`: nothing established
+ * the final state. `not_applicable`: nothing that needs verifying changed.
+ */
+export const verificationStatusSchema = z.enum(['verified', 'partial', 'failed', 'blocked', 'unverified', 'not_applicable'])
+export type VerificationStatus = z.infer<typeof verificationStatusSchema>
+
+export const changedFileSchema = z.object({
+  path: z.string().max(4096),
+  /** The project folder it belongs to, when it is inside one. */
+  root: z.string().max(4096).optional(),
+  /** What changed it: a file tool, a command, the checks themselves, or something not observed. */
+  via: z.enum(['file_tool', 'command', 'verification', 'unknown']),
+  kind: z.enum(['code', 'config', 'doc', 'other']),
+  change: z.enum(['added', 'modified', 'deleted']).optional(),
+  /** Tool calls that changed it. */
+  calls: z.array(z.string().max(256)).max(20).optional()
+})
+export type ChangedFile = z.infer<typeof changedFileSchema>
+
+/** A requirement the agent linked to the checks that establish it. */
+export const criterionSchema = z.object({
+  text: z.string().min(1).max(1000),
+  checks: z.array(z.string().min(1).max(200)).max(20),
+  status: z.enum(['verified', 'failed', 'unverified'])
+})
+export type Criterion = z.infer<typeof criterionSchema>
+
+/** One verification pass: the checks run together for the projects in scope. */
+export const verificationRunSchema = z.object({
+  id: z.string().min(1).max(128),
+  /** `agent`: the verify tool; `gate`: Roar, when the reply ended; `command`: a check the agent ran with run_command. */
+  trigger: z.enum(['agent', 'gate', 'command']),
+  startedAt: z.number(),
+  durationMs: z.number().nonnegative(),
+  roots: z
+    .array(
+      z.object({
+        root: z.string().max(4096),
+        /** How changes there are observed: git status, a folder scan, or only the files the agent's tools wrote. */
+        tracking: z.enum(['git', 'scan', 'files']),
+        changedFiles: z.array(z.string().max(4096)).max(500),
+        note: z.string().max(2000).optional()
+      })
+    )
+    .max(20),
+  checks: z.array(checkResultSchema).max(100),
+  criteria: z.array(criterionSchema).max(50).optional(),
+  status: verificationStatusSchema,
+  note: z.string().max(4000).optional()
+})
+export type VerificationRun = z.infer<typeof verificationRunSchema>
+
+/** The verification status of a whole reply, computed by Roar from evidence when the reply ends. */
+export const verificationSummarySchema = z.object({
+  status: verificationStatusSchema,
+  /** One sentence for the reader. */
+  headline: z.string().max(1000),
+  changedFiles: z.array(changedFileSchema).max(500),
+  /** All changed files, when more than are listed. */
+  changedCount: z.number().int().nonnegative(),
+  /** The latest result of each check; `fresh` when it describes the final state of its project. */
+  checks: z.array(checkResultSchema.extend({ fresh: z.boolean() })).max(100),
+  criteria: z.array(criterionSchema).max(50).optional(),
+  /** Times Roar sent the model back because the work was not established. */
+  gateCycles: z.number().int().nonnegative(),
+  runs: z.number().int().nonnegative(),
+  /** Success the reply's text claims that the evidence does not support. */
+  unsupportedClaims: z.array(z.string().max(300)).max(10).optional(),
+  /** Why parts could not be verified. */
+  notes: z.array(z.string().max(1000)).max(20).optional()
+})
+export type VerificationSummary = z.infer<typeof verificationSummarySchema>
+
+/**
+ * Roar's response when the model ended its turn with work that was not
+ * established: the checks it ran, if any, and the message sent back.
+ */
+export const verificationGateSchema = z.object({
+  cycle: z.number().int().min(1),
+  message: z.string().min(1).max(200_000),
+  run: verificationRunSchema.optional()
+})
+export type VerificationGate = z.infer<typeof verificationGateSchema>
+
 /* ───────────── Agent tool calls ───────────── */
 
 /** One tool invocation by the model. `output` is absent while the tool is still running. */
@@ -136,7 +307,9 @@ export const toolCallSchema = z.object({
   outputPath: z.string().max(4096).optional(),
   /** The model's context carries a note pointing at `outputPath` instead of `output`. */
   cleared: z.boolean().optional(),
-  durationMs: z.number().nonnegative().optional()
+  durationMs: z.number().nonnegative().optional(),
+  /** The verification this call ran or recorded (the verify tool, or a recognized check in run_command). */
+  verification: verificationRunSchema.optional()
 })
 export type ToolCall = z.infer<typeof toolCallSchema>
 
@@ -158,16 +331,21 @@ export const nativeTurnSchema = z.object({
 export type NativeTurnRecord = z.infer<typeof nativeTurnSchema>
 
 /**
- * A step of an agent reply that ended in tool calls: the text and reasoning the
- * model produced before calling them, then the calls with their results. The
- * reply's own `content` holds the text of the final step.
+ * A step of an agent reply: the text and reasoning the model produced, then
+ * either the tool calls it made with their results, or — when the model ended
+ * its turn with work that was not established — Roar's verification `gate`,
+ * whose message was sent back to it. The reply's own `content` holds the text
+ * of the final step.
  */
-export const agentRoundSchema = z.object({
-  text: z.string().max(4_000_000),
-  reasoning: z.string().max(4_000_000).optional(),
-  calls: z.array(toolCallSchema).min(1).max(1000),
-  native: nativeTurnSchema.optional()
-})
+export const agentRoundSchema = z
+  .object({
+    text: z.string().max(4_000_000),
+    reasoning: z.string().max(4_000_000).optional(),
+    calls: z.array(toolCallSchema).max(1000),
+    native: nativeTurnSchema.optional(),
+    gate: verificationGateSchema.optional()
+  })
+  .refine((round) => round.calls.length > 0 || round.gate !== undefined, 'A round holds tool calls or a verification gate.')
 export type AgentRound = z.infer<typeof agentRoundSchema>
 
 /**
@@ -207,7 +385,9 @@ export const messageSchema = z.object({
   finishDetail: z.string().max(2000).optional(),
   error: z.string().max(4000).optional(),
   durationMs: z.number().nonnegative().optional(),
-  firstTokenMs: z.number().nonnegative().optional()
+  firstTokenMs: z.number().nonnegative().optional(),
+  /** Assistant only, agent mode: what the evidence establishes about the reply's work. */
+  verification: verificationSummarySchema.optional()
 })
 export type Message = z.infer<typeof messageSchema>
 
@@ -286,6 +466,11 @@ export const settingsSchema = z.object({
   autoCompact: z.boolean(),
   /** Write a one-line recap of the session after each turn. */
   autoRecap: z.boolean(),
+  /**
+   * When an agent reply ends with changed code that no passing check covers,
+   * run the project's checks and send failures back to the model to fix.
+   */
+  verifyChanges: z.boolean(),
   /** `builtin` runs the SearXNG service that ships with Roar; `custom` uses `searxngUrl`. */
   searchBackend: searchBackendSchema,
   /** A SearXNG instance (with JSON output enabled) used when `searchBackend` is `custom`; empty falls back to the built-in sources. */
@@ -309,6 +494,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   agentByDefault: true,
   autoCompact: true,
   autoRecap: true,
+  verifyChanges: true,
   searchBackend: 'builtin',
   searxngUrl: ''
 }
@@ -336,7 +522,13 @@ export const agentRequestSchema = z.object({
   /** When the conversation started. Shown as the date, so the system prompt stays the same all conversation. */
   startedAt: z.number().optional(),
   /** Clear the oldest tool results from the model's context when a request nears the model's limit. Default true. */
-  manageContext: z.boolean().optional()
+  manageContext: z.boolean().optional(),
+  /**
+   * When the reply ends with changed code that no passing check covers, run the
+   * project's checks and send failures back to the model. Default true. The
+   * reply's verification status is reported either way.
+   */
+  verify: z.boolean().optional()
 })
 export type AgentRequest = z.infer<typeof agentRequestSchema>
 
@@ -373,14 +565,22 @@ export type ChatEvent = { requestId: string } & (
   | { type: 'usage'; usage: Usage }
   /** The text streamed since the last round ended in these tool calls; they run next. */
   | { type: 'round'; calls: Array<Pick<ToolCall, 'id' | 'name' | 'input'>>; native?: NativeTurnRecord }
-  | { type: 'tool_result'; id: string; output: string; isError: boolean; outputPath?: string; durationMs?: number }
+  | { type: 'tool_result'; id: string; output: string; isError: boolean; outputPath?: string; durationMs?: number; verification?: VerificationRun }
+  /**
+   * The model ended its turn with work that was not established. The text
+   * streamed since the last round, Roar's checks (if it ran any) and the
+   * message sent back to the model form one round; the next step starts empty.
+   */
+  | { type: 'gate'; cycle: number; message: string; run?: VerificationRun; native?: NativeTurnRecord }
+  /** What verification is doing right now, or null when it is idle. Not persisted. */
+  | { type: 'verify_status'; text: string | null }
   /**
    * Tool results the model's context no longer carries in full: each is now a
    * note naming the file that holds it. Estimated request tokens before and after.
    */
   | { type: 'context'; cleared: Array<ToolCallRef & { outputPath: string }>; tokensBefore: number; tokensAfter: number }
-  | { type: 'done'; finishReason: FinishReason; detail?: string; native?: NativeTurnRecord }
-  | { type: 'error'; message: string; status?: number }
+  | { type: 'done'; finishReason: FinishReason; detail?: string; native?: NativeTurnRecord; verification?: VerificationSummary }
+  | { type: 'error'; message: string; status?: number; verification?: VerificationSummary }
 )
 
 export const exportFormatSchema = z.enum(['markdown', 'json'])

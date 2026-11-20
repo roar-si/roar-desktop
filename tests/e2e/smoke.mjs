@@ -372,6 +372,82 @@ async function main() {
     await page.getByTestId('send-button').waitFor({ timeout: 20_000 })
     log('agent web tools fetched a page as Markdown, read a PDF and scraped a list in the main process')
 
+    // ── Verification: the reply's work is established by running the project's checks ──
+    const demo = join(projectDir, 'verify-demo')
+    await mkdir(join(demo, 'src'), { recursive: true })
+    await mkdir(join(demo, '.roar'), { recursive: true })
+    await writeFile(
+      join(demo, 'check.js'),
+      "const src = require('fs').readFileSync('src/calc.js', 'utf8')\nif (src.includes('BUG')) { console.log(' FAIL  calc > adds'); console.log('      Tests  1 failed | 1 passed (2)'); process.exit(1) }\nconsole.log('      Tests  2 passed (2)')\n"
+    )
+    await writeFile(join(demo, 'src', 'calc.js'), 'module.exports.add = (a, b) => a + b\n')
+    await writeFile(join(demo, '.roar', 'verify.json'), JSON.stringify({ checks: [{ name: 'test', kind: 'test', command: 'node check.js' }] }))
+    await page.getByTestId('new-chat').click()
+    await chooseModel(page, 'mock-gpt')
+    const broken = { name: 'write_file', input: { path: 'verify-demo/src/calc.js', content: 'module.exports.add = (a, b) => a - b // BUG\n' } }
+    const fixed = { name: 'write_file', input: { path: 'verify-demo/src/calc.js', content: 'module.exports.add = (a, b) => a + b\n' } }
+    await send(page, `repair: ${JSON.stringify([fixed])}\nagent: ${JSON.stringify([broken])}`)
+    const verificationPanel = page.getByTestId('message-list').getByTestId('verification-panel').last()
+    await verificationPanel.waitFor({ timeout: 90_000 })
+    assert((await verificationPanel.getAttribute('data-status')) === 'verified', `the repaired reply is marked verified (got ${await verificationPanel.getAttribute('data-status')})`)
+    const gateCard = page.getByTestId('message-list').getByTestId('verification-gate')
+    assert((await gateCard.count()) === 1, `one gate round is shown (got ${await gateCard.count()})`)
+    await gateCard.getByRole('button').first().click()
+    await gateCard.locator('[data-check="test"][data-check-status="failed"]').waitFor({ timeout: 10_000 })
+    await gateCard.getByText('calc > adds', { exact: false }).first().waitFor({ timeout: 10_000 })
+    await verificationPanel.getByRole('button').first().click()
+    await verificationPanel.locator('[data-check="test"][data-check-status="passed"]').waitFor({ timeout: 10_000 })
+    await page.screenshot({ path: join(artifacts, '10-verification.png') })
+    const gateRequest = mock.log.find(
+      (entry) => entry.protocol === 'openai' && entry.body.messages.some((message) => message.role === 'user' && String(message.content).startsWith('[Roar verification'))
+    )
+    assert(gateRequest && String(gateRequest.body.messages.at(-1).content).includes('calc > adds'), 'the failing evidence was sent back to the model')
+    assert((await readFile(join(demo, 'src', 'calc.js'), 'utf8')).includes('a + b'), 'the model repaired the file after the evidence came back')
+    await page.getByTestId('send-button').waitFor({ timeout: 20_000 })
+    log('verification ran the project check when the reply ended, sent the failure back, and marked the repaired reply verified')
+
+    // ── A browser probe through the real hidden-window inspector ──
+    await page.getByTestId('new-chat').click()
+    await chooseModel(page, 'mock-gpt')
+    const probe = {
+      name: 'verify',
+      input: {
+        path: 'verify-demo',
+        checks: [],
+        probes: [
+          { name: 'article page', url: `${mock.urls.web}/article`, browser: true, contains: 'Web fixture article', selector: 'article h1' },
+          { name: 'missing page', url: `${mock.urls.web}/missing`, browser: true }
+        ]
+      }
+    }
+    await send(page, `agent: ${JSON.stringify([probe])}`)
+    await waitForText(page, 'Tool said:', 60_000)
+    const verifyCard = page.locator('[data-tool="verify"]').last()
+    await verifyCard.getByRole('button').first().click()
+    await verifyCard.locator('[data-check="article page"][data-check-status="passed"]').waitFor({ timeout: 15_000 })
+    await verifyCard.locator('[data-check="missing page"][data-check-status="failed"]').waitFor({ timeout: 15_000 })
+    const probeRequest = mock.log.findLast((entry) => entry.protocol === 'openai' && entry.body.messages.some((message) => message.role === 'tool' && String(message.content).includes('article page')))
+    const probeOutput = String(probeRequest?.body.messages.find((message) => message.role === 'tool').content ?? '')
+    assert(probeOutput.includes('page "Web fixture article" loaded (HTTP 200) with no console errors; article h1 is present'), `the page probe passed in a real browser window: ${probeOutput.slice(0, 600)}`)
+    assert(probeOutput.includes('HTTP 404, expected a status below 400'), `the missing page failed its probe: ${probeOutput.slice(0, 600)}`)
+    const screenshotPath = /Screenshot: (.+\.png)/.exec(probeOutput)?.[1]?.trim()
+    assert(screenshotPath && screenshotPath.startsWith(join(userData, 'agent', 'outputs')), `a screenshot was saved with the conversation (got ${screenshotPath})`)
+    const png = await readFile(screenshotPath)
+    assert(png.length > 1000 && png.subarray(1, 4).toString('latin1') === 'PNG', 'the screenshot is a real PNG of the rendered page')
+    // Evidence opens from a reply only when it is a file the agent saved; anything else is refused.
+    const refusal = await page.evaluate(async (path) => {
+      try {
+        await window.roar.app.openEvidence(path)
+        return 'opened'
+      } catch (error) {
+        return String(error instanceof Error ? error.message : error)
+      }
+    }, join(projectDir, 'notes.txt'))
+    assert(refusal.includes('cannot be opened from here'), `a file outside the agent's output folder is refused (got: ${refusal})`)
+    await page.screenshot({ path: join(artifacts, '11-browser-probe.png') })
+    await page.getByTestId('send-button').waitFor({ timeout: 20_000 })
+    log('a browser probe loaded pages in a hidden window, checked status, content and console, and saved a screenshot')
+
     await page.getByTestId('agent-toggle').click()
     assert((await page.getByTestId('agent-toggle').getAttribute('aria-pressed')) === 'false', 'agent mode can be switched off per chat')
     await send(page, 'plain after toggle')

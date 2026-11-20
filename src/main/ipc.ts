@@ -1,4 +1,5 @@
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { isAbsolute, relative } from 'node:path'
 import { BrowserWindow, app, clipboard, dialog, ipcMain, nativeTheme, safeStorage, shell } from 'electron'
 import type { IpcMainInvokeEvent } from 'electron'
 import { z } from 'zod'
@@ -33,9 +34,13 @@ import type { ConfigStore } from './store/config'
 import type { ConversationStore } from './store/conversations'
 import { WorkspaceError, type WorkspaceManager } from './workspace'
 
+/** A verification log or screenshot that cannot be opened (gone, or not one the agent saved). */
+class EvidenceError extends Error {}
+
 /** Errors whose message is meant for the user and should not be logged as a fault. */
 function isExpected(error: unknown): boolean {
   return (
+    error instanceof EvidenceError ||
     error instanceof AttachmentError ||
     error instanceof WorkspaceError ||
     error instanceof AnalysisError ||
@@ -58,6 +63,8 @@ export interface IpcDependencies {
   workspace: WorkspaceManager
   previews: PreviewRegistry
   search: SearchDependency
+  /** The agent's output folder: verification logs and screenshots can be opened from there. */
+  agentOutputs?: string
   /** Called after settings are saved so dependent services can react. */
   onSettingsChanged?: (settings: AppSettings, patch: Partial<AppSettings>) => void
   getWindow: () => BrowserWindow | null
@@ -123,6 +130,16 @@ export function registerIpc(deps: IpcDependencies): void {
   handle(IPC.appOpenExternal, z.tuple([z.string().max(4096)]), ([url]) => openExternalSafely(url))
   handle(IPC.appOpenLogs, none, async () => {
     if (log.directory) await shell.openPath(log.directory)
+  })
+  handle(IPC.appOpenEvidence, z.tuple([z.string().min(1).max(4096)]), async ([path]) => {
+    // Only files the agent saved itself: the real path (links resolved) must be inside its output folder.
+    if (!deps.agentOutputs || !isAbsolute(path)) throw new EvidenceError('This file cannot be opened from here.')
+    const [base, target] = await Promise.all([realpath(deps.agentOutputs).catch(() => null), realpath(path).catch(() => null)])
+    if (!base || !target) throw new EvidenceError('The file no longer exists.')
+    const rel = relative(base, target)
+    if (rel === '' || rel.startsWith('..') || isAbsolute(rel) || !(await stat(target)).isFile()) throw new EvidenceError('This file cannot be opened from here.')
+    const failure = await shell.openPath(target)
+    if (failure) throw new EvidenceError(failure)
   })
   handle(IPC.appCopyText, z.tuple([z.string().max(10_000_000)]), ([text]) => clipboard.writeText(text))
   handle(IPC.appSetTheme, z.tuple([z.enum(['light', 'dark']), z.enum(['system', 'light', 'dark'])]), ([theme, source]) => {
