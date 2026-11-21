@@ -263,6 +263,7 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
             <div
               ref={panelRef}
               style={style}
+              data-overlay=""
               className={cn(
                 'no-drag fixed z-50 animate-pop-in rounded-xl border border-line bg-elevated shadow-pop',
                 className
@@ -372,6 +373,7 @@ export function Modal({
   return createPortal(
     <div
       className="no-drag fixed inset-0 z-40 flex animate-fade-in items-center justify-center bg-black/55 p-6 backdrop-blur-[3px]"
+      data-overlay=""
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) onClose()
       }}

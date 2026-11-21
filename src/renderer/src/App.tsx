@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { AgentsWorkbench } from './components/agents/AgentsWorkbench'
+import { BrowserDock } from './components/browser/BrowserDock'
 import { ApprovalDialog } from './components/ApprovalDialog'
 import { CommandPalette } from './components/CommandPalette'
 import { EditorWorkbench } from './components/editor/EditorWorkbench'
@@ -14,6 +15,7 @@ import { api, errorMessage, logError } from './lib/utils'
 import { findModel, flushLayout, listModelOptions, useApp } from './store/app'
 import { useChat } from './store/chat'
 import { useWorkspace } from './store/workspace'
+import { browserPane, onBrowserKey, useBrowser } from './store/browser'
 import { startWorkbench, workbench } from './store/workbench'
 
 function useTheme(): void {
@@ -52,7 +54,7 @@ function dialogOpen(): boolean {
  * on tiles, in the Editor on groups and tabs. Text inputs keep their own keys;
  * only chords with Ctrl (Cmd on macOS) are taken here.
  */
-function handleShortcut(event: KeyboardEvent): boolean {
+function handleShortcut(event: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' | 'key'>): boolean {
   const mod = event.ctrlKey || event.metaKey
   if (!mod || event.altKey) return false
   const app = useApp.getState()
@@ -80,6 +82,10 @@ function handleShortcut(event: KeyboardEvent): boolean {
   if (key === 'n' && !shift) {
     useChat.getState().newChat()
     if (mode === 'editor') workbench.toggleAgentPane(true)
+    return true
+  }
+  if (key === 'b' && shift) {
+    browserPane.toggle()
     return true
   }
   if (key === 'r' && shift) {
@@ -140,6 +146,18 @@ function useShortcuts(): void {
     window.addEventListener('keydown', onKey)
     // A change made just before the window closes is written straight away.
     window.addEventListener('pagehide', flushLayout)
+    // Keys pressed while a browser page has the keyboard: the app's own chords and the browser's.
+    onBrowserKey((key) => {
+      if (key.startsWith('app:')) {
+        const chord = key.slice(4)
+        const shiftKey = chord.startsWith('shift+')
+        handleShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey, key: shiftKey ? chord.slice(6) : chord })
+        return
+      }
+      const tab = useBrowser.getState().state?.activeTab ?? null
+      if (key === 'new-tab') void api.browser.newTab().catch((error) => logError('browser.newTab', error))
+      else if (key === 'close-tab' && tab) void api.browser.closeTab(tab).catch((error) => logError('browser.closeTab', error))
+    })
     const unsubscribe = api.onMenuCommand((command) => {
       if (command === 'new-chat') {
         useApp.getState().closeSettings()
@@ -229,7 +247,7 @@ export function App() {
       <div className="flex min-h-0 flex-1">
         {sidebarOpen ? <Sidebar /> : null}
         <main className="flex min-w-0 flex-1" aria-label={mode === 'agents' ? 'Agents' : 'Editor'}>
-          {mode === 'agents' ? <AgentsWorkbench /> : <EditorWorkbench />}
+          <BrowserDock>{mode === 'agents' ? <AgentsWorkbench /> : <EditorWorkbench />}</BrowserDock>
         </main>
         <PreviewPanel />
       </div>

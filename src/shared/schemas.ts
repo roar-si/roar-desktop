@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { browserApprovalSchema, browserProfileSchema, viewportSchema } from './browser'
 
 /**
  * Single source of truth for every structure that crosses the IPC boundary or
@@ -326,6 +327,17 @@ export type VerificationGate = z.infer<typeof verificationGateSchema>
 
 /* ───────────── Agent tool calls ───────────── */
 
+/** An image a tool call returned: a PNG or JPEG file in the agent's output folder. */
+function toolImageSchema() {
+  return z.object({
+    path: z.string().min(1).max(4096),
+    mimeType: z.enum(['image/png', 'image/jpeg']),
+    width: z.number().int().nonnegative().optional(),
+    height: z.number().int().nonnegative().optional()
+  })
+}
+export type ToolImage = z.infer<ReturnType<typeof toolImageSchema>>
+
 /** One tool invocation by the model. `output` is absent while the tool is still running. */
 export const toolCallSchema = z.object({
   id: z.string().min(1).max(256),
@@ -340,7 +352,12 @@ export const toolCallSchema = z.object({
   cleared: z.boolean().optional(),
   durationMs: z.number().nonnegative().optional(),
   /** The verification this call ran or recorded (the verify tool, or a recognized check in run_command). */
-  verification: verificationRunSchema.optional()
+  verification: verificationRunSchema.optional(),
+  /**
+   * Images the call returned (browser screenshots), saved in the agent's output
+   * folder. A model that accepts images is shown them with the result.
+   */
+  images: z.array(toolImageSchema()).max(8).optional()
 })
 export type ToolCall = z.infer<typeof toolCallSchema>
 
@@ -563,7 +580,20 @@ export const layoutSchema = z.object({
       agentOpen: z.boolean().catch(true),
       agentWidth: z.number().int().min(300).max(960).catch(420)
     })
-    .catch({ roots: [], activeRoot: null, groups: [{ tabs: [], active: 0 }], focusedGroup: 0, groupRatio: 0.5, agentOpen: true, agentWidth: 420 })
+    .catch({ roots: [], activeRoot: null, groups: [{ tabs: [], active: 0 }], focusedGroup: 0, groupRatio: 0.5, agentOpen: true, agentWidth: 420 }),
+  /** The browser pane, docked beside or below the workbench in both workbenches. */
+  browser: z
+    .object({
+      open: z.boolean().catch(false),
+      dock: z.enum(['right', 'bottom']).catch('right'),
+      /** Width when docked right, height when docked below, in pixels. */
+      size: z.number().int().min(240).max(2400).catch(560),
+      /** The inspector (console, network, elements) under the page. */
+      inspectorOpen: z.boolean().catch(false),
+      inspectorTab: z.enum(['console', 'network', 'design']).catch('console'),
+      inspectorHeight: z.number().int().min(120).max(1200).catch(240)
+    })
+    .catch({ open: false, dock: 'right', size: 560, inspectorOpen: false, inspectorTab: 'console', inspectorHeight: 240 })
 })
 export type Layout = z.infer<typeof layoutSchema>
 
@@ -619,7 +649,28 @@ export const settingsSchema = z.object({
   searxngUrl: z
     .string()
     .max(2048)
-    .refine((value) => value === '' || /^https?:\/\/[^\s/]+/i.test(value), 'Enter an http:// or https:// address, or leave it empty.')
+    .refine((value) => value === '' || /^https?:\/\/[^\s/]+/i.test(value), 'Enter an http:// or https:// address, or leave it empty.'),
+  /** Which browser and profile the browser pane and the agent use (see `browserProfileSchema`). */
+  browserProfile: browserProfileSchema.catch('roar'),
+  /**
+   * For the `chrome` profile: where the running browser listens, as
+   * `http://127.0.0.1:9222` or a `ws://` DevTools URL. Empty finds a Chrome,
+   * Edge, Brave or Chromium that has remote debugging turned on by itself.
+   */
+  browserEndpoint: z
+    .string()
+    .max(2048)
+    .refine((value) => value === '' || /^(https?|wss?):\/\/[^\s/]+/i.test(value), 'Enter an http:// or ws:// address, or leave it empty.'),
+  /** For the `chrome-roar` profile: the browser program to start. Empty finds an installed Chrome, Edge or Chromium. */
+  browserExecutable: z.string().max(4096).catch(''),
+  /** The agent may use the browser (its browser_* tools). */
+  browserAgent: z.boolean().catch(true),
+  /** When the agent's browser actions wait for approval: only sensitive ones, or every action that changes a page. */
+  browserApprovals: browserApprovalSchema.catch('sensitive'),
+  /** The page size the browser emulates. */
+  browserViewport: viewportSchema.catch({ preset: 'fill', width: 1280, height: 800 }),
+  /** The address a new tab opens. */
+  browserHome: z.string().max(2048).catch('about:blank')
 })
 export type AppSettings = z.infer<typeof settingsSchema>
 export const settingsPatchSchema = settingsSchema.partial()
@@ -645,7 +696,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   embeddingSource: 'local',
   embeddingProvider: null,
   indexExclusions: '',
-  searxngUrl: ''
+  searxngUrl: '',
+  browserProfile: 'roar',
+  browserEndpoint: '',
+  browserExecutable: '',
+  browserAgent: true,
+  browserApprovals: 'sensitive',
+  browserViewport: { preset: 'fill', width: 1280, height: 800 },
+  browserHome: 'about:blank'
 }
 
 export const chatRequestMessageSchema = z.object({
@@ -717,11 +775,11 @@ export type ChatRequest = z.infer<typeof chatRequestSchema>
 export const approvalRequestSchema = z.object({
   /** Identifies this question; the answer comes back through `chat:approve`. */
   id: z.string().min(1).max(128),
-  /** The tool that asked: currently always `run_command`. */
-  tool: z.enum(['run_command']),
-  /** The command exactly as the model wrote it. */
+  /** The tool that asked: a shell command, or an action in the browser. */
+  tool: z.enum(['run_command', 'browser']),
+  /** The command exactly as the model wrote it, or the browser action described in words. */
   command: z.string().max(20_000),
-  /** Where it would run. */
+  /** Where it would run: the command's folder, or the page's address. */
   cwd: z.string().max(4096),
   shell: z.string().max(64).optional(),
   /** Why it is held, one short phrase per matched risk. */
@@ -737,7 +795,7 @@ export type ChatEvent = { requestId: string } & (
   | { type: 'usage'; usage: Usage }
   /** The text streamed since the last round ended in these tool calls; they run next. */
   | { type: 'round'; calls: Array<Pick<ToolCall, 'id' | 'name' | 'input'>>; native?: NativeTurnRecord }
-  | { type: 'tool_result'; id: string; output: string; isError: boolean; outputPath?: string; durationMs?: number; verification?: VerificationRun }
+  | { type: 'tool_result'; id: string; output: string; isError: boolean; outputPath?: string; durationMs?: number; verification?: VerificationRun; images?: ToolImage[] }
   /**
    * The model ended its turn with work that was not established. The text
    * streamed since the last round, Roar's checks (if it ran any) and the

@@ -19,8 +19,10 @@ import {
   type StreamEmit,
   type StreamRequest,
   type ToolCallRequest,
-  type ToolResult
+  type ToolResult,
+  type ToolResultImage
 } from './providers/types'
+import type { ToolImage } from '@shared/schemas'
 import { AttachmentError, type AttachmentStore } from './store/attachments'
 import type { ConfigStore, ResolvedProvider } from './store/config'
 
@@ -114,8 +116,37 @@ export class ChatManager {
     return provider
   }
 
+  /**
+   * The bytes of images tool calls returned, for a model that accepts images.
+   * Only files in the agent's own output folder are read (a conversation can be
+   * imported, so its paths are not trusted); an image that is gone is left out.
+   */
+  private async toolImages(images: ToolImage[] | undefined, vision: boolean): Promise<ToolResultImage[] | undefined> {
+    if (!vision || !images || images.length === 0 || !this.agent) return undefined
+    const loaded: ToolResultImage[] = []
+    for (const image of images) {
+      const data = await this.agent.readToolImage(image.path).catch(() => null)
+      if (data) loaded.push({ mimeType: image.mimeType, data })
+    }
+    return loaded.length > 0 ? loaded : undefined
+  }
+
   private async normalize(provider: ResolvedProvider, request: ChatRequest, folded: ReadonlySet<string>): Promise<StreamRequest> {
     const messages: NormalizedMessage[] = []
+    const vision = provider.models.find((model) => model.id === request.modelId)?.vision === true
+    const images = new Map<string, ToolResultImage[]>()
+    if (request.agent) {
+      for (const message of request.messages) {
+        if (message.id !== undefined && folded.has(message.id)) continue
+        for (const round of message.role === 'assistant' ? (message.rounds ?? []) : []) {
+          for (const call of round.calls) {
+            if (call.cleared || !call.images) continue
+            const loaded = await this.toolImages(call.images, vision)
+            if (loaded) images.set(call.id, loaded)
+          }
+        }
+      }
+    }
     for (const message of request.messages) {
       // A folded message is represented by its summary in the system prompt.
       if (message.id !== undefined && folded.has(message.id)) continue
@@ -154,7 +185,8 @@ export class ChatManager {
             isError: call.output === undefined || call.isError === true,
             ...(message.id !== undefined ? { ref: { messageId: message.id, round: roundIndex, call: callIndex } } : {}),
             ...(call.outputPath ? { outputPath: call.outputPath } : {}),
-            ...(call.cleared && call.outputPath ? { cleared: true } : {})
+            ...(call.cleared && call.outputPath ? { cleared: true } : {}),
+            ...(images.has(call.id) ? { images: images.get(call.id) } : {})
           }))
         })
       })
@@ -317,7 +349,8 @@ export class ChatManager {
           resultLimit: limit,
           verifyGate: enforce,
           scope: policy.scope,
-          confirmDestructive: policy.confirmDestructive
+          confirmDestructive: policy.confirmDestructive,
+          ...(agent.browserEnabled() ? { browser: { profile: settings.browserProfile, approvals: settings.browserApprovals } } : {})
         })
         agentPrompt = prompt
         agent.codebase?.prepare(session.cwd)
@@ -402,7 +435,7 @@ export class ChatManager {
           ...(result.native ? { native: result.native } : {})
         })
         input.messages.push({ role: 'assistant', content: turnText, attachments: [], toolCalls: calls, native: result.native })
-        const results = await this.runTools(agent, calls, round, toolContext, requestId, send, instructions ? (call) => this.instructionNote(instructions!, call, toolContext.cwd) : undefined)
+        const results = await this.runTools(agent, calls, round, toolContext, requestId, send, input.model?.vision === true, instructions ? (call) => this.instructionNote(instructions!, call, toolContext.cwd) : undefined)
         toolCalls += results.length
         if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError')
         input.messages.push({ role: 'tool', results })
@@ -586,6 +619,8 @@ export class ChatManager {
     context: ToolContext,
     requestId: string,
     send: (event: ChatEvent) => void,
+    /** The model accepts images, so images a tool returned are sent with its result. */
+    vision: boolean,
     /** A note to add to a call's result (newly applying project instructions). */
     noteFor?: (call: ToolCallRequest) => string | null
   ): Promise<ToolResult[]> {
@@ -614,7 +649,8 @@ export class ChatManager {
       const evidence = outcome.verification ?? recognized
       const durationMs = Date.now() - started
       const outputPath = outcome.outputPath
-      results[index] = { id: call.id, name: call.name, output: outcome.output, isError: outcome.isError, ref: { round, call: index }, ...(outputPath ? { outputPath } : {}) }
+      const images = await this.toolImages(outcome.images, vision)
+      results[index] = { id: call.id, name: call.name, output: outcome.output, isError: outcome.isError, ref: { round, call: index }, ...(outputPath ? { outputPath } : {}), ...(images ? { images } : {}) }
       send({
         requestId,
         type: 'tool_result',
@@ -623,7 +659,8 @@ export class ChatManager {
         isError: outcome.isError,
         durationMs,
         ...(outputPath ? { outputPath } : {}),
-        ...(evidence ? { verification: evidence } : {})
+        ...(evidence ? { verification: evidence } : {}),
+        ...(outcome.images && outcome.images.length > 0 ? { images: outcome.images } : {})
       })
       // An audit line per call: which tool, how it ended, how long, how much. Never its content.
       this.log.info(

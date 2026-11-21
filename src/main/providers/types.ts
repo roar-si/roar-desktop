@@ -34,6 +34,21 @@ export interface ToolResult {
   outputPath?: string
   /** `output` is the note that stands in for a result cleared from the context. */
   cleared?: boolean
+  /**
+   * Images the tool returned (browser screenshots). Only set when the model
+   * accepts images; never sent for a cleared result.
+   */
+  images?: ToolResultImage[]
+}
+
+export interface ToolResultImage {
+  mimeType: 'image/png' | 'image/jpeg'
+  data: Buffer
+}
+
+/** The images of a result that the request carries: none once the result was cleared. */
+export function resultImages(result: ToolResult): ToolResultImage[] {
+  return result.cleared ? [] : (result.images ?? [])
 }
 
 /**

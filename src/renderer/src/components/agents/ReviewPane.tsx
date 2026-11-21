@@ -9,6 +9,7 @@ import { useWorkbenchUi, workbench } from '@/store/workbench'
 import { AgentPlan } from '../AgentPlan'
 import { pendingOf } from '../SessionStatus'
 import { FileReview } from '../review/FileReview'
+import { TurnBrowser } from '../browser/TurnBrowser'
 import { ICONS, LABELS, formatDuration, summary } from '../ToolCalls'
 import { Button, IconButton } from '../ui'
 
@@ -85,6 +86,7 @@ function Changes({ session }: { session: string }) {
                     </>
                   ) : null}
                 </div>
+                <TurnBrowser message={conversation?.messages[turn.messageId]} />
                 <div className="flex flex-col gap-1">
                   {turn.files.map((file) => (
                     <FileReview key={file.path} target={{ session, messageId: turn.messageId, reviewId: turn.reviewId, file }} />
@@ -189,6 +191,7 @@ function ActivityList({ session }: { session: string }) {
         </div>
       ))}
       <AgentPlan rounds={rounds} live={requestId !== undefined} />
+      <TurnBrowser message={assistant} />
       {calls.length > 0 ? (
         <div className="flex flex-col">
           {calls.map((call) => (

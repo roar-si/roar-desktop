@@ -23,6 +23,7 @@ import type {
   WorkspaceRoot,
   WorkspaceSearchHit
 } from './schemas'
+import type { BrowserCapture, BrowserEvent, BrowserInput, BrowserState, ConsoleEntry, ElementInfo, NetworkDetail, NetworkEntry, SourceLocation } from './browser'
 
 export const IPC = {
   appInfo: 'app:info',
@@ -91,6 +92,36 @@ export const IPC = {
   chatRevertPart: 'chat:revert-part',
   chatEvent: 'chat:event',
   previewCreate: 'preview:create',
+  browserState: 'browser:state',
+  browserConnect: 'browser:connect',
+  browserNewTab: 'browser:new-tab',
+  browserCloseTab: 'browser:close-tab',
+  browserActivate: 'browser:activate',
+  browserNavigate: 'browser:navigate',
+  browserHistoryStep: 'browser:history-step',
+  browserReload: 'browser:reload',
+  browserStop: 'browser:stop',
+  browserSetBounds: 'browser:set-bounds',
+  browserCapture: 'browser:capture',
+  browserReadCapture: 'browser:read-capture',
+  browserConsole: 'browser:console',
+  browserClearConsole: 'browser:clear-console',
+  browserNetwork: 'browser:network',
+  browserNetworkDetail: 'browser:network-detail',
+  browserResponseBody: 'browser:response-body',
+  browserClearNetwork: 'browser:clear-network',
+  browserPick: 'browser:pick',
+  browserHighlight: 'browser:highlight',
+  browserInspect: 'browser:inspect',
+  browserSource: 'browser:source',
+  browserCss: 'browser:css',
+  browserInput: 'browser:input',
+  browserExternalTabs: 'browser:external-tabs',
+  browserAdopt: 'browser:adopt',
+  browserSuggestions: 'browser:suggestions',
+  browserClearData: 'browser:clear-data',
+  browserDevTools: 'browser:devtools',
+  browserEvent: 'browser:event',
   menuCommand: 'menu:command'
 } as const
 
@@ -274,6 +305,47 @@ export interface RoarApi {
   }
   preview: {
     create(html: string): Promise<string>
+  }
+  browser: {
+    state(): Promise<BrowserState>
+    /** Connects in the configured profile (or retries a failed connection). */
+    connect(): Promise<BrowserState>
+    newTab(url?: string): Promise<string>
+    closeTab(tabId: string): Promise<void>
+    activate(tabId: string): Promise<void>
+    /** Opens what the user typed: an address, a bare host, or words to search for. */
+    navigate(tabId: string | null, input: string): Promise<void>
+    historyStep(tabId: string | null, step: -1 | 1): Promise<void>
+    reload(tabId: string | null, ignoreCache?: boolean): Promise<void>
+    stop(tabId: string | null): Promise<void>
+    /** Where the page area is (window CSS pixels) and whether it can be seen. */
+    setBounds(bounds: { x: number; y: number; width: number; height: number } | null, visible: boolean): Promise<void>
+    capture(tabId: string | null, fullPage: boolean): Promise<BrowserCapture>
+    /** A screenshot as a data URL (Roar's captures and the agent's screenshots only). */
+    readCapture(path: string): Promise<string>
+    console(tabId: string | null): Promise<ConsoleEntry[]>
+    clearConsole(tabId: string | null): Promise<void>
+    network(tabId: string | null): Promise<NetworkEntry[]>
+    networkDetail(tabId: string | null, requestId: string): Promise<NetworkDetail | null>
+    responseBody(tabId: string | null, requestId: string): Promise<{ text: string; base64: boolean; truncated: boolean; size: number } | null>
+    clearNetwork(tabId: string | null): Promise<void>
+    pick(on: boolean): Promise<void>
+    highlight(selector: string | null): Promise<void>
+    /** An element by selector, with the CSS rules that apply to it. */
+    inspect(selector: string): Promise<{ element: ElementInfo; rules: Array<{ selector: string; source: string; declarations: string[] }> }>
+    /** Where an element is defined in a workspace's source. */
+    source(element: ElementInfo, rootId: string): Promise<SourceLocation[]>
+    /** Adds CSS to the active page for an experiment, or with null removes every experiment. Returns the experiments active. */
+    css(css: string | null): Promise<number>
+    input(event: BrowserInput): Promise<void>
+    /** The user's own tabs in an attached browser, which Roar does not see until one is brought in. */
+    externalTabs(): Promise<Array<{ targetId: string; title: string; url: string }>>
+    adopt(targetId: string): Promise<string>
+    suggestions(query: string): Promise<Array<{ url: string; title: string; visitedAt: number }>>
+    /** Clears cookies, storage, cache and history of Roar's browser profile. */
+    clearData(): Promise<void>
+    devTools(tabId: string | null): Promise<void>
+    onEvent(listener: (event: BrowserEvent) => void): () => void
   }
   /** Commands from the native application menu ("new-chat", "settings"). */
   onMenuCommand(listener: (command: string) => void): () => void

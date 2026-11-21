@@ -3,6 +3,7 @@ import Anthropic from '@anthropic-ai/sdk'
 import type { FinishReason, ModelInfo, ReasoningEffort } from '@shared/schemas'
 import { asRecord, tokenCount } from './http'
 import {
+  resultImages,
   ProviderError,
   nativeFor,
   nativeTurn,
@@ -80,12 +81,23 @@ function toMessageParam(message: NormalizedMessage, native: NativeTurn | undefin
     return {
       role: 'user',
       content: message.results.map(
-        (result): Anthropic.ToolResultBlockParam => ({
-          type: 'tool_result',
-          tool_use_id: result.id,
-          content: result.output.length > 0 ? result.output : '(no output)',
-          ...(result.isError ? { is_error: true } : {})
-        })
+        (result): Anthropic.ToolResultBlockParam => {
+          const text = result.output.length > 0 ? result.output : '(no output)'
+          const images = resultImages(result)
+          return {
+            type: 'tool_result',
+            tool_use_id: result.id,
+            // Images travel inside the result itself, after its text.
+            content:
+              images.length === 0
+                ? text
+                : [
+                    { type: 'text', text },
+                    ...images.map((image): Anthropic.ImageBlockParam => ({ type: 'image', source: { type: 'base64', media_type: image.mimeType, data: image.data.toString('base64') } }))
+                  ],
+            ...(result.isError ? { is_error: true } : {})
+          }
+        }
       )
     }
   }

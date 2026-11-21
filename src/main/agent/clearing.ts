@@ -1,5 +1,8 @@
 import { clearedToolOutput, estimateTextTokens } from '@shared/context'
-import type { NormalizedMessage, StreamRequest, ToolResult } from '../providers/types'
+import { resultImages, type NormalizedMessage, type StreamRequest, type ToolResult } from '../providers/types'
+
+/** What one image in a request is counted as (a screenshot costs roughly this much on current models). */
+export const IMAGE_TOKENS = 1_600
 
 /**
  * Tool-result clearing: the lightest form of context compaction. An agent run
@@ -33,7 +36,7 @@ function safeJson(value: unknown): string {
 
 function messageTokens(message: NormalizedMessage): number {
   if (message.role === 'tool') {
-    return message.results.reduce((sum, result) => sum + 8 + estimateTextTokens(result.name) + estimateTextTokens(result.output), 0)
+    return message.results.reduce((sum, result) => sum + 8 + estimateTextTokens(result.name) + estimateTextTokens(result.output) + resultImages(result).length * IMAGE_TOKENS, 0)
   }
   let tokens = 4
   // A native turn holds everything the provider will be sent back (reasoning included).
@@ -98,7 +101,9 @@ export async function clearOldToolResults(request: StreamRequest, options: Clear
   for (const turn of eligibleTurns) {
     for (const result of turn.results) {
       if (estimate <= options.target) break
-      if (!result.ref || result.cleared || result.output.length < minChars) continue
+      const images = resultImages(result).length
+      // A short result is still worth clearing when it carries images.
+      if (!result.ref || result.cleared || (result.output.length < minChars && images === 0)) continue
       let path = result.outputPath
       if (!path) {
         try {
@@ -109,7 +114,7 @@ export async function clearOldToolResults(request: StreamRequest, options: Clear
         }
       }
       const note = clearedToolOutput(path)
-      estimate -= estimateTextTokens(result.output) - estimateTextTokens(note)
+      estimate -= estimateTextTokens(result.output) - estimateTextTokens(note) + images * IMAGE_TOKENS
       result.output = note
       result.outputPath = path
       result.cleared = true

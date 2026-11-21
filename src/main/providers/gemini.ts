@@ -12,6 +12,7 @@ import {
 } from './http'
 import { parseSse } from './sse'
 import {
+  resultImages,
   ProviderError,
   nativeFor,
   nativeTurn,
@@ -47,15 +48,17 @@ function withCallId(record: Json, id: string): Json {
 
 function toContent(message: NormalizedMessage, native: NativeTurn | undefined): Json {
   if (message.role === 'tool') {
-    return {
-      role: 'user',
-      parts: message.results.map((result) => ({
-        functionResponse: withCallId(
-          { name: result.name, response: result.isError ? { error: result.output } : { output: result.output } },
-          result.id
-        )
-      }))
+    const parts: Json[] = message.results.map((result) => ({
+      functionResponse: withCallId(
+        { name: result.name, response: result.isError ? { error: result.output } : { output: result.output } },
+        result.id
+      )
+    }))
+    // Images a tool returned follow the responses in the same turn, as inline data.
+    for (const result of message.results) {
+      for (const image of resultImages(result)) parts.push({ inlineData: { mimeType: image.mimeType, data: image.data.toString('base64') } })
     }
+    return { role: 'user', parts }
   }
   // Parts go back exactly as received: thought signatures must not be moved or merged.
   if (native) return { role: 'model', parts: native.data as Json[] }

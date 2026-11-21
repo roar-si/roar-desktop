@@ -8,6 +8,7 @@ import {
   Maximize2,
   CornerDownLeft,
   FolderOpen,
+  Globe,
   FolderPlus,
   MessageSquare,
   Moon,
@@ -28,6 +29,7 @@ import { useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { useWorkspace } from '@/store/workspace'
 import { workbench } from '@/store/workbench'
+import { browserPane } from '@/store/browser'
 import { Kbd, Modal } from './ui'
 
 interface Command {
@@ -124,6 +126,16 @@ function Palette() {
       { id: 'analyze-file', label: 'Analyze a file (static)', icon: <ScanSearch className="size-4" />, section: 'Actions', run: () => void workspace.pickAndAnalyze() },
       { id: 'analyze-folder', label: 'Analyze a project folder', icon: <Boxes className="size-4" />, section: 'Actions', run: () => void workspace.pickFolderAndAnalyze() },
       { id: 'settings', label: 'Open settings', hint: 'Ctrl ,', icon: <Settings className="size-4" />, section: 'Actions', run: () => app.openSettings('general') },
+      { id: 'browser', label: layout.browser.open ? 'Hide the browser' : 'Show the browser', hint: 'Ctrl Shift B', icon: <Globe className="size-4" />, section: 'Actions', run: () => browserPane.toggle() },
+      { id: 'browser-tab', label: 'Browser: new tab', icon: <Globe className="size-4" />, section: 'Actions', run: () => {
+        browserPane.toggle(true)
+        void api.browser.newTab().catch((error) => logError('browser.newTab', error))
+      } },
+      { id: 'browser-dock', label: layout.browser.dock === 'right' ? 'Browser: dock below' : 'Browser: dock to the right', icon: <Globe className="size-4" />, section: 'Actions', run: () => {
+        browserPane.toggle(true)
+        browserPane.setDock(layout.browser.dock === 'right' ? 'bottom' : 'right')
+      } },
+      { id: 'browser-settings', label: 'Browser settings', icon: <Globe className="size-4" />, section: 'Actions', run: () => app.openSettings('browser') },
       { id: 'providers', label: 'Manage providers and models', icon: <Plug className="size-4" />, section: 'Actions', run: () => app.openSettings('providers') },
       {
         id: 'theme',

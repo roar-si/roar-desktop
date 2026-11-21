@@ -1,0 +1,158 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createServer, type Server } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_SETTINGS, type AppSettings } from '../../src/shared/schemas'
+
+/**
+ * The browser manager's lifecycle with Electron replaced by the little it
+ * uses: embedded views whose debugger answers like a blank page, and sessions.
+ */
+
+vi.mock('electron', () => {
+  class FakeContents {
+    url = 'about:blank'
+    destroyed = false
+    listeners: Record<string, Array<(...args: unknown[]) => void>> = {}
+    debugger = {
+      attached: false,
+      isAttached: () => this.debugger.attached,
+      attach: () => {
+        this.debugger.attached = true
+      },
+      detach: () => {
+        this.debugger.attached = false
+      },
+      messages: [] as Array<(...args: unknown[]) => void>,
+      on: (event: string, listener: (...args: unknown[]) => void) => {
+        if (event === 'message') this.debugger.messages.push(listener)
+      },
+      sendCommand: async (method: string, params: Record<string, unknown>) => {
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'MAIN', url: this.url } } }
+        if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1, url: this.url, title: '' }] }
+        if (method === 'Page.navigate') {
+          this.url = String(params['url'])
+          // The page reports its navigation, as Chromium does.
+          setTimeout(() => {
+            for (const listener of this.debugger.messages) listener({}, 'Page.frameNavigated', { frame: { id: 'MAIN', url: this.url } })
+          }, 5)
+          return { frameId: 'MAIN' }
+        }
+        return {}
+      }
+    }
+    loadURL = async () => undefined
+    setWindowOpenHandler = () => undefined
+    on = (event: string, listener: (...args: unknown[]) => void) => {
+      ;(this.listeners[event] ??= []).push(listener)
+    }
+    once = this.on
+    isDestroyed = () => this.destroyed
+    close = () => {
+      this.destroyed = true
+    }
+    openDevTools = () => undefined
+  }
+  class WebContentsView {
+    webContents = new FakeContents()
+    setBackgroundColor() {}
+    setVisible() {}
+    setBounds() {}
+  }
+  const session = {
+    fromPartition: () => ({
+      setPermissionRequestHandler: () => undefined,
+      setPermissionCheckHandler: () => undefined,
+      getUserAgent: () => 'Mozilla/5.0 Chrome/140 Electron/45.0.0 roar/1.0.0',
+      setUserAgent: () => undefined,
+      webRequest: { onBeforeRequest: () => undefined },
+      on: () => undefined,
+      clearStorageData: async () => undefined,
+      clearCache: async () => undefined
+    })
+  }
+  return { WebContentsView, session, default: { WebContentsView, session } }
+})
+
+const { BrowserManager } = await import('../../src/main/browser/manager')
+
+const silent = { debug() {}, info() {}, warn() {}, error() {} }
+const window = { isDestroyed: () => false, contentView: { addChildView: () => undefined, removeChildView: () => undefined }, webContents: { getZoomFactor: () => 1 } }
+
+let dir = ''
+let settings: AppSettings
+
+function manager() {
+  return new BrowserManager({ dataDir: dir, log: silent, fetch: globalThis.fetch, settings: () => settings, getWindow: () => window as never, emit: () => undefined })
+}
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'roar-manager-'))
+  settings = { ...DEFAULT_SETTINGS }
+})
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true })
+})
+
+describe('BrowserManager', () => {
+  it("keeps the saved tabs through a reset and reopens them on the next connection", async () => {
+    const browser = manager()
+    await browser.newTab('https://a.example/')
+    await browser.newTab('https://b.example/')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // A reset in the same profile (the executable or address setting changed).
+    await browser.reset()
+    expect(browser.state().tabs).toEqual([])
+    // Closing the tabs during the reset must not overwrite the saved session a moment later.
+    await new Promise((resolve) => setTimeout(resolve, 1_300))
+    const saved = JSON.parse(await readFile(join(dir, 'session.json'), 'utf8')) as { tabs: string[] }
+    expect(saved.tabs).toEqual(['https://a.example/', 'https://b.example/'])
+    await browser.ready()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(browser.state().tabs.map((tab) => tab.url)).toEqual(['https://a.example/', 'https://b.example/'])
+    await browser.dispose()
+  })
+
+  it('keeps the saved tabs when Roar quits', async () => {
+    const browser = manager()
+    await browser.newTab('https://c.example/')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    await browser.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 1_300))
+    expect((JSON.parse(await readFile(join(dir, 'session.json'), 'utf8')) as { tabs: string[] }).tabs).toEqual(['https://c.example/'])
+  })
+
+  describe('a reset while connecting', () => {
+    let server: Server | null = null
+    afterEach(async () => {
+      await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()))
+      server = null
+    })
+
+    it('abandons the old attempt: no stale connection, and the new profile owns the state', async () => {
+      let answer: (() => void) | null = null
+      server = createServer((_request, response) => {
+        // The browser answers only after the user has switched profiles.
+        answer = () => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/x' }))
+      })
+      await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
+      settings = { ...settings, browserProfile: 'chrome', browserEndpoint: `http://127.0.0.1:${(server.address() as { port: number }).port}` }
+      const browser = manager()
+      const attempt = browser.ready()
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(browser.state().connection.state).toBe('connecting')
+
+      settings = { ...settings, browserProfile: 'roar' }
+      await browser.reset()
+      answer!()
+      await expect(attempt).rejects.toThrow(/settings changed while connecting/)
+      expect(browser.state()).toMatchObject({ profile: 'roar', connection: { state: 'idle' }, mirrored: false })
+
+      // The new profile connects normally.
+      await browser.ready()
+      expect(browser.state().connection.state).toBe('ready')
+      await browser.dispose()
+    })
+  })
+})

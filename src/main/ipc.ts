@@ -36,6 +36,11 @@ import { AttachmentError, type AttachmentStore } from './store/attachments'
 import type { ConfigStore } from './store/config'
 import type { ConversationStore } from './store/conversations'
 import { WorkspaceError, type WorkspaceManager } from './workspace'
+import { browserInputSchema } from '@shared/browser'
+import type { BrowserManager } from './browser/manager'
+import { maskBody, maskHeaders, maskUrl, userUrl } from './browser/policy'
+import { findSource } from './browser/source'
+import { TabError } from './browser/tab'
 
 /** A verification log or screenshot that cannot be opened (gone, or not one the agent saved). */
 class EvidenceError extends Error {}
@@ -51,7 +56,8 @@ function isExpected(error: unknown): boolean {
     error instanceof AttachmentError ||
     error instanceof WorkspaceError ||
     error instanceof AnalysisError ||
-    error instanceof SearchServiceError
+    error instanceof SearchServiceError ||
+    error instanceof TabError
   )
 }
 
@@ -71,6 +77,8 @@ export interface IpcDependencies {
   previews: PreviewRegistry
   search: SearchDependency
   codebase: CodebaseService
+  /** The integrated browser. */
+  browser?: BrowserManager
   /** The agent's output folder: verification logs and screenshots can be opened from there. */
   agentOutputs?: string
   /** Called after settings are saved so dependent services can react. */
@@ -395,4 +403,107 @@ export function registerIpc(deps: IpcDependencies): void {
   )
 
   handle(IPC.previewCreate, z.tuple([z.string().max(5_000_000)]), ([html]) => previews.create(html))
+
+  registerBrowser(handle, deps)
+}
+
+/** The browser pane's calls. Every one names a tab Roar opened, or the active tab with null. */
+type Handle = <Schema extends z.ZodTuple>(channel: string, schema: Schema, handler: (args: z.infer<Schema>, event: IpcMainInvokeEvent) => unknown) => void
+
+function registerBrowser(on: Handle, deps: IpcDependencies): void {
+  const browser = deps.browser
+  if (!browser) return
+  const tabId = z.string().min(1).max(64).nullable()
+  const none = z.tuple([])
+  const rect = z.object({ x: z.number().finite(), y: z.number().finite(), width: z.number().finite().min(0).max(20_000), height: z.number().finite().min(0).max(20_000) })
+  const elementSchema = z.object({
+    selector: z.string().max(4000),
+    tag: z.string().max(100),
+    id: z.string().max(500).optional(),
+    classes: z.array(z.string().max(500)).max(50),
+    attributes: z.record(z.string().max(200), z.string().max(1000)),
+    role: z.string().max(100).optional(),
+    name: z.string().max(500).optional(),
+    text: z.string().max(1000),
+    box: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }),
+    styles: z.record(z.string().max(100), z.string().max(1000)),
+    components: z.array(z.string().max(200)).max(20),
+    source: z.array(z.object({ file: z.string().max(4096), line: z.number().int().optional(), column: z.number().int().optional(), via: z.enum(['react', 'vue', 'svelte', 'workspace']), match: z.string().max(500).optional() })).max(20).optional()
+  })
+
+  on(IPC.browserState, none, () => browser.state())
+  on(IPC.browserConnect, none, async () => {
+    if (browser.state().connection.state === 'failed') await browser.reset()
+    await browser.ready().catch(() => undefined)
+    return browser.state()
+  })
+  on(IPC.browserNewTab, z.tuple([z.string().max(8192).nullable()]), async ([url]) => {
+    // A new tab the user opens starts at the new tab page from Settings → Browser.
+    const home = deps.config.getSettings().browserHome.trim()
+    const target = url ? userUrl(url) : home && home !== 'about:blank' ? userUrl(home) : null
+    if (target && /^javascript:/i.test(target)) throw new TabError('Scripts cannot be run from an address.')
+    return (await browser.newTab(target)).id
+  })
+  on(IPC.browserCloseTab, z.tuple([z.string().min(1).max(64)]), ([id]) => browser.closeTab(id))
+  on(IPC.browserActivate, z.tuple([z.string().min(1).max(64)]), ([id]) => browser.activate(id))
+  on(IPC.browserNavigate, z.tuple([tabId, z.string().max(8192)]), async ([id, input]) => {
+    const url = userUrl(input)
+    // The user's own typing may open any address the browser can; scripts are not run from the address bar.
+    if (/^javascript:/i.test(url)) throw new TabError('Scripts cannot be run from the address bar.')
+    if (!browser.hasTabs()) await browser.newTab(null)
+    void browser.withTab(id, (tab) => tab.navigate(url)).catch((error) => log.debug('Navigation failed', error))
+  })
+  on(IPC.browserHistoryStep, z.tuple([tabId, z.union([z.literal(-1), z.literal(1)])]), ([id, step]) => void browser.withTab(id, (tab) => (step < 0 ? tab.goBack() : tab.goForward())).catch(() => undefined))
+  on(IPC.browserReload, z.tuple([tabId, z.boolean()]), ([id, ignoreCache]) => void browser.withTab(id, (tab) => tab.reload(ignoreCache)).catch(() => undefined))
+  on(IPC.browserStop, z.tuple([tabId]), ([id]) => browser.tab(id).stop())
+  on(IPC.browserSetBounds, z.tuple([rect.nullable(), z.boolean()]), ([bounds, visible]) => browser.setBounds(bounds, visible))
+  on(IPC.browserCapture, z.tuple([tabId, z.boolean()]), ([id, fullPage]) => browser.capture(id, fullPage))
+  on(IPC.browserReadCapture, z.tuple([z.string().min(1).max(4096)]), ([path]) => browser.readCapture(path, deps.agentOutputs))
+  on(IPC.browserConsole, z.tuple([tabId]), ([id]) => (browser.hasTabs() ? browser.tab(id).consoleSince(0) : []))
+  on(IPC.browserClearConsole, z.tuple([tabId]), ([id]) => browser.tab(id).clearConsole())
+  on(IPC.browserNetwork, z.tuple([tabId]), ([id]) => (browser.hasTabs() ? browser.tab(id).networkEntries() : []))
+  on(IPC.browserNetworkDetail, z.tuple([tabId, z.string().min(1).max(200)]), ([id, requestId]) => {
+    const detail = browser.tab(id).networkDetail(requestId)
+    // Credentials stay hidden in the pane too: the values never leave the main process.
+    return detail
+      ? {
+          ...detail,
+          requestHeaders: maskHeaders(detail.requestHeaders),
+          responseHeaders: maskHeaders(detail.responseHeaders),
+          ...(detail.requestBody ? { requestBody: maskBody(detail.requestBody) } : {}),
+          ...(detail.initiator ? { initiator: maskUrl(detail.initiator) } : {})
+        }
+      : null
+  })
+  on(IPC.browserResponseBody, z.tuple([tabId, z.string().min(1).max(200)]), ([id, requestId]) => browser.tab(id).responseBody(requestId))
+  on(IPC.browserClearNetwork, z.tuple([tabId]), ([id]) => browser.tab(id).clearNetwork())
+  on(IPC.browserPick, z.tuple([z.boolean()]), ([enabled]) => browser.setPicking(enabled))
+  on(IPC.browserHighlight, z.tuple([z.string().max(4000).nullable()]), async ([selector]) => {
+    if (!browser.hasTabs()) return
+    const tab = browser.tab()
+    await tab.highlight(selector ? await tab.nodeForSelector(selector) : null)
+  })
+  on(IPC.browserInspect, z.tuple([z.string().min(1).max(4000)]), ([selector]) =>
+    browser.withTab(null, async (tab) => {
+      const { resolved, info } = await tab.facts({ selector })
+      const { facts: _facts, ...element } = info
+      return { element, rules: await tab.matchedRules(resolved.backendNodeId).catch(() => []) }
+    })
+  )
+  on(IPC.browserSource, z.tuple([elementSchema, z.string().min(1).max(128)]), ([element, rootId]) => findSource(element, deps.workspace.root(rootId).path))
+  on(IPC.browserCss, z.tuple([z.string().max(100_000).nullable()]), ([css]) =>
+    browser.withTab(null, async (tab) => {
+      if (css === null) {
+        await tab.resetCss()
+        return 0
+      }
+      return tab.applyCss(css)
+    })
+  )
+  on(IPC.browserInput, z.tuple([browserInputSchema]), ([event]) => browser.input(event))
+  on(IPC.browserExternalTabs, none, () => browser.externalTabs())
+  on(IPC.browserAdopt, z.tuple([z.string().min(1).max(128)]), ([targetId]) => browser.adopt(targetId))
+  on(IPC.browserSuggestions, z.tuple([z.string().max(500)]), ([query]) => browser.suggestions(query))
+  on(IPC.browserClearData, none, () => browser.clearBrowsingData())
+  on(IPC.browserDevTools, z.tuple([tabId]), ([id]) => browser.openDevTools(id))
 }

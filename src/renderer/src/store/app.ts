@@ -13,7 +13,7 @@ import {
 } from '@shared/schemas'
 import { api, errorMessage, logError, uid } from '@/lib/utils'
 
-export type SettingsTab = 'general' | 'codebase' | 'providers' | 'personas' | 'data' | 'about'
+export type SettingsTab = 'general' | 'codebase' | 'browser' | 'providers' | 'personas' | 'data' | 'about'
 
 export interface Toast {
   id: string

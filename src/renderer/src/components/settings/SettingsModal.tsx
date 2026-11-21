@@ -1,4 +1,4 @@
-import { Database, FolderOpen, Info, Palette, Plug, Plus, RefreshCw, Search, SearchCode, Trash, Upload, UserRound, X, Download } from 'lucide-react'
+import { Database, FolderOpen, Globe, Info, Palette, Plug, Plus, RefreshCw, Search, SearchCode, Trash, Upload, UserRound, X, Download } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import type { SearchServiceStatus } from '@shared/ipc'
 import type { Accent, Persona } from '@shared/schemas'
@@ -7,12 +7,14 @@ import { api, cn, errorMessage, logError, uid } from '@/lib/utils'
 import { useApp, type SettingsTab } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { Button, Field, IconButton, Kbd, Logo, Modal, Segmented, TextArea, TextInput, Toggle } from '../ui'
+import { BrowserTab } from './BrowserTab'
 import { CodebaseTab } from './CodebaseTab'
 import { ProvidersTab } from './ProvidersTab'
 
 const TABS: Array<{ id: SettingsTab; label: string; icon: ReactNode }> = [
   { id: 'general', label: 'General', icon: <Palette className="size-4" /> },
   { id: 'codebase', label: 'Codebase', icon: <SearchCode className="size-4" /> },
+  { id: 'browser', label: 'Browser', icon: <Globe className="size-4" /> },
   { id: 'providers', label: 'Providers & models', icon: <Plug className="size-4" /> },
   { id: 'personas', label: 'Personas', icon: <UserRound className="size-4" /> },
   { id: 'data', label: 'Data', icon: <Database className="size-4" /> },
@@ -596,6 +598,7 @@ export function SettingsModal() {
         <div className={cn('min-h-0 flex-1', tab === 'providers' || tab === 'personas' ? 'flex flex-col pt-12' : 'overflow-y-auto pt-6')}>
           {tab === 'general' ? <GeneralTab /> : null}
           {tab === 'codebase' ? <CodebaseTab /> : null}
+          {tab === 'browser' ? <BrowserTab /> : null}
           {tab === 'providers' ? <ProvidersTab /> : null}
           {tab === 'personas' ? <PersonasTab /> : null}
           {tab === 'data' ? <DataTab /> : null}

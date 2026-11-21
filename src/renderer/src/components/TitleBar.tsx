@@ -1,9 +1,10 @@
-import { Bot, Code2, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, Search } from 'lucide-react'
+import { Bot, Code2, Globe, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, Search } from 'lucide-react'
 import type { Workbench } from '@shared/schemas'
 import { cn } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { useWorkspace, isDirty } from '@/store/workspace'
+import { browserPane, useBrowser } from '@/store/browser'
 import { useLayout, workbench } from '@/store/workbench'
 import { IconButton, Kbd, Logo } from './ui'
 
@@ -46,6 +47,8 @@ export function TitleBar() {
   const unsaved = useWorkspace((state) => Object.values(state.docs).filter(isDirty).length)
   const mac = platform === 'darwin'
   const rightOpen = mode === 'agents' ? reviewOpen : agentOpen
+  const browserOpen = useLayout((layout) => layout.browser.open)
+  const browserErrors = useBrowser((state) => state.state?.tabs.reduce((sum, tab) => sum + tab.errors, 0) ?? 0)
 
   return (
     <header className={cn('drag flex h-10 shrink-0 items-center gap-2 border-b border-line bg-surface', mac ? 'pl-20' : 'pl-2.5', mac ? 'pr-2.5' : 'pr-[148px]')}>
@@ -84,6 +87,17 @@ export function TitleBar() {
           <Kbd>Ctrl K</Kbd>
         </button>
       </div>
+      <IconButton
+        label={browserOpen ? 'Hide browser (Ctrl+Shift+B)' : 'Show browser (Ctrl+Shift+B)'}
+        size="sm"
+        active={browserOpen}
+        className="relative"
+        onClick={() => browserPane.toggle()}
+        data-testid="toggle-browser"
+      >
+        <Globe className="size-4" />
+        {browserErrors > 0 && !browserOpen ? <span className="absolute top-1 right-1 size-1.5 rounded-full bg-danger" aria-label={`${browserErrors} console errors`} /> : null}
+      </IconButton>
       <IconButton
         label={mode === 'agents' ? (reviewOpen ? 'Hide review (Ctrl+Shift+R)' : 'Show review (Ctrl+Shift+R)') : agentOpen ? 'Hide agent (Ctrl+L)' : 'Show agent (Ctrl+L)'}
         size="sm"

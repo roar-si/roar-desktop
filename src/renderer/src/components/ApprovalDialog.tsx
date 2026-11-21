@@ -1,4 +1,4 @@
-import { ShieldAlert, Terminal, TriangleAlert } from 'lucide-react'
+import { Globe, ShieldAlert, Terminal, TriangleAlert } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useChat } from '@/store/chat'
 import { Button, Modal } from './ui'
@@ -29,6 +29,7 @@ export function ApprovalDialog() {
   if (!pending) return null
   const { request } = pending
   const deny = (): void => approve(request.id, false)
+  const browser = request.tool === 'browser'
 
   return (
     <Modal onClose={deny} className="w-[min(680px,94vw)]" labelledBy="approval-title">
@@ -38,16 +39,16 @@ export function ApprovalDialog() {
         </span>
         <div className="min-w-0">
           <h2 id="approval-title" className="text-[14px] font-semibold">
-            Run this command?
+            {browser ? 'Let the agent do this in the browser?' : 'Run this command?'}
           </h2>
-          <p className="text-[12px] text-subtle">Roar flagged it as destructive. It runs only if you approve.</p>
+          <p className="text-[12px] text-subtle">{browser ? 'Roar flagged this browser action as sensitive. It happens only if you approve.' : 'Roar flagged it as destructive. It runs only if you approve.'}</p>
         </div>
       </div>
 
       <div className="flex flex-col gap-3 px-5 py-4">
         <div>
           <p className="mb-1 flex items-center gap-1.5 text-[10.5px] font-medium tracking-wide text-subtle uppercase">
-            <Terminal className="size-3" /> Command
+            {browser ? <Globe className="size-3" /> : <Terminal className="size-3" />} {browser ? 'Action' : 'Command'}
           </p>
           <pre className="selectable max-h-56 overflow-auto rounded-lg bg-[var(--code-bg)] px-3 py-2 font-mono text-[12.5px] leading-relaxed break-words whitespace-pre-wrap">
             {request.command}
@@ -77,8 +78,8 @@ export function ApprovalDialog() {
           <Button variant="ghost" onClick={deny} data-autofocus>
             Deny
           </Button>
-          <Button variant="danger" onClick={() => approve(request.id, true)}>
-            Run command
+          <Button variant="danger" onClick={() => approve(request.id, true)} data-testid="approval-allow">
+            {browser ? 'Allow' : 'Run command'}
           </Button>
         </div>
       </div>

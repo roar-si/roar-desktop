@@ -13,6 +13,7 @@ import {
 import { parseSse } from './sse'
 import { ThinkTagSplitter } from './think'
 import {
+  resultImages,
   ProviderError,
   nativeFor,
   nativeTurn,
@@ -53,11 +54,22 @@ function wireToolCalls(calls: ToolCallRequest[]): Json[] {
 
 function toWireMessages(message: NormalizedMessage, native: NativeTurn | undefined): Json[] {
   if (message.role === 'tool') {
-    return message.results.map((result) => ({
+    const wire: Json[] = message.results.map((result) => ({
       role: 'tool',
       tool_call_id: result.id,
       content: result.output.length > 0 ? result.output : '(no output)'
     }))
+    // Tool messages carry text only in this protocol, so images a tool
+    // returned follow the results as one user message that names their calls.
+    const withImages = message.results.filter((result) => resultImages(result).length > 0)
+    if (withImages.length > 0) {
+      const parts: Json[] = [{ type: 'text', text: `Images returned by tool call${withImages.length === 1 ? '' : 's'} ${withImages.map((result) => `${result.name} (${result.id})`).join(', ')}:` }]
+      for (const result of withImages) {
+        for (const image of resultImages(result)) parts.push({ type: 'image_url', image_url: { url: `data:${image.mimeType};base64,${image.data.toString('base64')}` } })
+      }
+      wire.push({ role: 'user', content: parts })
+    }
+    return wire
   }
   if (native) return [native.data as Json]
   if (message.role === 'assistant' && message.toolCalls && message.toolCalls.length > 0) {

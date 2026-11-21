@@ -3,6 +3,7 @@ import { BrowserWindow, Menu, app, nativeTheme, net, protocol, safeStorage, scre
 import type { MenuItemConstructorOptions } from 'electron'
 import { IPC } from '@shared/ipc'
 import { AgentRuntime, type AgentPaths } from './agent'
+import { BrowserManager } from './browser/manager'
 import { removeConversationFiles } from './agent/output'
 import { ElectronHttpClient } from './agent/web/electron'
 import { ElectronPageInspector } from './agent/verify/page'
@@ -40,6 +41,7 @@ let chat: ChatManager | null = null
 let agent: AgentRuntime | null = null
 let search: SearchController | null = null
 let codebase: CodebaseService | null = null
+let browser: BrowserManager | null = null
 
 const vault: Vault = {
   get available() {
@@ -180,6 +182,8 @@ function createWindow(store: ConfigStore): BrowserWindow {
   window.on('closed', () => {
     if (saveTimer) clearTimeout(saveTimer)
     if (mainWindow === window) mainWindow = null
+    // Embedded browser views belong to the window; a new window starts the browser again.
+    void browser?.reset().catch((error) => log.warn('Browser reset after the window closed failed', error))
   })
 
   const devUrl = process.env['ELECTRON_RENDERER_URL']
@@ -282,6 +286,19 @@ async function bootstrap(): Promise<void> {
   })
   codebase = codebaseService
 
+  // The integrated browser. It connects on first use, in the profile chosen in Settings → Browser.
+  const browserManager = new BrowserManager({
+    dataDir: join(dataDir, 'browser'),
+    log,
+    fetch: fetchImpl,
+    settings: () => store.getSettings(),
+    getWindow: () => mainWindow,
+    emit: (event) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.browserEvent, event)
+    }
+  })
+  browser = browserManager
+
   const runtime = new AgentRuntime(
     log,
     fetchImpl,
@@ -297,7 +314,14 @@ async function bootstrap(): Promise<void> {
     agentPaths,
     // Browser probes load pages in hidden, isolated windows.
     new ElectronPageInspector(),
-    codebaseService
+    codebaseService,
+    {
+      browser: browserManager,
+      settings: () => {
+        const current = store.getSettings()
+        return { enabled: current.browserAgent, approvals: current.browserApprovals }
+      }
+    }
   )
   agent = runtime
   // Shell discovery (vswhere, PATH lookups) runs ahead of the first agent request.
@@ -320,6 +344,7 @@ async function bootstrap(): Promise<void> {
     workspace,
     previews,
     codebase: codebaseService,
+    browser: browserManager,
     agentOutputs: agentPaths.outputs,
     search: {
       status: () => searchController.status(),
@@ -329,6 +354,7 @@ async function bootstrap(): Promise<void> {
     onSettingsChanged: (_settings, patch) => {
       if ('searchBackend' in patch || 'searxngUrl' in patch) void searchController.sync()
       void codebaseService.settingsChanged(patch).catch((error) => log.warn('Codebase settings could not be applied', error))
+      browserManager.settingsChanged(patch)
     },
     getWindow: () => mainWindow,
     applyTheme: (theme) => applyTheme(theme)
@@ -363,6 +389,7 @@ if (!app.requestSingleInstanceLock()) {
       chat?.stopAll()
       agent?.dispose()
       search?.dispose()
+      await browser?.dispose()
       await codebase?.dispose()
     },
     5000,

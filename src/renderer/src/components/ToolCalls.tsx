@@ -1,8 +1,9 @@
-import { BookOpenCheck, Braces, ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, LoaderCircle, Network, Scan, Search, SearchCode, ShieldCheck, SquareTerminal, Terminal, Wrench } from 'lucide-react'
+import { AppWindow, BookOpenCheck, Braces, Camera, ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, ListTree, LoaderCircle, MousePointerClick, Network, Radio, Scan, ScanSearch, Search, SearchCode, ShieldCheck, SquareTerminal, Terminal, TerminalSquare, Wrench } from 'lucide-react'
 import { memo, useState, type ReactNode } from 'react'
 import type { ToolCall } from '@shared/schemas'
 import { cn } from '@/lib/utils'
 import { RunDetails } from './Verification'
+import { Screenshot } from './browser/Screenshot'
 
 export const ICONS: Record<string, typeof Terminal> = {
   run_command: Terminal,
@@ -21,7 +22,15 @@ export const ICONS: Record<string, typeof Terminal> = {
   web_fetch: Globe,
   web_scrape: Scan,
   web_crawl: Network,
-  verify: ShieldCheck
+  verify: ShieldCheck,
+  browser_navigate: AppWindow,
+  browser_snapshot: ListTree,
+  browser_act: MousePointerClick,
+  browser_screenshot: Camera,
+  browser_console: TerminalSquare,
+  browser_network: Radio,
+  browser_eval: Braces,
+  browser_inspect: ScanSearch
 }
 
 export const LABELS: Record<string, string> = {
@@ -41,7 +50,15 @@ export const LABELS: Record<string, string> = {
   web_fetch: 'Fetch',
   web_scrape: 'Scrape',
   web_crawl: 'Crawl',
-  verify: 'Verify'
+  verify: 'Verify',
+  browser_navigate: 'Browser',
+  browser_snapshot: 'Read page',
+  browser_act: 'Page',
+  browser_screenshot: 'Screenshot',
+  browser_console: 'Console',
+  browser_network: 'Network',
+  browser_eval: 'Run in page',
+  browser_inspect: 'Inspect'
 }
 
 function str(value: unknown): string {
@@ -95,6 +112,27 @@ export function summary(call: ToolCall): string {
       if (input['plan_only'] === true) parts.push('plan only')
       return parts.join('  ·  ')
     }
+    case 'browser_navigate': {
+      const action = str(input['action']) || (input['url'] ? 'goto' : 'list_tabs')
+      return action === 'goto' ? str(input['url']) : `${action.replace('_', ' ')}${input['url'] ? ` ${str(input['url'])}` : ''}${input['tab'] ? ` ${str(input['tab'])}` : ''}`
+    }
+    case 'browser_snapshot':
+      return `${str(input['format']) || 'aria'}${input['ref'] || input['selector'] ? `  ${str(input['ref']) || str(input['selector'])}` : ''}`
+    case 'browser_act': {
+      const target = str(input['ref']) || str(input['selector']) || (typeof input['x'] === 'number' ? `${String(input['x'])},${String(input['y'])}` : '')
+      const extra = input['action'] === 'type' ? `  "${str(input['text']).slice(0, 40)}"` : input['action'] === 'press' ? `  ${str(input['key'])}` : input['action'] === 'wait' ? `  ${str(input['wait_text']) || str(input['wait_selector'])}` : ''
+      return `${str(input['action']).replace('_', ' ')}${target ? ` ${target}` : ''}${extra}`
+    }
+    case 'browser_screenshot':
+      return `${input['full_page'] === true ? 'full page' : str(input['ref']) || str(input['selector']) || 'visible page'}${input['save_to'] ? `  → ${str(input['save_to'])}` : ''}`
+    case 'browser_console':
+      return `${str(input['level']) || 'all'}${input['pattern'] ? `  /${str(input['pattern'])}/` : ''}${typeof input['since'] === 'number' ? `  since #${String(input['since'])}` : ''}`
+    case 'browser_network':
+      return input['id'] ? `request ${str(input['id'])}${input['body'] === true ? ' + body' : ''}` : `${str(input['status']) || 'all'}${input['filter'] ? `  ${str(input['filter'])}` : ''}${input['type'] ? `  ${str(input['type'])}` : ''}`
+    case 'browser_eval':
+      return str(input['expression']).split(/\r?\n/)[0] ?? ''
+    case 'browser_inspect':
+      return `${str(input['ref']) || str(input['selector'])}${input['css'] ? '  + CSS experiment' : ''}${input['reset_css'] === true ? '  reset CSS' : ''}`
     default:
       return JSON.stringify(input)
   }
@@ -186,11 +224,25 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
         )}
         <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform', open && 'rotate-180')} />
       </button>
+      {!open && call.images && call.images.length > 0 ? (
+        <div className="flex flex-wrap gap-2 border-t border-line px-3 py-2">
+          {call.images.map((image) => (
+            <Screenshot key={image.path} image={image} caption={summary(call)} />
+          ))}
+        </div>
+      ) : null}
       {open ? (
         <div className="flex animate-fade-in flex-col gap-2.5 border-t border-line px-3 py-2.5">
           <InputDetails call={call} />
           {call.verification ? <RunDetails run={call.verification} /> : null}
           {running ? <p className="text-[12px] text-subtle italic">Running…</p> : <Block label={call.isError ? 'Error' : 'Result'}>{call.output}</Block>}
+          {call.images && call.images.length > 0 ? (
+            <div className="flex flex-wrap gap-2">
+              {call.images.map((image) => (
+                <Screenshot key={image.path} image={image} caption={summary(call)} />
+              ))}
+            </div>
+          ) : null}
           {call.outputPath ? (
             <p className="selectable font-mono text-[11.5px] break-all text-subtle">
               {call.cleared ? 'Cleared from context · full result: ' : 'Full result: '}

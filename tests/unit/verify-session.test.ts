@@ -171,8 +171,12 @@ describe('the verify tool', () => {
 
   it('stops running checks when the reply is stopped', async () => {
     const controller = new AbortController()
-    setTimeout(() => controller.abort(), 600)
-    const result = await session().runTool({ commands: [{ name: 'slow', command: 'node -e "setTimeout(() => {}, 30000)"' }], checks: ['slow'] }, controller.signal)
+    // Stopped once the check is running: setup before it (detection, the state snapshot) takes
+    // longer on a loaded machine, and a stop before the check starts leaves nothing to cancel.
+    const progress = (text: string | null): void => {
+      if (text?.includes('slow')) setTimeout(() => controller.abort(), 300)
+    }
+    const result = await session().runTool({ commands: [{ name: 'slow', command: 'node -e "setTimeout(() => {}, 30000)"' }], checks: ['slow'] }, controller.signal, progress)
     expect(result.verification?.checks.map((check) => check.status)).toEqual(['cancelled'])
     expect(result.verification?.status).toBe('unverified')
   })

@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { IPC, type RoarApi, type SearchServiceStatus } from '@shared/ipc'
 import type { ChatEvent, CodebaseStatus } from '@shared/schemas'
+import type { BrowserEvent } from '@shared/browser'
 
 /**
  * The only bridge between the sandboxed UI and the main process. It exposes a
@@ -119,6 +120,42 @@ const api: RoarApi = {
   },
   preview: {
     create: (html) => ipcRenderer.invoke(IPC.previewCreate, html)
+  },
+  browser: {
+    state: () => ipcRenderer.invoke(IPC.browserState),
+    connect: () => ipcRenderer.invoke(IPC.browserConnect),
+    newTab: (url) => ipcRenderer.invoke(IPC.browserNewTab, url ?? null),
+    closeTab: (tabId) => ipcRenderer.invoke(IPC.browserCloseTab, tabId),
+    activate: (tabId) => ipcRenderer.invoke(IPC.browserActivate, tabId),
+    navigate: (tabId, input) => ipcRenderer.invoke(IPC.browserNavigate, tabId, input),
+    historyStep: (tabId, step) => ipcRenderer.invoke(IPC.browserHistoryStep, tabId, step),
+    reload: (tabId, ignoreCache) => ipcRenderer.invoke(IPC.browserReload, tabId, ignoreCache === true),
+    stop: (tabId) => ipcRenderer.invoke(IPC.browserStop, tabId),
+    setBounds: (bounds, visible) => ipcRenderer.invoke(IPC.browserSetBounds, bounds, visible),
+    capture: (tabId, fullPage) => ipcRenderer.invoke(IPC.browserCapture, tabId, fullPage),
+    readCapture: (path) => ipcRenderer.invoke(IPC.browserReadCapture, path),
+    console: (tabId) => ipcRenderer.invoke(IPC.browserConsole, tabId),
+    clearConsole: (tabId) => ipcRenderer.invoke(IPC.browserClearConsole, tabId),
+    network: (tabId) => ipcRenderer.invoke(IPC.browserNetwork, tabId),
+    networkDetail: (tabId, requestId) => ipcRenderer.invoke(IPC.browserNetworkDetail, tabId, requestId),
+    responseBody: (tabId, requestId) => ipcRenderer.invoke(IPC.browserResponseBody, tabId, requestId),
+    clearNetwork: (tabId) => ipcRenderer.invoke(IPC.browserClearNetwork, tabId),
+    pick: (on) => ipcRenderer.invoke(IPC.browserPick, on),
+    highlight: (selector) => ipcRenderer.invoke(IPC.browserHighlight, selector),
+    inspect: (selector) => ipcRenderer.invoke(IPC.browserInspect, selector),
+    source: (element, rootId) => ipcRenderer.invoke(IPC.browserSource, element, rootId),
+    css: (css) => ipcRenderer.invoke(IPC.browserCss, css),
+    input: (event) => ipcRenderer.invoke(IPC.browserInput, event),
+    externalTabs: () => ipcRenderer.invoke(IPC.browserExternalTabs),
+    adopt: (targetId) => ipcRenderer.invoke(IPC.browserAdopt, targetId),
+    suggestions: (query) => ipcRenderer.invoke(IPC.browserSuggestions, query),
+    clearData: () => ipcRenderer.invoke(IPC.browserClearData),
+    devTools: (tabId) => ipcRenderer.invoke(IPC.browserDevTools, tabId),
+    onEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, payload: BrowserEvent): void => listener(payload)
+      ipcRenderer.on(IPC.browserEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.browserEvent, handler)
+    }
   },
   onMenuCommand: (listener) => {
     const handler = (_event: IpcRendererEvent, command: string): void => listener(command)

@@ -361,7 +361,8 @@ export const useChat = create<ChatStore>((set, get) => {
                     isError: event.isError,
                     ...(event.outputPath ? { outputPath: event.outputPath } : {}),
                     ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-                    ...(event.verification ? { verification: event.verification } : {})
+                    ...(event.verification ? { verification: event.verification } : {}),
+                    ...(event.images ? { images: event.images } : {})
                   }
                 : call
             )
