@@ -1,5 +1,5 @@
-import { ArrowDown, Binary, Bug, FolderSearch, Plug, ShieldCheck } from 'lucide-react'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDown, Binary, Bug, ChevronRight, CornerDownLeft, FolderSearch, Plug, ShieldCheck } from 'lucide-react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { foldsForIds } from '@shared/context'
 import { buildChildIndex, siblingsOf } from '@shared/tree'
 import { cn } from '@/lib/utils'
@@ -14,19 +14,83 @@ import { Button, Logo } from './ui'
 
 /** Starting points that reflect what Roar is for: systems, security and backend engineering. */
 const STARTERS = [
-  { icon: Bug, label: 'Debug a failure', prompt: 'Find the root cause of this failure and fix it, with a test that reproduces it: ' },
-  { icon: ShieldCheck, label: 'Security review', prompt: 'Review this project for security weaknesses, ranked by severity with file and line evidence: ' },
-  { icon: Binary, label: 'Analyze a binary', prompt: 'Statically analyze this executable and explain its structure, imports and anything suspicious: ' },
-  { icon: FolderSearch, label: 'Map the architecture', prompt: 'Map the architecture of this codebase: components, data flow and the riskiest areas. ' }
+  {
+    icon: Bug,
+    label: 'Debug a failure',
+    detail: 'Trace a stack trace or unexpected result to its root cause and land a test that reproduces it.',
+    prompt: 'Find the root cause of this failure and fix it, with a test that reproduces it: '
+  },
+  {
+    icon: ShieldCheck,
+    label: 'Security review',
+    detail: 'Audit this project for weaknesses, ranked by severity with file and line evidence.',
+    prompt: 'Review this project for security weaknesses, ranked by severity with file and line evidence: '
+  },
+  {
+    icon: Binary,
+    label: 'Analyze a binary',
+    detail: 'Inspect an executable statically: its structure, imports and anything suspicious.',
+    prompt: 'Statically analyze this executable and explain its structure, imports and anything suspicious: '
+  },
+  {
+    icon: FolderSearch,
+    label: 'Map the architecture',
+    detail: 'Chart the components, data flow and riskiest areas of a codebase.',
+    prompt: 'Map the architecture of this codebase: components, data flow and the riskiest areas. '
+  }
 ]
+
+function StarterAccordion() {
+  const setText = useComposer((state) => state.setText)
+  const focus = useComposer((state) => state.focus)
+  const [open, setOpen] = useState<string | null>(null)
+  const panelId = useId()
+
+  const insert = (prompt: string): void => {
+    setText(composerKey(null), prompt)
+    focus(composerKey(null))
+  }
+
+  return (
+    <div className="mt-3 w-full overflow-hidden rounded-xl border border-line bg-elevated/40" data-testid="starters">
+      {STARTERS.map(({ icon: Icon, label, detail, prompt }, position) => {
+        const expanded = open === label
+        const id = `${panelId}-${position}`
+        return (
+          <div key={label} className={cn(position > 0 && 'border-t border-line', expanded && 'bg-elevated')}>
+            <h2>
+              <button
+                type="button"
+                aria-expanded={expanded}
+                aria-controls={expanded ? id : undefined}
+                onClick={() => setOpen(expanded ? null : label)}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover/60"
+              >
+                <Icon className={cn('size-3.5 shrink-0 transition-colors', expanded ? 'text-accent' : 'text-muted')} />
+                <span className="min-w-0 flex-1 truncate text-[12.5px]">{label}</span>
+                <ChevronRight className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', expanded && 'rotate-90')} />
+              </button>
+            </h2>
+            {expanded ? (
+              <div id={id} className="animate-fade-in px-3 pb-2.5">
+                <p className="text-[12px] leading-relaxed text-muted">{detail}</p>
+                <Button variant="secondary" size="sm" className="mt-2" icon={<CornerDownLeft className="size-3.5" />} onClick={() => insert(prompt)}>
+                  Insert prompt
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
 
 function DraftStart({ compact }: { compact: boolean }) {
   const providers = useApp((state) => state.providers)
   const openSettings = useApp((state) => state.openSettings)
   const draftProject = useChat((state) => state.draft.projectId)
   const project = useApp((state) => projectById(state, draftProject))
-  const setText = useComposer((state) => state.setText)
-  const focus = useComposer((state) => state.focus)
   const hasModels = listModelOptions(providers).length > 0
 
   // `my-auto` centres while there is room and stops clipping the top when the tile is shorter
@@ -47,27 +111,10 @@ function DraftStart({ compact }: { compact: boolean }) {
         </div>
 
         {hasModels ? (
-          <>
+          <div>
             <Composer session={null} autoFocus />
-            {compact ? null : (
-              <div className="mt-4 flex flex-wrap justify-center gap-2">
-                {STARTERS.map(({ icon: Icon, label, prompt }) => (
-                  <button
-                    key={label}
-                    type="button"
-                    onClick={() => {
-                      setText(composerKey(null), prompt)
-                      focus(composerKey(null))
-                    }}
-                    className="flex h-8 items-center gap-2 rounded-full border border-line px-3.5 text-[12.5px] text-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg"
-                  >
-                    <Icon className="size-3.5" />
-                    {label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </>
+            {compact ? null : <StarterAccordion />}
+          </div>
         ) : (
           <div className="mx-auto max-w-md rounded-2xl border border-line bg-elevated p-6 text-center shadow-float">
             <span className="mx-auto mb-4 flex size-10 items-center justify-center rounded-xl bg-accent-soft text-accent">
