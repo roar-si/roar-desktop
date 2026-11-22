@@ -83,13 +83,36 @@ export function BrowserTab() {
       <h3 className="mb-1 text-[15px] font-semibold">Browser</h3>
       <p className="mb-4 text-[12.5px] text-muted">Which browser the browser pane and the agent use, and how far the agent may act in it.</p>
 
-      <div className="flex flex-col gap-2" role="radiogroup" aria-label="Browser profile">
+      <div
+        className="flex flex-col gap-2"
+        role="radiogroup"
+        aria-label="Browser profile"
+        onKeyDown={(event) => {
+          const keys = ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', 'Home', 'End']
+          if (!keys.includes(event.key)) return
+          const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')]
+          const current = items.indexOf(event.target as HTMLElement)
+          if (current === -1) return
+          event.preventDefault()
+          const next =
+            event.key === 'ArrowUp' || event.key === 'ArrowLeft'
+              ? Math.max(0, current - 1)
+              : event.key === 'ArrowDown' || event.key === 'ArrowRight'
+                ? Math.min(items.length - 1, current + 1)
+                : event.key === 'Home'
+                  ? 0
+                  : items.length - 1
+          items[next]?.focus()
+          items[next]?.click()
+        }}
+      >
         {PROFILES.map((profile) => (
           <button
             key={profile.id}
             type="button"
             role="radio"
             aria-checked={settings.browserProfile === profile.id}
+            tabIndex={settings.browserProfile === profile.id ? 0 : -1}
             data-testid={`browser-profile-${profile.id}`}
             onClick={() => void save({ browserProfile: profile.id })}
             className={cn('rounded-xl border px-3.5 py-3 text-left transition-colors', settings.browserProfile === profile.id ? 'border-accent/60 bg-accent-soft/40' : 'border-line hover:bg-hover')}

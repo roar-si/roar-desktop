@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, Bot, Camera, Code2, Crosshair, ExternalLink, Globe, LoaderCircle, Monitor, MoreHorizontal, PanelBottom, PanelRight, Plug, Plus, RotateCw, Smartphone, SquareDashedMousePointer, Tablet, TerminalSquare, X } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { VIEWPORT_PRESETS, type BrowserInput, type BrowserTabInfo, type Viewport } from '@shared/browser'
 import { api, cn, errorMessage, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
@@ -14,12 +14,15 @@ const PROFILE_LABEL = { roar: "Roar's profile", private: 'Private', chrome: 'You
 
 function TabButton({ tab, active }: { tab: BrowserTabInfo; active: boolean }) {
   const label = tab.title || (tab.url === 'about:blank' ? 'New tab' : tab.url)
+  const errors = tab.errors > 0 ? `, ${tab.errors} console error${tab.errors === 1 ? '' : 's'}` : ''
   return (
     <div
       role="tab"
       aria-selected={active}
+      aria-label={`${label}${errors}`}
+      aria-keyshortcuts="Delete"
       tabIndex={active ? 0 : -1}
-      title={`${tab.title}\n${tab.url}`}
+      title={`${tab.title}\n${tab.url}\nDelete or middle-click to close`}
       data-testid="browser-tab"
       onClick={() => void api.browser.activate(tab.id).catch((error) => logError('browser.activate', error))}
       onAuxClick={(event) => event.button === 1 && void api.browser.closeTab(tab.id)}
@@ -36,21 +39,21 @@ function TabButton({ tab, active }: { tab: BrowserTabInfo; active: boolean }) {
       {tab.loading ? <LoaderCircle className="size-3 shrink-0 animate-spin text-accent" /> : tab.agent ? <Bot className="size-3 shrink-0 text-accent" aria-label="Opened by the agent" /> : <Globe className="size-3 shrink-0 text-subtle" />}
       <span className="min-w-0 truncate">{label}</span>
       {tab.errors > 0 ? (
-        <span className="shrink-0 rounded-full bg-danger-soft px-1 text-[10px] leading-4 font-semibold text-danger tabular-nums" aria-label={`${tab.errors} console errors`}>
+        <span aria-hidden="true" className="shrink-0 rounded-full bg-danger-soft px-1 text-[10px] leading-4 font-semibold text-danger tabular-nums">
           {tab.errors}
         </span>
       ) : null}
-      <button
-        type="button"
-        aria-label="Close tab"
+      {/* Closing is a pointer affordance; the tab closes from the keyboard with Delete (aria-keyshortcuts above). */}
+      <span
+        aria-hidden="true"
         onClick={(event) => {
           event.stopPropagation()
           void api.browser.closeTab(tab.id)
         }}
-        className={cn('flex size-5 shrink-0 items-center justify-center rounded text-subtle hover:bg-active hover:text-fg', active ? '' : 'opacity-0 group-hover/tab:opacity-100')}
+        className={cn('flex size-6 shrink-0 items-center justify-center rounded text-subtle hover:bg-active hover:text-fg', active ? '' : 'opacity-0 group-hover/tab:opacity-100')}
       >
         <X className="size-3" />
-      </button>
+      </span>
     </div>
   )
 }
@@ -100,15 +103,29 @@ function TabStrip() {
   const tabs = state?.tabs ?? []
   return (
     <div className="flex h-9 shrink-0 items-stretch border-b border-line bg-surface">
-      <div role="tablist" aria-label="Browser tabs" className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:none]">
+      <div
+        role="tablist"
+        aria-label="Browser tabs"
+        className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:none]"
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+          const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')]
+          const current = items.indexOf(event.target as HTMLElement)
+          if (current === -1) return
+          event.preventDefault()
+          const next = event.key === 'ArrowLeft' ? Math.max(0, current - 1) : event.key === 'ArrowRight' ? Math.min(items.length - 1, current + 1) : event.key === 'Home' ? 0 : items.length - 1
+          items[next]?.focus()
+          items[next]?.click()
+        }}
+      >
         {tabs.map((tab) => (
           <TabButton key={tab.id} tab={tab} active={tab.id === state?.activeTab} />
         ))}
-        <IconButton label="New tab (Ctrl+T)" size="sm" className="my-auto ml-1 shrink-0" onClick={() => void api.browser.newTab().catch((error) => useApp.getState().toast('error', errorMessage(error)))} data-testid="browser-new-tab">
-          <Plus className="size-3.5" />
-        </IconButton>
       </div>
       <div className="flex shrink-0 items-center gap-0.5 px-1.5">
+        <IconButton label="New tab (Ctrl+T)" size="sm" onClick={() => void api.browser.newTab().catch((error) => useApp.getState().toast('error', errorMessage(error)))} data-testid="browser-new-tab">
+          <Plus className="size-3.5" />
+        </IconButton>
         {state ? (
           <span className="hidden rounded bg-hover px-1.5 py-px text-[10.5px] text-subtle @[30rem]:inline" title={state.connection.state === 'ready' ? state.connection.browser : undefined} data-testid="browser-profile">
             {PROFILE_LABEL[state.profile]}
@@ -200,6 +217,9 @@ function AddressBar({ tab }: { tab: BrowserTabInfo | null }) {
   const [highlight, setHighlight] = useState(-1)
   const inputRef = useRef<HTMLInputElement>(null)
   const focusTick = useBrowser((store) => store.focusAddress)
+  const listId = useId()
+  const open = draft !== null && suggestions.length > 0
+  const optionId = (index: number): string => `${listId}-${index}`
 
   useEffect(() => {
     if (focusTick === 0) return
@@ -239,7 +259,12 @@ function AddressBar({ tab }: { tab: BrowserTabInfo | null }) {
         value={draft ?? (tab && tab.url !== 'about:blank' ? tab.url : '')}
         placeholder="Search or enter an address (localhost:3000, https://…)"
         spellCheck={false}
+        role="combobox"
         aria-label="Address"
+        aria-autocomplete="list"
+        aria-expanded={open}
+        aria-controls={listId}
+        aria-activedescendant={open && highlight >= 0 ? optionId(highlight) : undefined}
         data-testid="browser-address"
         onFocus={(event) => {
           setDraft(event.currentTarget.value)
@@ -266,18 +291,20 @@ function AddressBar({ tab }: { tab: BrowserTabInfo | null }) {
           }
         }}
         className={cn(
-          'selectable h-7 w-full min-w-0 rounded-md border border-line bg-bg/70 px-2.5 font-mono text-[12px] text-fg outline-none placeholder:font-sans placeholder:text-subtle focus:border-accent/60',
+          'selectable h-7 w-full min-w-0 rounded-md border border-line bg-bg/70 px-2.5 font-mono text-[12px] text-fg placeholder:font-sans placeholder:text-subtle focus:border-accent/60',
           secure && draft === null && 'text-muted'
         )}
       />
-      {draft !== null && suggestions.length > 0 ? (
-        <div data-overlay="" className="absolute inset-x-0 top-8 z-40 overflow-hidden rounded-lg border border-line bg-elevated shadow-pop" role="listbox" aria-label="Suggestions">
+      {open ? (
+        <div id={listId} data-overlay="" className="absolute inset-x-0 top-8 z-40 overflow-hidden rounded-lg border border-line bg-elevated shadow-pop" role="listbox" aria-label="Suggestions">
           {suggestions.map((item, index) => (
             <button
               key={item.url}
+              id={optionId(index)}
               type="button"
               role="option"
               aria-selected={index === highlight}
+              tabIndex={-1}
               onMouseDown={(event) => {
                 event.preventDefault()
                 go(item.url)
@@ -377,16 +404,16 @@ function Toolbar() {
       )}
       <AddressBar tab={tab} />
       <ViewportMenu />
-      <IconButton label={picking ? 'Stop selecting elements' : 'Select elements (Design Mode)'} size="sm" active={picking} disabled={disabled} data-testid="browser-pick" onClick={() => {
+      <IconButton label={picking ? 'Stop selecting elements' : 'Select elements (Design Mode)'} size="sm" active={picking} pressed={picking} disabled={disabled} data-testid="browser-pick" onClick={() => {
         void api.browser.pick(!picking).catch((error) => useApp.getState().toast('error', errorMessage(error)))
         if (!picking) browserPane.toggleInspector(true, 'design')
       }}>
         <Crosshair className="size-3.5" />
       </IconButton>
-      <IconButton label="Annotate a screenshot" size="sm" disabled={disabled} onClick={() => void annotate()} data-testid="browser-annotate">
+      <IconButton label="Annotate a screenshot" size="sm" aria-haspopup="dialog" disabled={disabled} onClick={() => void annotate()} data-testid="browser-annotate">
         <Camera className="size-3.5" />
       </IconButton>
-      <IconButton label={inspectorOpen ? 'Hide inspector' : 'Console, network and elements'} size="sm" active={inspectorOpen} className="relative" onClick={() => browserPane.toggleInspector()} data-testid="browser-inspector-toggle">
+      <IconButton label={inspectorOpen ? 'Hide inspector' : 'Console, network and elements'} size="sm" active={inspectorOpen} pressed={inspectorOpen} className="relative" onClick={() => browserPane.toggleInspector()} data-testid="browser-inspector-toggle">
         <TerminalSquare className="size-3.5" />
         {tab && tab.errors > 0 && !inspectorOpen ? <span className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-danger" /> : null}
       </IconButton>
@@ -466,7 +493,7 @@ function Mirror() {
   return (
     <div
       tabIndex={0}
-      className="flex min-h-0 flex-1 items-start justify-center overflow-hidden bg-[#202124] outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+      className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-bg outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
       onKeyDown={key('keyDown')}
       onKeyUp={key('keyUp')}
       onPaste={(event) => {

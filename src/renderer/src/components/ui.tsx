@@ -55,15 +55,19 @@ export function Button({ variant = 'secondary', size = 'md', loading, icon, clas
 
 interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   label: string
+  /** Painted as engaged; also announced with `aria-pressed`. */
   active?: boolean
+  /** Whether this is a toggle, and its on/off value. Omit for momentary buttons. */
+  pressed?: boolean
   size?: 'sm' | 'md'
 }
 
-export function IconButton({ label, active, size = 'md', className, children, ...rest }: IconButtonProps) {
+export function IconButton({ label, active, pressed, size = 'md', className, children, ...rest }: IconButtonProps) {
   return (
     <button
       type="button"
       aria-label={label}
+      aria-pressed={pressed}
       title={label}
       {...rest}
       className={cn(
@@ -110,13 +114,13 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
       aria-label={label}
       onClick={() => onChange(!checked)}
       className={cn(
-        'relative h-5 w-9 shrink-0 rounded-full transition-colors duration-200',
+        'relative h-6 w-10 shrink-0 rounded-full transition-colors duration-200',
         checked ? 'bg-accent' : 'bg-active'
       )}
     >
       <span
         className={cn(
-          'absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow-sm transition-transform duration-200',
+          'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-sm transition-transform duration-200',
           checked && 'translate-x-4'
         )}
       />
@@ -139,6 +143,7 @@ export function Segmented<Value extends string>({
         <button
           key={option.value}
           type="button"
+          aria-pressed={option.value === value}
           onClick={() => onChange(option.value)}
           className={cn(
             'h-7 rounded-md px-2.5 text-xs transition-colors',
@@ -536,7 +541,7 @@ export function Resizer({ orientation, label, onDrag, onCommit, onStep, onReset,
         onStep(event.key === back ? -1 : 1)
       }}
       className={cn(
-        'no-drag group/resizer relative z-20 shrink-0 outline-none',
+        'no-drag group/resizer relative z-20 shrink-0',
         orientation === 'vertical' ? '-mx-[3px] w-[7px] cursor-col-resize' : '-my-[3px] h-[7px] cursor-row-resize',
         className
       )}
@@ -585,9 +590,6 @@ export function useMediaQuery(query: string): boolean {
   }, [query])
   return matches
 }
-
-/** Below this window width a side pane floats over the work area instead of taking width from it. */
-export const NARROW_WINDOW = '(max-width: 1099px)'
 
 /* ───────────── Brand ───────────── */
 

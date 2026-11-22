@@ -1,5 +1,5 @@
 import { Columns2, FolderTree, GripVertical, Maximize2, Minimize2, PanelRight, X } from 'lucide-react'
-import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from 'react'
 import { MAX_TILES } from '@shared/schemas'
 import { tileAreas } from '@/lib/tiles'
 import { cn } from '@/lib/utils'
@@ -9,7 +9,7 @@ import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
 import { SessionView } from '../SessionView'
 import { SessionStatusMark, useSessionState } from '../SessionStatus'
 import { ConversationMenu } from '../Sidebar'
-import { IconButton, NARROW_WINDOW, Resizer, useDragSize, useMediaQuery } from '../ui'
+import { IconButton, Resizer, useDragSize } from '../ui'
 import { ReviewPane } from './ReviewPane'
 
 /** Drag payload types; a session comes from the sidebar, a tile from a tile header. */
@@ -80,7 +80,7 @@ function DropZone({ label, onDrop, className, testId }: { label: string; onDrop:
       data-testid={testId}
       className={cn(
         'absolute z-30 flex items-center justify-center rounded-lg border-2 border-dashed text-[12px] font-medium transition-colors',
-        over ? 'border-accent bg-accent-soft text-accent' : 'border-line-strong bg-bg/70 text-muted',
+        over ? 'border-accent bg-accent-soft text-fg' : 'border-line-strong bg-bg/70 text-muted',
         className
       )}
     >
@@ -278,20 +278,41 @@ function TileGrid() {
   )
 }
 
-const clampReview = (value: number): number => Math.min(Math.min(960, window.innerWidth - 560), Math.max(280, value))
+/** Ten tile minimum plus the divider the review's resizer takes beside it. */
+const REVIEW_RESERVE = 320 + 7
+/** The smallest review beside that tile; below this the review floats instead. */
+const MIN_REVIEW = 280
+
+const clampReview = (value: number, available: number): number => Math.min(Math.min(960, Math.max(MIN_REVIEW, available - REVIEW_RESERVE)), Math.max(MIN_REVIEW, value))
 
 /** Sessions first: tiled agent sessions, with the focused session's review beside them. */
 export function AgentsWorkbench() {
   const reviewOpen = useLayout((layout) => layout.agents.reviewOpen)
   const reviewWidth = useLayout((layout) => layout.agents.reviewWidth)
-  const review = useDragSize(reviewWidth, clampReview, (value) => workbench.setReviewWidth(value))
-  const narrow = useMediaQuery(NARROW_WINDOW)
+  const areaRef = useRef<HTMLDivElement>(null)
+  const [available, setAvailable] = useState(0)
+  const review = useDragSize(reviewWidth, (value) => clampReview(value, available || 960), (value) => workbench.setReviewWidth(value))
+
+  useLayoutEffect(() => {
+    const element = areaRef.current
+    if (!element) return
+    const update = (): void => setAvailable(element.clientWidth)
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  // The review narrows with the workbench so the tiles stay usable; its saved
+  // width comes back when there is room. Only below both minimums does it float.
+  const width = available > 0 ? clampReview(review.value, available) : review.value
+  const floating = available > 0 && available < REVIEW_RESERVE + MIN_REVIEW
 
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-1" data-testid="agents-workbench">
+    <div ref={areaRef} className="relative flex min-h-0 min-w-0 flex-1" data-testid="agents-workbench">
       <TileGrid />
-      {reviewOpen && narrow ? (
-        // A narrow window keeps the tiles whole; the review floats over them until closed.
+      {reviewOpen && floating ? (
+        // A narrow workbench keeps the tiles whole; the review floats over them until closed.
         <div
           className="absolute inset-y-0 right-0 z-30 flex w-[min(380px,90%)] animate-fade-in flex-col border-l border-line bg-surface shadow-pop"
           onKeyDown={(event) => event.key === 'Escape' && workbench.toggleReview(false)}
@@ -303,15 +324,15 @@ export function AgentsWorkbench() {
           <Resizer
             orientation="vertical"
             label="Resize review"
-            value={review.value}
-            min={280}
-            max={960}
+            value={width}
+            min={MIN_REVIEW}
+            max={available > 0 ? Math.max(MIN_REVIEW, available - REVIEW_RESERVE) : 960}
             onDrag={(delta) => review.drag(delta, -1)}
             onCommit={review.commit}
-            onStep={(direction) => review.step(review.value - direction * 24)}
+            onStep={(direction) => review.step(width - direction * 24)}
             onReset={() => review.step(380)}
           />
-          <div className="flex min-h-0 shrink-0 flex-col border-l border-line" style={{ width: review.value }}>
+          <div className="flex min-h-0 shrink-0 flex-col border-l border-line" style={{ width }}>
             <ReviewPane />
           </div>
         </>

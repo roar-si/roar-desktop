@@ -45,7 +45,7 @@ function ConsoleView({ tabId }: { tabId: string }) {
         <Segmented value={level} onChange={setLevel} options={[{ value: 'all', label: 'All' }, { value: 'error', label: 'Errors' }, { value: 'warning', label: 'Warnings' }]} />
         <label className="flex min-w-0 flex-1 items-center gap-1 rounded border border-line bg-bg/60 px-1.5">
           <Search className="size-3 shrink-0 text-subtle" />
-          <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter" aria-label="Filter console" className="h-6 min-w-0 flex-1 bg-transparent text-[12px] outline-none" />
+          <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter" aria-label="Filter console" className="h-6 min-w-0 flex-1 bg-transparent text-[12px]" />
         </label>
         <IconButton label="Clear console" size="sm" onClick={() => {
           useBrowser.setState((store) => ({ console: { ...store.console, [tabId]: [] } }))
@@ -54,7 +54,7 @@ function ConsoleView({ tabId }: { tabId: string }) {
           <Ban className="size-3.5" />
         </IconButton>
       </div>
-      <div ref={listRef} className="selectable min-h-0 flex-1 overflow-y-auto font-mono text-[11.5px]" data-testid="browser-console">
+      <div ref={listRef} role="log" aria-label="Console output" tabIndex={0} className="selectable min-h-0 flex-1 overflow-y-auto font-mono text-[11.5px]" data-testid="browser-console">
         {shown.length === 0 ? (
           <p className="px-3 py-3 font-sans text-[12px] text-subtle">{entries.length === 0 ? 'Nothing logged yet.' : 'Nothing matches.'}</p>
         ) : (
@@ -199,7 +199,7 @@ function NetworkView({ tabId }: { tabId: string }) {
         <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-line px-2">
           <label className="flex min-w-0 flex-1 items-center gap-1 rounded border border-line bg-bg/60 px-1.5">
             <Search className="size-3 shrink-0 text-subtle" />
-            <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter by address or type (fetch, xhr, document…)" aria-label="Filter requests" className="h-6 min-w-0 flex-1 bg-transparent text-[12px] outline-none" />
+            <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter by address or type (fetch, xhr, document…)" aria-label="Filter requests" className="h-6 min-w-0 flex-1 bg-transparent text-[12px]" />
           </label>
           <button type="button" onClick={() => setFailedOnly((value) => !value)} aria-pressed={failedOnly} className={cn('h-6 rounded px-2 text-[11.5px]', failedOnly ? 'bg-danger-soft text-danger' : 'text-muted hover:bg-hover')}>
             Failed
@@ -229,7 +229,17 @@ function NetworkView({ tabId }: { tabId: string }) {
               </thead>
               <tbody>
                 {shown.map((entry) => (
-                  <tr key={entry.id} onClick={() => setSelected(entry.id)} className={cn('cursor-pointer border-b border-line hover:bg-hover', selected === entry.id && 'bg-active')}>
+                  <tr
+                    key={entry.id}
+                    tabIndex={0}
+                    onClick={() => setSelected(entry.id)}
+                    onKeyDown={(event) => {
+                      if (event.key !== 'Enter' && event.key !== ' ') return
+                      event.preventDefault()
+                      setSelected(entry.id)
+                    }}
+                    className={cn('cursor-pointer border-b border-line hover:bg-hover focus-visible:bg-active', selected === entry.id && 'bg-active')}
+                  >
                     <td className={cn('px-2 py-0.5', statusClass(entry))}>{entry.failed ? (entry.failed === 'canceled' ? '(canceled)' : 'failed') : (entry.status ?? '…')}</td>
                     <td className="px-1 py-0.5 text-muted">{entry.method}</td>
                     <td className="truncate px-1 py-0.5" title={entry.url}>
@@ -288,7 +298,7 @@ function SelectionCard({ item, index }: { item: Selection; index: number }) {
     >
       <div className="flex items-center gap-1.5 px-2.5 py-1.5">
         <span className="flex size-4 shrink-0 items-center justify-center rounded bg-accent text-[10px] font-semibold text-accent-fg">{index}</span>
-        <button type="button" className="flex min-w-0 flex-1 items-center gap-1 text-left" onClick={() => {
+        <button type="button" className="flex min-h-6 min-w-0 flex-1 items-center gap-1 text-left" onClick={() => {
           setOpen((value) => !value)
           if (!details) void api.browser.inspect(element.selector).then((result) => setDetails({ rules: result.rules })).catch(() => setDetails({ rules: [] }))
         }}>
@@ -315,7 +325,7 @@ function SelectionCard({ item, index }: { item: Selection; index: number }) {
               <button
                 key={`${location.file}:${location.line}`}
                 type="button"
-                className="flex min-w-0 items-center gap-1 rounded px-1 py-0.5 text-left font-mono text-[11px] text-fg hover:bg-hover"
+                className="flex min-h-6 min-w-0 items-center gap-1 rounded px-1 py-0.5 text-left font-mono text-[11px] text-fg hover:bg-hover"
                 title="Open in the editor"
                 onClick={() => {
                   if (!root) return
@@ -401,7 +411,7 @@ function DesignView() {
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-2.5" data-testid="browser-design">
+    <div className="min-h-0 flex-1 overflow-y-auto p-2.5" data-testid="browser-design">
       <div className="mb-2 flex flex-wrap items-center gap-1.5">
         <Button size="sm" variant={picking ? 'primary' : 'secondary'} icon={<Crosshair className="size-3.5" />} disabled={!tab} onClick={() => void api.browser.pick(!picking).catch((error) => useApp.getState().toast('error', errorMessage(error)))}>
           {picking ? 'Selecting… click elements' : 'Select elements'}
@@ -489,21 +499,38 @@ export function Inspector() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-surface" data-testid="browser-inspector">
-      <div className="flex h-8 shrink-0 items-center gap-0.5 border-b border-line px-1.5" role="tablist" aria-label="Inspector">
-        {(['console', 'network', 'design'] as Tab[]).map((id) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            aria-selected={tab === id}
-            data-testid={`inspector-tab-${id}`}
-            onClick={() => browserPane.toggleInspector(true, id)}
-            className={cn('flex h-6 items-center gap-1 rounded px-2 text-[12px] transition-colors', tab === id ? 'bg-active font-medium text-fg' : 'text-muted hover:text-fg')}
-          >
-            {id === 'console' ? 'Console' : id === 'network' ? 'Network' : 'Design'}
-            {id === 'console' && errors > 0 ? <span className="rounded-full bg-danger-soft px-1 text-[10px] leading-4 font-semibold text-danger">{errors}</span> : null}
-          </button>
-        ))}
+      <div className="flex h-8 shrink-0 items-center gap-0.5 border-b border-line px-1.5">
+        <div
+          role="tablist"
+          aria-label="Inspector"
+          className="flex items-center gap-0.5"
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+            const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')]
+            const current = items.indexOf(event.target as HTMLElement)
+            if (current === -1) return
+            event.preventDefault()
+            const next = event.key === 'ArrowLeft' ? Math.max(0, current - 1) : event.key === 'ArrowRight' ? Math.min(items.length - 1, current + 1) : event.key === 'Home' ? 0 : items.length - 1
+            items[next]?.focus()
+            items[next]?.click()
+          }}
+        >
+          {(['console', 'network', 'design'] as Tab[]).map((id) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              tabIndex={tab === id ? 0 : -1}
+              data-testid={`inspector-tab-${id}`}
+              onClick={() => browserPane.toggleInspector(true, id)}
+              className={cn('flex h-6 items-center gap-1 rounded px-2 text-[12px] transition-colors', tab === id ? 'bg-active font-medium text-fg' : 'text-muted hover:text-fg')}
+            >
+              {id === 'console' ? 'Console' : id === 'network' ? 'Network' : 'Design'}
+              {id === 'console' && errors > 0 ? <span className="rounded-full bg-danger-soft px-1 text-[10px] leading-4 font-semibold text-danger">{errors}</span> : null}
+            </button>
+          ))}
+        </div>
         <span className="flex-1" />
         <IconButton label="Hide inspector" size="sm" onClick={() => browserPane.toggleInspector(false)}>
           <X className="size-3.5" />

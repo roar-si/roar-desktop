@@ -59,6 +59,28 @@ function draw(context: CanvasRenderingContext2D, mark: Mark, scale: number): voi
 }
 
 /**
+ * Arrow keys move through a radiogroup and choose as they go; the checked radio
+ * is the group's only tab stop, so Tab leaves the group instead of walking it.
+ */
+function onRadioKey(event: React.KeyboardEvent<HTMLDivElement>): void {
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
+  const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')]
+  const current = items.indexOf(event.target as HTMLElement)
+  if (current === -1) return
+  event.preventDefault()
+  const next =
+    event.key === 'ArrowLeft' || event.key === 'ArrowUp'
+      ? Math.max(0, current - 1)
+      : event.key === 'ArrowRight' || event.key === 'ArrowDown'
+        ? Math.min(items.length - 1, current + 1)
+        : event.key === 'Home'
+          ? 0
+          : items.length - 1
+  items[next]?.focus()
+  items[next]?.click()
+}
+
+/**
  * Marks up a screenshot of the page — freehand, boxes, ellipses, arrows — and
  * sends it, with a note and any selected elements, to the agent's message.
  */
@@ -154,16 +176,16 @@ export function Annotator() {
           Annotate
         </h2>
         <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-subtle">{annotating.url}</span>
-        <div className="flex items-center gap-0.5 rounded-lg bg-hover p-0.5" role="radiogroup" aria-label="Markup tool">
+        <div className="flex items-center gap-0.5 rounded-lg bg-hover p-0.5" role="radiogroup" aria-label="Markup tool" onKeyDown={onRadioKey}>
           {TOOLS.map(({ id, label, icon: Icon }) => (
-            <IconButton key={id} label={label} size="sm" active={tool === id} onClick={() => setTool(id)} role="radio" aria-checked={tool === id}>
+            <IconButton key={id} label={label} size="sm" active={tool === id} tabIndex={tool === id ? 0 : -1} onClick={() => setTool(id)} role="radio" aria-checked={tool === id}>
               <Icon className="size-3.5" />
             </IconButton>
           ))}
         </div>
-        <div className="flex items-center gap-1" role="radiogroup" aria-label="Colour">
+        <div className="flex items-center gap-1" role="radiogroup" aria-label="Colour" onKeyDown={onRadioKey}>
           {COLORS.map((value) => (
-            <button key={value} type="button" role="radio" aria-checked={color === value} aria-label={`Colour ${value}`} onClick={() => setColor(value)} className={cn('size-4.5 rounded-full border border-line-strong', color === value && 'ring-2 ring-accent ring-offset-1 ring-offset-[var(--elevated)]')} style={{ background: value }} />
+            <button key={value} type="button" role="radio" aria-checked={color === value} tabIndex={color === value ? 0 : -1} aria-label={`Colour ${value}`} onClick={() => setColor(value)} className={cn('size-6 rounded-full border border-line-strong', color === value && 'ring-2 ring-accent ring-offset-1 ring-offset-[var(--elevated)]')} style={{ background: value }} />
           ))}
         </div>
         <IconButton label="Undo (Ctrl+Z)" size="sm" disabled={marks.length === 0} onClick={() => setMarks((list) => list.slice(0, -1))}>

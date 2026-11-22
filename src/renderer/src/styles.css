@@ -45,15 +45,15 @@
   --line-strong: rgb(255 255 255 / 0.14);
   --fg: #ececf0;
   --fg-muted: #a3a3ad;
-  --fg-subtle: #6d6d78;
-  --danger: #ff6b6b;
+  --fg-subtle: #9999a8;
+  --danger: #ff8c8c;
   --danger-soft: rgb(255 107 107 / 0.12);
   --ok: #4ade80;
   --accent-fg: #17120a;
   --shadow-float: 0 1px 0 rgb(255 255 255 / 0.04) inset, 0 12px 32px -12px rgb(0 0 0 / 0.6);
   --shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.06), 0 20px 50px -12px rgb(0 0 0 / 0.75);
   --code-bg: #131316;
-  --hl-comment: #6d6d78;
+  --hl-comment: #9999a8;
   --hl-keyword: #c79bf2;
   --hl-string: #9bd68b;
   --hl-number: #f0a868;
@@ -73,21 +73,21 @@
   --line: rgb(20 18 12 / 0.09);
   --line-strong: rgb(20 18 12 / 0.17);
   --fg: #1c1b1f;
-  --fg-muted: #5c5b63;
-  --fg-subtle: #8c8b93;
-  --danger: #d43c3c;
-  --danger-soft: rgb(212 60 60 / 0.09);
-  --ok: #16a34a;
+  --fg-muted: #4f4e56;
+  --fg-subtle: #5f5e65;
+  --danger: #a32424;
+  --danger-soft: rgb(185 45 45 / 0.09);
+  --ok: #127a3a;
   --accent-fg: #ffffff;
   --shadow-float: 0 1px 2px rgb(20 18 12 / 0.05), 0 12px 32px -14px rgb(20 18 12 / 0.18);
   --shadow-pop: 0 0 0 1px rgb(20 18 12 / 0.08), 0 20px 50px -14px rgb(20 18 12 / 0.28);
   --code-bg: #f4f2ee;
-  --hl-comment: #8c8b93;
+  --hl-comment: #5f5e65;
   --hl-keyword: #8b3fc7;
   --hl-string: #2f7d32;
-  --hl-number: #b5560f;
+  --hl-number: #963f00;
   --hl-title: #1f63c4;
-  --hl-attr: #976a00;
+  --hl-attr: #8a6000;
   --hl-tag: #c23b3b;
 }
 
@@ -96,11 +96,11 @@
 [data-accent='violet'] { --accent: #a78bfa; }
 [data-accent='blue'] { --accent: #5ea6fb; }
 [data-accent='green'] { --accent: #4ad98a; }
-[data-theme='light'][data-accent='amber'] { --accent: #c2700a; }
-[data-theme='light'][data-accent='coral'] { --accent: #d9512c; }
+[data-theme='light'][data-accent='amber'] { --accent: #9f5c08; }
+[data-theme='light'][data-accent='coral'] { --accent: #b24224; }
 [data-theme='light'][data-accent='violet'] { --accent: #7445e0; }
 [data-theme='light'][data-accent='blue'] { --accent: #2563eb; }
-[data-theme='light'][data-accent='green'] { --accent: #15803d; }
+[data-theme='light'][data-accent='green'] { --accent: #127a3a; }
 
 :root {
   --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
@@ -150,12 +150,8 @@
     background: color-mix(in srgb, var(--accent) 35%, transparent);
   }
   :focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
-  }
-  textarea:focus-visible,
-  input:focus-visible {
-    outline: none;
   }
   ::-webkit-scrollbar {
     width: 10px;

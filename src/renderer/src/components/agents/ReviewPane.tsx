@@ -218,22 +218,39 @@ export function ReviewPane() {
 
   return (
     <aside className="flex h-full min-w-0 flex-col bg-surface" aria-label="Review" data-testid="review-pane">
-      <div className="flex h-10 shrink-0 items-center gap-0.5 border-b border-line pr-1.5 pl-2" role="tablist" aria-label="Review views">
-        {(['changes', 'activity'] as const).map((id) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            aria-selected={tab === id}
-            onClick={() => setTab(id)}
-            data-testid={`review-tab-${id}`}
-            className={cn('flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] transition-colors', tab === id ? 'bg-active font-medium text-fg' : 'text-muted hover:text-fg')}
-          >
-            {id === 'changes' ? 'Changes' : 'Activity'}
-            {id === 'changes' && pending > 0 ? <span className="rounded-full bg-accent px-1.5 text-[10.5px] leading-4 font-semibold text-accent-fg tabular-nums">{pending}</span> : null}
-            {id === 'activity' && running ? <span className="size-1.5 animate-pulse rounded-full bg-accent" /> : null}
-          </button>
-        ))}
+      <div className="flex h-10 shrink-0 items-center gap-0.5 border-b border-line pr-1.5 pl-2">
+        <div
+          role="tablist"
+          aria-label="Review views"
+          className="flex min-w-0 shrink items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+            const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')]
+            const current = items.indexOf(event.target as HTMLElement)
+            if (current === -1) return
+            event.preventDefault()
+            const next = event.key === 'ArrowLeft' ? Math.max(0, current - 1) : event.key === 'ArrowRight' ? Math.min(items.length - 1, current + 1) : event.key === 'Home' ? 0 : items.length - 1
+            items[next]?.focus()
+            items[next]?.click()
+          }}
+        >
+          {(['changes', 'activity'] as const).map((id) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              tabIndex={tab === id ? 0 : -1}
+              onClick={() => setTab(id)}
+              data-testid={`review-tab-${id}`}
+              className={cn('flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] transition-colors', tab === id ? 'bg-active font-medium text-fg' : 'text-muted hover:text-fg')}
+            >
+              {id === 'changes' ? 'Changes' : 'Activity'}
+              {id === 'changes' && pending > 0 ? <span className="rounded-full bg-accent px-1.5 text-[10.5px] leading-4 font-semibold text-accent-fg tabular-nums">{pending}</span> : null}
+              {id === 'activity' && running ? <span className="size-1.5 animate-pulse rounded-full bg-accent" /> : null}
+            </button>
+          ))}
+        </div>
         <span className="min-w-0 flex-1 truncate px-2 text-right text-[11.5px] text-subtle" title={title}>
           {title}
         </span>

@@ -29,9 +29,11 @@ function DraftStart({ compact }: { compact: boolean }) {
   const focus = useComposer((state) => state.focus)
   const hasModels = listModelOptions(providers).length > 0
 
+  // `my-auto` centres while there is room and stops clipping the top when the tile is shorter
+  // than the draft screen, which is exactly the short workbench of a bottom-docked browser.
   return (
-    <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[8vh]">
-      <div className="w-full max-w-2xl animate-rise-in">
+    <div className="flex flex-1 flex-col items-center overflow-y-auto px-5 pt-5 pb-[8vh]">
+      <div className="my-auto w-full max-w-2xl animate-rise-in">
         <div className={cn('flex flex-col items-center text-center', compact ? 'mb-5' : 'mb-7')}>
           <Logo className={cn('mb-4', compact ? 'size-8' : 'size-10')} />
           <h1 className={cn('font-semibold tracking-tight', compact ? 'text-[19px]' : 'text-[24px]')}>{hasModels ? 'New session' : 'Welcome to Roar'}</h1>

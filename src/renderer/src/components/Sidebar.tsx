@@ -9,7 +9,7 @@ import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
 import { SESSION_MIME } from './agents/AgentsWorkbench'
 import { Explorer } from './editor/Explorer'
 import { SessionStatusMark, describeState, needsReader, sessionStateOf, useSessionState } from './SessionStatus'
-import { IconButton, Kbd, MenuItem, Popover, Resizer, useDragSize } from './ui'
+import { IconButton, Kbd, MenuItem, Popover, Resizer, useDragSize, useMediaQuery } from './ui'
 
 const PROJECT_COLOR: Record<Accent, string> = {
   amber: '#f2a33a',
@@ -531,7 +531,12 @@ export function Sidebar() {
   const openSettings = useApp((state) => state.openSettings)
   const updateSettings = useApp((state) => state.updateSettings)
   const size = useDragSize(savedWidth, clampSidebar, (value) => workbench.setSidebarWidth(value))
-  const dark = useApp((state) => state.settings.theme) === 'dark' || document.documentElement.dataset.theme === 'dark'
+  // Resolve the theme from reactive state: reading `dataset.theme` during
+  // render lagged behind the store, so the toggle could latch on its last
+  // value and stop switching.
+  const theme = useApp((state) => state.settings.theme)
+  const systemDark = useMediaQuery('(prefers-color-scheme: dark)')
+  const dark = theme === 'dark' || (theme === 'system' && systemDark)
 
   return (
     <>

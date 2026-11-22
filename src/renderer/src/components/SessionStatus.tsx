@@ -89,7 +89,7 @@ export function SessionStatusMark({ state, className }: { state: SessionState; c
   const label = describeState(state)
   if (!label) return null
   return (
-    <span className={cn('flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums', className)} title={label} aria-label={label} data-status={state.kind}>
+    <span role="status" className={cn('flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums', className)} title={label} aria-label={label} data-status={state.kind}>
       {state.kind === 'approval' ? <ShieldAlert className="size-3.5 text-danger" /> : null}
       {state.kind === 'running' ? <LoaderCircle className="size-3.5 animate-spin text-accent" /> : null}
       {state.kind === 'failed' ? <CircleAlert className="size-3.5 text-danger" /> : null}

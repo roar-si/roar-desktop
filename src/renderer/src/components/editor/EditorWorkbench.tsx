@@ -1,11 +1,11 @@
 import { BookOpenCheck, Boxes, ChevronRight, Columns2, FileCode, FileX, MessageSquarePlus, PanelRight, RotateCcw, Save, ScanSearch, SquarePen, X } from 'lucide-react'
-import { useEffect, useRef, useState, type DragEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react'
 import { cn, formatBytes } from '@/lib/utils'
 import { useChat } from '@/store/chat'
 import { isDirty, tabId, useWorkspace, type EditorDoc, type TabRef } from '@/store/workspace'
 import { useLayout, workbench } from '@/store/workbench'
 import { SessionView } from '../SessionView'
-import { Button, IconButton, NARROW_WINDOW, Resizer, useDragSize, useMediaQuery } from '../ui'
+import { Button, IconButton, Resizer, useDragSize } from '../ui'
 import { AnalysisView } from '../workspace/AnalysisView'
 import { InstructionsView } from '../workspace/InstructionsView'
 import { CodeEditor, pruneEditorStates } from './CodeEditor'
@@ -40,8 +40,9 @@ function Tab({ group, index, tab, active, focusedGroup }: { group: number; index
       role="tab"
       tabIndex={active ? 0 : -1}
       aria-selected={active}
+      aria-keyshortcuts="Delete"
       draggable
-      title={path}
+      title={path ? `${path}\nDelete or middle-click to close` : 'Delete or middle-click to close'}
       data-testid="editor-tab"
       data-tab={tabId(tab)}
       onDragStart={(event) => {
@@ -80,18 +81,18 @@ function Tab({ group, index, tab, active, focusedGroup }: { group: number; index
       <span className="min-w-0 truncate">
         <TabLabel tab={tab} />
       </span>
-      <button
-        type="button"
-        aria-label={dirty ? 'Close (unsaved changes)' : 'Close tab'}
+      {/* Closing is a pointer affordance; the tab closes from the keyboard with Delete (aria-keyshortcuts above). */}
+      <span
+        aria-hidden="true"
         onClick={(event) => {
           event.stopPropagation()
           closeTab(group, index)
         }}
-        className="relative flex size-5 shrink-0 items-center justify-center rounded text-subtle hover:bg-active hover:text-fg"
+        className="relative flex size-6 shrink-0 items-center justify-center rounded text-subtle hover:bg-active hover:text-fg"
       >
-        {dirty ? <span className="size-2 rounded-full bg-accent group-hover/tab:hidden" aria-hidden="true" /> : null}
+        {dirty ? <span className="size-2 rounded-full bg-accent group-hover/tab:hidden" /> : null}
         <X className={cn('size-3.5', dirty ? 'hidden group-hover/tab:block' : active ? '' : 'opacity-0 group-hover/tab:opacity-100')} />
-      </button>
+      </span>
     </div>
   )
 }
@@ -193,6 +194,16 @@ function Group({ index, count }: { index: number; count: number }) {
           className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:none]"
           onDragOver={(event) => event.dataTransfer.types.includes(TAB_MIME) && event.preventDefault()}
           onDrop={dropOnBar}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+            const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')]
+            const current = items.indexOf(event.target as HTMLElement)
+            if (current === -1) return
+            event.preventDefault()
+            const next = event.key === 'ArrowLeft' ? Math.max(0, current - 1) : event.key === 'ArrowRight' ? Math.min(items.length - 1, current + 1) : event.key === 'Home' ? 0 : items.length - 1
+            items[next]?.focus()
+            items[next]?.click()
+          }}
         >
           {group.tabs.map((item, at) => (
             <Tab key={tabId(item)} group={index} index={at} tab={item} active={at === group.active} focusedGroup={focused && count > 1} />
@@ -239,7 +250,7 @@ function Group({ index, count }: { index: number; count: number }) {
           <Unreadable doc={doc} />
         )}
         {splitTarget ? (
-          <div className="pointer-events-none absolute inset-y-2 right-2 left-1/2 z-30 flex items-center justify-center rounded-lg border-2 border-dashed border-accent bg-accent-soft text-[12px] font-medium text-accent">
+          <div className="pointer-events-none absolute inset-y-2 right-2 left-1/2 z-30 flex items-center justify-center rounded-lg border-2 border-dashed border-accent bg-accent-soft text-[12px] font-medium text-fg">
             Split right
           </div>
         ) : null}
@@ -249,7 +260,12 @@ function Group({ index, count }: { index: number; count: number }) {
 }
 
 const clampRatio = (value: number): number => Math.min(0.85, Math.max(0.15, value))
-const clampAgent = (value: number): number => Math.min(Math.min(960, window.innerWidth - 520), Math.max(300, value))
+/** The editor group minimum plus the divider the agent's resizer takes beside it. */
+const AGENT_RESERVE = 360 + 7
+/** The smallest agent beside that group; below this the agent floats instead. */
+const MIN_AGENT = 300
+
+const clampAgent = (value: number, available: number): number => Math.min(Math.min(960, Math.max(MIN_AGENT, available - AGENT_RESERVE)), Math.max(MIN_AGENT, value))
 
 function AgentPane() {
   const session = useChat((state) => state.activeId)
@@ -284,15 +300,31 @@ export function EditorWorkbench() {
   const agentWidth = useLayout((layout) => layout.editor.agentWidth)
   const groupRatio = useLayout((layout) => layout.editor.groupRatio)
   const areaRef = useRef<HTMLDivElement>(null)
+  const workbenchRef = useRef<HTMLDivElement>(null)
+  const [available, setAvailable] = useState(0)
   const ratio = useDragSize(groupRatio, clampRatio, (value) => workbench.setGroupRatio(value))
-  const agent = useDragSize(agentWidth, clampAgent, (value) => workbench.setAgentWidth(value))
-  const narrow = useMediaQuery(NARROW_WINDOW)
+  const agent = useDragSize(agentWidth, (value) => clampAgent(value, available || 960), (value) => workbench.setAgentWidth(value))
 
   // Editor states of closed files are dropped with their documents.
   useEffect(() => pruneEditorStates(new Set(Object.keys(docs))), [docs])
 
+  useLayoutEffect(() => {
+    const element = workbenchRef.current
+    if (!element) return
+    const update = (): void => setAvailable(element.clientWidth)
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  // The agent narrows with the workbench so the editor stays usable; its saved
+  // width comes back when there is room. Only below both minimums does it float.
+  const width = available > 0 ? clampAgent(agent.value, available) : agent.value
+  const floating = available > 0 && available < AGENT_RESERVE + MIN_AGENT
+
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-1" data-testid="editor-workbench">
+    <div ref={workbenchRef} className="relative flex min-h-0 min-w-0 flex-1" data-testid="editor-workbench">
       <div ref={areaRef} className="flex min-h-0 min-w-0 flex-1">
         <div className="flex min-h-0 min-w-0 flex-col" style={{ flex: groups > 1 ? `${ratio.value} 1 0` : '1 1 0' }}>
           <Group index={0} count={groups} />
@@ -317,8 +349,8 @@ export function EditorWorkbench() {
           </>
         ) : null}
       </div>
-      {agentOpen && narrow ? (
-        // A narrow window keeps the editor whole; the agent floats over it until closed.
+      {agentOpen && floating ? (
+        // A narrow workbench keeps the editor whole; the agent floats over it until closed.
         <div className="absolute inset-y-0 right-0 z-30 flex w-[min(420px,92%)] animate-fade-in flex-col border-l border-line bg-bg shadow-pop">
           <AgentPane />
         </div>
@@ -327,16 +359,16 @@ export function EditorWorkbench() {
           <Resizer
             orientation="vertical"
             label="Resize agent"
-            value={agent.value}
-            min={300}
-            max={960}
+            value={width}
+            min={MIN_AGENT}
+            max={available > 0 ? Math.max(MIN_AGENT, available - AGENT_RESERVE) : 960}
             className="border-l border-line"
             onDrag={(delta) => agent.drag(delta, -1)}
             onCommit={agent.commit}
-            onStep={(direction) => agent.step(agent.value - direction * 24)}
+            onStep={(direction) => agent.step(width - direction * 24)}
             onReset={() => agent.step(420)}
           />
-          <div className="flex min-h-0 shrink-0 flex-col" style={{ width: agent.value }}>
+          <div className="flex min-h-0 shrink-0 flex-col" style={{ width }}>
             <AgentPane />
           </div>
         </>
