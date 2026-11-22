@@ -27,9 +27,18 @@
   --shadow-float: var(--shadow-float);
   --shadow-pop: var(--shadow-pop);
 
-  --animate-fade-in: fade-in 160ms ease-out both;
-  --animate-pop-in: pop-in 140ms cubic-bezier(0.2, 0.9, 0.3, 1.1) both;
-  --animate-rise-in: rise-in 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  /* One timing family: decelerate into place, never overshoot. */
+  --animate-fade-in: fade-in 140ms cubic-bezier(0.25, 1, 0.5, 1) both;
+  --animate-pop-in: pop-in 170ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-rise-in: rise-in 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-message-in: message-in 180ms cubic-bezier(0.25, 1, 0.5, 1) both;
+  --animate-status-in: status-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-icon-in: icon-in 150ms cubic-bezier(0.2, 0, 0, 1) both;
+  --animate-panel-in: panel-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-dock-up: dock-up 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-sidebar-in: sidebar-in 150ms cubic-bezier(0.25, 1, 0.5, 1) both;
+  --animate-tab-line: tab-line 180ms cubic-bezier(0.25, 1, 0.5, 1) both;
+  --animate-spin: spin 800ms linear infinite;
 }
 
 :root,
@@ -110,10 +119,31 @@
   from { opacity: 0; }
 }
 @keyframes pop-in {
-  from { opacity: 0; transform: translateY(4px) scale(0.98); }
+  from { opacity: 0; transform: translateY(2px) scale(0.96); }
 }
 @keyframes rise-in {
-  from { opacity: 0; transform: translateY(8px); }
+  from { opacity: 0; transform: translateY(6px); }
+}
+@keyframes message-in {
+  from { opacity: 0; transform: translateY(4px); }
+}
+@keyframes status-in {
+  from { opacity: 0; transform: scale(0.86); }
+}
+@keyframes icon-in {
+  from { opacity: 0; transform: scale(0.4); filter: blur(3px); }
+}
+@keyframes panel-in {
+  from { opacity: 0; transform: translateX(12px); }
+}
+@keyframes dock-up {
+  from { opacity: 0; transform: translateY(12px); }
+}
+@keyframes sidebar-in {
+  from { opacity: 0; transform: translateX(-6px); }
+}
+@keyframes tab-line {
+  from { transform: scaleX(0); }
 }
 @keyframes caret {
   50% { opacity: 0.15; }
@@ -142,6 +172,10 @@
   }
   button {
     cursor: pointer;
+    touch-action: manipulation;
+  }
+  [role='button'] {
+    touch-action: manipulation;
   }
   button:disabled {
     cursor: not-allowed;
@@ -183,6 +217,26 @@
   user-select: text;
 }
 
+/* A row's overflow menu stays on screen while its popover is open, so focus can return to it. */
+.menu-slot:has([data-popover-open='true']) {
+  display: flex;
+}
+
+/*
+ * Touch and pen have no hover: controls that only appear on hover would be
+ * undiscoverable. Keep them visible, and keep inactive tab close targets out of
+ * the way so a tap on a tab activates it instead of closing it.
+ */
+@media (hover: none), (any-pointer: coarse) {
+  .hover-reveal,
+  .message-actions {
+    opacity: 1 !important;
+  }
+  .menu-slot {
+    display: flex !important;
+  }
+}
+
 /* While a divider is dragged, nothing underneath may capture the pointer. */
 body[data-resizing] iframe,
 body[data-resizing] .cm-editor {
@@ -196,6 +250,14 @@ body[data-resizing] .cm-editor {
   background-clip: text;
   color: transparent;
   animation: shimmer 1.8s linear infinite;
+}
+
+/* A placeholder that is visibly work in progress, not an empty box. */
+.skeleton {
+  border-radius: 8px;
+  background: linear-gradient(90deg, var(--hover) 25%, var(--active) 50%, var(--hover) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.5s ease-in-out infinite;
 }
 
 /* ───────────── Rendered markdown ───────────── */
@@ -300,6 +362,13 @@ body[data-resizing] .cm-editor {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* Progress indicators still have to say "working", so they keep turning. */
+  .animate-spin {
+    animation-duration: 800ms !important;
+    animation-iteration-count: infinite !important;
   }
 }

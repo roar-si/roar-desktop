@@ -62,7 +62,9 @@ function CopyButton({ text }: { text: string }) {
   const [copied, copy] = useCopy()
   return (
     <IconButton label={copied ? 'Copied' : 'Copy'} size="sm" onClick={() => copy(text)}>
-      {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+      <span key={copied ? 'copied' : 'copy'} className="flex animate-icon-in">
+        {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+      </span>
     </IconButton>
   )
 }
@@ -71,7 +73,7 @@ function Actions({ children, visible }: { children: ReactNode; visible: boolean 
   return (
     <div
       className={cn(
-        'flex items-center gap-0.5 transition-opacity duration-150',
+        'message-actions flex items-center gap-0.5 transition-opacity duration-150',
         visible ? 'opacity-100' : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'
       )}
     >
@@ -106,13 +108,14 @@ function UserMessage({ conversationId, message, siblings, busy }: MessageItemPro
   }
 
   return (
-    <div className="group/msg flex flex-col items-end gap-1.5" data-role="user">
+    <div className="group/msg flex animate-message-in flex-col items-end gap-1.5" data-role="user">
       {message.attachments && message.attachments.length > 0 ? <MessageAttachments attachments={message.attachments} /> : null}
       {editing ? (
         <div className="w-full rounded-2xl border border-accent/50 bg-elevated p-2 shadow-float ring-4 ring-accent/10">
           <textarea
             ref={inputRef}
             dir="auto"
+            aria-label="Edit message"
             value={draft}
             onChange={(event) => {
               setDraft(event.target.value)
@@ -204,7 +207,7 @@ function Reasoning({ text, live }: { text: string; live: boolean }) {
       >
         <Brain className="size-3.5" />
         <span className={cn(live && 'thinking-label')}>{live ? 'Thinking…' : 'Thought process'}</span>
-        <ChevronDown className={cn('size-3.5 transition-transform', open && 'rotate-180')} />
+        <ChevronDown className={cn('size-3.5 transition-transform duration-150', open && 'rotate-180')} />
       </button>
       {open ? (
         <div
@@ -222,7 +225,7 @@ function Notice({ tone, children }: { tone: 'warn' | 'error' | 'muted'; children
   return (
     <div
       className={cn(
-        'mt-3 flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[13px] leading-relaxed',
+        'mt-3 flex animate-rise-in items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[13px] leading-relaxed',
         tone === 'error' && 'border-danger/25 bg-danger-soft text-fg',
         tone === 'warn' && 'border-accent/25 bg-accent-soft text-fg',
         tone === 'muted' && 'border-line bg-hover text-muted'
@@ -252,6 +255,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
   const deleteMessage = useChat((state) => state.deleteMessage)
   const send = useChat((state) => state.send)
   const openSettings = useApp((state) => state.openSettings)
+  const ask = useApp((state) => state.ask)
   const streaming = message.status === 'streaming'
   const hasContent = message.content.length > 0
   const reasoning = message.reasoning ?? ''
@@ -261,7 +265,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
   const summary = usageSummary(message)
 
   return (
-    <div className="group/msg" data-role="assistant">
+    <div className="group/msg animate-message-in" data-role="assistant">
       <div className="mb-2 flex items-center gap-2 text-[12px] text-subtle">
         <span className="size-1.5 rounded-full bg-accent" />
         <span className="font-medium text-muted">{message.modelLabel ?? 'Assistant'}</span>
@@ -366,7 +370,22 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
                 </IconButton>
               )}
             />
-            <IconButton label="Delete this response" size="sm" disabled={busy} onClick={() => deleteMessage(conversationId, message.id)}>
+            <IconButton
+              label="Delete this response"
+              size="sm"
+              disabled={busy}
+              onClick={() =>
+                ask({
+                  title: 'Delete this response?',
+                  message: isLast
+                    ? 'It will be removed from this session. This cannot be undone.'
+                    : 'It and every reply after it will be removed from this session. Other branches stay.',
+                  confirmLabel: 'Delete response',
+                  danger: true,
+                  onConfirm: () => deleteMessage(conversationId, message.id)
+                })
+              }
+            >
               <Trash className="size-3.5" />
             </IconButton>
           </Actions>

@@ -90,15 +90,17 @@ export function SessionStatusMark({ state, className }: { state: SessionState; c
   if (!label) return null
   return (
     <span role="status" className={cn('flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums', className)} title={label} aria-label={label} data-status={state.kind}>
-      {state.kind === 'approval' ? <ShieldAlert className="size-3.5 text-danger" /> : null}
-      {state.kind === 'running' ? <LoaderCircle className="size-3.5 animate-spin text-accent" /> : null}
-      {state.kind === 'failed' ? <CircleAlert className="size-3.5 text-danger" /> : null}
-      {state.kind === 'review' ? (
-        <>
-          <FileDiff className="size-3.5 text-accent" />
-          <span className="text-accent">{state.count}</span>
-        </>
-      ) : null}
+      <span key={state.kind} className="flex animate-status-in items-center gap-1">
+        {state.kind === 'approval' ? <ShieldAlert className="size-3.5 text-danger" /> : null}
+        {state.kind === 'running' ? <LoaderCircle className="size-3.5 animate-spin text-accent" /> : null}
+        {state.kind === 'failed' ? <CircleAlert className="size-3.5 text-danger" /> : null}
+        {state.kind === 'review' ? (
+          <>
+            <FileDiff className="size-3.5 text-accent" />
+            <span className="text-accent">{state.count}</span>
+          </>
+        ) : null}
+      </span>
     </span>
   )
 }

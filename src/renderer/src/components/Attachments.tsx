@@ -100,7 +100,7 @@ export function PendingAttachments({ attachments, onRemove }: { attachments: Att
             type="button"
             aria-label={`Remove ${attachment.name}`}
             onClick={() => onRemove(attachment.id)}
-            className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-line bg-elevated text-muted opacity-0 shadow-float transition-opacity group-hover/att:opacity-100 hover:text-fg focus-visible:opacity-100"
+            className="hover-reveal absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-line bg-elevated text-muted opacity-0 shadow-float transition-opacity group-hover/att:opacity-100 hover:text-fg focus-visible:opacity-100 after:absolute after:-inset-0.5 after:content-['']"
           >
             <X className="size-3" />
           </button>

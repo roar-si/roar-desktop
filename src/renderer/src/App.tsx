@@ -242,12 +242,16 @@ export function App() {
   }
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full animate-fade-in flex-col">
       <TitleBar />
-      <div className="flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1">
         {sidebarOpen ? <Sidebar /> : null}
         <main className="flex min-w-0 flex-1" aria-label={mode === 'agents' ? 'Agents' : 'Editor'}>
-          <BrowserDock>{mode === 'agents' ? <AgentsWorkbench /> : <EditorWorkbench />}</BrowserDock>
+          <BrowserDock>
+            <div key={mode} className="flex min-h-0 min-w-0 flex-1 animate-fade-in">
+              {mode === 'agents' ? <AgentsWorkbench /> : <EditorWorkbench />}
+            </div>
+          </BrowserDock>
         </main>
         <PreviewPanel />
       </div>

@@ -98,7 +98,7 @@ function Changes({ session }: { session: string }) {
         <p className="px-1 pb-2 text-[11px] text-subtle">Alt ↑ / Alt ↓ moves between files.</p>
       </div>
       {mine.length > 0 ? (
-        <div className="border-t border-line bg-elevated px-3 py-2.5" data-testid="review-comments">
+        <div className="border-t border-line bg-elevated px-3 py-2.5 animate-rise-in" data-testid="review-comments">
           <div className="mb-2 flex items-center gap-1.5 text-[12px]">
             <MessageSquareText className="size-3.5 text-accent" />
             <span className="font-medium">
@@ -112,7 +112,7 @@ function Changes({ session }: { session: string }) {
                   {comment.path.split(/[\\/]/).pop()}:{comment.line}
                 </span>
                 <span className="min-w-0 flex-1 truncate text-muted">{comment.text}</span>
-                <button type="button" aria-label="Delete comment" onClick={() => removeComment(comment.id)} className="shrink-0 text-subtle hover:text-fg">
+                <button type="button" aria-label="Delete comment" onClick={() => removeComment(comment.id)} className="relative shrink-0 text-subtle after:absolute after:-inset-1.5 after:content-[''] hover:text-fg">
                   <X className="size-3" />
                 </button>
               </li>
@@ -135,20 +135,22 @@ function CallRow({ call, session }: { call: ToolCall; session: string }) {
     <button
       type="button"
       onClick={() => scrollToCall(session, call.id)}
-      className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] hover:bg-hover"
+      className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-hover"
       title="Show in the session"
     >
       <Icon className="size-3.5 shrink-0 text-muted" />
       <span className="shrink-0 text-muted">{LABELS[call.name] ?? call.name}</span>
       <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg">{summary(call)}</span>
       {call.durationMs !== undefined && !running ? <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{formatDuration(call.durationMs)}</span> : null}
-      {running ? (
-        <LoaderCircle className="size-3.5 shrink-0 animate-spin text-accent" aria-label="Running" />
-      ) : call.isError ? (
-        <CircleX className="size-3.5 shrink-0 text-danger" aria-label="Failed" />
-      ) : (
-        <CircleCheck className="size-3.5 shrink-0 text-ok" aria-label="Done" />
-      )}
+      <span key={running ? 'running' : call.isError ? 'error' : 'done'} className="flex shrink-0 animate-status-in">
+        {running ? (
+          <LoaderCircle className="size-3.5 animate-spin text-accent" aria-label="Running" />
+        ) : call.isError ? (
+          <CircleX className="size-3.5 text-danger" aria-label="Failed" />
+        ) : (
+          <CircleCheck className="size-3.5 text-ok" aria-label="Done" />
+        )}
+      </span>
     </button>
   )
 }
@@ -172,7 +174,9 @@ function ActivityList({ session }: { session: string }) {
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2.5" data-testid="review-activity">
       <div className="mb-2.5 flex items-center gap-2 px-1 text-[12px]">
-        {requestId ? <LoaderCircle className="size-3.5 animate-spin text-accent" /> : assistant.status === 'error' ? <CircleX className="size-3.5 text-danger" /> : <CircleCheck className="size-3.5 text-ok" />}
+        <span key={requestId ? 'running' : assistant.status === 'error' ? 'error' : 'done'} className="flex animate-status-in">
+          {requestId ? <LoaderCircle className="size-3.5 animate-spin text-accent" /> : assistant.status === 'error' ? <CircleX className="size-3.5 text-danger" /> : <CircleCheck className="size-3.5 text-ok" />}
+        </span>
         <span className="font-medium">{requestId ? (verifying ? 'Verifying' : 'Working') : assistant.status === 'error' ? 'Stopped with an error' : 'Finished'}</span>
         <span className="text-subtle">
           · {calls.length} tool call{calls.length === 1 ? '' : 's'}
@@ -246,7 +250,7 @@ export function ReviewPane() {
               className={cn('flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] transition-colors', tab === id ? 'bg-active font-medium text-fg' : 'text-muted hover:text-fg')}
             >
               {id === 'changes' ? 'Changes' : 'Activity'}
-              {id === 'changes' && pending > 0 ? <span className="rounded-full bg-accent px-1.5 text-[10.5px] leading-4 font-semibold text-accent-fg tabular-nums">{pending}</span> : null}
+              {id === 'changes' && pending > 0 ? <span className="rounded-full bg-accent px-1.5 text-[10.5px] leading-4 font-semibold text-accent-fg tabular-nums animate-status-in">{pending}</span> : null}
               {id === 'activity' && running ? <span className="size-1.5 animate-pulse rounded-full bg-accent" /> : null}
             </button>
           ))}

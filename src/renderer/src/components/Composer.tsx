@@ -135,14 +135,14 @@ function PersonaChip({ session }: { session: string | null }) {
   const persona = personas.find((item) => item.id === config.personaId)
   if (!persona) return null
   return (
-    <span className="flex h-7 max-w-44 min-w-0 items-center gap-1.5 rounded-lg bg-accent-soft pr-1 pl-2 text-[12px] text-accent">
+    <span className="flex h-7 max-w-44 min-w-0 animate-pop-in items-center gap-1.5 rounded-lg bg-accent-soft pr-1 pl-2 text-[12px] text-accent">
       <UserRound className="size-3.5 shrink-0" />
       <span className="truncate">{persona.name}</span>
       <button
         type="button"
         aria-label="Remove persona"
         onClick={() => updateConfig({ personaId: null, systemPrompt: useApp.getState().settings.defaultSystemPrompt }, session)}
-        className="flex size-5 items-center justify-center rounded hover:bg-accent/15"
+        className="relative flex size-5 items-center justify-center rounded transition-colors hover:bg-accent/15 after:absolute after:-inset-0.5 after:content-['']"
       >
         <X className="size-3" />
       </button>
@@ -278,6 +278,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
   return (
     <div
       className="relative"
+      data-composer=""
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes('Files')) return
         event.preventDefault()
@@ -341,9 +342,11 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
               onClick={() => stop(session)}
               aria-label="Stop generating"
               title="Stop (Esc)"
-              className="ml-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-transform hover:scale-105"
+              className="ml-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-transform duration-150 hover:scale-105 active:scale-[0.97] active:duration-100"
             >
-              <Square className="size-3 fill-current" />
+              <span key="stop" className="flex animate-icon-in">
+                <Square className="size-3 fill-current" />
+              </span>
             </button>
           ) : (
             <button
@@ -352,15 +355,17 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
               disabled={!canSend}
               aria-label="Send message"
               data-testid="send-button"
-              className="ml-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg transition-[transform,opacity] hover:scale-105 disabled:scale-100 disabled:opacity-30"
+              className="ml-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg transition-[transform,opacity] duration-150 hover:scale-105 active:scale-[0.97] active:duration-100 disabled:scale-100 disabled:opacity-30"
             >
-              <ArrowUp className="size-4" strokeWidth={2.5} />
+              <span key="send" className="flex animate-icon-in">
+                <ArrowUp className="size-4" strokeWidth={2.5} />
+              </span>
             </button>
           )}
         </div>
       </div>
       {dragging ? (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-2xl bg-accent-soft text-[13px] font-medium text-accent">
+        <div className="pointer-events-none absolute inset-0 flex animate-fade-in items-center justify-center rounded-2xl bg-accent-soft text-[13px] font-medium text-accent">
           Drop files to attach
         </div>
       ) : null}

@@ -302,7 +302,7 @@ function SelectionCard({ item, index }: { item: Selection; index: number }) {
           setOpen((value) => !value)
           if (!details) void api.browser.inspect(element.selector).then((result) => setDetails({ rules: result.rules })).catch(() => setDetails({ rules: [] }))
         }}>
-          <ChevronRight className={cn('size-3 shrink-0 text-subtle transition-transform', open && 'rotate-90')} />
+          <ChevronRight className={cn('size-3 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-90')} />
           <span className="shrink-0 font-mono text-[11.5px] text-accent">{`<${element.tag}${element.id ? `#${element.id}` : ''}>`}</span>
           <span className="min-w-0 truncate text-muted">{element.text || element.selector}</span>
         </button>

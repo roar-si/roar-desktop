@@ -77,7 +77,7 @@ export const FileReview = memo(function FileReview({ target, defaultOpen = false
           >
             {file.decision ? DECISION_LABEL[file.decision] : file.created ? 'new file' : 'edited'}
           </span>
-          {!closed ? <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform', open && 'rotate-180')} /> : null}
+          {!closed ? <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} /> : null}
         </button>
         {!undone ? (
           <span className="hidden @[18rem]:flex">

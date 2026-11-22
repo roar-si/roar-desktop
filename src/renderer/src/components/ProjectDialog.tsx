@@ -23,6 +23,7 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
   const toast = useApp((state) => state.toast)
 
   const [name, setName] = useState(project?.name ?? '')
+  const [nameError, setNameError] = useState<string | null>(null)
   const [color, setColor] = useState<Accent>(project?.color ?? 'amber')
   const [instructions, setInstructions] = useState(project?.instructions ?? '')
   const [rootPath, setRootPath] = useState<string | null>(project?.rootPath ?? null)
@@ -41,9 +42,11 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
   const save = async (): Promise<void> => {
     const trimmed = name.trim()
     if (trimmed.length === 0) {
-      toast('error', 'Give the project a name.')
+      setNameError('Enter a project name so you can find it later.')
+      document.getElementById('project-name')?.focus()
       return
     }
+    setNameError(null)
     setSaving(true)
     const now = Date.now()
     const next: Project = {
@@ -82,8 +85,24 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
       </div>
       <div className="space-y-4 p-5">
         <Field label="Name">
-          <TextInput value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Payments service" data-autofocus />
+          <TextInput
+            id="project-name"
+            value={name}
+            aria-invalid={nameError !== null}
+            aria-describedby={nameError ? 'project-name-error' : undefined}
+            onChange={(event) => {
+              setName(event.target.value)
+              if (nameError) setNameError(null)
+            }}
+            placeholder="e.g. Payments service"
+            data-autofocus
+          />
         </Field>
+        {nameError ? (
+          <p id="project-name-error" role="alert" className="-mt-2 text-[12px] leading-relaxed text-danger">
+            {nameError}
+          </p>
+        ) : null}
 
         <div>
           <span className="mb-1.5 block text-xs font-medium text-muted">Colour</span>
@@ -95,7 +114,7 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
                 aria-label={accent.id}
                 aria-pressed={color === accent.id}
                 onClick={() => setColor(accent.id)}
-                className={cn('size-6 rounded-full transition-transform hover:scale-110', color === accent.id && 'ring-2 ring-fg ring-offset-2 ring-offset-elevated')}
+                className={cn('size-6 rounded-full transition-[transform,box-shadow] duration-150 hover:scale-110', color === accent.id && 'ring-2 ring-fg ring-offset-2 ring-offset-elevated')}
                 style={{ background: accent.color }}
               />
             ))}

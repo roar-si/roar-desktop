@@ -151,6 +151,7 @@ function ModelsSection({
               value={filter}
               onChange={(event) => setFilter(event.target.value)}
               placeholder="Filter models"
+              aria-label="Filter models"
               spellCheck={false}
               className="h-9 flex-1 bg-transparent text-[13px] placeholder:text-subtle"
             />
@@ -193,6 +194,7 @@ function ModelsSection({
               }
             }}
             placeholder="Add a model by name, e.g. my-finetune-v2"
+            aria-label="Model name to add"
             className="h-8 font-mono text-[12px]"
           />
           <Button size="sm" icon={<Plus className="size-3" />} onClick={addManual} disabled={manual.trim().length === 0}>
@@ -263,6 +265,10 @@ function ProviderEditor({
       const issue = parsed.error.issues[0]
       const field = issue?.path.join('.') ?? ''
       setError(issue ? `${field ? `${field}: ` : ''}${issue.message}` : 'Some fields are invalid.')
+      // Send focus to the field that needs fixing; the alert names it as well.
+      const first = issue?.path[0]
+      const target = first === 'name' ? 'provider-name' : first === 'baseUrl' ? 'provider-base-url' : first === 'apiKey' ? 'provider-api-key' : null
+      if (target) document.querySelector<HTMLElement>(`[data-testid="${target}"]`)?.focus()
       return null
     }
     const result = await saveProvider(parsed.data)
@@ -445,7 +451,7 @@ function ProviderEditor({
             className="flex w-full items-center justify-between px-3.5 py-2.5 text-[13px] font-medium"
           >
             Advanced
-            <ChevronDown className={cn('size-4 text-subtle transition-transform', advanced && 'rotate-180')} />
+            <ChevronDown className={cn('size-4 text-subtle transition-transform duration-150', advanced && 'rotate-180')} />
           </button>
           {advanced ? (
             <div className="space-y-4 border-t border-line p-3.5">
@@ -457,12 +463,14 @@ function ProviderEditor({
                       <TextInput
                         value={row.key}
                         placeholder="Header"
+                        aria-label="Header name"
                         className="h-8 w-2/5 font-mono text-[12px]"
                         onChange={(event) => setRows((current) => current.map((item) => (item.id === row.id ? { ...item, key: event.target.value } : item)))}
                       />
                       <TextInput
                         value={row.value}
                         placeholder="Value"
+                        aria-label="Header value"
                         className="h-8 flex-1 font-mono text-[12px]"
                         onChange={(event) => setRows((current) => current.map((item) => (item.id === row.id ? { ...item, value: event.target.value } : item)))}
                       />
@@ -517,7 +525,7 @@ function ProviderEditor({
       </div>
 
       {error ? (
-        <p className="mt-4 flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-[12.5px] text-danger">
+        <p role="alert" className="mt-4 flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-[12.5px] text-danger">
           <CircleExclamationPoint className="mt-0.5 size-3.5 shrink-0" />
           {error}
         </p>
@@ -525,6 +533,7 @@ function ProviderEditor({
       {test ? (
         <p
           data-testid="provider-test-result"
+          role={test.ok ? 'status' : 'alert'}
           className={cn(
             'selectable mt-4 flex items-start gap-2 rounded-lg px-3 py-2 text-[12.5px] leading-relaxed',
             test.ok ? 'bg-ok/10 text-ok' : 'bg-danger-soft text-danger'

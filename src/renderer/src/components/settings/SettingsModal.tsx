@@ -147,7 +147,7 @@ function GeneralTab() {
               aria-pressed={settings.accent === accent.id}
               onClick={() => void update({ accent: accent.id })}
               className={cn(
-                'size-6 rounded-full transition-transform hover:scale-110',
+                'size-6 rounded-full transition-[transform,box-shadow] duration-150 hover:scale-110',
                 settings.accent === accent.id && 'ring-2 ring-fg ring-offset-2 ring-offset-elevated'
               )}
               style={{ background: accent.color }}
@@ -312,6 +312,7 @@ function PersonasTab() {
   const personas = useApp((state) => state.personas)
   const savePersonas = useApp((state) => state.savePersonas)
   const toast = useApp((state) => state.toast)
+  const ask = useApp((state) => state.ask)
   const [selected, setSelected] = useState<string | null>(personas[0]?.id ?? null)
   const [draft, setDraft] = useState<Persona | null>(personas[0] ?? null)
   const [saving, setSaving] = useState(false)
@@ -408,7 +409,25 @@ function PersonasTab() {
               <TextArea rows={10} value={draft.systemPrompt} onChange={(event) => setDraft({ ...draft, systemPrompt: event.target.value })} />
             </Field>
             <div className="flex items-center gap-2 border-t border-line pt-4">
-              <Button variant="ghost" className="text-danger hover:bg-danger-soft hover:text-danger" icon={<Trash className="size-3.5" />} onClick={() => void remove()}>
+              <Button
+                variant="ghost"
+                className="text-danger hover:bg-danger-soft hover:text-danger"
+                icon={<Trash className="size-3.5" />}
+                onClick={() => {
+                  if (!draft) return
+                  if (isNew) {
+                    void remove()
+                    return
+                  }
+                  ask({
+                    title: `Delete "${draft.name}"?`,
+                    message: 'The persona is removed from this computer. Sessions that use it keep their system prompt.',
+                    confirmLabel: 'Delete persona',
+                    danger: true,
+                    onConfirm: remove
+                  })
+                }}
+              >
                 Delete
               </Button>
               <div className="flex-1" />
@@ -595,7 +614,7 @@ export function SettingsModal() {
             <X className="size-4" />
           </IconButton>
         </div>
-        <div className={cn('min-h-0 flex-1', tab === 'providers' || tab === 'personas' ? 'flex flex-col pt-12' : 'overflow-y-auto pt-6')}>
+        <div key={tab} className={cn('min-h-0 flex-1 animate-fade-in', tab === 'providers' || tab === 'personas' ? 'flex flex-col pt-12' : 'overflow-y-auto pt-6')}>
           {tab === 'general' ? <GeneralTab /> : null}
           {tab === 'codebase' ? <CodebaseTab /> : null}
           {tab === 'browser' ? <BrowserTab /> : null}

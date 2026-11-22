@@ -98,7 +98,7 @@ export function IndexStatusButton({ rootId }: { rootId: string }) {
               {status.phase ? <p className="mb-1.5 truncate text-[12px] text-muted" title={status.phase}>{status.phase}</p> : null}
               {done !== null && busy ? (
                 <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-hover" role="progressbar" aria-valuenow={done} aria-valuemin={0} aria-valuemax={100}>
-                  <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${done}%` }} />
+                  <div className="h-full origin-left rounded-full bg-accent transition-transform duration-300 ease-[cubic-bezier(0.25,1,0.5,1)]" style={{ transform: `scaleX(${done / 100})` }} />
                 </div>
               ) : null}
               {status.error ? <p className="selectable mb-2 text-[12px] leading-relaxed text-danger">{status.error}</p> : null}

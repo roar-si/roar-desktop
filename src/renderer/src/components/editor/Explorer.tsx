@@ -180,7 +180,7 @@ export function Explorer() {
         />
         <div className="absolute top-1/2 right-3.5 flex -translate-y-[60%] items-center gap-0.5">
           {searching ? (
-            <button type="button" aria-label="Clear search" onClick={() => setQuery('')} className="flex size-5 items-center justify-center rounded text-subtle hover:text-fg">
+            <button type="button" aria-label="Clear search" onClick={() => setQuery('')} className="relative flex size-5 items-center justify-center rounded text-subtle after:absolute after:-inset-0.5 after:content-[''] hover:text-fg">
               <X className="size-3.5" />
             </button>
           ) : null}
@@ -192,7 +192,7 @@ export function Explorer() {
               data-testid={`search-mode-${mode}`}
               onClick={() => setSearchMode(mode)}
               title={mode === 'text' ? 'Exact text in the files' : 'Hybrid search of the codebase index: meaning, words, symbols and paths'}
-              className={cn('h-5 rounded px-1.5 text-[10.5px] font-medium', searchMode === mode ? 'bg-active text-fg' : 'text-subtle hover:text-fg')}
+              className={cn('h-6 rounded px-1.5 text-[10.5px] font-medium', searchMode === mode ? 'bg-active text-fg' : 'text-subtle hover:text-fg')}
             >
               {mode === 'text' ? 'Text' : 'Code'}
             </button>
@@ -228,6 +228,18 @@ export function Explorer() {
           search.loading ? (
             <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-subtle">
               <Spinner className="size-3.5" /> Searching…
+            </div>
+          ) : search.error ? (
+            <div role="alert" className="px-3 py-3 text-[12.5px] leading-relaxed">
+              <p className="font-medium text-danger">Folder search failed.</p>
+              <p className="selectable mt-0.5 text-muted">{search.error}</p>
+              <button
+                type="button"
+                onClick={() => void runSearch(query)}
+                className="mt-2 rounded-md bg-hover px-2.5 py-1 text-[12px] text-fg transition-colors hover:bg-active"
+              >
+                Try again
+              </button>
             </div>
           ) : search.hits.length === 0 ? (
             <p className="px-3 py-3 text-[12.5px] text-subtle">No matches.</p>

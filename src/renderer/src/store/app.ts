@@ -247,8 +247,17 @@ export const useApp = create<AppStore>((set, get) => ({
 
   toast(kind, message) {
     const id = uid()
-    set((state) => ({ toasts: [...state.toasts.slice(-3), { id, kind, message }] }))
-    window.setTimeout(() => get().dismissToast(id), kind === 'error' ? 7000 : 3500)
+    set((state) => {
+      const next = [...state.toasts, { id, kind, message }]
+      if (next.length <= 4) return { toasts: next }
+      // Routine confirmations leave first; a failure stays until it is dismissed.
+      const oldest = next.findIndex((toast) => toast.kind !== 'error')
+      next.splice(oldest === -1 ? 0 : oldest, 1)
+      return { toasts: next }
+    })
+    // Success and information confirmations are low-stakes; a failure is not
+    // something to hide on a timer.
+    if (kind !== 'error') window.setTimeout(() => get().dismissToast(id), 3500)
   },
   dismissToast(id) {
     set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) }))

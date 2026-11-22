@@ -81,6 +81,7 @@ function StringList({ strings }: { strings: ExtractedString[] }) {
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
           placeholder="Filter strings…"
+          aria-label="Filter strings"
           spellCheck={false}
           className="h-7 w-full rounded-md border border-line bg-bg px-2 text-[12px] placeholder:text-subtle"
         />

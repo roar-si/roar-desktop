@@ -190,7 +190,7 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
 
   return (
     <div
-      className={cn('rounded-xl border bg-elevated text-[13px] transition-shadow duration-300 data-[flash=true]:ring-2 data-[flash=true]:ring-accent/60', call.isError ? 'border-danger/30' : 'border-line')}
+      className={cn('animate-message-in rounded-xl border bg-elevated text-[13px] transition-shadow duration-300 data-[flash=true]:ring-2 data-[flash=true]:ring-accent/60', call.isError ? 'border-danger/30' : 'border-line')}
       data-tool={call.name}
       data-call-id={call.id}
     >
@@ -198,7 +198,7 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left hover:bg-hover/60"
+        className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left transition-colors duration-150 hover:bg-hover/60"
       >
         <Icon className="size-3.5 shrink-0 text-muted" />
         <span className="shrink-0 font-medium text-muted">{LABELS[call.name] ?? call.name}</span>
@@ -215,14 +215,16 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
         {call.durationMs !== undefined && !running ? (
           <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{formatDuration(call.durationMs)}</span>
         ) : null}
-        {running ? (
-          <LoaderCircle className="size-3.5 shrink-0 animate-spin text-accent" aria-label="Running" />
-        ) : call.isError ? (
-          <CircleX className="size-3.5 shrink-0 text-danger" aria-label="Failed" />
-        ) : (
-          <CircleCheck className="size-3.5 shrink-0 text-ok" aria-label="Done" />
-        )}
-        <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform', open && 'rotate-180')} />
+        <span key={running ? 'running' : call.isError ? 'error' : 'done'} className="flex shrink-0 animate-status-in">
+          {running ? (
+            <LoaderCircle className="size-3.5 animate-spin text-accent" aria-label="Running" />
+          ) : call.isError ? (
+            <CircleX className="size-3.5 text-danger" aria-label="Failed" />
+          ) : (
+            <CircleCheck className="size-3.5 text-ok" aria-label="Done" />
+          )}
+        </span>
+        <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} />
       </button>
       {!open && call.images && call.images.length > 0 ? (
         <div className="flex flex-wrap gap-2 border-t border-line px-3 py-2">

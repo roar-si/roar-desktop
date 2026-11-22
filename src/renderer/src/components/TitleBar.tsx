@@ -16,6 +16,7 @@ function SwitchButton({ id, label, icon, badge }: { id: Workbench; label: string
       type="button"
       role="tab"
       aria-selected={active}
+      tabIndex={active ? 0 : -1}
       onClick={() => workbench.set(id)}
       data-testid={`workbench-${id}`}
       title={`${label} (Ctrl+E switches)`}
@@ -59,20 +60,36 @@ export function TitleBar() {
         onClick={() => void updateSettings({ sidebarOpen: !sidebarOpen })}
         data-testid="toggle-sidebar"
       >
-        {sidebarOpen ? <PanelLeftClose className="size-4" /> : <PanelLeft className="size-4" />}
+        <span key={sidebarOpen ? 'open' : 'closed'} className="flex animate-icon-in">
+          {sidebarOpen ? <PanelLeftClose className="size-4" /> : <PanelLeft className="size-4" />}
+        </span>
       </IconButton>
-      <div role="tablist" aria-label="Workbench" className="no-drag flex items-center gap-0.5 rounded-lg bg-hover p-0.5">
+      <div
+        role="tablist"
+        aria-label="Workbench"
+        className="no-drag flex items-center gap-0.5 rounded-lg bg-hover p-0.5"
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+          const tabs = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')]
+          const current = tabs.indexOf(event.target as HTMLElement)
+          if (current === -1) return
+          event.preventDefault()
+          const next = event.key === 'ArrowLeft' ? (current - 1 + tabs.length) % tabs.length : event.key === 'ArrowRight' ? (current + 1) % tabs.length : event.key === 'Home' ? 0 : tabs.length - 1
+          tabs[next]?.focus()
+          tabs[next]?.click()
+        }}
+      >
         <SwitchButton
           id="agents"
           label="Agents"
           icon={<Bot className="size-3.5" />}
-          badge={running > 0 ? <span className="flex size-4 items-center justify-center rounded-full bg-accent text-[10px] font-semibold text-accent-fg tabular-nums" aria-label={`${running} running`}>{running}</span> : null}
+          badge={running > 0 ? <span className="flex size-4 animate-status-in items-center justify-center rounded-full bg-accent text-[10px] font-semibold text-accent-fg tabular-nums" aria-label={`${running} running`}>{running}</span> : null}
         />
         <SwitchButton
           id="editor"
           label="Editor"
           icon={<Code2 className="size-3.5" />}
-          badge={unsaved > 0 ? <span className="size-1.5 rounded-full bg-accent" aria-label={`${unsaved} unsaved`} /> : null}
+          badge={unsaved > 0 ? <span className="size-1.5 animate-status-in rounded-full bg-accent" aria-label={`${unsaved} unsaved`} /> : null}
         />
       </div>
       <div className="flex min-w-0 flex-1 justify-center">
@@ -96,7 +113,7 @@ export function TitleBar() {
         data-testid="toggle-browser"
       >
         <Globe className="size-4" />
-        {browserErrors > 0 && !browserOpen ? <span className="absolute top-1 right-1 size-1.5 rounded-full bg-danger" aria-label={`${browserErrors} console errors`} /> : null}
+        {browserErrors > 0 && !browserOpen ? <span className="absolute top-1 right-1 size-1.5 animate-status-in rounded-full bg-danger" aria-label={`${browserErrors} console errors`} /> : null}
       </IconButton>
       <IconButton
         label={mode === 'agents' ? (reviewOpen ? 'Hide review (Ctrl+Shift+R)' : 'Show review (Ctrl+Shift+R)') : agentOpen ? 'Hide agent (Ctrl+L)' : 'Show agent (Ctrl+L)'}
@@ -105,7 +122,9 @@ export function TitleBar() {
         onClick={() => (mode === 'agents' ? workbench.toggleReview() : workbench.toggleAgentPane())}
         data-testid="toggle-right-pane"
       >
-        {rightOpen ? <PanelRightClose className="size-4" /> : <PanelRight className="size-4" />}
+        <span key={rightOpen ? 'open' : 'closed'} className="flex animate-icon-in">
+          {rightOpen ? <PanelRightClose className="size-4" /> : <PanelRight className="size-4" />}
+        </span>
       </IconButton>
     </header>
   )

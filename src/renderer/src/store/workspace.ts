@@ -129,7 +129,7 @@ interface WorkspaceStore {
   saving: Record<string, boolean>
   analysis: AnalysisReport | null
   analysisLoading: boolean
-  search: { query: string; hits: WorkspaceSearchHit[]; loading: boolean }
+  search: { query: string; hits: WorkspaceSearchHit[]; loading: boolean; error: string | null }
   searchMode: SearchMode
   codeSearch: { query: string; response: CodebaseSearchResponse | null; loading: boolean; error: string | null }
   /** Index status by workspace folder (absolute path). */
@@ -343,7 +343,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
     saving: {},
     analysis: null,
     analysisLoading: false,
-    search: { query: '', hits: [], loading: false },
+    search: { query: '', hits: [], loading: false, error: null },
     searchMode: 'text',
     codeSearch: { query: '', response: null, loading: false, error: null },
     indexStatus: {},
@@ -791,18 +791,18 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
         }
         return
       }
-      set((state) => ({ search: { ...state.search, query, loading: true } }))
+      set((state) => ({ search: { ...state.search, query, loading: true, error: null } }))
       try {
         const hits = await api.workspace.search(rootId, query)
-        if (get().search.query === query) set({ search: { query, hits, loading: false } })
+        if (get().search.query === query) set({ search: { query, hits, loading: false, error: null } })
       } catch (error) {
         logError('workspace.search', error)
-        if (get().search.query === query) set({ search: { query, hits: [], loading: false } })
+        if (get().search.query === query) set({ search: { query, hits: [], loading: false, error: errorMessage(error) } })
       }
     },
 
     clearSearch() {
-      set({ search: { query: '', hits: [], loading: false }, codeSearch: { query: '', response: null, loading: false, error: null } })
+      set({ search: { query: '', hits: [], loading: false, error: null }, codeSearch: { query: '', response: null, loading: false, error: null } })
     },
 
     setSearchMode(mode) {

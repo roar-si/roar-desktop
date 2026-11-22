@@ -90,8 +90,16 @@ function DraftStart({ compact }: { compact: boolean }) {
 
 function Loading() {
   return (
-    <div className="flex flex-1 items-center justify-center text-[12.5px] text-subtle" aria-busy="true">
-      Loading session…
+    <div className="flex flex-1 flex-col gap-3 px-5 py-6" aria-busy="true">
+      <span className="sr-only">Loading session…</span>
+      <div className="skeleton h-4 w-2/5" aria-hidden="true" />
+      <div className="skeleton h-3 w-4/5" aria-hidden="true" />
+      <div className="skeleton h-3 w-3/5" aria-hidden="true" />
+      <div className="mt-2 flex justify-end">
+        <div className="skeleton h-10 w-1/2 rounded-2xl" aria-hidden="true" />
+      </div>
+      <div className="skeleton h-3 w-5/6" aria-hidden="true" />
+      <div className="skeleton h-3 w-2/3" aria-hidden="true" />
     </div>
   )
 }
@@ -197,7 +205,7 @@ export function SessionView({ session, compact = false }: { session: string | nu
   if (!conversation || !index) return <Loading />
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div key={conversation.id} className="relative flex min-h-0 animate-fade-in flex-1 flex-col">
       <div
         ref={scrollRef}
         onScroll={(event) => {
@@ -235,7 +243,7 @@ export function SessionView({ session, compact = false }: { session: string | nu
             scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
           }}
           className={cn(
-            'absolute -top-11 left-1/2 z-10 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-elevated text-muted shadow-pop transition-all duration-200 hover:text-fg',
+            'absolute -top-11 left-1/2 z-10 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-elevated text-muted shadow-pop transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.25,1,0.5,1)] hover:text-fg',
             atBottom ? 'pointer-events-none translate-y-2 opacity-0' : 'opacity-100'
           )}
         >

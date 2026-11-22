@@ -1,6 +1,7 @@
-import { ChevronDown, ChevronRight, Layers, Loader2, Sparkles } from 'lucide-react'
+import { ChevronRight, Layers, Loader2, Sparkles } from 'lucide-react'
 import { useState } from 'react'
 import type { ContextFold } from '@shared/schemas'
+import { cn } from '@/lib/utils'
 
 /**
  * The two automatic-context affordances: the note explaining that earlier
@@ -36,10 +37,10 @@ function FoldBanner({ fold }: { fold: ContextFold }) {
           {count} earlier message{count === 1 ? ' is' : 's are'} summarized for the model.{' '}
           <span className="text-subtle">Every original stays in this chat and can be read or searched.</span>
         </span>
-        {open ? <ChevronDown className="size-3.5 shrink-0 text-subtle" /> : <ChevronRight className="size-3.5 shrink-0 text-subtle" />}
+        <ChevronRight className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-90')} />
       </button>
       {open ? (
-        <div className="mt-2.5 max-h-72 overflow-y-auto rounded-lg border border-line bg-bg px-3 py-2.5">
+        <div className="mt-2.5 max-h-72 animate-fade-in overflow-y-auto rounded-lg border border-line bg-bg px-3 py-2.5">
           <p className="mb-1.5 text-[10.5px] font-medium tracking-wide text-subtle uppercase">Summary the model reads</p>
           <p className="selectable text-[12.5px] leading-relaxed whitespace-pre-wrap text-muted">{fold.summary}</p>
         </div>
@@ -50,7 +51,7 @@ function FoldBanner({ fold }: { fold: ContextFold }) {
 
 export function CompactingNote() {
   return (
-    <div className="flex items-center gap-2 px-1 pb-2 text-[12px] text-muted" data-testid="compacting-indicator">
+    <div className="flex animate-fade-in items-center gap-2 px-1 pb-2 text-[12px] text-muted" data-testid="compacting-indicator">
       <Loader2 className="size-3.5 shrink-0 animate-spin text-accent" />
       <span className="truncate">Compacting earlier messages into a summary…</span>
     </div>
@@ -59,7 +60,7 @@ export function CompactingNote() {
 
 export function SessionRecap({ text }: { text: string }) {
   return (
-    <div className="flex items-center gap-2 px-1 pb-2 text-[12px] text-muted" data-testid="session-recap" title={text}>
+    <div className="flex animate-fade-in items-center gap-2 px-1 pb-2 text-[12px] text-muted" data-testid="session-recap" title={text}>
       <Sparkles className="size-3.5 shrink-0 text-accent" />
       <span className="truncate">{text}</span>
     </div>

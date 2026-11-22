@@ -66,7 +66,7 @@ function CommentNote({ comment }: { comment: ReviewComment }) {
       <p className="selectable min-w-0 flex-1 leading-relaxed break-words whitespace-pre-wrap text-fg" dir="auto">
         {comment.text}
       </p>
-      <button type="button" aria-label="Delete comment" onClick={() => remove(comment.id)} className="shrink-0 rounded p-0.5 text-subtle hover:text-fg">
+      <button type="button" aria-label="Delete comment" onClick={() => remove(comment.id)} className="relative shrink-0 rounded p-0.5 text-subtle after:absolute after:-inset-1 after:content-[''] hover:text-fg">
         <X className="size-3" />
       </button>
     </div>
@@ -98,7 +98,7 @@ export function HunkDiff({ before, after, onUndoHunk, onOpenLine, busy, commentT
         <div className={cn('group/line flex whitespace-pre', line.type === 'add' && 'bg-ok/10', line.type === 'del' && 'bg-danger/10')}>
           <span className="w-9 shrink-0 px-1 text-right text-subtle tabular-nums select-none">{line.oldLine ?? ''}</span>
           <span className="w-9 shrink-0 px-1 text-right text-subtle tabular-nums select-none">{line.newLine ?? ''}</span>
-          <span className="relative w-5 shrink-0 text-center select-none">
+          <span className="relative w-6 shrink-0 text-center select-none">
             {commentTarget ? (
               <button
                 type="button"

@@ -111,7 +111,9 @@ function CodeBlock({ children }: { children?: ReactNode }) {
           onClick={() => copy(code)}
           className="flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] text-muted hover:bg-hover hover:text-fg"
         >
-          {copied ? <Check className="size-3 text-ok" /> : <Copy className="size-3" />}
+          <span key={copied ? 'copied' : 'copy'} className="flex animate-icon-in">
+            {copied ? <Check className="size-3 text-ok" /> : <Copy className="size-3" />}
+          </span>
           {copied ? 'Copied' : 'Copy'}
         </button>
       </div>

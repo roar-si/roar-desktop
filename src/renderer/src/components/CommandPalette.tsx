@@ -22,9 +22,9 @@ import {
   Sun,
   UserRound
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { SearchHit } from '@shared/schemas'
-import { api, cn, logError } from '@/lib/utils'
+import { api, cn, errorMessage, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { useWorkspace } from '@/store/workspace'
@@ -59,10 +59,14 @@ function Palette() {
   const layoutKey = useApp((state) => state.settings.layout)
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<SearchHit[]>([])
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const [cursor, setCursor] = useState(0)
   const listRef = useRef<HTMLDivElement>(null)
+  const listId = useId()
 
   useEffect(() => {
+    setSearchError(null)
     const trimmed = query.trim()
     if (trimmed.length < 2) {
       setHits([])
@@ -73,13 +77,19 @@ function Palette() {
       api.conversations
         .search(trimmed)
         .then((result) => alive && setHits(result.slice(0, 12)))
-        .catch((error) => logError('palette.search', error))
+        .catch((error) => {
+          logError('palette.search', error)
+          if (alive) {
+            setSearchError(errorMessage(error))
+            setHits([])
+          }
+        })
     }, 120)
     return () => {
       alive = false
       window.clearTimeout(timer)
     }
-  }, [query])
+  }, [query, attempt])
 
   const commands = useMemo<Command[]>(() => {
     const app = useApp.getState()
@@ -209,12 +219,21 @@ function Palette() {
 
   let lastSection = ''
   return (
-    <Modal onClose={close} className="mt-[-18vh] w-full max-w-xl" labelledBy="palette-input">
+    <Modal onClose={close} className="mt-[-18vh] w-full max-w-xl" labelledBy="palette-title">
+      <h2 id="palette-title" className="sr-only">
+        Command palette
+      </h2>
       <div className="flex items-center gap-3 border-b border-line px-4">
         <Search className="size-4 shrink-0 text-subtle" />
         <input
           id="palette-input"
           data-autofocus
+          role="combobox"
+          aria-label="Search sessions, files and commands"
+          aria-autocomplete="list"
+          aria-expanded={commands.length > 0}
+          aria-controls={listId}
+          aria-activedescendant={commands[cursor] ? `${listId}-${cursor}` : undefined}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
@@ -235,16 +254,36 @@ function Palette() {
         />
         <Kbd>Esc</Kbd>
       </div>
-      <div ref={listRef} className="max-h-[50vh] overflow-y-auto p-2">
-        {commands.length === 0 ? <p className="px-3 py-8 text-center text-[13px] text-muted">Nothing found.</p> : null}
+      {searchError ? (
+        <div role="alert" className="border-b border-line bg-danger-soft px-4 py-2.5 text-[12.5px] leading-relaxed text-danger">
+          <p>Session search failed. {searchError} Commands still work.</p>
+          <button
+            type="button"
+            onClick={() => setAttempt((value) => value + 1)}
+            className="mt-1.5 rounded-md bg-hover px-2.5 py-1 text-[12px] text-fg transition-colors hover:bg-active"
+          >
+            Try again
+          </button>
+        </div>
+      ) : null}
+      <div ref={listRef} id={listId} role="listbox" aria-label="Commands and sessions" className="max-h-[50vh] overflow-y-auto p-2">
+        {commands.length === 0 ? (
+          <p role="presentation" className="px-3 py-8 text-center text-[13px] text-muted">
+            Nothing matches. Try a session title, a file name, or a command.
+          </p>
+        ) : null}
         {commands.map((command, index) => {
           const header = command.section !== lastSection
           lastSection = command.section
           return (
-            <div key={command.id}>
-              {header ? <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium tracking-wide text-subtle uppercase">{command.section === 'Chats' ? 'Sessions' : command.section}</div> : null}
+            <div key={command.id} role="presentation">
+              {header ? <div role="presentation" className="px-2.5 pt-2 pb-1 text-[11px] font-medium tracking-wide text-subtle uppercase">{command.section === 'Chats' ? 'Sessions' : command.section}</div> : null}
               <button
                 type="button"
+                role="option"
+                id={`${listId}-${index}`}
+                aria-selected={index === cursor}
+                tabIndex={-1}
                 data-active={index === cursor}
                 onMouseMove={() => setCursor(index)}
                 onClick={() => run(command)}
@@ -262,7 +301,7 @@ function Palette() {
                   ) : null}
                 </span>
                 {command.hint && command.section === 'Actions' ? <Kbd>{command.hint}</Kbd> : null}
-                {index === cursor ? <CornerDownLeft className="size-3.5 shrink-0 text-subtle" /> : null}
+                {index === cursor ? <CornerDownLeft className="size-3.5 shrink-0 animate-icon-in text-subtle" /> : null}
               </button>
             </div>
           )

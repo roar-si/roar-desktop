@@ -1,5 +1,5 @@
 import { Check, ChevronDown, Eye, Plus, Search, Settings2 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ModelRef } from '@shared/schemas'
 import { cn, formatTokens } from '@/lib/utils'
 import { findModel, listModelOptions, modelDisplayName, useApp, type ModelOption } from '@/store/app'
@@ -15,6 +15,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
   const [query, setQuery] = useState('')
   const [cursor, setCursor] = useState(0)
   const listRef = useRef<HTMLDivElement>(null)
+  const listId = useId()
 
   const options = useMemo(() => listModelOptions(providers), [providers])
   const filtered = useMemo(() => {
@@ -43,7 +44,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
     if (option.provider.id !== lastProvider) {
       lastProvider = option.provider.id
       rows.push(
-        <div key={`group-${option.provider.id}`} className="px-2.5 pt-2.5 pb-1 text-[11px] font-medium tracking-wide text-subtle uppercase">
+        <div key={`group-${option.provider.id}`} role="presentation" className="px-2.5 pt-2.5 pb-1 text-[11px] font-medium tracking-wide text-subtle uppercase">
           {option.provider.name}
         </div>
       )
@@ -53,11 +54,15 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
       <button
         key={`${option.provider.id}:${option.model.id}`}
         type="button"
+        role="option"
+        id={`${listId}-${index}`}
+        aria-selected={index === cursor}
+        tabIndex={-1}
         data-active={index === cursor}
         onMouseMove={() => setCursor(index)}
         onClick={() => choose(option)}
         className={cn(
-          'flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px]',
+          'flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors duration-150',
           index === cursor ? 'bg-hover' : ''
         )}
       >
@@ -78,6 +83,12 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
         <input
           autoFocus
           data-autofocus
+          role="combobox"
+          aria-label="Search models"
+          aria-autocomplete="list"
+          aria-expanded={filtered.length > 0}
+          aria-controls={listId}
+          aria-activedescendant={filtered[cursor] ? `${listId}-${cursor}` : undefined}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
@@ -97,11 +108,11 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
           className="h-10 min-w-0 flex-1 bg-transparent text-[13px] placeholder:text-subtle"
         />
       </div>
-      <div ref={listRef} className="max-h-80 overflow-y-auto p-1.5">
+      <div ref={listRef} id={listId} role="listbox" aria-label="Models" className="max-h-80 overflow-y-auto p-1.5">
         {rows.length > 0 ? (
           rows
         ) : (
-          <p className="px-3 py-6 text-center text-[13px] text-muted">
+          <p role="presentation" className="px-3 py-6 text-center text-[13px] text-muted">
             {options.length === 0 ? 'No models yet. Connect a provider to get started.' : 'No models match your search.'}
           </p>
         )}
@@ -113,7 +124,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
             close()
             openSettings('providers')
           }}
-          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] text-muted hover:bg-hover hover:text-fg"
+          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] text-muted transition-colors duration-150 hover:bg-hover hover:text-fg"
         >
           {options.length === 0 ? <Plus className="size-3.5" /> : <Settings2 className="size-3.5" />}
           {options.length === 0 ? 'Add a provider' : 'Manage providers'}

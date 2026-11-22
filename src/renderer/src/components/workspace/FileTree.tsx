@@ -52,7 +52,7 @@ function RowMenu({ rootId, entry }: { rootId: string; entry: FileEntry }) {
             props.onClick()
           }}
           className={cn(
-            'flex size-6 shrink-0 items-center justify-center rounded text-muted hover:bg-active hover:text-fg',
+            'hover-reveal flex size-6 shrink-0 items-center justify-center rounded text-muted transition-opacity duration-150 hover:bg-active hover:text-fg',
             open ? 'opacity-100' : 'opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100'
           )}
         >
@@ -127,9 +127,16 @@ function Row({ rootId, entry, depth }: { rootId: string; entry: FileEntry; depth
         tabIndex={0}
         onClick={() => (entry.type === 'dir' ? toggleDir(rootId, entry.path) : void openFilePath(rootId, entry.path))}
         onKeyDown={(event) => {
-          if (event.key === 'Enter') entry.type === 'dir' ? toggleDir(rootId, entry.path) : void openFilePath(rootId, entry.path)
+          // Keys pressed on the row's menu button belong to that button.
+          if (event.target !== event.currentTarget) return
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            entry.type === 'dir' ? toggleDir(rootId, entry.path) : void openFilePath(rootId, entry.path)
+          }
         }}
         title={entry.path}
+        aria-expanded={entry.type === 'dir' ? expanded : undefined}
+        aria-current={isActive ? 'true' : undefined}
         className={cn(
           'group/row flex h-7 cursor-pointer items-center gap-1.5 rounded-md pr-1 text-[13px] transition-colors',
           isActive ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
@@ -146,7 +153,7 @@ function Row({ rootId, entry, depth }: { rootId: string; entry: FileEntry; depth
           {entry.name}
         </span>
         {entry.type === 'file' && entry.size > 0 ? (
-          <span className="shrink-0 pr-1 font-mono text-[10px] text-subtle opacity-0 group-hover/row:opacity-100">{formatBytes(entry.size)}</span>
+          <span className="shrink-0 pr-1 font-mono text-[10px] text-subtle opacity-0 transition-opacity duration-150 group-hover/row:opacity-100">{formatBytes(entry.size)}</span>
         ) : null}
         <RowMenu rootId={rootId} entry={entry} />
       </div>

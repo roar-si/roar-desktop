@@ -40,7 +40,7 @@ export function Button({ variant = 'secondary', size = 'md', loading, icon, clas
       {...rest}
       disabled={disabled || loading}
       className={cn(
-        'no-drag inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg whitespace-nowrap transition-[background,filter,color] duration-150',
+        'no-drag inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg whitespace-nowrap transition-[background-color,filter,color,border-color,transform] duration-150 active:scale-[0.98] active:duration-100',
         'disabled:opacity-45',
         size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8.5 px-3.5 text-[13px]',
         BUTTON_VARIANTS[variant],
@@ -71,7 +71,7 @@ export function IconButton({ label, active, pressed, size = 'md', className, chi
       title={label}
       {...rest}
       className={cn(
-        'no-drag inline-flex shrink-0 items-center justify-center rounded-lg transition-colors duration-150 disabled:opacity-40',
+        'no-drag inline-flex shrink-0 items-center justify-center rounded-lg transition-[background-color,color,transform] duration-150 active:scale-[0.97] active:duration-100 disabled:opacity-40 disabled:active:scale-100',
         size === 'sm' ? 'size-7' : 'size-8',
         active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg',
         className
@@ -120,7 +120,7 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
     >
       <span
         className={cn(
-          'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-sm transition-transform duration-200',
+          'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.25,1,0.5,1)]',
           checked && 'translate-x-4'
         )}
       />
@@ -201,6 +201,15 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
     [onOpenChange]
   )
   const close = useCallback(() => change(false), [change])
+  const focusTrigger = useCallback(() => {
+    focusable(anchorRef.current)[0]?.focus()
+  }, [])
+  // A keyboard or menu exit returns to the control that opened the panel;
+  // an outside click leaves focus wherever the user clicked.
+  const closeAndRestore = useCallback(() => {
+    change(false)
+    focusTrigger()
+  }, [change, focusTrigger])
 
   useLayoutEffect(() => {
     if (!open) return
@@ -229,10 +238,14 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
   }, [open, align, side])
 
   // The panel is measured while hidden, and a hidden element cannot take focus,
-  // so the field marked `data-autofocus` is focused once the panel is shown.
+  // so a field marked `data-autofocus` (or the first control) is focused once it is shown.
   const visible = open && style.visibility === 'visible'
   useEffect(() => {
-    if (visible) panelRef.current?.querySelector<HTMLElement>('[data-autofocus]')?.focus()
+    if (!visible) return
+    const panel = panelRef.current
+    if (!panel) return
+    const target = panel.querySelector<HTMLElement>('[data-autofocus]') ?? focusable(panel)[0]
+    target?.focus()
   }, [visible])
 
   useEffect(() => {
@@ -248,6 +261,8 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
         event.preventDefault()
         event.stopPropagation()
         close()
+        // Escape is a keyboard exit, so focus goes back to the control that opened it.
+        focusTrigger()
       }
     }
     document.addEventListener('pointerdown', onPointer, true)
@@ -256,11 +271,11 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
       document.removeEventListener('pointerdown', onPointer, true)
       document.removeEventListener('keydown', onKey, true)
     }
-  }, [open, close])
+  }, [open, close, focusTrigger])
 
   return (
     <>
-      <span ref={anchorRef} className="no-drag inline-flex min-w-0">
+      <span ref={anchorRef} className="no-drag inline-flex min-w-0" data-popover-open={open ? 'true' : undefined}>
         {trigger({ onClick: () => change(!open), 'aria-expanded': open }, open)}
       </span>
       {open
@@ -273,8 +288,26 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
                 'no-drag fixed z-50 animate-pop-in rounded-xl border border-line bg-elevated shadow-pop',
                 className
               )}
+              onKeyDown={(event) => {
+                if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return
+                // Text fields and selects keep their own arrow behavior.
+                if ((event.target as HTMLElement).matches('input, textarea, select, [contenteditable="true"]')) return
+                const items = focusable(panelRef.current)
+                const current = items.indexOf(event.target as HTMLElement)
+                if (current === -1) return
+                event.preventDefault()
+                const next =
+                  event.key === 'Home'
+                    ? 0
+                    : event.key === 'End'
+                      ? items.length - 1
+                      : event.key === 'ArrowDown'
+                        ? (current + 1) % items.length
+                        : (current - 1 + items.length) % items.length
+                items[next]?.focus()
+              }}
             >
-              {children(close)}
+              {children(closeAndRestore)}
             </div>,
             document.body
           )
@@ -301,7 +334,7 @@ export function MenuItem({
       type="button"
       onClick={onClick}
       className={cn(
-        'flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors',
+        'flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors active:bg-active',
         danger ? 'text-danger hover:bg-danger-soft' : 'text-fg hover:bg-hover'
       )}
     >
@@ -315,6 +348,12 @@ export function MenuItem({
 /* ───────────── Modal ───────────── */
 
 const FOCUSABLE = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+
+/** Tab-reachable, visible controls only: option rows with tabindex -1 are not Tab stops. */
+function focusable(root: ParentNode | null | undefined): HTMLElement[] {
+  if (!root) return []
+  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((item) => item.tabIndex >= 0 && item.offsetParent !== null)
+}
 
 /** Open modals, innermost last: Escape closes only the topmost one. */
 const modalStack: symbol[] = []
@@ -334,35 +373,39 @@ export function Modal({
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
 
+  // The dialog owns the keyboard while it is open: the app behind it is inert,
+  // focus starts inside, and closing returns focus to whatever opened it.
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
+    const root = document.getElementById('root')
+    const token = Symbol('modal')
+    modalStack.push(token)
+    if (root) root.inert = true
     const panel = panelRef.current
     const autofocus = panel?.querySelector<HTMLElement>('[data-autofocus]')
     ;(autofocus ?? panel)?.focus()
-    return () => previous?.focus?.()
-  }, [])
 
-  // Listening on the document (not the panel) keeps Escape working even after
-  // focus falls back to <body>, e.g. when the focused button becomes disabled.
-  useEffect(() => {
-    const token = Symbol('modal')
-    modalStack.push(token)
+    // Listening on the document (not the panel) keeps Escape working even after
+    // focus falls back to <body>, e.g. when the focused button becomes disabled.
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented || modalStack[modalStack.length - 1] !== token) return
       event.preventDefault()
       onCloseRef.current()
     }
     document.addEventListener('keydown', onKey)
+
     return () => {
       document.removeEventListener('keydown', onKey)
       modalStack.splice(modalStack.indexOf(token), 1)
+      if (modalStack.length === 0 && root) root.inert = false
+      if (previous?.isConnected) previous.focus()
     }
   }, [])
 
   const onKeyDown = (event: React.KeyboardEvent): void => {
     if (event.key !== 'Tab') return
     // Keep keyboard focus inside the dialog.
-    const items = [...(panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])]
+    const items = focusable(panelRef.current)
     const first = items[0]
     const last = items[items.length - 1]
     if (!first || !last) return
@@ -424,10 +467,10 @@ export function ConfirmDialog() {
         </h2>
         <p className="mt-2 text-[13px] leading-relaxed text-muted">{request.message}</p>
         <div className="mt-5 flex justify-end gap-2">
-          <Button variant="ghost" onClick={close}>
+          <Button variant="ghost" onClick={close} data-autofocus={request.danger ? true : undefined}>
             Cancel
           </Button>
-          <Button variant={request.danger ? 'danger' : 'primary'} loading={busy} onClick={() => void run()} data-autofocus>
+          <Button variant={request.danger ? 'danger' : 'primary'} loading={busy} onClick={() => void run()} data-autofocus={request.danger ? undefined : true}>
             {request.confirmLabel}
           </Button>
         </div>
@@ -453,7 +496,7 @@ export function Toasts() {
             {toast.kind === 'error' ? <TriangleExclamationPoint className="size-4" /> : toast.kind === 'success' ? <Check className="size-4" /> : <Info className="size-4" />}
           </span>
           <p className="selectable min-w-0 flex-1 text-[13px] leading-snug break-words">{toast.message}</p>
-          <button type="button" aria-label="Dismiss" onClick={() => dismiss(toast.id)} className="shrink-0 rounded p-0.5 text-subtle hover:text-fg">
+          <button type="button" aria-label="Dismiss notification" onClick={() => dismiss(toast.id)} className="flex size-6 shrink-0 items-center justify-center rounded text-subtle transition-colors hover:text-fg">
             <X className="size-3.5" />
           </button>
         </div>
@@ -589,6 +632,17 @@ export function useMediaQuery(query: string): boolean {
     return () => media.removeEventListener('change', update)
   }, [query])
   return matches
+}
+
+/** The window's inner width, kept current as it is resized. */
+export function useWindowWidth(): number {
+  const [width, setWidth] = useState(() => window.innerWidth)
+  useEffect(() => {
+    const update = (): void => setWidth(window.innerWidth)
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [])
+  return width
 }
 
 /* ───────────── Brand ───────────── */

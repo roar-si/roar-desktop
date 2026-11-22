@@ -128,7 +128,7 @@ const CheckRow = memo(function CheckRow({ check, stale }: { check: CheckResult; 
   const warnings = (check.diagnostics ?? []).filter((diagnostic) => diagnostic.severity === 'warning')
   return (
     <div className="rounded-lg border border-line bg-elevated" data-check={check.name} data-check-status={check.status}>
-      <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left hover:bg-hover/60">
+      <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-hover/60">
         <Icon className={cn('size-3.5 shrink-0', status.className)} aria-label={status.label} />
         <span className="shrink-0 font-medium text-fg">{check.name}</span>
         {check.partial ? <span className="shrink-0 rounded bg-hover px-1.5 py-px text-[10.5px] text-subtle">partial</span> : null}
@@ -139,7 +139,7 @@ const CheckRow = memo(function CheckRow({ check, stale }: { check: CheckResult; 
         ) : null}
         <span className="min-w-0 flex-1 truncate text-[12px] text-muted">{check.summary}</span>
         <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{formatDuration(check.durationMs)}</span>
-        <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform', open && 'rotate-180')} />
+        <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} />
       </button>
       {open ? (
         <div className="flex animate-fade-in flex-col gap-2 border-t border-line px-2.5 py-2 text-[12px]">
@@ -227,11 +227,11 @@ function ChangedFiles({ files, total }: { files: ChangedFile[]; total: number })
   return (
     <div>
       <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex items-center gap-1 text-[12px] text-muted hover:text-fg">
-        <ChevronDown className={cn('size-3 transition-transform', open && 'rotate-180')} />
+        <ChevronDown className={cn('size-3 transition-transform duration-150', open && 'rotate-180')} />
         {total} changed file{total === 1 ? '' : 's'}
       </button>
       {open ? (
-        <ul className="selectable mt-1 flex flex-col gap-0.5 font-mono text-[11.5px]">
+        <ul className="mt-1 flex animate-fade-in flex-col gap-0.5 font-mono text-[11.5px] selectable">
           {files.map((file) => (
             <li key={file.path} className="flex min-w-0 items-baseline gap-2" title={file.path}>
               <span className={cn('w-14 shrink-0 text-[10.5px]', file.change === 'deleted' ? 'text-danger' : file.change === 'added' ? 'text-ok' : 'text-subtle')}>{file.change ?? 'changed'}</span>
@@ -253,7 +253,7 @@ export const VerificationPanel = memo(function VerificationPanel({ summary }: { 
   const Icon = config.icon
   const fresh = new Map(summary.checks.map((check) => [`${check.id}:${check.startedAt}`, check.fresh]))
   return (
-    <div className={cn('mt-3 rounded-xl border bg-elevated text-[13px]', toneClasses[config.tone].split(' ')[0])} data-testid="verification-panel" data-status={summary.status}>
+    <div className={cn('mt-3 animate-rise-in rounded-xl border bg-elevated text-[13px]', toneClasses[config.tone].split(' ')[0])} data-testid="verification-panel" data-status={summary.status}>
       <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex w-full min-w-0 items-start gap-2 px-3 py-2 text-left hover:bg-hover/60">
         <Icon className={cn('mt-0.5 size-4 shrink-0', toneClasses[config.tone].split(' ')[1])} />
         <span className="min-w-0 flex-1">
@@ -265,7 +265,7 @@ export const VerificationPanel = memo(function VerificationPanel({ summary }: { 
             sent back {summary.gateCycles}×
           </span>
         ) : null}
-        <ChevronDown className={cn('mt-0.5 size-3.5 shrink-0 text-subtle transition-transform', open && 'rotate-180')} />
+        <ChevronDown className={cn('mt-0.5 size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} />
       </button>
       {open ? (
         <div className="flex animate-fade-in flex-col gap-2.5 border-t border-line px-3 py-2.5">
@@ -308,7 +308,7 @@ export function RunDetails({ run }: { run: VerificationRun }) {
 export const GateCard = memo(function GateCard({ gate }: { gate: VerificationGate }) {
   const [open, setOpen] = useState(false)
   return (
-    <div className="my-2.5 rounded-xl border border-accent/30 bg-accent-soft/40 text-[13px]" data-testid="verification-gate">
+    <div className="my-2.5 animate-rise-in rounded-xl border border-accent/30 bg-accent-soft/40 text-[13px]" data-testid="verification-gate">
       <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left">
         <ShieldAlert className="size-3.5 shrink-0 text-accent" />
         <span className="shrink-0 font-medium text-muted">Roar sent the work back</span>
@@ -316,7 +316,7 @@ export const GateCard = memo(function GateCard({ gate }: { gate: VerificationGat
           check {gate.cycle}
           {gate.run ? ` · ran ${gate.run.checks.length} check${gate.run.checks.length === 1 ? '' : 's'}: ${OUTCOME[gate.run.status]}` : ''}
         </span>
-        <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform', open && 'rotate-180')} />
+        <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} />
       </button>
       {open ? (
         <div className="flex animate-fade-in flex-col gap-2.5 border-t border-accent/20 px-3 py-2.5">
@@ -334,7 +334,7 @@ export const GateCard = memo(function GateCard({ gate }: { gate: VerificationGat
 /** What verification is doing while the reply waits for it. */
 export function VerifyingLine({ text }: { text: string }) {
   return (
-    <p className="my-2 flex items-center gap-2 text-[12.5px] text-muted" data-testid="verifying">
+    <p className="my-2 flex animate-fade-in items-center gap-2 text-[12.5px] text-muted" data-testid="verifying">
       <LoaderCircle className="size-3.5 shrink-0 animate-spin text-accent" />
       <span className="min-w-0 truncate">{text}</span>
     </p>

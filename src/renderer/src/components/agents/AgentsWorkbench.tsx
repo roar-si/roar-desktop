@@ -1,9 +1,10 @@
 import { Columns2, FolderTree, GripVertical, Maximize2, Minimize2, PanelRight, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from 'react'
 import { MAX_TILES } from '@shared/schemas'
+import { WORKBENCH_COMFORT } from '@/lib/responsive'
 import { tileAreas } from '@/lib/tiles'
 import { cn } from '@/lib/utils'
-import { projectById, useApp } from '@/store/app'
+import { listModelOptions, projectById, useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
 import { SessionView } from '../SessionView'
@@ -79,7 +80,7 @@ function DropZone({ label, onDrop, className, testId }: { label: string; onDrop:
       }}
       data-testid={testId}
       className={cn(
-        'absolute z-30 flex items-center justify-center rounded-lg border-2 border-dashed text-[12px] font-medium transition-colors',
+        'absolute z-30 flex animate-fade-in items-center justify-center rounded-lg border-2 border-dashed text-[12px] font-medium transition-colors',
         over ? 'border-accent bg-accent-soft text-fg' : 'border-line-strong bg-bg/70 text-muted',
         className
       )}
@@ -123,7 +124,7 @@ function Tile({ index, session, count }: { index: number; session: string | null
       onPointerDownCapture={() => !focused && workbench.focusTile(index)}
       onFocusCapture={() => !focused && workbench.focusTile(index)}
       className={cn(
-        '@container relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg',
+        '@container relative flex h-full min-h-0 min-w-0 flex-1 animate-fade-in flex-col overflow-hidden bg-bg transition-[border-color,background-color,box-shadow] duration-150',
         many && 'rounded-lg border',
         many && (focused ? 'border-accent/45 shadow-[0_0_0_1px_var(--accent-soft)]' : 'border-line')
       )}
@@ -136,7 +137,7 @@ function Tile({ index, session, count }: { index: number; session: string | null
           setDrag({ kind: 'tile', index })
         }}
         onDragEnd={() => setDrag(null)}
-        className={cn('flex h-9 shrink-0 items-center gap-1.5 border-b pr-1 pl-2', focused && many ? 'border-accent/20 bg-accent-soft/40' : 'border-line')}
+        className={cn('flex h-9 shrink-0 items-center gap-1.5 border-b pr-1 pl-2 transition-colors duration-150', focused && many ? 'border-accent/20 bg-accent-soft/40' : 'border-line')}
       >
         {many ? <GripVertical className="size-3.5 shrink-0 cursor-grab text-subtle" aria-hidden="true" /> : null}
         <span className="text-[10.5px] text-subtle tabular-nums" title={`Ctrl+${index + 1}`}>
@@ -144,7 +145,12 @@ function Tile({ index, session, count }: { index: number; session: string | null
         </span>
         <TileTitle session={session} renaming={renaming} setRenaming={setRenaming} />
         <SessionStatusMark state={status} />
-        <IconButton label="New session beside (Ctrl+\)" size="sm" disabled={count >= MAX_TILES} onClick={() => workbench.split(null, index)}>
+        <IconButton
+          label={count >= MAX_TILES ? 'Tile limit reached. Close a tile to split.' : 'New session beside (Ctrl+\\)'}
+          size="sm"
+          disabled={count >= MAX_TILES}
+          onClick={() => workbench.split(null, index)}
+        >
           <Columns2 className="size-3.5" />
         </IconButton>
         {many ? (
@@ -278,19 +284,30 @@ function TileGrid() {
   )
 }
 
-/** Ten tile minimum plus the divider the review's resizer takes beside it. */
-const REVIEW_RESERVE = 320 + 7
-/** The smallest review beside that tile; below this the review floats instead. */
+/** The smallest review beside the tiles; below its minimum the review floats. */
 const MIN_REVIEW = 280
+/**
+ * The width the tiles keep whenever the review is docked. It is two minimum
+ * tile columns, so a split view is not squeezed to unusable tiles while the
+ * review takes the remaining room. Below this the review floats over the
+ * workbench instead, keeping the tiles at their full width.
+ */
+const REVIEW_COMFORT_RESERVE = WORKBENCH_COMFORT + 7
 
-const clampReview = (value: number, available: number): number => Math.min(Math.min(960, Math.max(MIN_REVIEW, available - REVIEW_RESERVE)), Math.max(MIN_REVIEW, value))
+const clampReview = (value: number, available: number): number =>
+  Math.min(Math.min(960, Math.max(MIN_REVIEW, available - REVIEW_COMFORT_RESERVE)), Math.max(MIN_REVIEW, value))
 
 /** Sessions first: tiled agent sessions, with the focused session's review beside them. */
 export function AgentsWorkbench() {
   const reviewOpen = useLayout((layout) => layout.agents.reviewOpen)
   const reviewWidth = useLayout((layout) => layout.agents.reviewWidth)
+  const focused = useLayout((layout) => layout.agents.focused)
+  const tileCount = useLayout((layout) => layout.agents.tiles.length)
+  const activeId = useChat((state) => state.activeId)
+  const hasModels = useApp((state) => listModelOptions(state.providers).length > 0)
   const areaRef = useRef<HTMLDivElement>(null)
   const [available, setAvailable] = useState(0)
+  const [composerInset, setComposerInset] = useState(0)
   const review = useDragSize(reviewWidth, (value) => clampReview(value, available || 960), (value) => workbench.setReviewWidth(value))
 
   useLayoutEffect(() => {
@@ -303,10 +320,34 @@ export function AgentsWorkbench() {
     return () => observer.disconnect()
   }, [])
 
-  // The review narrows with the workbench so the tiles stay usable; its saved
-  // width comes back when there is room. Only below both minimums does it float.
+  // The review narrows with the workbench so the tiles keep their comfortable
+  // width; its saved width comes back when there is room. Below both the tile
+  // comfort and the review minimum it floats instead of squeezing the tiles.
   const width = available > 0 ? clampReview(review.value, available) : review.value
-  const floating = available > 0 && available < REVIEW_RESERVE + MIN_REVIEW
+  const floating = available > 0 && available < REVIEW_COMFORT_RESERVE + MIN_REVIEW
+  const floatingWidth = Math.min(380, Math.max(MIN_REVIEW, Math.floor(available / 2)))
+
+  // A floating review stops above the focused tile's composer, so the send
+  // button stays usable while the user reads the changes.
+  useLayoutEffect(() => {
+    const area = areaRef.current
+    if (!area) return
+    const composer = area.querySelector<HTMLElement>('[data-testid="session-tile"][data-tile-focused="true"] [data-composer]')
+    if (!composer) {
+      setComposerInset(0)
+      return
+    }
+    const update = (): void => {
+      const areaRect = area.getBoundingClientRect()
+      const composerRect = composer.getBoundingClientRect()
+      setComposerInset(Math.max(0, Math.round(areaRect.bottom - composerRect.top)))
+    }
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(area)
+    observer.observe(composer)
+    return () => observer.disconnect()
+  }, [focused, tileCount, reviewOpen, activeId, hasModels])
 
   return (
     <div ref={areaRef} className="relative flex min-h-0 min-w-0 flex-1" data-testid="agents-workbench">
@@ -314,7 +355,8 @@ export function AgentsWorkbench() {
       {reviewOpen && floating ? (
         // A narrow workbench keeps the tiles whole; the review floats over them until closed.
         <div
-          className="absolute inset-y-0 right-0 z-30 flex w-[min(380px,90%)] animate-fade-in flex-col border-l border-line bg-surface shadow-pop"
+          className="absolute top-0 right-0 z-30 flex animate-panel-in flex-col border-l border-b border-line bg-surface shadow-pop"
+          style={{ width: floatingWidth, bottom: composerInset > 0 ? composerInset + 8 : 0 }}
           onKeyDown={(event) => event.key === 'Escape' && workbench.toggleReview(false)}
         >
           <ReviewPane />
@@ -326,13 +368,13 @@ export function AgentsWorkbench() {
             label="Resize review"
             value={width}
             min={MIN_REVIEW}
-            max={available > 0 ? Math.max(MIN_REVIEW, available - REVIEW_RESERVE) : 960}
+            max={available > 0 ? Math.max(MIN_REVIEW, available - REVIEW_COMFORT_RESERVE) : 960}
             onDrag={(delta) => review.drag(delta, -1)}
             onCommit={review.commit}
             onStep={(direction) => review.step(width - direction * 24)}
             onReset={() => review.step(380)}
           />
-          <div className="flex min-h-0 shrink-0 flex-col border-l border-line" style={{ width }}>
+          <div className="flex min-h-0 shrink-0 animate-panel-in flex-col border-l border-line" style={{ width }}>
             <ReviewPane />
           </div>
         </>

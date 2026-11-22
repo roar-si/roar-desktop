@@ -27,15 +27,16 @@ function TabButton({ tab, active }: { tab: BrowserTabInfo; active: boolean }) {
       onClick={() => void api.browser.activate(tab.id).catch((error) => logError('browser.activate', error))}
       onAuxClick={(event) => event.button === 1 && void api.browser.closeTab(tab.id)}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return
         if (event.key === 'Enter' || event.key === ' ') void api.browser.activate(tab.id)
         else if (event.key === 'Delete') void api.browser.closeTab(tab.id)
       }}
       className={cn(
-        'group/tab relative flex h-full max-w-48 min-w-0 shrink-0 cursor-pointer items-center gap-1.5 border-r border-line pr-1 pl-2.5 text-[12px] transition-colors',
+        'group/tab relative flex h-full max-w-48 min-w-0 shrink-0 cursor-pointer items-center gap-1.5 border-r border-line pr-1 pl-2.5 text-[12px] transition-colors focus-visible:outline-offset-[-2px]',
         active ? 'bg-bg text-fg' : 'text-muted hover:bg-hover hover:text-fg'
       )}
     >
-      {active ? <span className="absolute inset-x-0 top-0 h-px bg-accent" /> : null}
+      {active ? <span className="absolute inset-x-0 top-0 h-px origin-left animate-tab-line bg-accent" /> : null}
       {tab.loading ? <LoaderCircle className="size-3 shrink-0 animate-spin text-accent" /> : tab.agent ? <Bot className="size-3 shrink-0 text-accent" aria-label="Opened by the agent" /> : <Globe className="size-3 shrink-0 text-subtle" />}
       <span className="min-w-0 truncate">{label}</span>
       {tab.errors > 0 ? (
@@ -43,17 +44,22 @@ function TabButton({ tab, active }: { tab: BrowserTabInfo; active: boolean }) {
           {tab.errors}
         </span>
       ) : null}
-      {/* Closing is a pointer affordance; the tab closes from the keyboard with Delete (aria-keyshortcuts above). */}
-      <span
-        aria-hidden="true"
+      {/* Pointer users get a visible close control; keyboard users close with Delete. */}
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="Close tab"
         onClick={(event) => {
           event.stopPropagation()
           void api.browser.closeTab(tab.id)
         }}
-        className={cn('flex size-6 shrink-0 items-center justify-center rounded text-subtle hover:bg-active hover:text-fg', active ? '' : 'opacity-0 group-hover/tab:opacity-100')}
+        className={cn(
+          'flex size-6 shrink-0 items-center justify-center rounded text-subtle transition-opacity duration-150 hover:bg-active hover:text-fg',
+          active ? 'pointer-events-auto' : 'pointer-events-none opacity-0 group-hover/tab:pointer-events-auto group-hover/tab:opacity-100'
+        )}
       >
         <X className="size-3" />
-      </span>
+      </button>
     </div>
   )
 }
@@ -296,7 +302,7 @@ function AddressBar({ tab }: { tab: BrowserTabInfo | null }) {
         )}
       />
       {open ? (
-        <div id={listId} data-overlay="" className="absolute inset-x-0 top-8 z-40 overflow-hidden rounded-lg border border-line bg-elevated shadow-pop" role="listbox" aria-label="Suggestions">
+        <div id={listId} data-overlay="" className="absolute inset-x-0 top-8 z-40 animate-pop-in overflow-hidden rounded-lg border border-line bg-elevated shadow-pop" role="listbox" aria-label="Suggestions">
           {suggestions.map((item, index) => (
             <button
               key={item.url}
@@ -328,6 +334,7 @@ function ViewportMenu() {
   const updateSettings = useApp((app) => app.updateSettings)
   const [width, setWidth] = useState(String(viewport.width))
   const [height, setHeight] = useState(String(viewport.height))
+  const [error, setError] = useState<string | null>(null)
   const Icon = VIEWPORT_ICON[viewport.preset]
   const choose = (next: Viewport): void => void updateSettings({ browserViewport: next })
   return (
@@ -359,18 +366,51 @@ function ViewportMenu() {
               const w = Math.round(Number(width))
               const h = Math.round(Number(height))
               if (w >= 200 && w <= 4000 && h >= 200 && h <= 4000) {
+                setError(null)
                 close()
                 choose({ preset: 'custom', width: w, height: h })
+                return
               }
+              setError('Enter a width and height between 200 and 4000.')
+              document.getElementById(w >= 200 && w <= 4000 ? 'viewport-height' : 'viewport-width')?.focus()
             }}
           >
-            <input aria-label="Width" value={width} onChange={(event) => setWidth(event.target.value)} className="h-6 w-14 rounded border border-line bg-bg px-1.5 text-[12px]" inputMode="numeric" />
+            <input
+              id="viewport-width"
+              aria-label="Width"
+              aria-invalid={error !== null}
+              aria-describedby={error ? 'viewport-error' : undefined}
+              value={width}
+              onChange={(event) => {
+                setWidth(event.target.value)
+                setError(null)
+              }}
+              className="h-6 w-14 rounded border border-line bg-bg px-1.5 text-[12px]"
+              inputMode="numeric"
+            />
             <span className="text-subtle">×</span>
-            <input aria-label="Height" value={height} onChange={(event) => setHeight(event.target.value)} className="h-6 w-14 rounded border border-line bg-bg px-1.5 text-[12px]" inputMode="numeric" />
+            <input
+              id="viewport-height"
+              aria-label="Height"
+              aria-invalid={error !== null}
+              aria-describedby={error ? 'viewport-error' : undefined}
+              value={height}
+              onChange={(event) => {
+                setHeight(event.target.value)
+                setError(null)
+              }}
+              className="h-6 w-14 rounded border border-line bg-bg px-1.5 text-[12px]"
+              inputMode="numeric"
+            />
             <Button size="sm" type="submit" className="h-6 px-2">
               Set
             </Button>
           </form>
+          {error ? (
+            <p id="viewport-error" role="alert" className="px-2.5 pb-1.5 text-[11.5px] leading-snug text-danger">
+              {error}
+            </p>
+          ) : null}
         </div>
       )}
     </Popover>
@@ -659,7 +699,7 @@ export function BrowserPane() {
             onStep={(direction) => inspector.step(inspector.value - direction * 24)}
             onReset={() => inspector.step(240)}
           />
-          <div className="flex min-h-0 shrink-0 flex-col" style={{ height: inspector.value }}>
+          <div className="flex min-h-0 shrink-0 animate-dock-up flex-col" style={{ height: inspector.value }}>
             <Inspector />
           </div>
         </>

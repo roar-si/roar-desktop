@@ -115,7 +115,8 @@ export function BrowserDock({ children }: { children: ReactNode }) {
             onStep={(direction) => size.step(clamp(extent - direction * 32))}
             onReset={() => size.step(clamp(right ? 560 : 360))}
           />
-          <div className="flex min-h-0 min-w-0 shrink-0 flex-col" style={right ? { width: extent } : { height: extent }}>
+          {/* The page is a native view that does not move with a CSS transform; fade it in rather than sliding it. */}
+          <div className="flex min-h-0 min-w-0 shrink-0 animate-fade-in flex-col" style={right ? { width: extent } : { height: extent }}>
             <BrowserPane />
           </div>
         </>
