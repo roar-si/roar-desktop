@@ -21,6 +21,7 @@
     "tests/unit/session-store.test.ts",
     "tests/unit/workbench.test.ts",
     "tests/unit/settings-navigation.test.ts",
-    "tests/unit/settings-search.test.ts"
+    "tests/unit/settings-search.test.ts",
+    "tests/unit/radio-group.test.ts"
   ]
 }

@@ -15,18 +15,16 @@ import { log } from './logger'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
 import { holdQuitForCleanup } from './shutdown'
 import { SearchController, SearchService, resolveBundleRoot, searchPaths } from './search'
+import { openSplash, type StartupSplash } from './splash'
 import { AttachmentStore } from './store/attachments'
-import { ConfigStore, type Vault, type WindowState } from './store/config'
+import { ConfigStore, type Vault } from './store/config'
 import { ConversationStore } from './store/conversations'
+import { MIN_WINDOW_SIZE, TITLE_BAR_HEIGHT, WINDOW_BACKGROUND, WINDOW_SYMBOL, launchBounds, titleBarOptions } from './window'
 import { WorkspaceManager } from './workspace'
 
 const isDev = !app.isPackaged && process.env['ELECTRON_RENDERER_URL'] !== undefined
 /** Test-only entry point: exercise the network stack, print a report, exit. */
 const NETWORK_SELFCHECK = process.env['ROAR_NETWORK_SELFCHECK'] === '1'
-const TITLE_BAR_HEIGHT = 36
-// Native chrome mirrors the renderer's semantic theme tokens before CSS loads.
-const BACKGROUND = { dark: '#141414', light: '#fcfcfc' }
-const SYMBOL = { dark: '#a1a1a1', light: '#666666' }
 
 // Lets the data directory be relocated (portable installs, isolated test runs).
 const customDataDir = process.env['ROAR_USER_DATA']
@@ -37,12 +35,20 @@ protocol.registerSchemesAsPrivileged([
 ])
 
 let mainWindow: BrowserWindow | null = null
+/** Resolves once the current app window has appeared (or closed without appearing). */
+let mainWindowShown: Promise<void> = Promise.resolve()
+let splash: StartupSplash | null = null
 let config: ConfigStore | null = null
 let chat: ChatManager | null = null
 let agent: AgentRuntime | null = null
 let search: SearchController | null = null
 let codebase: CodebaseService | null = null
 let browser: BrowserManager | null = null
+/** A quit has begun (the person may close the splash while Roar is still starting). */
+let quitting = false
+app.on('before-quit', () => {
+  quitting = true
+})
 
 const vault: Vault = {
   get available() {
@@ -52,29 +58,21 @@ const vault: Vault = {
   decrypt: (cipher) => safeStorage.decryptString(Buffer.from(cipher, 'base64'))
 }
 
-/** Drops a saved position that no longer lands on any connected display. */
-function restoredBounds(state: WindowState | null): { width: number; height: number; x?: number; y?: number } {
-  const fallback = { width: 1280, height: 840 }
-  if (!state) return fallback
-  const size = { width: state.width, height: state.height }
-  if (state.x === undefined || state.y === undefined) return size
-  const visible = screen.getAllDisplays().some(({ workArea }) => {
-    return (
-      state.x! + 80 < workArea.x + workArea.width &&
-      state.x! + state.width - 80 > workArea.x &&
-      state.y! >= workArea.y - 10 &&
-      state.y! + 40 < workArea.y + workArea.height
-    )
-  })
-  return visible ? { ...size, x: state.x, y: state.y } : size
+/** Where the app window opens this launch, on the displays connected now. */
+function windowLaunch(store: ConfigStore): ReturnType<typeof launchBounds> {
+  return launchBounds(
+    store.getWindowState(),
+    screen.getAllDisplays().map((display) => display.workArea),
+    screen.getPrimaryDisplay().workArea
+  )
 }
 
 function applyTheme(theme: 'light' | 'dark'): void {
   const window = mainWindow
   if (!window || window.isDestroyed()) return
-  window.setBackgroundColor(BACKGROUND[theme])
+  window.setBackgroundColor(WINDOW_BACKGROUND[theme])
   if (process.platform !== 'darwin') {
-    window.setTitleBarOverlay({ color: '#00000000', symbolColor: SYMBOL[theme], height: TITLE_BAR_HEIGHT })
+    window.setTitleBarOverlay({ color: '#00000000', symbolColor: WINDOW_SYMBOL[theme], height: TITLE_BAR_HEIGHT })
   }
 }
 
@@ -120,22 +118,31 @@ function buildMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
-function createWindow(store: ConfigStore): BrowserWindow {
-  const saved = store.getWindowState()
+/** Loads a page of the renderer build (`index.html` is the app, `splash.html` the startup splash). */
+function loadRendererPage(window: BrowserWindow, page: 'index.html' | 'splash.html'): Promise<void> {
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (isDev && devUrl) return window.loadURL(new URL(page, devUrl.endsWith('/') ? devUrl : `${devUrl}/`).toString())
+  return window.loadFile(join(__dirname, '../renderer', page))
+}
+
+/**
+ * Creates the app window. It is shown once its page has painted and, at launch, once the
+ * startup splash has been up for its full time: then it takes the splash's place (where the
+ * person may have moved, resized, maximized or minimized it) and the splash closes.
+ */
+function createWindow(store: ConfigStore, startup: StartupSplash | null = null): BrowserWindow {
+  const launch = windowLaunch(store)
   const theme = store.getSettings().theme
   const initial: 'light' | 'dark' = theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : theme
 
   const window = new BrowserWindow({
-    ...restoredBounds(saved),
-    minWidth: 760,
-    minHeight: 520,
+    ...launch.bounds,
+    minWidth: MIN_WINDOW_SIZE.width,
+    minHeight: MIN_WINDOW_SIZE.height,
     show: false,
     title: 'Roar',
-    backgroundColor: BACKGROUND[initial],
-    titleBarStyle: 'hidden',
-    ...(process.platform === 'darwin'
-      ? { trafficLightPosition: { x: 14, y: 11 } }
-      : { titleBarOverlay: { color: '#00000000', symbolColor: SYMBOL[initial], height: TITLE_BAR_HEIGHT } }),
+    backgroundColor: WINDOW_BACKGROUND[initial],
+    ...titleBarOptions(initial),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: true,
@@ -146,9 +153,34 @@ function createWindow(store: ConfigStore): BrowserWindow {
     }
   })
   mainWindow = window
-  if (saved?.maximized) window.maximize()
+  // The page is painted while the window is still hidden, so it cannot tell on its own when it
+  // appears; the first-launch onboarding waits for this to play its entrance.
+  let announceShown = (): void => {}
+  mainWindowShown = new Promise<void>((resolve) => {
+    announceShown = resolve
+  })
 
-  window.once('ready-to-show', () => window.show())
+  const painted = new Promise<void>((resolve) => window.once('ready-to-show', () => resolve()))
+  void Promise.all([painted, startup?.elapsed]).then(() => {
+    // Closing the splash by hand quits Roar; the app window then never appears.
+    if (window.isDestroyed() || quitting) return
+    const placement = startup?.placement() ?? null
+    if (placement) window.setBounds(placement.bounds)
+    if (placement?.minimized) {
+      // Minimized it stays, in the splash's place; it is seen once the person restores it.
+      window.minimize()
+      window.once('restore', announceShown)
+    } else {
+      // Maximizing shows a hidden window, so it waits for this moment too.
+      if (placement ? placement.maximized : launch.maximized) window.maximize()
+      window.show()
+      announceShown()
+    }
+    // Where the person put the splash is where the window is now; remember it for the next launch.
+    if (placement) rememberBounds()
+    startup?.close()
+    if (splash === startup) splash = null
+  })
 
   // The app is a single page: it never navigates, and links open in the browser.
   window.webContents.setWindowOpenHandler(({ url }) => {
@@ -181,15 +213,14 @@ function createWindow(store: ConfigStore): BrowserWindow {
   window.on('maximize', rememberBounds)
   window.on('unmaximize', rememberBounds)
   window.on('closed', () => {
+    announceShown()
     if (saveTimer) clearTimeout(saveTimer)
     if (mainWindow === window) mainWindow = null
     // Embedded browser views belong to the window; a new window starts the browser again.
     void browser?.reset().catch((error) => log.warn('Browser reset after the window closed failed', error))
   })
 
-  const devUrl = process.env['ELECTRON_RENDERER_URL']
-  if (isDev && devUrl) void window.loadURL(devUrl)
-  else void window.loadFile(join(__dirname, '../renderer/index.html'))
+  loadRendererPage(window, 'index.html').catch((error) => log.error('The app page failed to load', error))
   return window
 }
 
@@ -214,6 +245,14 @@ async function bootstrap(): Promise<void> {
   const store = new ConfigStore(dataDir, vault, log)
   await store.load()
   config = store
+  // Every launch opens on the splash, in the app window's place; the rest of startup runs while it is up.
+  const launch = windowLaunch(store)
+  splash = openSplash({
+    log,
+    bounds: launch.bounds,
+    maximized: launch.maximized,
+    load: (window) => loadRendererPage(window, 'splash.html')
+  })
   const attachments = new AttachmentStore(join(dataDir, 'attachments'))
   // The agent's own files: complete tool results and previous file versions per
   // conversation (removed with it), and memory per project (kept).
@@ -227,6 +266,8 @@ async function bootstrap(): Promise<void> {
     removeConversationFiles(agentPaths.outputs, id)
   )
   await conversations.load()
+  // Closing the splash quits Roar, and cleanup runs at once: nothing may start after it.
+  if (quitting) return
 
   // Chromium's network stack honours the system proxy and certificate store.
   const fetchImpl: typeof fetch = (input, init) => net.fetch(input as Request, init as RequestInit)
@@ -271,6 +312,8 @@ async function bootstrap(): Promise<void> {
   for (const project of store.getProjects()) {
     if (project.rootPath) await workspace.grant(project.rootPath)
   }
+  // The last wait in startup: from here on everything starts in one go, before a quit can begin.
+  if (quitting) return
 
   // Codebase index and project instructions, private to this computer.
   const codebaseService = new CodebaseService({
@@ -358,11 +401,12 @@ async function bootstrap(): Promise<void> {
       browserManager.settingsChanged(patch)
     },
     getWindow: () => mainWindow,
-    applyTheme: (theme) => applyTheme(theme)
+    applyTheme: (theme) => applyTheme(theme),
+    whenShown: () => mainWindowShown
   })
 
   buildMenu()
-  createWindow(store)
+  createWindow(store, splash)
   void searchController.sync()
 }
 
@@ -373,6 +417,11 @@ if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   app.on('second-instance', () => {
+    // While the splash is up the app window is still hidden; focusing it would show it early.
+    if (splash?.isOpen()) {
+      splash.focus()
+      return
+    }
     if (!mainWindow) return
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.focus()

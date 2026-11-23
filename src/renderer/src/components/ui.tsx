@@ -13,6 +13,8 @@ import {
   type TextareaHTMLAttributes
 } from 'react'
 import { createPortal } from 'react-dom'
+import brandSymbol from '@/assets/brand/roar-symbol.svg'
+import brandWordmark from '@/assets/brand/roar-wordmark.svg'
 import { cn } from '@/lib/utils'
 import { useApp } from '@/store/app'
 
@@ -112,24 +114,39 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
   )
 }
 
-export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (next: boolean) => void; label: string; disabled?: boolean }) {
+export function Toggle({
+  checked,
+  onChange,
+  label,
+  describedBy,
+  disabled
+}: {
+  checked: boolean
+  onChange: (next: boolean) => void
+  label: string
+  /** The id of the text that explains the switch, read after its name. */
+  describedBy?: string
+  disabled?: boolean
+}) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      aria-describedby={describedBy}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cn(
-        'relative h-5 w-8 shrink-0 rounded-full transition-colors duration-150 ease-ui disabled:opacity-40',
-        checked ? 'bg-accent' : 'bg-line-strong'
+        // Forced colours replace these fills, so there the track is outlined and filled with system colours.
+        'relative h-5 w-8 shrink-0 rounded-full transition-colors duration-150 ease-ui disabled:opacity-40 forced-colors:border forced-colors:border-[CanvasText]',
+        checked ? 'bg-accent forced-colors:bg-[Highlight]' : 'bg-line-strong forced-colors:bg-[Canvas]'
       )}
     >
       <span
         className={cn(
           'absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow-knob transition-transform duration-150 ease-ui',
-          checked && 'translate-x-3'
+          checked ? 'translate-x-3 forced-colors:bg-[HighlightText]' : 'forced-colors:bg-[CanvasText]'
         )}
       />
     </button>
@@ -143,6 +160,7 @@ export function Range({
   step = 1,
   onChange,
   label,
+  valueText,
   disabled,
   className,
   id
@@ -153,6 +171,8 @@ export function Range({
   step?: number
   onChange: (next: number) => void
   label: string
+  /** How assistive technology reads the value, such as "115%"; the raw number by default. */
+  valueText?: string
   disabled?: boolean
   className?: string
   id?: string
@@ -168,6 +188,7 @@ export function Range({
       value={value}
       disabled={disabled}
       aria-label={label}
+      aria-valuetext={valueText}
       onChange={(event) => onChange(Number(event.target.value))}
       className={cn('settings-range', className)}
       style={{ '--range-fill': `${fill}%` } as CSSProperties}
@@ -694,19 +715,30 @@ export function useWindowWidth(): number {
 
 /* ───────────── Brand ───────────── */
 
-export function Logo({ className }: { className?: string }) {
+/**
+ * The brand artwork is drawn as a mask over the current text colour, so each mark follows the
+ * theme while the SVG files in `assets/brand` stay the single source of the artwork. Forced-colors
+ * mode would repaint the background (and with it the mark) to the canvas colour, so it keeps the
+ * system text colour there instead.
+ */
+function BrandMark({ src, className, label }: { src: string; className?: string; label?: string }) {
   return (
-    <svg viewBox="0 0 32 32" className={className} aria-hidden="true">
-      <rect width="32" height="32" rx="9" fill="var(--accent)" />
-      <path
-        d="M9 21.5V12.2c0-1 .8-1.7 1.7-1.7h4.6c2.6 0 4.5 1.7 4.5 4.1 0 1.8-1 3.2-2.6 3.8l3.3 4.1"
-        fill="none"
-        stroke="var(--accent-fg)"
-        strokeWidth="2.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path d="M22.6 9.2c1.6 1.5 2.5 3.5 2.5 5.7" fill="none" stroke="var(--accent-fg)" strokeWidth="2" strokeLinecap="round" opacity="0.55" />
-    </svg>
+    <span
+      role={label ? 'img' : undefined}
+      aria-label={label}
+      aria-hidden={label ? undefined : true}
+      className={cn('inline-block shrink-0 bg-current forced-color-adjust-none forced-colors:bg-[CanvasText]', className)}
+      style={{ maskImage: `url("${src}")`, maskSize: 'contain', maskRepeat: 'no-repeat', maskPosition: 'center' }}
+    />
   )
+}
+
+/** The Roar symbol. Size it with a square `size-*` class; it is decorative unless given a label. */
+export function BrandSymbol({ className, label }: { className?: string; label?: string }) {
+  return <BrandMark src={brandSymbol} className={cn('aspect-square', className)} label={label} />
+}
+
+/** The Roar wordmark. Size it by height (`h-*`); the width follows the artwork's proportions. */
+export function BrandWordmark({ className, label }: { className?: string; label?: string }) {
+  return <BrandMark src={brandWordmark} className={cn('aspect-[1292/309]', className)} label={label} />
 }

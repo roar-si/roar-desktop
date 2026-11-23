@@ -14,6 +14,7 @@ import type {
   InstructionExplanation,
   InstructionReport,
   ModelInfo,
+  OnboardingOutcome,
   Persona,
   Project,
   ProjectDigest,
@@ -33,8 +34,10 @@ export const IPC = {
   appCopyText: 'app:copy-text',
   appSetTheme: 'app:set-theme',
   appLog: 'app:log',
+  appWhenShown: 'app:when-shown',
   stateLoad: 'state:load',
   settingsUpdate: 'settings:update',
+  onboardingFinish: 'onboarding:finish',
   searchStatus: 'search:status',
   searchRestart: 'search:restart',
   searchTest: 'search:test',
@@ -138,6 +141,8 @@ export interface AppState {
   providers: ProviderConfig[]
   personas: Persona[]
   projects: Project[]
+  /** This is a first install whose onboarding has been neither completed nor skipped. */
+  onboardingPending: boolean
 }
 
 export interface TestResult {
@@ -182,12 +187,21 @@ export interface RoarApi {
     copyText(text: string): Promise<void>
     setTheme(theme: 'light' | 'dark', source: AppSettings['theme']): Promise<void>
     log(level: LogLevel, message: string): void
+    /**
+     * Resolves once the app window is on screen. At launch the window is painted while hidden
+     * behind the startup splash; this is when it actually appears.
+     */
+    whenShown(): Promise<void>
   }
   state: {
     load(): Promise<AppState>
   }
   settings: {
     update(patch: Partial<AppSettings>): Promise<AppSettings>
+  }
+  onboarding: {
+    /** Records how first-launch onboarding ended; it is not shown again on this install. */
+    finish(outcome: OnboardingOutcome): Promise<void>
   }
   search: {
     /** The current state of the built-in search service. */

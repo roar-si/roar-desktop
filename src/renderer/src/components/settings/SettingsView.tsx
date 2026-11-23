@@ -24,7 +24,7 @@ import { personaSchema } from '@shared/schemas'
 import { api, cn, errorMessage, logError, uid } from '@/lib/utils'
 import { settingsReturnFocus, useApp, type SettingsTab } from '@/store/app'
 import { useChat } from '@/store/chat'
-import { Button, Kbd, Logo, Range, Segmented, TextArea, TextInput, Toggle } from '../ui'
+import { BrandSymbol, BrandWordmark, Button, Kbd, Range, Segmented, TextArea, TextInput, Toggle } from '../ui'
 import { BrowserTab } from './BrowserTab'
 import { CodebaseTab } from './CodebaseTab'
 import { ProvidersTab } from './ProvidersTab'
@@ -626,9 +626,11 @@ function AboutTab() {
     <SettingsPage title="About">
       <SettingsGroup label="Application">
         <div className="flex items-center gap-4 border-b border-line px-3 py-4">
-          <Logo className="size-12" />
+          <BrandSymbol className="size-12 text-fg" />
           <div>
-            <p className="text-title font-semibold">Roar</p>
+            <div className="mb-1.5 flex">
+              <BrandWordmark className="h-5 text-fg" label="Roar" />
+            </div>
             <p className="text-secondary text-muted">
               Version {info?.version ?? '—'} · Electron {info?.electron ?? '—'} · {info?.platform ?? ''}
             </p>

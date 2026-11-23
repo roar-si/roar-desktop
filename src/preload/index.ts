@@ -17,13 +17,17 @@ const api: RoarApi = {
     openEvidence: (path) => ipcRenderer.invoke(IPC.appOpenEvidence, path),
     copyText: (text) => ipcRenderer.invoke(IPC.appCopyText, text),
     setTheme: (theme, source) => ipcRenderer.invoke(IPC.appSetTheme, theme, source),
-    log: (level, message) => ipcRenderer.send(IPC.appLog, level, message)
+    log: (level, message) => ipcRenderer.send(IPC.appLog, level, message),
+    whenShown: () => ipcRenderer.invoke(IPC.appWhenShown)
   },
   state: {
     load: () => ipcRenderer.invoke(IPC.stateLoad)
   },
   settings: {
     update: (patch) => ipcRenderer.invoke(IPC.settingsUpdate, patch)
+  },
+  onboarding: {
+    finish: (outcome) => ipcRenderer.invoke(IPC.onboardingFinish, outcome)
   },
   search: {
     status: () => ipcRenderer.invoke(IPC.searchStatus),

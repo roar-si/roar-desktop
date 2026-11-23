@@ -10,7 +10,7 @@ import { useWorkbenchUi } from '@/store/workbench'
 import { Composer } from './Composer'
 import { MessageItem } from './MessageItem'
 import { CompactingNote, FoldBanners, SessionRecap } from './SessionContext'
-import { Button, Logo } from './ui'
+import { BrandSymbol, Button } from './ui'
 
 /** Starting points that reflect what Roar is for: systems, security and backend engineering. */
 const STARTERS = [
@@ -80,7 +80,7 @@ function DraftStart({ compact }: { compact: boolean }) {
     <div className="flex flex-1 flex-col items-center overflow-y-auto px-5 pt-5 pb-[4vh]">
       <div className="my-auto w-full max-w-[607px] animate-rise-in">
         <div className={cn('flex flex-col items-center text-center', compact ? 'mb-4' : 'mb-5')}>
-          <Logo className={cn('mb-3.5', compact ? 'size-7' : 'size-8')} />
+          <BrandSymbol className={cn('mb-3.5 text-fg', compact ? 'size-7' : 'size-8')} />
           <h1 className="text-heading font-semibold tracking-tight text-muted">{hasModels ? 'New session' : 'Welcome to Roar'}</h1>
           <p className="mt-1 text-secondary leading-relaxed text-subtle">
             {hasModels

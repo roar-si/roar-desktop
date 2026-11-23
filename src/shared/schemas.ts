@@ -676,7 +676,8 @@ export type AppSettings = z.infer<typeof settingsSchema>
 export const settingsPatchSchema = settingsSchema.partial()
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  theme: 'system',
+  // Roar is dark unless the person chooses otherwise.
+  theme: 'dark',
   accent: 'amber',
   fontScale: 1,
   sendOnEnter: true,
@@ -705,6 +706,23 @@ export const DEFAULT_SETTINGS: AppSettings = {
   browserViewport: { preset: 'fill', width: 1280, height: 800 },
   browserHome: 'about:blank'
 }
+
+/* ───────────── First-launch onboarding ───────────── */
+
+/** How the person left first-launch onboarding: every step finished, or skipped. */
+export const onboardingOutcomeSchema = z.enum(['completed', 'skipped'])
+export type OnboardingOutcome = z.infer<typeof onboardingOutcomeSchema>
+
+/**
+ * Onboarding's record in config.json. A first install starts `pending`; finishing or skipping
+ * records the outcome and when, and onboarding is never shown again. A config file written before
+ * onboarding existed has no record: that install is not a first install, so it is never shown.
+ */
+export const onboardingRecordSchema = z.union([
+  z.object({ status: z.literal('pending') }),
+  z.object({ status: onboardingOutcomeSchema, at: z.number().int().nonnegative() })
+])
+export type OnboardingRecord = z.infer<typeof onboardingRecordSchema>
 
 export const chatRequestMessageSchema = z.object({
   /** The message this turn came from; folds are matched against it and never sent to the provider. */

@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import electronPath from 'electron'
 import { _electron as electron } from 'playwright-core'
+import { skipOnboarding, waitForApp } from './startup.mjs'
 import { KEYS, startMockServer } from '../mock/server.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -50,14 +51,14 @@ function startSite() {
 
 async function launch(userData) {
   const app = await electron.launch({ executablePath: electronPath, args: [root], env: { ...process.env, ROAR_USER_DATA: userData, ELECTRON_RENDERER_URL: '', ROAR_E2E_CHROME_ARGS: '--headless=new --window-size=1200,800' } })
-  const page = await app.firstWindow()
+  const { page, splash } = await waitForApp(app)
   const consoleErrors = []
   page.on('console', (message) => {
     if (message.type() === 'error') consoleErrors.push(message.text())
   })
   page.on('pageerror', (error) => consoleErrors.push(error.message))
   await page.setViewportSize({ width: 1440, height: 900 }).catch(() => undefined)
-  return { app, page, consoleErrors }
+  return { app, page, consoleErrors, splash }
 }
 
 const shot = (page, name) => page.screenshot({ path: join(artifacts, `${name}.png`) })
@@ -128,6 +129,7 @@ async function main() {
     console.log(`Roar browser end-to-end test\n  data: ${userData}\n  site: ${site.base}`)
     session = await launch(userData)
     let { app, page } = session
+    await skipOnboarding(page)
     await page.getByTestId('agents-workbench').waitFor({ timeout: 30_000 })
 
     await page.getByTestId('connect-provider').click()

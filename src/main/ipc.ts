@@ -9,6 +9,7 @@ import {
   conversationSchema,
   exportFormatSchema,
   idSchema,
+  onboardingOutcomeSchema,
   personaListSchema,
   projectSchema,
   providerInputSchema,
@@ -85,6 +86,8 @@ export interface IpcDependencies {
   onSettingsChanged?: (settings: AppSettings, patch: Partial<AppSettings>) => void
   getWindow: () => BrowserWindow | null
   applyTheme: (theme: 'light' | 'dark', source: 'system' | 'light' | 'dark') => void
+  /** Resolves once the app window is on screen (it stays hidden while the startup splash is up). */
+  whenShown: () => Promise<void>
 }
 
 const EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
@@ -162,6 +165,7 @@ export function registerIpc(deps: IpcDependencies): void {
     nativeTheme.themeSource = source
     deps.applyTheme(theme, source)
   })
+  handle(IPC.appWhenShown, none, () => deps.whenShown())
   ipcMain.on(IPC.appLog, (event, level: unknown, message: unknown) => {
     const window = deps.getWindow()
     if (!window || event.sender !== window.webContents) return
@@ -178,6 +182,7 @@ export function registerIpc(deps: IpcDependencies): void {
     deps.onSettingsChanged?.(settings, patch)
     return settings
   })
+  handle(IPC.onboardingFinish, z.tuple([onboardingOutcomeSchema]), ([outcome]) => config.finishOnboarding(outcome))
   handle(IPC.searchStatus, none, () => deps.search.status())
   handle(IPC.searchRestart, none, () => deps.search.restart())
   handle(IPC.searchTest, none, () => deps.search.test())

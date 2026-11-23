@@ -2,6 +2,10 @@
 
 A desktop AI workspace that works with any model provider. Bring your own API keys for Anthropic, OpenAI, Google Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together, Fireworks, Cerebras, Perplexity, or local models through Ollama and LM Studio. Any other endpoint that speaks one of the three supported APIs works too.
 
+## First launch
+
+A new install opens, after the startup splash, on a short onboarding: the animated logo with **Start onboarding** and **Skip**, then five steps — theme, accent colour, message text size, browser profile, and the agent's browser access (*The agent can use the browser* and *Approve every browser action*). Each choice applies and is saved the moment it is made, and every one can be changed later in Settings; **Skip**, on the welcome or during the steps, keeps what was chosen so far and leaves the rest at their defaults. Finishing or skipping is recorded in `config.json`, and onboarding is never shown again. Closing Roar before either brings it back on the next launch. An install that already had a `config.json` from before onboarding existed is not a first install and never sees it.
+
 ## Connecting any provider
 
 Roar speaks three wire protocols, which together cover almost every model API:
@@ -383,6 +387,8 @@ npm test                 # unit tests (adapters run against a local mock of all 
 npm run test:e2e         # builds, then drives the real app end to end
 npm run test:network     # drives Electron's real network stack against public endpoints
 npm run test:browser     # builds, then drives the integrated browser end to end (also part of test:e2e)
+npm run test:onboarding  # builds, then drives first-launch onboarding end to end (also part of test:e2e)
+npm run test:splash      # builds, then checks the startup splash window and its hand-off to the app (also part of test:e2e)
 npm run search:check     # validate the assembled search bundle
 npm run embeddings:prepare  # download the pinned embedding model (once; also run by the dist scripts and test:e2e)
 npm run embeddings:check    # validate the embedding bundle
@@ -399,7 +405,7 @@ To run the end-to-end suite against a packaged build, set `ROAR_E2E_EXE`, for ex
 
 Everything is stored locally in the app data folder (shown in **Settings → Data**):
 
-- `config.json`: settings, providers and personas.
+- `config.json`: settings, providers and personas, and whether first-launch onboarding was completed or skipped, and when.
 - `secrets.json`: encrypted keys and headers.
 - `conversations/`: one file per chat.
 - `attachments/`

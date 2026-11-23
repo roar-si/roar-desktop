@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -106,7 +106,7 @@ describe('ConfigStore', () => {
     )
     const store = new ConfigStore(dir, vault, silent)
     await store.load()
-    expect(store.getSettings().theme).toBe('system')
+    expect(store.getSettings().theme).toBe('dark')
     expect(store.getState().providers).toEqual([])
   })
 
@@ -145,6 +145,110 @@ describe('ConfigStore', () => {
     await store.load()
     expect(store.getSettings().searchBackend).toBe('builtin')
     expect(store.getSettings().searxngUrl).toBe('')
+  })
+
+  it('defaults new installs to the dark theme and keeps a theme the person chose', async () => {
+    const fresh = new ConfigStore(dir, vault, silent)
+    await fresh.load()
+    expect(fresh.getSettings().theme).toBe('dark')
+
+    await fresh.updateSettings({ theme: 'light' })
+    const reloaded = new ConfigStore(dir, vault, silent)
+    await reloaded.load()
+    expect(reloaded.getSettings().theme).toBe('light')
+
+    await reloaded.updateSettings({ theme: 'system' })
+    const again = new ConfigStore(dir, vault, silent)
+    await again.load()
+    expect(again.getSettings().theme).toBe('system')
+  })
+})
+
+describe('ConfigStore onboarding', () => {
+  const reload = async (): Promise<ConfigStore> => {
+    const store = new ConfigStore(dir, vault, silent)
+    await store.load()
+    return store
+  }
+  const storedRecord = async (): Promise<unknown> => JSON.parse(await readFile(join(dir, 'config.json'), 'utf8')).onboarding
+
+  it('is pending on a first install, and stays pending across launches until it is finished', async () => {
+    const store = await reload()
+    expect(store.getState().onboardingPending).toBe(true)
+    // Nothing is written just by launching; a later write (the window moved) records it as pending.
+    expect(await readdir(dir)).not.toContain('config.json')
+    await store.setWindowState({ width: 1280, height: 840, maximized: false })
+    expect(await storedRecord()).toEqual({ status: 'pending' })
+    expect((await reload()).getState().onboardingPending).toBe(true)
+  })
+
+  it('records completion with the time it happened, together with the choices made during it', async () => {
+    const store = await reload()
+    await store.updateSettings({ theme: 'light', accent: 'violet', fontScale: 1.15, browserProfile: 'private', browserAgent: false, browserApprovals: 'always' })
+    const before = Date.now()
+    await store.finishOnboarding('completed')
+    expect(store.getState().onboardingPending).toBe(false)
+
+    const record = (await storedRecord()) as { status: string; at: number }
+    expect(record.status).toBe('completed')
+    expect(record.at).toBeGreaterThanOrEqual(before)
+    expect(record.at).toBeLessThanOrEqual(Date.now())
+
+    const reloaded = await reload()
+    expect(reloaded.getState().onboardingPending).toBe(false)
+    expect(reloaded.getSettings()).toMatchObject({ theme: 'light', accent: 'violet', fontScale: 1.15, browserProfile: 'private', browserAgent: false, browserApprovals: 'always' })
+  })
+
+  it('records a skip, keeps the first outcome, and leaves the defaults alone', async () => {
+    const store = await reload()
+    await store.finishOnboarding('skipped')
+    await store.finishOnboarding('completed')
+    expect(await storedRecord()).toMatchObject({ status: 'skipped' })
+
+    const reloaded = await reload()
+    expect(reloaded.getState().onboardingPending).toBe(false)
+    expect(reloaded.getSettings()).toMatchObject({ theme: 'dark', accent: 'amber', fontScale: 1, browserProfile: 'roar', browserAgent: true, browserApprovals: 'sensitive' })
+    await reloaded.finishOnboarding('completed')
+    expect(await storedRecord()).toMatchObject({ status: 'skipped' })
+  })
+
+  it('is never offered to an install whose config predates onboarding, and adds no record to it', async () => {
+    await writeFile(join(dir, 'config.json'), JSON.stringify({ version: 1, settings: { theme: 'light' }, providers: [], personas: [] }), 'utf8')
+    const store = await reload()
+    expect(store.getState().onboardingPending).toBe(false)
+    await store.finishOnboarding('completed')
+    await store.updateSettings({ accent: 'blue' })
+    expect(await storedRecord()).toBeUndefined()
+    expect((await reload()).getState().onboardingPending).toBe(false)
+  })
+
+  it('is not offered again when the config file was unreadable, since the install already ran', async () => {
+    await writeFile(join(dir, 'config.json'), '{ not json', 'utf8')
+    const store = await reload()
+    expect((await readdir(dir)).some((name) => name.startsWith('config.json.corrupt-'))).toBe(true)
+    expect(store.getState().onboardingPending).toBe(false)
+  })
+
+  it('treats a damaged record as done, so a bad value can never bring onboarding back', async () => {
+    for (const onboarding of [{ status: 'finished' }, { status: 'completed' }, { status: 'skipped', at: -1 }, 'pending', null]) {
+      await writeFile(join(dir, 'config.json'), JSON.stringify({ version: 1, settings: {}, onboarding }), 'utf8')
+      expect((await reload()).getState().onboardingPending, JSON.stringify(onboarding)).toBe(false)
+    }
+    await writeFile(join(dir, 'config.json'), JSON.stringify({ version: 1, settings: {}, onboarding: { status: 'pending' } }), 'utf8')
+    expect((await reload()).getState().onboardingPending).toBe(true)
+  })
+
+  it('keeps the outcome when saving it fails, so the next successful save carries it', async () => {
+    const store = await reload()
+    // A folder where config.json belongs makes the atomic rename fail.
+    await mkdir(join(dir, 'config.json'))
+    await expect(store.finishOnboarding('completed')).rejects.toThrow()
+    expect(store.getState().onboardingPending).toBe(false)
+
+    await rm(join(dir, 'config.json'), { recursive: true })
+    await store.updateSettings({ accent: 'green' })
+    expect(await storedRecord()).toMatchObject({ status: 'completed' })
+    expect((await reload()).getState().onboardingPending).toBe(false)
   })
 })
 

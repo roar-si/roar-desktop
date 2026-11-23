@@ -4,12 +4,15 @@ import { z } from 'zod'
 import type { AppState } from '@shared/ipc'
 import {
   DEFAULT_SETTINGS,
+  onboardingRecordSchema,
   personaSchema,
   projectSchema,
   settingsSchema,
   storedProviderSchema,
   type AppSettings,
   type ModelInfo,
+  type OnboardingOutcome,
+  type OnboardingRecord,
   type Persona,
   type Project,
   type ProviderConfig,
@@ -81,8 +84,8 @@ const DEFAULT_PERSONAS: Persona[] = [
 ]
 
 /**
- * Owns config.json (settings, providers, personas, window state) and
- * secrets.json (API keys and custom headers, encrypted by the vault).
+ * Owns config.json (settings, providers, personas, window state, the onboarding
+ * record) and secrets.json (API keys and custom headers, encrypted by the vault).
  */
 export class ConfigStore {
   private settings: AppSettings = { ...DEFAULT_SETTINGS }
@@ -90,6 +93,8 @@ export class ConfigStore {
   private personas: Persona[] = []
   private projects: Project[] = []
   private windowState: WindowState | null = null
+  /** Null for an install that is not a first install: onboarding is never offered to it. */
+  private onboarding: OnboardingRecord | null = null
   private secrets: SecretFile = { version: 1, entries: {} }
   private readonly configPath: string
   private readonly secretsPath: string
@@ -104,9 +109,13 @@ export class ConfigStore {
   }
 
   async load(): Promise<void> {
-    const raw = await this.readOrQuarantine(this.configPath)
+    const config = await this.readOrQuarantine(this.configPath)
+    const raw = config.value
     if (raw === undefined) {
       this.personas = DEFAULT_PERSONAS.map((persona) => ({ ...persona }))
+      // No config file at all is a first install. One that was there but unreadable (moved
+      // aside above) belonged to an install that already ran, so onboarding stays done.
+      this.onboarding = config.found ? null : { status: 'pending' }
     } else {
       const record = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
       const stored =
@@ -145,22 +154,33 @@ export class ConfigStore {
 
       const windowState = windowStateSchema.safeParse(record.window)
       this.windowState = windowState.success ? windowState.data : null
+
+      // A config without a record predates onboarding; an unreadable record is treated the
+      // same way, so a damaged value can never bring onboarding back.
+      const onboarding = onboardingRecordSchema.safeParse(record.onboarding)
+      this.onboarding = onboarding.success ? onboarding.data : null
+      if (!onboarding.success && record.onboarding !== undefined) {
+        this.log.warn('The stored onboarding record was invalid; onboarding is treated as done', onboarding.error.message)
+      }
     }
 
-    const rawSecrets = await this.readOrQuarantine(this.secretsPath)
-    const secrets = secretFileSchema.safeParse(rawSecrets)
+    const secrets = secretFileSchema.safeParse((await this.readOrQuarantine(this.secretsPath)).value)
     this.secrets = secrets.success ? secrets.data : { version: 1, entries: {} }
   }
 
-  /** A corrupt file is moved aside rather than overwritten, so nothing is lost silently. */
-  private async readOrQuarantine(path: string): Promise<unknown> {
+  /**
+   * A corrupt file is moved aside rather than overwritten, so nothing is lost silently.
+   * `found` says whether the file existed at all, readable or not.
+   */
+  private async readOrQuarantine(path: string): Promise<{ found: boolean; value: unknown }> {
     try {
-      return await readJson(path)
+      const value = await readJson(path)
+      return { found: value !== undefined, value }
     } catch (error) {
       const backup = `${path}.corrupt-${Date.now()}`
       this.log.error(`Could not parse ${path}; moving it to ${backup}`, error)
       await rename(path, backup).catch((renameError) => this.log.error('Quarantine failed', renameError))
-      return undefined
+      return { found: true, value: undefined }
     }
   }
 
@@ -171,7 +191,8 @@ export class ConfigStore {
       providers: this.providers,
       personas: this.personas,
       projects: this.projects,
-      window: this.windowState ?? undefined
+      window: this.windowState ?? undefined,
+      onboarding: this.onboarding ?? undefined
     })
   }
 
@@ -209,8 +230,21 @@ export class ConfigStore {
       settings: { ...this.settings },
       providers: this.providers.map((provider) => this.toPublic(provider)),
       personas: this.personas.map((persona) => ({ ...persona })),
-      projects: this.projects.map((project) => ({ ...project }))
+      projects: this.projects.map((project) => ({ ...project })),
+      onboardingPending: this.onboarding?.status === 'pending'
     }
+  }
+
+  /**
+   * Records how first-launch onboarding ended. Only the first outcome counts; an install that was
+   * never offered onboarding keeps no record. The outcome holds in memory even if writing it
+   * fails, so the next successful save of config.json carries it.
+   */
+  async finishOnboarding(outcome: OnboardingOutcome): Promise<void> {
+    if (this.onboarding?.status !== 'pending') return
+    this.onboarding = { status: outcome, at: Date.now() }
+    this.log.info(`Onboarding ${outcome}`)
+    await this.persist()
   }
 
   getProjects(): Project[] {

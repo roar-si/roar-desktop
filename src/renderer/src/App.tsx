@@ -4,13 +4,14 @@ import { BrowserDock } from './components/browser/BrowserDock'
 import { ApprovalDialog } from './components/ApprovalDialog'
 import { CommandPalette } from './components/CommandPalette'
 import { EditorWorkbench } from './components/editor/EditorWorkbench'
+import { Onboarding } from './components/onboarding/Onboarding'
 import { PreviewPanel } from './components/PreviewPanel'
 import { ProjectDialog } from './components/ProjectDialog'
 import { SettingsView } from './components/settings/SettingsView'
 import { navigateSettings, runSettingsNavigation } from './components/settings/unsaved'
 import { Sidebar } from './components/Sidebar'
 import { TitleBar } from './components/TitleBar'
-import { ConfirmDialog, Logo, Toasts } from './components/ui'
+import { BrandSymbol, ConfirmDialog, Toasts } from './components/ui'
 import { EditApprovalModal } from './components/workspace/EditApprovalModal'
 import { api, errorMessage, logError } from './lib/utils'
 import { findModel, flushLayout, listModelOptions, useApp } from './store/app'
@@ -59,6 +60,8 @@ function handleShortcut(event: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'altK
   const mod = event.ctrlKey || event.metaKey
   if (!mod || event.altKey) return false
   const app = useApp.getState()
+  // Onboarding owns the window until it is finished or skipped; nothing behind it may change.
+  if (app.onboardingPending) return false
   const key = event.key.toLowerCase()
   const shift = event.shiftKey
   const mode = app.settings.layout.workbench
@@ -165,6 +168,8 @@ function useShortcuts(): void {
       else if (key === 'close-tab' && tab) void api.browser.closeTab(tab).catch((error) => logError('browser.closeTab', error))
     })
     const unsubscribe = api.onMenuCommand((command) => {
+      // The menu's shortcuts wait for onboarding, as the app's own do.
+      if (useApp.getState().onboardingPending) return
       if (command === 'new-chat') {
         runSettingsNavigation(() => {
           useApp.getState().closeSettings()
@@ -202,6 +207,7 @@ function useDraftModelSync(): void {
 
 export function App() {
   const ready = useApp((state) => state.ready)
+  const onboardingPending = useApp((state) => state.onboardingPending)
   const sidebarOpen = useApp((state) => state.settings.sidebarOpen)
   const settingsOpen = useApp((state) => state.settingsTab !== null)
   const mode = useApp((state) => state.settings.layout.workbench)
@@ -245,8 +251,18 @@ export function App() {
   if (!ready || !started) {
     return (
       <div className="drag flex h-full items-center justify-center" aria-busy="true" aria-label="Starting Roar">
-        <Logo className="size-10 animate-pulse" />
+        <BrandSymbol className="size-10 animate-pulse text-fg" />
       </div>
+    )
+  }
+
+  // A first install opens on onboarding; the app appears once it is finished or skipped.
+  if (onboardingPending) {
+    return (
+      <>
+        <Onboarding />
+        <Toasts />
+      </>
     )
   }
 

@@ -6,6 +6,7 @@ import {
   type Layout,
   type ModelInfo,
   type ModelRef,
+  type OnboardingOutcome,
   type Persona,
   type Project,
   type ProviderConfig,
@@ -52,6 +53,8 @@ interface AppStore {
   providers: ProviderConfig[]
   personas: Persona[]
   projects: Project[]
+  /** First-launch onboarding owns the window: this install has neither completed nor skipped it. */
+  onboardingPending: boolean
   /** The project whose chats are shown, or null for all chats. */
   activeProjectId: string | null
   /** The project being created or edited, or null when the dialog is closed. */
@@ -66,6 +69,12 @@ interface AppStore {
 
   init(): Promise<void>
   reload(): Promise<void>
+  /**
+   * Records how onboarding ended, so it is never shown again; a failure to save is reported.
+   * Onboarding stays on screen until `closeOnboarding`, so its exit can finish first.
+   */
+  finishOnboarding(outcome: OnboardingOutcome): Promise<void>
+  closeOnboarding(): void
   updateSettings(patch: Partial<AppSettings>): Promise<void>
   /**
    * Changes the workbench arrangement. It applies at once and is written to
@@ -113,6 +122,7 @@ export const useApp = create<AppStore>((set, get) => ({
   providers: [],
   personas: [],
   projects: [],
+  onboardingPending: false,
   activeProjectId: null,
   projectDialog: null,
   settingsTab: null,
@@ -129,6 +139,18 @@ export const useApp = create<AppStore>((set, get) => ({
 
   async reload() {
     set(await api.state.load())
+  },
+
+  async finishOnboarding(outcome) {
+    try {
+      await api.onboarding.finish(outcome)
+    } catch (error) {
+      logError('onboarding.finish', error)
+      get().toast('error', `Could not save that onboarding is finished: ${errorMessage(error)}`)
+    }
+  },
+  closeOnboarding() {
+    set({ onboardingPending: false })
   },
 
   async updateSettings(patch) {

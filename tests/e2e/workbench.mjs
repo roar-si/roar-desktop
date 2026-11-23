@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import electronPath from 'electron'
 import { _electron as electron } from 'playwright-core'
+import { skipOnboarding, waitForApp } from './startup.mjs'
 import { KEYS, startMockServer } from '../mock/server.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -29,14 +30,14 @@ async function launch(userData) {
     args: [root],
     env: { ...process.env, ROAR_USER_DATA: userData, ELECTRON_RENDERER_URL: '' }
   })
-  const page = await app.firstWindow()
+  const { page, splash } = await waitForApp(app)
   const consoleErrors = []
   page.on('console', (message) => {
     if (message.type() === 'error') consoleErrors.push(message.text())
   })
   page.on('pageerror', (error) => consoleErrors.push(error.message))
   await page.setViewportSize({ width: 1440, height: 900 }).catch(() => undefined)
-  return { app, page, consoleErrors }
+  return { app, page, consoleErrors, splash }
 }
 
 /** The tile that has focus; its session is the one the workbench acts on. */
@@ -76,7 +77,8 @@ async function main() {
     session = await launch(userData)
     let { page } = session
 
-    // ── First launch: the Agents workbench with one draft tile ──
+    // ── First launch: past onboarding, the Agents workbench with one draft tile ──
+    await skipOnboarding(page)
     await page.getByTestId('agents-workbench').waitFor({ timeout: 30_000 })
     assert((await page.getByTestId('session-tile').count()) === 1, 'one tile on first launch')
     assert((await page.getByTestId('workbench-agents').getAttribute('aria-selected')) === 'true', 'Agents is the default workbench')

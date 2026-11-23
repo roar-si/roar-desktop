@@ -6,7 +6,7 @@ import { useChat } from '@/store/chat'
 import { useWorkspace, isDirty } from '@/store/workspace'
 import { browserPane, useBrowser } from '@/store/browser'
 import { useAgentVisible, useLayout, useReviewVisible, workbench } from '@/store/workbench'
-import { IconButton, Logo } from './ui'
+import { BrandSymbol, IconButton } from './ui'
 
 function SwitchButton({ id, label, icon, badge }: { id: Workbench; label: string; icon: React.ReactNode; badge?: React.ReactNode }) {
   const current = useLayout((layout) => layout.workbench)
@@ -54,7 +54,7 @@ export function TitleBar() {
 
   return (
     <header className={cn('drag flex h-9 shrink-0 items-center gap-2 border-b border-line bg-surface', mac ? 'pl-20' : 'pl-2.5', mac ? 'pr-2.5' : 'pr-[146px]')}>
-      {mac ? null : <Logo className="size-5 shrink-0" />}
+      {mac ? null : <BrandSymbol className="size-5 text-fg" />}
       <IconButton
         label={sidebarOpen ? 'Hide sidebar (Ctrl+B)' : 'Show sidebar (Ctrl+B)'}
         onClick={() => void updateSettings({ sidebarOpen: !sidebarOpen })}

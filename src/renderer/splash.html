@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--csp-->
+    <title>Roar</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        color-scheme: dark;
+        cursor: default;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      /* The window has no frame: this strip moves it, and the window's own controls are drawn over it. */
+      .splash-titlebar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 36px;
+        -webkit-app-region: drag;
+      }
+      #splash {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+      }
+      /*
+       * The logo's square, centred in the window. It is small and keeps one size in any ordinary
+       * window (a 128 px symbol), shrinking with a small window down to a 96 px symbol.
+       */
+      .splash-logo {
+        --box: clamp(132px, 22vmin, 176px);
+        position: relative;
+        width: var(--box);
+        height: var(--box);
+      }
+      .splash-canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .splash-fallback {
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        width: calc(var(--box) * var(--mark-scale));
+        height: calc(var(--box) * var(--mark-scale));
+        mask-size: contain;
+        mask-repeat: no-repeat;
+        mask-position: center;
+        forced-color-adjust: none;
+      }
+      .splash-canvas,
+      .splash-fallback {
+        opacity: 0;
+        transition: opacity 450ms ease-out;
+      }
+      [data-ready='true'] {
+        opacity: 1;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .splash-canvas,
+        .splash-fallback {
+          transition: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="splash-titlebar" aria-hidden="true"></div>
+    <div id="splash" role="img" aria-label="Roar is starting">
+      <div class="splash-logo"></div>
+    </div>
+    <script type="module" src="/src/splash/main.ts"></script>
+  </body>
+</html>

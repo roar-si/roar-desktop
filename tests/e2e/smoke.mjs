@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import electronPath from 'electron'
 import { _electron as electron } from 'playwright-core'
+import { skipOnboarding, splashLogEntries, waitForApp } from './startup.mjs'
 import { KEYS, startMockServer } from '../mock/server.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -40,14 +41,14 @@ async function launch(userData) {
     args: packagedExe ? [] : [root],
     env: { ...process.env, ROAR_USER_DATA: userData, ELECTRON_RENDERER_URL: '' }
   })
-  const page = await app.firstWindow()
+  const { page, splash } = await waitForApp(app, { splashShot: join(artifacts, '00-splash.png') })
   const consoleErrors = []
   page.on('console', (message) => {
     if (message.type() === 'error') consoleErrors.push(message.text())
   })
   page.on('pageerror', (error) => consoleErrors.push(error.message))
   await page.setViewportSize({ width: 1360, height: 860 }).catch(() => undefined)
-  return { app, page, consoleErrors }
+  return { app, page, consoleErrors, splash }
 }
 
 async function addProvider(page, preset, name, baseUrl, key) {
@@ -155,9 +156,37 @@ async function main() {
     session = await launch(userData)
     let { page } = session
 
+    const { splash } = session
+    assert(splash.seen && splash.visibleAt !== null, 'the startup splash appeared before the app')
+    assert(!splash.appShownEarly, 'the app window stayed hidden while the splash was up')
+    assert(splash.onScreenMs >= 2900 && splash.onScreenMs <= 6500, `the splash was on screen for 3–5 s (measured ${splash.onScreenMs} ms)`)
+    // A new install's window: 1280×840, up to 90% of a smaller work area, never below 760×520.
+    const work = await session.app.evaluate(({ screen }) => screen.getPrimaryDisplay().workArea)
+    const launchSize = (preferred, minimum, available) => Math.min(available, Math.max(minimum, Math.min(preferred, Math.round(available * 0.9))))
+    const expected = { width: launchSize(1280, 760, work.width), height: launchSize(840, 520, work.height) }
+    assert(
+      splash.bounds.width === expected.width && splash.bounds.height === expected.height,
+      `the splash opens at the app window's launch size (${splash.bounds.width}×${splash.bounds.height}; expected ${expected.width}×${expected.height} on a ${work.width}×${work.height} work area)`
+    )
+    const chrome = splash.chrome
+    assert(
+      chrome.resizable && chrome.movable && chrome.minimizable && chrome.maximizable && chrome.closable && chrome.minimumSize[0] === 760 && chrome.minimumSize[1] === 520,
+      `the splash is a regular window with the app window's controls and minimum size (${JSON.stringify(chrome)})`
+    )
+    assert(JSON.stringify(splash.appBounds) === JSON.stringify(splash.bounds), `the app window appeared exactly in the splash's place (splash ${JSON.stringify(splash.bounds)}, app ${JSON.stringify(splash.appBounds)})`)
+    const logo = splash.logo
+    assert(logo && Math.abs(logo.cx - logo.viewport.width / 2) <= 0.5 && Math.abs(logo.cy - logo.viewport.height / 2) <= 0.5, `the splash logo is centred in the window (${JSON.stringify(logo)})`)
+    assert(logo.width === logo.height && logo.width >= 132 && logo.width <= 176, `the splash logo is small: a square of at most 176 px (${logo.width}×${logo.height})`)
+    assert(splash.renderer === 'shader' || splash.renderer === 'fallback', `the splash drew its logo (renderer: ${splash.renderer})`)
+    log(`startup splash (${splash.renderer}, a ${splash.bounds.width}×${splash.bounds.height} window with a ${logo.width}px logo) was up ${splash.onScreenMs} ms; the app window took its place`)
+
+    await page.getByTestId('onboarding-welcome').waitFor({ timeout: 30_000 })
+    await page.screenshot({ path: join(artifacts, '01-onboarding.png') })
+    await skipOnboarding(page)
     await page.getByTestId('connect-provider').waitFor({ timeout: 30_000 })
+    assert((await page.evaluate(() => document.documentElement.dataset.theme)) === 'dark', 'a new install starts in the dark theme')
     await page.screenshot({ path: join(artifacts, '01-welcome.png') })
-    log('first launch shows onboarding')
+    log('first launch opens on onboarding; skipped, the app shows its welcome in the dark theme')
 
     await page.getByTestId('connect-provider').click()
     log(`OpenAI-compatible: ${await addProvider(page, 'custom-openai', 'Mock OpenAI', mock.urls.openai, KEYS.openai)}`)
@@ -832,11 +861,13 @@ async function main() {
     }
     assert(JSON.parse(secrets).entries && Object.values(JSON.parse(secrets).entries).every((entry) => entry.encrypted), 'all secrets encrypted')
     log('API keys are encrypted at rest and absent from config.json')
+    assert(JSON.parse(config).onboarding?.status === 'skipped', `config.json records that onboarding was skipped (got ${JSON.stringify(JSON.parse(config).onboarding)})`)
 
     session = await launch(userData)
     page = session.page
     const rows = page.getByTestId('conversation-row')
     await rows.first().waitFor({ timeout: 30_000 })
+    assert((await page.getByTestId('onboarding').count()) === 0, 'onboarding is not shown again once it was skipped')
     const restoredCount = await rows.count()
     // Several chats share the mock's title, so reopen the first one by its content.
     await page.getByTestId('sidebar-search').fill('Hello Roar')
@@ -847,6 +878,13 @@ async function main() {
 
     const appLog = await readFile(join(userData, 'logs', 'roar.log'), 'utf8')
     for (const key of Object.values(KEYS)) assert(!appLog.includes(key), 'log never contains API keys')
+    const splashes = splashLogEntries(appLog)
+    assert(splashes.length >= 2, `every launch opened on the splash (logged ${splashes.length})`)
+    for (const entry of splashes) {
+      assert(entry.required >= 3000 && entry.required <= 5000, `the splash time was drawn from 3–5 s (${entry.required} ms)`)
+      assert(entry.onScreen >= entry.required, `the splash stayed its full time (${entry.onScreen} of ${entry.required} ms)`)
+    }
+    log(`the log records each launch's splash: ${splashes.map((entry) => `${entry.onScreen}/${entry.required} ms`).join(', ')}`)
     assert(!/ERROR/.test(appLog), `main process logged no errors:\n${appLog.split('\n').filter((line) => line.includes('ERROR')).join('\n')}`)
     assert(session.consoleErrors.length === 0, `no renderer errors after restart (got: ${session.consoleErrors.join(' | ')})`)
     log('no errors in the main-process log or renderer console')

@@ -50,6 +50,15 @@ export default defineConfig({
     resolve: {
       alias: { ...shared, '@': resolve(__dirname, 'src/renderer/src') }
     },
-    plugins: [react(), tailwindcss(), contentSecurityPolicy()]
+    plugins: [react(), tailwindcss(), contentSecurityPolicy()],
+    build: {
+      rolldownOptions: {
+        // The app, and the startup splash shown in its own window before it.
+        input: {
+          index: resolve(__dirname, 'src/renderer/index.html'),
+          splash: resolve(__dirname, 'src/renderer/splash.html')
+        }
+      }
+    }
   }
 })
