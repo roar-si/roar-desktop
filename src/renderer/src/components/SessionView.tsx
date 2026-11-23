@@ -52,7 +52,7 @@ function StarterAccordion() {
   }
 
   return (
-    <div className="mt-3 w-full overflow-hidden rounded-xl border border-line bg-elevated/40" data-testid="starters">
+    <div className="mt-3 w-full overflow-hidden rounded-card border border-line bg-elevated" data-testid="starters">
       {STARTERS.map(({ icon: Icon, label, detail, prompt }, position) => {
         const expanded = open === label
         const id = `${panelId}-${position}`
@@ -66,14 +66,14 @@ function StarterAccordion() {
                 onClick={() => setOpen(expanded ? null : label)}
                 className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover/60"
               >
-                <Icon className={cn('size-3.5 shrink-0 transition-colors', expanded ? 'text-accent' : 'text-muted')} />
-                <span className="min-w-0 flex-1 truncate text-[12.5px]">{label}</span>
+                <Icon className={cn('size-4 shrink-0 text-icon transition-colors duration-150 ease-ui', expanded && 'text-fg')} />
+                <span className="min-w-0 flex-1 truncate text-ui">{label}</span>
                 <ChevronRight className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', expanded && 'rotate-90')} />
               </button>
             </h2>
             {expanded ? (
               <div id={id} className="animate-fade-in px-3 pb-2.5">
-                <p className="text-[12px] leading-relaxed text-muted">{detail}</p>
+                <p className="text-secondary leading-relaxed text-muted">{detail}</p>
                 <Button variant="secondary" size="sm" className="mt-2" icon={<CornerDownLeft className="size-3.5" />} onClick={() => insert(prompt)}>
                   Insert prompt
                 </Button>
@@ -100,8 +100,8 @@ function DraftStart({ compact }: { compact: boolean }) {
       <div className="my-auto w-full max-w-2xl animate-rise-in">
         <div className={cn('flex flex-col items-center text-center', compact ? 'mb-5' : 'mb-7')}>
           <Logo className={cn('mb-4', compact ? 'size-8' : 'size-10')} />
-          <h1 className={cn('font-semibold tracking-tight', compact ? 'text-[19px]' : 'text-[24px]')}>{hasModels ? 'New session' : 'Welcome to Roar'}</h1>
-          <p className="mt-1.5 text-[13.5px] text-muted">
+          <h1 className={cn('font-semibold tracking-tight', compact ? 'text-heading' : 'text-title')}>{hasModels ? 'New session' : 'Welcome to Roar'}</h1>
+          <p className="mt-1.5 text-ui text-muted">
             {hasModels
               ? project
                 ? `Working in ${project.name}${project.rootPath ? '' : ' (no folder)'}.`
@@ -116,12 +116,12 @@ function DraftStart({ compact }: { compact: boolean }) {
             {compact ? null : <StarterAccordion />}
           </div>
         ) : (
-          <div className="mx-auto max-w-md rounded-2xl border border-line bg-elevated p-6 text-center shadow-float">
-            <span className="mx-auto mb-4 flex size-10 items-center justify-center rounded-xl bg-accent-soft text-accent">
+          <div className="mx-auto max-w-md rounded-card border border-line bg-elevated p-6 text-center shadow-float">
+            <span className="mx-auto mb-4 flex size-10 items-center justify-center rounded-card bg-control text-icon">
               <Plug className="size-5" />
             </span>
-            <h2 className="text-[15px] font-semibold">Bring any model</h2>
-            <p className="mt-1.5 text-[13px] leading-relaxed text-muted">
+            <h2 className="text-title font-semibold">Bring any model</h2>
+            <p className="mt-1.5 text-ui leading-relaxed text-muted">
               Anthropic, OpenAI, Gemini, OpenRouter, Groq, Mistral, local models through Ollama or LM Studio — or any endpoint that speaks one of
               their APIs.
             </p>
@@ -143,7 +143,7 @@ function Loading() {
       <div className="skeleton h-3 w-4/5" aria-hidden="true" />
       <div className="skeleton h-3 w-3/5" aria-hidden="true" />
       <div className="mt-2 flex justify-end">
-        <div className="skeleton h-10 w-1/2 rounded-2xl" aria-hidden="true" />
+        <div className="skeleton h-10 w-1/2 rounded-composer" aria-hidden="true" />
       </div>
       <div className="skeleton h-3 w-5/6" aria-hidden="true" />
       <div className="skeleton h-3 w-2/3" aria-hidden="true" />
@@ -244,7 +244,7 @@ export function SessionView({ session, compact = false }: { session: string | nu
   if (session === null) return <DraftStart compact={compact} />
   if (missing === session && !conversation) {
     return (
-      <div className="flex flex-1 items-center justify-center p-6 text-center text-[12.5px] text-muted" role="alert">
+      <div className="flex flex-1 items-center justify-center p-6 text-center text-ui text-muted" role="alert">
         This session could not be loaded. Its file may have been removed. Close the tile to continue.
       </div>
     )
@@ -290,7 +290,7 @@ export function SessionView({ session, compact = false }: { session: string | nu
             scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
           }}
           className={cn(
-            'absolute -top-11 left-1/2 z-10 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-elevated text-muted shadow-pop transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.25,1,0.5,1)] hover:text-fg',
+            'absolute -top-11 left-1/2 z-10 flex size-7 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-elevated text-icon shadow-pop transition-[opacity,transform,color,background-color] duration-150 ease-ui hover:bg-hover hover:text-fg',
             atBottom ? 'pointer-events-none translate-y-2 opacity-0' : 'opacity-100'
           )}
         >

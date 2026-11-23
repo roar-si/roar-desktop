@@ -28,7 +28,7 @@ import { api, cn, errorMessage, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { useWorkspace } from '@/store/workspace'
-import { workbench } from '@/store/workbench'
+import { useReviewVisible, workbench } from '@/store/workbench'
 import { browserPane } from '@/store/browser'
 import { Kbd, Modal } from './ui'
 
@@ -57,6 +57,7 @@ function Palette() {
   const theme = useApp((state) => state.settings.theme)
   // Labels such as "Hide the review pane" follow the arrangement.
   const layoutKey = useApp((state) => state.settings.layout)
+  const reviewVisible = useReviewVisible()
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<SearchHit[]>([])
   const [searchError, setSearchError] = useState<string | null>(null)
@@ -115,9 +116,9 @@ function Palette() {
         section: 'Actions',
         run: workbench.toggle
       },
-      { id: 'review', label: layout.agents.reviewOpen ? 'Hide the review pane' : 'Show the review pane', hint: 'Ctrl Shift R', icon: <FileDiff className="size-4" />, section: 'Actions', run: () => {
+      { id: 'review', label: reviewVisible ? 'Hide the review pane' : 'Show the review pane', hint: 'Ctrl Shift R', icon: <FileDiff className="size-4" />, section: 'Actions', run: () => {
         workbench.set('agents')
-        workbench.toggleReview()
+        workbench.toggleReviewVisible()
       } },
       { id: 'agent-pane', label: layout.editor.agentOpen ? 'Hide the agent beside the editor' : 'Show the agent beside the editor', icon: <PanelRight className="size-4" />, section: 'Actions', run: () => {
         workbench.set('editor')
@@ -204,7 +205,7 @@ function Palette() {
           }))
     return [...filtered, ...chats]
     // `theme` keeps the theme label current.
-  }, [query, hits, metas, personas, theme, layoutKey])
+  }, [query, hits, metas, personas, theme, layoutKey, reviewVisible])
 
   useEffect(() => setCursor(0), [query, hits])
   useEffect(() => {
@@ -250,17 +251,17 @@ function Palette() {
           }}
           placeholder="Search sessions, open files and commands…"
           spellCheck={false}
-          className="h-13 min-w-0 flex-1 bg-transparent text-[14px] placeholder:text-subtle"
+          className="h-13 min-w-0 flex-1 bg-transparent text-heading outline-none placeholder:text-subtle"
         />
         <Kbd>Esc</Kbd>
       </div>
       {searchError ? (
-        <div role="alert" className="border-b border-line bg-danger-soft px-4 py-2.5 text-[12.5px] leading-relaxed text-danger">
+        <div role="alert" className="border-b border-line bg-danger-soft px-4 py-2.5 text-ui leading-relaxed text-danger">
           <p>Session search failed. {searchError} Commands still work.</p>
           <button
             type="button"
             onClick={() => setAttempt((value) => value + 1)}
-            className="mt-1.5 rounded-md bg-hover px-2.5 py-1 text-[12px] text-fg transition-colors hover:bg-active"
+            className="mt-1.5 rounded-control bg-hover px-2.5 py-1 text-secondary text-fg transition-colors hover:bg-active"
           >
             Try again
           </button>
@@ -268,7 +269,7 @@ function Palette() {
       ) : null}
       <div ref={listRef} id={listId} role="listbox" aria-label="Commands and sessions" className="max-h-[50vh] overflow-y-auto p-2">
         {commands.length === 0 ? (
-          <p role="presentation" className="px-3 py-8 text-center text-[13px] text-muted">
+          <p role="presentation" className="px-3 py-8 text-center text-ui text-muted">
             Nothing matches. Try a session title, a file name, or a command.
           </p>
         ) : null}
@@ -277,7 +278,7 @@ function Palette() {
           lastSection = command.section
           return (
             <div key={command.id} role="presentation">
-              {header ? <div role="presentation" className="px-2.5 pt-2 pb-1 text-[11px] font-medium tracking-wide text-subtle uppercase">{command.section === 'Chats' ? 'Sessions' : command.section}</div> : null}
+              {header ? <div role="presentation" className="section-label px-2 pt-2 pb-1">{command.section === 'Chats' ? 'Sessions' : command.section}</div> : null}
               <button
                 type="button"
                 role="option"
@@ -287,15 +288,15 @@ function Palette() {
                 data-active={index === cursor}
                 onMouseMove={() => setCursor(index)}
                 onClick={() => run(command)}
-                className={cn('flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left', index === cursor && 'bg-hover')}
+                className={cn('flex min-h-7 w-full items-center gap-2 rounded-control px-2 py-1 text-left', index === cursor && 'bg-hover')}
               >
                 <span className="shrink-0 text-muted">{command.icon}</span>
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[13px]" dir="auto">
+                  <span className="block truncate text-ui" dir="auto">
                     {command.label}
                   </span>
                   {command.hint && command.section !== 'Actions' ? (
-                    <span className="block truncate text-[11.5px] text-subtle" dir="auto">
+                    <span className="block truncate text-secondary text-subtle" dir="auto">
                       {command.hint}
                     </span>
                   ) : null}

@@ -73,9 +73,9 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const filePath = !streaming ? detectFilePath(String(elementProps['data-meta'] ?? '')) : null
 
   return (
-    <div className="group/code my-4 overflow-hidden rounded-xl border border-line bg-[var(--code-bg)]" dir="ltr">
+    <div className="group/code my-4 overflow-hidden rounded-card border border-line bg-code-surface" dir="ltr">
       <div className="flex h-9 items-center gap-1 border-b border-line pr-1.5 pl-3.5">
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] tracking-wide text-subtle">
+        <span className="min-w-0 flex-1 truncate font-mono text-meta tracking-wide text-subtle">
           {filePath ?? language ?? 'text'}
         </span>
         {filePath && activeRootId ? (
@@ -83,7 +83,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
             type="button"
             onClick={() => void proposeEdit(filePath, code)}
             title={`Review and apply to ${filePath}`}
-            className="flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium text-accent hover:bg-accent-soft"
+            className="flex h-6 items-center gap-1.5 rounded-control px-2 text-meta font-normal text-muted hover:bg-hover hover:text-fg"
           >
             <FileDiff className="size-3" /> Apply
           </button>
@@ -92,7 +92,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
           <button
             type="button"
             onClick={() => void openPreview(language === 'html' ? 'HTML preview' : 'SVG preview', preview)}
-            className="flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium text-accent hover:bg-accent-soft"
+            className="flex h-6 items-center gap-1.5 rounded-control px-2 text-meta font-normal text-muted hover:bg-hover hover:text-fg"
           >
             <Play className="size-3" /> Preview
           </button>
@@ -102,14 +102,14 @@ function CodeBlock({ children }: { children?: ReactNode }) {
           title="Toggle line wrap"
           aria-label="Toggle line wrap"
           onClick={() => setWrap((value) => !value)}
-          className={cn('flex size-6 items-center justify-center rounded-md hover:bg-hover', wrap ? 'text-fg' : 'text-subtle')}
+          className={cn('flex size-6 items-center justify-center rounded-control hover:bg-hover', wrap ? 'text-fg' : 'text-subtle')}
         >
           <TextWrap className="size-3.5" />
         </button>
         <button
           type="button"
           onClick={() => copy(code)}
-          className="flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] text-muted hover:bg-hover hover:text-fg"
+          className="flex h-6 items-center gap-1.5 rounded-control px-2 text-meta text-muted hover:bg-hover hover:text-fg"
         >
           <span key={copied ? 'copied' : 'copy'} className="flex animate-icon-in">
             {copied ? <Check className="size-3 text-ok" /> : <Copy className="size-3" />}

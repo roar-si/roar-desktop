@@ -20,10 +20,10 @@ import { useApp } from '@/store/app'
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger'
 
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
-  primary: 'bg-accent text-accent-fg hover:brightness-110 active:brightness-95 font-medium',
-  secondary: 'bg-hover text-fg hover:bg-active border border-line',
-  ghost: 'text-muted hover:text-fg hover:bg-hover',
-  danger: 'bg-danger-soft text-danger hover:brightness-110 border border-danger/20'
+  primary: 'border border-fg bg-fg text-bg hover:bg-fg/90 active:bg-fg/80',
+  secondary: 'border border-line bg-control text-fg hover:bg-hover active:bg-active',
+  ghost: 'text-muted hover:bg-hover hover:text-fg active:bg-active',
+  danger: 'border border-danger/20 bg-danger-soft text-danger hover:bg-danger/15 active:bg-danger/20'
 }
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -40,9 +40,9 @@ export function Button({ variant = 'secondary', size = 'md', loading, icon, clas
       {...rest}
       disabled={disabled || loading}
       className={cn(
-        'no-drag inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg whitespace-nowrap transition-[background-color,filter,color,border-color,transform] duration-150 active:scale-[0.98] active:duration-100',
+        'no-drag inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-control whitespace-nowrap transition-colors duration-150 ease-ui',
         'disabled:opacity-45',
-        size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8.5 px-3.5 text-[13px]',
+        size === 'sm' ? 'px-2.5 text-secondary' : 'px-3 text-ui',
         BUTTON_VARIANTS[variant],
         className
       )}
@@ -59,10 +59,9 @@ interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   active?: boolean
   /** Whether this is a toggle, and its on/off value. Omit for momentary buttons. */
   pressed?: boolean
-  size?: 'sm' | 'md'
 }
 
-export function IconButton({ label, active, pressed, size = 'md', className, children, ...rest }: IconButtonProps) {
+export function IconButton({ label, active, pressed, className, children, ...rest }: IconButtonProps) {
   return (
     <button
       type="button"
@@ -71,9 +70,8 @@ export function IconButton({ label, active, pressed, size = 'md', className, chi
       title={label}
       {...rest}
       className={cn(
-        'no-drag inline-flex shrink-0 items-center justify-center rounded-lg transition-[background-color,color,transform] duration-150 active:scale-[0.97] active:duration-100 disabled:opacity-40 disabled:active:scale-100',
-        size === 'sm' ? 'size-7' : 'size-8',
-        active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg',
+        'no-drag inline-flex size-7 shrink-0 items-center justify-center rounded-control transition-colors duration-150 ease-ui disabled:opacity-40 active:bg-active',
+        active ? 'bg-active text-fg' : 'text-icon hover:bg-hover hover:text-fg',
         className
       )}
     >
@@ -85,7 +83,7 @@ export function IconButton({ label, active, pressed, size = 'md', className, chi
 /* ───────────── Form controls ───────────── */
 
 const FIELD =
-  'w-full rounded-lg border border-line bg-bg px-3 text-[13px] text-fg placeholder:text-subtle transition-colors selectable focus:border-accent/70 focus:ring-2 focus:ring-accent/15'
+  'w-full rounded-control border border-line bg-control px-3 text-ui text-fg placeholder:text-subtle transition-colors duration-150 ease-ui selectable focus:border-focus'
 
 export function TextInput({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
   return <input spellCheck={false} {...rest} className={cn(FIELD, 'h-9', className)} />
@@ -98,9 +96,9 @@ export function TextArea({ className, ...rest }: TextareaHTMLAttributes<HTMLText
 export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return (
     <label className="block">
-      <span className="mb-1.5 block text-xs font-medium text-muted">{label}</span>
+      <span className="mb-1.5 block text-secondary text-muted">{label}</span>
       {children}
-      {hint ? <span className="mt-1.5 block text-xs leading-relaxed text-subtle">{hint}</span> : null}
+      {hint ? <span className="mt-1.5 block text-secondary leading-relaxed text-subtle">{hint}</span> : null}
     </label>
   )
 }
@@ -114,13 +112,13 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
       aria-label={label}
       onClick={() => onChange(!checked)}
       className={cn(
-        'relative h-6 w-10 shrink-0 rounded-full transition-colors duration-200',
+        'relative h-6 w-10 shrink-0 rounded-full transition-colors duration-150 ease-ui',
         checked ? 'bg-accent' : 'bg-active'
       )}
     >
       <span
         className={cn(
-          'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.25,1,0.5,1)]',
+          'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-knob transition-transform duration-150 ease-ui',
           checked && 'translate-x-4'
         )}
       />
@@ -138,7 +136,7 @@ export function Segmented<Value extends string>({
   onChange: (next: Value) => void
 }) {
   return (
-    <div className="inline-flex rounded-lg border border-line bg-bg p-0.5">
+    <div className="inline-flex rounded-control border border-line bg-control p-0.5">
       {options.map((option) => (
         <button
           key={option.value}
@@ -146,8 +144,8 @@ export function Segmented<Value extends string>({
           aria-pressed={option.value === value}
           onClick={() => onChange(option.value)}
           className={cn(
-            'h-7 rounded-md px-2.5 text-xs transition-colors',
-            option.value === value ? 'bg-active font-medium text-fg' : 'text-muted hover:text-fg'
+            'h-7 rounded-control px-2.5 text-secondary transition-colors duration-150 ease-ui',
+            option.value === value ? 'bg-active text-fg' : 'text-muted hover:text-fg'
           )}
         >
           {option.label}
@@ -163,7 +161,7 @@ export function Spinner({ className }: { className?: string }) {
 
 export function Kbd({ children }: { children: ReactNode }) {
   return (
-    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-line bg-hover px-1 font-sans text-[11px] text-muted">
+    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded-control border border-line bg-transparent px-1 font-sans text-meta text-muted">
       {children}
     </kbd>
   )
@@ -285,7 +283,7 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
               style={style}
               data-overlay=""
               className={cn(
-                'no-drag fixed z-50 animate-pop-in rounded-xl border border-line bg-elevated shadow-pop',
+                'no-drag fixed z-50 animate-pop-in rounded-menu border border-line bg-menu text-ui shadow-pop',
                 className
               )}
               onKeyDown={(event) => {
@@ -334,13 +332,13 @@ export function MenuItem({
       type="button"
       onClick={onClick}
       className={cn(
-        'flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors active:bg-active',
+        'flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-ui transition-colors duration-150 ease-ui active:bg-active',
         danger ? 'text-danger hover:bg-danger-soft' : 'text-fg hover:bg-hover'
       )}
     >
-      {icon ? <span className={cn('shrink-0', danger ? 'text-danger' : 'text-muted')}>{icon}</span> : null}
+      {icon ? <span className={cn('shrink-0', danger ? 'text-danger' : 'text-icon')}>{icon}</span> : null}
       <span className="min-w-0 flex-1 truncate">{children}</span>
-      {trailing}
+      {trailing ? <span className="ml-auto pl-4 text-meta text-subtle">{trailing}</span> : null}
     </button>
   )
 }
@@ -420,7 +418,7 @@ export function Modal({
 
   return createPortal(
     <div
-      className="no-drag fixed inset-0 z-40 flex animate-fade-in items-center justify-center bg-black/55 p-6 backdrop-blur-[3px]"
+      className="no-drag fixed inset-0 z-40 flex animate-fade-in items-center justify-center bg-backdrop p-6"
       data-overlay=""
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) onClose()
@@ -434,7 +432,7 @@ export function Modal({
         tabIndex={-1}
         onKeyDown={onKeyDown}
         className={cn(
-          'animate-pop-in overflow-hidden rounded-2xl border border-line bg-elevated shadow-pop outline-none',
+          'animate-pop-in overflow-hidden rounded-modal border border-line bg-menu shadow-pop outline-none',
           className
         )}
       >
@@ -462,10 +460,10 @@ export function ConfirmDialog() {
   return (
     <Modal onClose={close} className="w-full max-w-sm" labelledBy="confirm-title">
       <div className="p-5">
-        <h2 id="confirm-title" className="text-[15px] font-semibold">
+        <h2 id="confirm-title" className="text-title font-semibold">
           {request.title}
         </h2>
-        <p className="mt-2 text-[13px] leading-relaxed text-muted">{request.message}</p>
+        <p className="mt-2 text-ui leading-relaxed text-muted">{request.message}</p>
         <div className="mt-5 flex justify-end gap-2">
           <Button variant="ghost" onClick={close} data-autofocus={request.danger ? true : undefined}>
             Cancel
@@ -490,13 +488,13 @@ export function Toasts() {
         <div
           key={toast.id}
           role={toast.kind === 'error' ? 'alert' : 'status'}
-          className="pointer-events-auto flex animate-rise-in items-start gap-2.5 rounded-xl border border-line bg-elevated p-3 shadow-pop"
+          className="pointer-events-auto flex animate-rise-in items-start gap-2.5 rounded-menu border border-line bg-menu p-3 shadow-pop"
         >
           <span className={cn('mt-0.5 shrink-0', toast.kind === 'error' ? 'text-danger' : toast.kind === 'success' ? 'text-ok' : 'text-muted')}>
             {toast.kind === 'error' ? <TriangleExclamationPoint className="size-4" /> : toast.kind === 'success' ? <Check className="size-4" /> : <Info className="size-4" />}
           </span>
-          <p className="selectable min-w-0 flex-1 text-[13px] leading-snug break-words">{toast.message}</p>
-          <button type="button" aria-label="Dismiss notification" onClick={() => dismiss(toast.id)} className="flex size-6 shrink-0 items-center justify-center rounded text-subtle transition-colors hover:text-fg">
+          <p className="selectable min-w-0 flex-1 text-ui leading-snug break-words">{toast.message}</p>
+          <button type="button" aria-label="Dismiss notification" onClick={() => dismiss(toast.id)} className="flex size-6 shrink-0 items-center justify-center rounded-control text-subtle transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg">
             <X className="size-3.5" />
           </button>
         </div>

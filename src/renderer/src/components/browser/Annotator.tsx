@@ -14,7 +14,15 @@ interface Mark {
   points: Point[]
 }
 
-const COLORS = ['#ff3b30', '#ffb000', '#34c759', '#0a84ff', '#ffffff']
+const COLORS = [
+  { token: '--annotation-red', label: '#ff3b30' },
+  { token: '--annotation-amber', label: '#ffb000' },
+  { token: '--annotation-green', label: '#34c759' },
+  { token: '--annotation-blue', label: '#0a84ff' },
+  { token: '--annotation-white', label: '#ffffff' }
+]
+/** Canvas cannot read CSS variables; the palette's values live in the theme tokens. */
+const COLOR_FALLBACK = '#ffffff'
 const TOOLS: Array<{ id: Tool; label: string; icon: typeof PenLine }> = [
   { id: 'pen', label: 'Draw', icon: PenLine },
   { id: 'rect', label: 'Rectangle', icon: Square },
@@ -23,13 +31,14 @@ const TOOLS: Array<{ id: Tool; label: string; icon: typeof PenLine }> = [
 ]
 
 /** Draws one mark in image pixels; `scale` sets the line width for the image's size. */
-function draw(context: CanvasRenderingContext2D, mark: Mark, scale: number): void {
+function draw(context: CanvasRenderingContext2D, mark: Mark, scale: number, palette: ReadonlyMap<string, string>): void {
   const points = mark.points
   const first = points[0]
   const last = points[points.length - 1]
   if (!first || !last) return
-  context.strokeStyle = mark.color
-  context.fillStyle = mark.color
+  const resolvedColor = palette.get(mark.color) ?? COLOR_FALLBACK
+  context.strokeStyle = resolvedColor
+  context.fillStyle = resolvedColor
   context.lineWidth = 3 * scale
   context.lineCap = 'round'
   context.lineJoin = 'round'
@@ -89,13 +98,26 @@ export function Annotator() {
   const close = useBrowser((store) => store.closeAnnotation)
   const selection = useBrowser((store) => store.selection)
   const [tool, setTool] = useState<Tool>('rect')
-  const [color, setColor] = useState(COLORS[0]!)
+  const [color, setColor] = useState(COLORS[0]!.token)
   const [marks, setMarks] = useState<Mark[]>([])
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const imageRef = useRef<HTMLImageElement | null>(null)
   const drawing = useRef<Mark | null>(null)
+  const paletteRef = useRef<{ key: string; colors: Map<string, string> }>({ key: '', colors: new Map() })
+
+  // Resolving a token is a style read; cache the palette and only re-read when the theme changes.
+  const palette = useCallback(() => {
+    const root = document.documentElement
+    const key = `${root.dataset.theme ?? ''}|${root.dataset.accent ?? ''}`
+    const cached = paletteRef.current
+    if (cached.key === key) return cached.colors
+    const style = getComputedStyle(root)
+    const colors = new Map(COLORS.map(({ token }) => [token, style.getPropertyValue(token).trim() || COLOR_FALLBACK]))
+    paletteRef.current = { key, colors }
+    return colors
+  }, [])
 
   const render = useCallback(() => {
     const canvas = canvasRef.current
@@ -105,8 +127,9 @@ export function Annotator() {
     context.clearRect(0, 0, canvas.width, canvas.height)
     context.drawImage(image, 0, 0)
     const scale = Math.max(1, canvas.width / 1200)
-    for (const mark of drawing.current ? [...marks, drawing.current] : marks) draw(context, mark, scale)
-  }, [marks])
+    const colors = palette()
+    for (const mark of drawing.current ? [...marks, drawing.current] : marks) draw(context, mark, scale, colors)
+  }, [marks, palette])
 
   useEffect(() => {
     if (!annotating) return
@@ -172,30 +195,30 @@ export function Annotator() {
   return (
     <Modal onClose={close} className="flex max-h-[92vh] w-[min(1200px,96vw)] flex-col" labelledBy="annotate-title">
       <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
-        <h2 id="annotate-title" className="text-[14px] font-semibold">
+        <h2 id="annotate-title" className="text-heading font-semibold">
           Annotate
         </h2>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-subtle">{annotating.url}</span>
-        <div className="flex items-center gap-0.5 rounded-lg bg-hover p-0.5" role="radiogroup" aria-label="Markup tool" onKeyDown={onRadioKey}>
+        <span className="min-w-0 flex-1 truncate font-mono text-secondary text-subtle">{annotating.url}</span>
+        <div className="flex items-center gap-0.5 rounded-control bg-hover p-0.5" role="radiogroup" aria-label="Markup tool" onKeyDown={onRadioKey}>
           {TOOLS.map(({ id, label, icon: Icon }) => (
-            <IconButton key={id} label={label} size="sm" active={tool === id} tabIndex={tool === id ? 0 : -1} onClick={() => setTool(id)} role="radio" aria-checked={tool === id}>
+            <IconButton key={id} label={label} active={tool === id} tabIndex={tool === id ? 0 : -1} onClick={() => setTool(id)} role="radio" aria-checked={tool === id}>
               <Icon className="size-3.5" />
             </IconButton>
           ))}
         </div>
         <div className="flex items-center gap-1" role="radiogroup" aria-label="Colour" onKeyDown={onRadioKey}>
-          {COLORS.map((value) => (
-            <button key={value} type="button" role="radio" aria-checked={color === value} tabIndex={color === value ? 0 : -1} aria-label={`Colour ${value}`} onClick={() => setColor(value)} className={cn('size-6 rounded-full border border-line-strong', color === value && 'ring-2 ring-accent ring-offset-1 ring-offset-[var(--elevated)]')} style={{ background: value }} />
+          {COLORS.map(({ token, label }) => (
+            <button key={token} type="button" role="radio" aria-checked={color === token} tabIndex={color === token ? 0 : -1} aria-label={`Colour ${label}`} onClick={() => setColor(token)} className={cn('size-6 rounded-full border border-line-strong', color === token && 'ring-2 ring-accent ring-offset-1 ring-offset-elevated')} style={{ background: `var(${token})` }} />
           ))}
         </div>
-        <IconButton label="Undo (Ctrl+Z)" size="sm" disabled={marks.length === 0} onClick={() => setMarks((list) => list.slice(0, -1))}>
+        <IconButton label="Undo (Ctrl+Z)" disabled={marks.length === 0} onClick={() => setMarks((list) => list.slice(0, -1))}>
           <Undo2 className="size-3.5" />
         </IconButton>
       </div>
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[var(--code-bg)] p-3">
+      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-code-surface p-3">
         <canvas
           ref={canvasRef}
-          className="max-h-[62vh] max-w-full cursor-crosshair rounded border border-line"
+          className="max-h-[62vh] max-w-full cursor-crosshair rounded-control border border-line"
           data-testid="annotate-canvas"
           onPointerDown={(event) => {
             event.currentTarget.setPointerCapture(event.pointerId)
@@ -217,9 +240,9 @@ export function Annotator() {
         />
       </div>
       <div className="flex items-end gap-2 border-t border-line px-4 py-3">
-        <TextArea value={note} onChange={(event) => setNote(event.target.value)} rows={2} placeholder="What should the agent change here?" aria-label="Note" className="min-w-0 flex-1 text-[12.5px]" data-autofocus />
+        <TextArea value={note} onChange={(event) => setNote(event.target.value)} rows={2} placeholder="What should the agent change here?" aria-label="Note" className="min-w-0 flex-1 text-ui" data-autofocus />
         <div className="flex shrink-0 flex-col items-end gap-1">
-          {selection.length > 0 ? <span className="text-[11px] text-subtle">+ {selection.length} selected element{selection.length === 1 ? '' : 's'}</span> : null}
+          {selection.length > 0 ? <span className="text-meta text-subtle">+ {selection.length} selected element{selection.length === 1 ? '' : 's'}</span> : null}
           <div className="flex gap-2">
             <Button variant="ghost" onClick={close}>
               Cancel

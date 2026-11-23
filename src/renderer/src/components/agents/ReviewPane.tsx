@@ -30,9 +30,9 @@ function walkRows(event: KeyboardEvent<HTMLDivElement>): void {
 function Empty({ icon, title, body }: { icon: ReactNode; title: string; body: string }) {
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 py-10 text-center">
-      <span className="flex size-10 items-center justify-center rounded-xl bg-hover text-subtle">{icon}</span>
-      <p className="text-[13px] font-medium">{title}</p>
-      <p className="max-w-64 text-[12px] leading-relaxed text-muted">{body}</p>
+      <span className="flex size-10 items-center justify-center rounded-card bg-hover text-subtle">{icon}</span>
+      <p className="text-ui font-normal">{title}</p>
+      <p className="max-w-64 text-secondary leading-relaxed text-muted">{body}</p>
     </div>
   )
 }
@@ -69,8 +69,8 @@ function Changes({ session }: { session: string }) {
             return (
               <section key={turn.messageId} className="mb-3" aria-label={`Turn ${turn.turn}`}>
                 <div className="sticky top-0 z-[1] flex items-center gap-1.5 bg-surface px-1 pt-1 pb-1.5">
-                  <h3 className="text-[11px] font-medium tracking-wide text-subtle uppercase">Turn {turn.turn}</h3>
-                  <span className="text-[11px] text-subtle">
+                  <h3 className="section-label">Turn {turn.turn}</h3>
+                  <span className="text-meta text-subtle">
                     · {turn.files.length} file{turn.files.length === 1 ? '' : 's'}
                     {pending > 0 ? ` · ${pending} to review` : ' · reviewed'}
                   </span>
@@ -95,19 +95,19 @@ function Changes({ session }: { session: string }) {
               </section>
             )
           })}
-        <p className="px-1 pb-2 text-[11px] text-subtle">Alt ↑ / Alt ↓ moves between files.</p>
+        <p className="px-1 pb-2 text-meta text-subtle">Alt ↑ / Alt ↓ moves between files.</p>
       </div>
       {mine.length > 0 ? (
         <div className="border-t border-line bg-elevated px-3 py-2.5 animate-rise-in" data-testid="review-comments">
-          <div className="mb-2 flex items-center gap-1.5 text-[12px]">
-            <MessageSquareText className="size-3.5 text-accent" />
-            <span className="font-medium">
+          <div className="mb-2 flex items-center gap-1.5 text-secondary">
+            <MessageSquareText className="size-3.5 text-subtle" />
+            <span className="font-normal">
               {mine.length} comment{mine.length === 1 ? '' : 's'} for the agent
             </span>
           </div>
           <ul className="mb-2 flex max-h-28 flex-col gap-1 overflow-y-auto">
             {mine.map((comment) => (
-              <li key={comment.id} className="flex items-start gap-1.5 text-[11.5px]">
+              <li key={comment.id} className="flex items-start gap-1.5 text-secondary">
                 <span className="shrink-0 font-mono text-subtle">
                   {comment.path.split(/[\\/]/).pop()}:{comment.line}
                 </span>
@@ -135,16 +135,16 @@ function CallRow({ call, session }: { call: ToolCall; session: string }) {
     <button
       type="button"
       onClick={() => scrollToCall(session, call.id)}
-      className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-hover"
+      className="flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-secondary transition-colors duration-150 hover:bg-hover"
       title="Show in the session"
     >
       <Icon className="size-3.5 shrink-0 text-muted" />
       <span className="shrink-0 text-muted">{LABELS[call.name] ?? call.name}</span>
-      <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg">{summary(call)}</span>
-      {call.durationMs !== undefined && !running ? <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{formatDuration(call.durationMs)}</span> : null}
+      <span className="min-w-0 flex-1 truncate font-mono text-secondary text-fg">{summary(call)}</span>
+      {call.durationMs !== undefined && !running ? <span className="shrink-0 font-mono text-meta text-subtle tabular-nums">{formatDuration(call.durationMs)}</span> : null}
       <span key={running ? 'running' : call.isError ? 'error' : 'done'} className="flex shrink-0 animate-status-in">
         {running ? (
-          <LoaderCircle className="size-3.5 animate-spin text-accent" aria-label="Running" />
+          <LoaderCircle className="size-3.5 animate-spin text-subtle" aria-label="Running" />
         ) : call.isError ? (
           <CircleX className="size-3.5 text-danger" aria-label="Failed" />
         ) : (
@@ -173,24 +173,24 @@ function ActivityList({ session }: { session: string }) {
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2.5" data-testid="review-activity">
-      <div className="mb-2.5 flex items-center gap-2 px-1 text-[12px]">
+      <div className="mb-2.5 flex items-center gap-2 px-1 text-secondary">
         <span key={requestId ? 'running' : assistant.status === 'error' ? 'error' : 'done'} className="flex animate-status-in">
-          {requestId ? <LoaderCircle className="size-3.5 animate-spin text-accent" /> : assistant.status === 'error' ? <CircleX className="size-3.5 text-danger" /> : <CircleCheck className="size-3.5 text-ok" />}
+          {requestId ? <LoaderCircle className="size-3.5 animate-spin text-subtle" /> : assistant.status === 'error' ? <CircleX className="size-3.5 text-danger" /> : <CircleCheck className="size-3.5 text-ok" />}
         </span>
-        <span className="font-medium">{requestId ? (verifying ? 'Verifying' : 'Working') : assistant.status === 'error' ? 'Stopped with an error' : 'Finished'}</span>
+        <span className="font-normal">{requestId ? (verifying ? 'Verifying' : 'Working') : assistant.status === 'error' ? 'Stopped with an error' : 'Finished'}</span>
         <span className="text-subtle">
           · {calls.length} tool call{calls.length === 1 ? '' : 's'}
           {failed > 0 ? ` · ${failed} failed` : ''}
           {assistant.durationMs !== undefined && !requestId ? ` · ${formatDuration(assistant.durationMs)}` : ''}
         </span>
       </div>
-      {verifying && requestId ? <p className="mb-2 truncate px-1 text-[11.5px] text-muted">{verifying}</p> : null}
+      {verifying && requestId ? <p className="mb-2 truncate px-1 text-secondary text-muted">{verifying}</p> : null}
       {waiting.map((item) => (
-        <div key={item.request.id} className="mb-2.5 flex items-start gap-2 rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-2 text-[12px]">
+        <div key={item.request.id} className="mb-2.5 flex items-start gap-2 rounded-control border border-danger/25 bg-danger-soft px-2.5 py-2 text-secondary">
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-danger" />
           <span className="min-w-0 flex-1">
-            <span className="block font-medium">Waiting for your approval</span>
-            <span className="block truncate font-mono text-[11px] text-muted">{item.request.command}</span>
+            <span className="block font-normal">Waiting for your approval</span>
+            <span className="block truncate font-mono text-meta text-muted">{item.request.command}</span>
           </span>
         </div>
       ))}
@@ -203,7 +203,7 @@ function ActivityList({ session }: { session: string }) {
           ))}
         </div>
       ) : (
-        <p className="px-1 text-[12px] text-subtle">No tools used in the latest reply.</p>
+        <p className="px-1 text-secondary text-subtle">No tools used in the latest reply.</p>
       )}
     </div>
   )
@@ -247,18 +247,18 @@ export function ReviewPane() {
               tabIndex={tab === id ? 0 : -1}
               onClick={() => setTab(id)}
               data-testid={`review-tab-${id}`}
-              className={cn('flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] transition-colors', tab === id ? 'bg-active font-medium text-fg' : 'text-muted hover:text-fg')}
+              className={cn('flex h-7 items-center gap-1.5 rounded-control px-2.5 text-ui transition-colors duration-150 ease-ui', tab === id ? 'bg-active font-normal text-fg' : 'text-muted hover:text-fg')}
             >
               {id === 'changes' ? 'Changes' : 'Activity'}
-              {id === 'changes' && pending > 0 ? <span className="rounded-full bg-accent px-1.5 text-[10.5px] leading-4 font-semibold text-accent-fg tabular-nums animate-status-in">{pending}</span> : null}
-              {id === 'activity' && running ? <span className="size-1.5 animate-pulse rounded-full bg-accent" /> : null}
+              {id === 'changes' && pending > 0 ? <span className="rounded-full bg-raised px-1.5 text-meta leading-4 font-normal text-fg tabular-nums animate-status-in">{pending}</span> : null}
+              {id === 'activity' && running ? <span className="size-1.5 animate-pulse rounded-full bg-subtle" /> : null}
             </button>
           ))}
         </div>
-        <span className="min-w-0 flex-1 truncate px-2 text-right text-[11.5px] text-subtle" title={title}>
+        <span className="min-w-0 flex-1 truncate px-2 text-right text-secondary text-subtle" title={title}>
           {title}
         </span>
-        <IconButton label="Hide review (Ctrl+Shift+R)" size="sm" onClick={() => workbench.toggleReview(false)}>
+        <IconButton label="Hide review (Ctrl+Shift+R)" onClick={() => workbench.toggleReview(false)}>
           <X className="size-3.5" />
         </IconButton>
       </div>

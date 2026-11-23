@@ -50,10 +50,10 @@ const OUTCOME: Record<VerificationStatus, string> = {
 const CHECK_STATUS: Record<CheckStatus, { label: string; icon: typeof CircleCheck; className: string }> = {
   passed: { label: 'Passed', icon: CircleCheck, className: 'text-ok' },
   failed: { label: 'Failed', icon: CircleX, className: 'text-danger' },
-  error: { label: 'Could not run', icon: CircleSlash, className: 'text-accent' },
+  error: { label: 'Could not run', icon: CircleSlash, className: 'text-warning' },
   timed_out: { label: 'Timed out', icon: Clock, className: 'text-danger' },
   cancelled: { label: 'Stopped', icon: CircleDashed, className: 'text-subtle' },
-  no_tests: { label: 'No tests found', icon: CircleDashed, className: 'text-accent' }
+  no_tests: { label: 'No tests found', icon: CircleDashed, className: 'text-warning' }
 }
 
 const SOURCE: Record<CheckResult['source'], string> = {
@@ -66,7 +66,7 @@ const SOURCE: Record<CheckResult['source'], string> = {
 const toneClasses: Record<Tone, string> = {
   ok: 'border-ok/30 text-ok',
   danger: 'border-danger/30 text-danger',
-  warn: 'border-accent/30 text-accent',
+  warn: 'border-warning/30 text-warning',
   muted: 'border-line text-subtle'
 }
 
@@ -91,7 +91,7 @@ function EvidenceLink({ path, label, icon: Icon }: { path: string; label: string
       type="button"
       onClick={() => openEvidence(path)}
       title={path}
-      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-muted hover:bg-hover hover:text-fg"
+      className="inline-flex items-center gap-1 rounded-control px-1.5 py-0.5 text-secondary text-muted hover:bg-hover hover:text-fg"
     >
       <Icon className="size-3" />
       {label}
@@ -101,7 +101,7 @@ function EvidenceLink({ path, label, icon: Icon }: { path: string; label: string
 
 function Pre({ children }: { children: ReactNode }) {
   return (
-    <pre className="selectable max-h-64 overflow-auto rounded-lg bg-hover px-3 py-2 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap">
+    <pre className="selectable max-h-64 overflow-auto rounded-control bg-hover px-3 py-2 font-mono text-secondary leading-relaxed break-words whitespace-pre-wrap">
       {children}
     </pre>
   )
@@ -127,44 +127,44 @@ const CheckRow = memo(function CheckRow({ check, stale }: { check: CheckResult; 
   const errors = (check.diagnostics ?? []).filter((diagnostic) => diagnostic.severity === 'error')
   const warnings = (check.diagnostics ?? []).filter((diagnostic) => diagnostic.severity === 'warning')
   return (
-    <div className="rounded-lg border border-line bg-elevated" data-check={check.name} data-check-status={check.status}>
+    <div className="rounded-control border border-line bg-elevated" data-check={check.name} data-check-status={check.status}>
       <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-hover/60">
         <Icon className={cn('size-3.5 shrink-0', status.className)} aria-label={status.label} />
-        <span className="shrink-0 font-medium text-fg">{check.name}</span>
-        {check.partial ? <span className="shrink-0 rounded bg-hover px-1.5 py-px text-[10.5px] text-subtle">partial</span> : null}
+        <span className="shrink-0 font-normal text-fg">{check.name}</span>
+        {check.partial ? <span className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle">partial</span> : null}
         {stale ? (
-          <span className="shrink-0 rounded bg-hover px-1.5 py-px text-[10.5px] text-subtle" title="This result describes an earlier state; the files changed after it ran.">
+          <span className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle" title="This result describes an earlier state; the files changed after it ran.">
             before final changes
           </span>
         ) : null}
-        <span className="min-w-0 flex-1 truncate text-[12px] text-muted">{check.summary}</span>
-        <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{formatDuration(check.durationMs)}</span>
+        <span className="min-w-0 flex-1 truncate text-secondary text-muted">{check.summary}</span>
+        <span className="shrink-0 font-mono text-meta text-subtle tabular-nums">{formatDuration(check.durationMs)}</span>
         <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} />
       </button>
       {open ? (
-        <div className="flex animate-fade-in flex-col gap-2 border-t border-line px-2.5 py-2 text-[12px]">
-          <p className="selectable font-mono text-[11.5px] break-all text-muted">
+        <div className="flex animate-fade-in flex-col gap-2 border-t border-line px-2.5 py-2 text-secondary">
+          <p className="selectable font-mono text-secondary break-all text-muted">
             {check.command ?? (check.url ? `GET ${check.url}` : '')}
             {check.cwd ? <span className="text-subtle">{`  ·  in ${check.cwd}`}</span> : null}
             {check.shell ? <span className="text-subtle">{`  ·  ${check.shell}`}</span> : null}
           </p>
-          <p className="text-[11.5px] text-subtle">
+          <p className="text-secondary text-subtle">
             {status.label}
             {check.exitCode !== undefined && check.exitCode !== null ? ` · exit code ${check.exitCode}` : ''} · {SOURCE[check.source]}
           </p>
-          {comparison ? <p className="text-[12px] text-muted">{comparison}</p> : null}
+          {comparison ? <p className="text-secondary text-muted">{comparison}</p> : null}
           {(check.failures ?? []).length > 0 ? (
-            <ul className="selectable flex flex-col gap-0.5 font-mono text-[11.5px]">
+            <ul className="selectable flex flex-col gap-0.5 font-mono text-secondary">
               {check.failures!.map((name) => (
                 <li key={name} className="break-all text-danger">
                   ✗ {name}
-                  {newFailures.has(`test: ${name}`) ? <span className="ml-1.5 text-[10.5px] text-subtle">new</span> : null}
+                  {newFailures.has(`test: ${name}`) ? <span className="ml-1.5 text-meta text-subtle">new</span> : null}
                 </li>
               ))}
             </ul>
           ) : null}
           {errors.length + warnings.length > 0 ? (
-            <ul className="selectable flex flex-col gap-0.5 font-mono text-[11.5px]">
+            <ul className="selectable flex flex-col gap-0.5 font-mono text-secondary">
               {[...errors, ...warnings].slice(0, 30).map((diagnostic, index) => (
                 <li key={index} className={cn('break-all', diagnostic.severity === 'error' ? 'text-fg' : 'text-subtle')}>
                   {diagnostic.file ? `${diagnostic.file}${diagnostic.line ? `:${diagnostic.line}${diagnostic.column ? `:${diagnostic.column}` : ''}` : ''}  ` : ''}
@@ -188,7 +188,7 @@ const CheckRow = memo(function CheckRow({ check, stale }: { check: CheckResult; 
 })
 
 export function CheckList({ checks, freshness }: { checks: CheckResult[]; freshness?: (check: CheckResult) => boolean }) {
-  if (checks.length === 0) return <p className="text-[12px] text-subtle italic">No checks ran.</p>
+  if (checks.length === 0) return <p className="text-secondary text-subtle italic">No checks ran.</p>
   return (
     <div className="flex flex-col gap-1">
       {checks.map((check) => (
@@ -206,11 +206,11 @@ function Criteria({ criteria }: { criteria: Criterion[] }) {
       {criteria.map((criterion, index) => {
         const Icon = icon[criterion.status]
         return (
-          <li key={index} className="flex items-start gap-2 text-[12.5px]">
+          <li key={index} className="flex items-start gap-2 text-ui">
             <Icon className={cn('mt-0.5 size-3.5 shrink-0', color[criterion.status])} aria-label={criterion.status} />
             <span className="selectable min-w-0 flex-1">
               {criterion.text}
-              <span className="ml-1.5 text-[11px] text-subtle">{criterion.checks.length > 0 ? criterion.checks.join(', ') : 'no check linked'}</span>
+              <span className="ml-1.5 text-meta text-subtle">{criterion.checks.length > 0 ? criterion.checks.join(', ') : 'no check linked'}</span>
             </span>
           </li>
         )
@@ -226,17 +226,17 @@ function ChangedFiles({ files, total }: { files: ChangedFile[]; total: number })
   if (files.length === 0) return null
   return (
     <div>
-      <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex items-center gap-1 text-[12px] text-muted hover:text-fg">
+      <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex items-center gap-1 text-secondary text-muted hover:text-fg">
         <ChevronDown className={cn('size-3 transition-transform duration-150', open && 'rotate-180')} />
         {total} changed file{total === 1 ? '' : 's'}
       </button>
       {open ? (
-        <ul className="mt-1 flex animate-fade-in flex-col gap-0.5 font-mono text-[11.5px] selectable">
+        <ul className="mt-1 flex animate-fade-in flex-col gap-0.5 font-mono text-secondary selectable">
           {files.map((file) => (
             <li key={file.path} className="flex min-w-0 items-baseline gap-2" title={file.path}>
-              <span className={cn('w-14 shrink-0 text-[10.5px]', file.change === 'deleted' ? 'text-danger' : file.change === 'added' ? 'text-ok' : 'text-subtle')}>{file.change ?? 'changed'}</span>
+              <span className={cn('w-14 shrink-0 text-meta', file.change === 'deleted' ? 'text-danger' : file.change === 'added' ? 'text-ok' : 'text-subtle')}>{file.change ?? 'changed'}</span>
               <span className="min-w-0 flex-1 truncate">{shortPath(file.path, file.root)}</span>
-              <span className="shrink-0 text-[10.5px] text-subtle">{file.kind === 'doc' || file.kind === 'other' ? `${file.kind} · ` : ''}{VIA[file.via]}</span>
+              <span className="shrink-0 text-meta text-subtle">{file.kind === 'doc' || file.kind === 'other' ? `${file.kind} · ` : ''}{VIA[file.via]}</span>
             </li>
           ))}
           {total > files.length ? <li className="text-subtle">… {total - files.length} more</li> : null}
@@ -253,15 +253,15 @@ export const VerificationPanel = memo(function VerificationPanel({ summary }: { 
   const Icon = config.icon
   const fresh = new Map(summary.checks.map((check) => [`${check.id}:${check.startedAt}`, check.fresh]))
   return (
-    <div className={cn('mt-3 animate-rise-in rounded-xl border bg-elevated text-[13px]', toneClasses[config.tone].split(' ')[0])} data-testid="verification-panel" data-status={summary.status}>
+    <div className={cn('mt-3 animate-rise-in rounded-card border bg-elevated text-ui', toneClasses[config.tone].split(' ')[0])} data-testid="verification-panel" data-status={summary.status}>
       <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex w-full min-w-0 items-start gap-2 px-3 py-2 text-left hover:bg-hover/60">
         <Icon className={cn('mt-0.5 size-4 shrink-0', toneClasses[config.tone].split(' ')[1])} />
         <span className="min-w-0 flex-1">
-          <span className="font-medium text-fg">{config.label}</span>
+          <span className="font-normal text-fg">{config.label}</span>
           <span className="selectable ml-2 text-muted">{summary.headline}</span>
         </span>
         {summary.gateCycles > 0 ? (
-          <span className="shrink-0 rounded bg-hover px-1.5 py-px text-[10.5px] text-subtle" title="Times Roar sent the model back because its work was not established.">
+          <span className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle" title="Times Roar sent the model back because its work was not established.">
             sent back {summary.gateCycles}×
           </span>
         ) : null}
@@ -270,7 +270,7 @@ export const VerificationPanel = memo(function VerificationPanel({ summary }: { 
       {open ? (
         <div className="flex animate-fade-in flex-col gap-2.5 border-t border-line px-3 py-2.5">
           {summary.unsupportedClaims && summary.unsupportedClaims.length > 0 ? (
-            <p className="flex items-start gap-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-[12.5px]" data-testid="unsupported-claims">
+            <p className="flex items-start gap-2 rounded-control bg-danger-soft px-2.5 py-1.5 text-ui" data-testid="unsupported-claims">
               <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-danger" />
               <span>
                 The reply says {summary.unsupportedClaims.map((claim) => `“${claim}”`).join(', ')}, but no passing check on the final state supports it.
@@ -278,7 +278,7 @@ export const VerificationPanel = memo(function VerificationPanel({ summary }: { 
             </p>
           ) : null}
           {summary.notes && summary.notes.length > 0 ? (
-            <ul className="flex flex-col gap-0.5 text-[12px] text-muted">
+            <ul className="flex flex-col gap-0.5 text-secondary text-muted">
               {summary.notes.map((note) => (
                 <li key={note}>{note}</li>
               ))}
@@ -297,7 +297,7 @@ export const VerificationPanel = memo(function VerificationPanel({ summary }: { 
 export function RunDetails({ run }: { run: VerificationRun }) {
   return (
     <div className="flex flex-col gap-1.5" data-testid="verification-run" data-status={run.status}>
-      <p className="text-[10.5px] font-medium tracking-wide text-subtle uppercase">Verification · {OUTCOME[run.status]}</p>
+      <p className="section-label">Verification · {OUTCOME[run.status]}</p>
       {run.criteria && run.criteria.length > 0 ? <Criteria criteria={run.criteria} /> : null}
       <CheckList checks={run.checks} />
     </div>
@@ -308,21 +308,21 @@ export function RunDetails({ run }: { run: VerificationRun }) {
 export const GateCard = memo(function GateCard({ gate }: { gate: VerificationGate }) {
   const [open, setOpen] = useState(false)
   return (
-    <div className="my-2.5 animate-rise-in rounded-xl border border-accent/30 bg-accent-soft/40 text-[13px]" data-testid="verification-gate">
+    <div className="my-2.5 animate-rise-in rounded-card border border-warning/30 bg-warning-soft text-ui" data-testid="verification-gate">
       <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left">
-        <ShieldAlert className="size-3.5 shrink-0 text-accent" />
-        <span className="shrink-0 font-medium text-muted">Roar sent the work back</span>
-        <span className="min-w-0 flex-1 truncate text-[12px] text-subtle">
+        <ShieldAlert className="size-3.5 shrink-0 text-warning" />
+        <span className="shrink-0 font-normal text-muted">Roar sent the work back</span>
+        <span className="min-w-0 flex-1 truncate text-secondary text-subtle">
           check {gate.cycle}
           {gate.run ? ` · ran ${gate.run.checks.length} check${gate.run.checks.length === 1 ? '' : 's'}: ${OUTCOME[gate.run.status]}` : ''}
         </span>
         <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} />
       </button>
       {open ? (
-        <div className="flex animate-fade-in flex-col gap-2.5 border-t border-accent/20 px-3 py-2.5">
+        <div className="flex animate-fade-in flex-col gap-2.5 border-t border-warning/20 px-3 py-2.5">
           {gate.run ? <CheckList checks={gate.run.checks} /> : null}
           <div>
-            <p className="mb-1 text-[10.5px] font-medium tracking-wide text-subtle uppercase">Sent to the model</p>
+            <p className="section-label mb-1">Sent to the model</p>
             <Pre>{gate.message}</Pre>
           </div>
         </div>
@@ -334,8 +334,8 @@ export const GateCard = memo(function GateCard({ gate }: { gate: VerificationGat
 /** What verification is doing while the reply waits for it. */
 export function VerifyingLine({ text }: { text: string }) {
   return (
-    <p className="my-2 flex animate-fade-in items-center gap-2 text-[12.5px] text-muted" data-testid="verifying">
-      <LoaderCircle className="size-3.5 shrink-0 animate-spin text-accent" />
+    <p className="my-2 flex animate-fade-in items-center gap-2 text-ui text-muted" data-testid="verifying">
+      <LoaderCircle className="size-3.5 shrink-0 animate-spin text-subtle" />
       <span className="min-w-0 truncate">{text}</span>
     </p>
   )

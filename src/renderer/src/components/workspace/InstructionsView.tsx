@@ -18,8 +18,8 @@ function Badge({ children, tone = 'muted' }: { children: string; tone?: 'muted' 
   return (
     <span
       className={cn(
-        'shrink-0 rounded px-1.5 py-px text-[10.5px] font-medium',
-        tone === 'accent' ? 'bg-accent-soft text-accent' : tone === 'danger' ? 'bg-danger-soft text-danger' : 'bg-hover text-muted'
+        'shrink-0 rounded-control px-1.5 py-px text-micro font-normal',
+        tone === 'accent' ? 'bg-active text-fg' : tone === 'danger' ? 'bg-danger-soft text-danger' : 'bg-hover text-muted'
       )}
     >
       {children}
@@ -29,19 +29,19 @@ function Badge({ children, tone = 'muted' }: { children: string; tone?: 'muted' 
 
 function SourceRow({ source, onOpen }: { source: InstructionSourceInfo; onOpen: () => void }) {
   return (
-    <button type="button" onClick={onOpen} className="block w-full border-b border-line px-3 py-2.5 text-left last:border-0 hover:bg-hover" data-testid="instruction-source">
+    <button type="button" onClick={onOpen} className="block w-full border-b border-line px-3 py-2.5 text-left transition-colors duration-150 ease-ui last:border-0 hover:bg-hover" data-testid="instruction-source">
       <div className="flex min-w-0 items-center gap-1.5">
-        <span className="w-5 shrink-0 text-right font-mono text-[11px] text-subtle tabular-nums" title="Precedence: later files win when instructions conflict">
+        <span className="w-5 shrink-0 text-right font-mono text-meta text-subtle tabular-nums" title="Precedence: later files win when instructions conflict">
           {source.order}
         </span>
-        <FileText className="size-3.5 shrink-0 text-muted" />
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px]" title={source.path}>
+        <FileText className="size-3.5 shrink-0 text-icon" />
+        <span className="min-w-0 flex-1 truncate font-mono text-code" title={source.path}>
           {source.path}
         </span>
         <Badge tone={source.error ? 'danger' : source.activation === 'always' ? 'accent' : 'muted'}>{source.error ? 'Not used' : ACTIVATION_LABELS[source.activation]}</Badge>
       </div>
-      <p className={cn('mt-1 pl-[26px] text-[11.5px] leading-relaxed', source.error ? 'text-danger' : 'text-muted')}>{source.when}</p>
-      <p className="mt-0.5 pl-[26px] text-[11px] text-subtle">
+      <p className={cn('mt-1 pl-[26px] text-secondary leading-relaxed', source.error ? 'text-danger' : 'text-muted')}>{source.when}</p>
+      <p className="mt-0.5 pl-[26px] text-meta text-subtle">
         {source.kind === 'agents' ? 'AGENTS.md' : 'Roar rule'} · {formatBytes(source.bytes)} · changed {new Date(source.modifiedAt).toLocaleString()}
         {source.truncated ? ' · longer than the model is given' : ''}
       </p>
@@ -72,7 +72,7 @@ function CreateForm({ rootId, onDone }: { rootId: string; onDone: () => void }) 
   }
 
   return (
-    <div className="space-y-3 border-b border-line bg-hover/30 p-3" data-testid="instruction-create">
+    <div className="space-y-3 border-b border-line bg-hover p-3" data-testid="instruction-create">
       <Segmented
         value={kind}
         onChange={setKind}
@@ -149,26 +149,26 @@ export function InstructionsView({ rootId }: { rootId: string }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="instructions-view">
       <div className="flex items-center gap-1 border-b border-line px-3 py-1.5">
-        <p className="min-w-0 flex-1 text-[12px] text-muted">Project instructions for agents</p>
+        <p className="min-w-0 flex-1 text-secondary text-muted">Project instructions for agents</p>
         {entry?.loading ? <Spinner className="size-3.5" /> : null}
-        <IconButton label="Search for instruction files again" size="sm" onClick={() => void loadInstructions(rootId, true)}>
+        <IconButton label="Search for instruction files again" onClick={() => void loadInstructions(rootId, true)}>
           <RefreshCw className="size-3.5" />
         </IconButton>
-        <IconButton label="New instruction file" size="sm" active={creating} onClick={() => setCreating((value) => !value)}>
+        <IconButton label="New instruction file" active={creating} onClick={() => setCreating((value) => !value)}>
           <FilePlus2 className="size-3.5" />
         </IconButton>
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
         {creating ? <CreateForm rootId={rootId} onDone={() => setCreating(false)} /> : null}
         {entry?.error ? (
-          <p className="flex items-start gap-2 p-3 text-[12px] text-danger">
+          <p className="flex items-start gap-2 p-3 text-secondary text-danger">
             <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
             {entry.error}
           </p>
         ) : null}
         {report && report.sources.length === 0 ? (
-          <div className="p-4 text-[12.5px] leading-relaxed text-muted">
-            <p className="font-medium text-fg">No instruction files yet</p>
+          <div className="p-4 text-ui leading-relaxed text-muted">
+            <p className="font-normal text-fg">No instruction files yet</p>
             <p className="mt-1">
               An <span className="font-mono">AGENTS.md</span> at the root of the workspace applies to every agent reply here; one in a folder applies to work inside it. Rules in{' '}
               <span className="font-mono">.roar/rules</span> can apply always, to matching files, or when the agent asks for them.
@@ -187,7 +187,7 @@ export function InstructionsView({ rootId }: { rootId: string }) {
         ) : null}
         {report ? (
           <div className="space-y-3 border-t border-line p-3">
-            <p className="text-[11.5px] leading-relaxed text-subtle">{report.precedence} The text of these files is read from disk for every request and is not saved with chats; Roar project instructions and the default system prompt are separate and live in the chat's system prompt.</p>
+            <p className="text-secondary leading-relaxed text-subtle">{report.precedence} The text of these files is read from disk for every request and is not saved with chats; Roar project instructions and the default system prompt are separate and live in the chat's system prompt.</p>
             <Field label="Why does an instruction apply?" hint="Type a path in the workspace to see which files apply to work on it.">
               <div className="relative">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-subtle" />
@@ -195,7 +195,7 @@ export function InstructionsView({ rootId }: { rootId: string }) {
               </div>
             </Field>
             {explanation && probe.trim() ? (
-              <div className="space-y-1.5 text-[12px]" data-testid="instruction-explanation">
+              <div className="space-y-1.5 text-secondary" data-testid="instruction-explanation">
                 {explanation.applies.length === 0 ? <p className="text-muted">No instruction file applies to {explanation.path}.</p> : null}
                 {explanation.applies.map((item) => (
                   <p key={item.path} className="leading-relaxed">

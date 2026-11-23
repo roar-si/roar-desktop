@@ -8,13 +8,13 @@ export function DiffView({ before, after, className }: { before: string; after: 
   const stats = useMemo(() => diffStats(lines), [lines])
 
   return (
-    <div className={cn('overflow-hidden rounded-xl border border-line bg-[var(--code-bg)]', className)} dir="ltr">
-      <div className="flex items-center gap-3 border-b border-line px-3 py-1.5 text-[11.5px]">
+    <div className={cn('overflow-hidden rounded-card border border-line bg-code-surface', className)} dir="ltr">
+      <div className="flex items-center gap-3 border-b border-line px-3 py-1.5 text-meta">
         <span className="font-mono text-ok">+{stats.added}</span>
         <span className="font-mono text-danger">−{stats.removed}</span>
         <span className="text-subtle">{lines.length} lines</span>
       </div>
-      <div className="max-h-[52vh] overflow-auto font-mono text-[12px] leading-[1.6]">
+      <div className="max-h-[52vh] overflow-auto font-mono text-code leading-relaxed">
         {lines.map((line, index) => (
           <div
             key={index}

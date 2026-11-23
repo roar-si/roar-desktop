@@ -20,13 +20,13 @@ export const ChangeReview = memo(function ChangeReview({ session, messageId, rev
   const turn = { messageId, reviewId: review.id, turn: 0, files: review.files }
 
   return (
-    <div className="mt-3 rounded-xl border border-line bg-surface text-[13px]" data-testid="change-review">
+    <div className="mt-3 rounded-card border border-line bg-surface text-ui" data-testid="change-review">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-3 py-2">
         <FilePen className="size-3.5 shrink-0 text-muted" />
-        <span className="font-medium text-fg">
+        <span className="font-normal text-fg">
           {review.files.length} file{review.files.length === 1 ? '' : 's'} changed
         </span>
-        <span className="text-[12px] text-subtle">{pending > 0 ? `${pending} to review` : 'all reviewed'}</span>
+        <span className="text-secondary text-subtle">{pending > 0 ? `${pending} to review` : 'all reviewed'}</span>
         <span className="flex-1" />
         {pending > 0 ? (
           <>
@@ -38,7 +38,7 @@ export const ChangeReview = memo(function ChangeReview({ session, messageId, rev
             </Button>
           </>
         ) : null}
-        <Button size="sm" variant="ghost" icon={<PanelRight className="size-3" />} onClick={() => workbench.toggleReview(true)} title="Open the session's Review pane (Ctrl+Shift+R)">
+        <Button size="sm" variant="ghost" icon={<PanelRight className="size-3" />} onClick={() => workbench.showReview()} title="Open the session's Review pane (Ctrl+Shift+R)">
           Review
         </Button>
       </div>

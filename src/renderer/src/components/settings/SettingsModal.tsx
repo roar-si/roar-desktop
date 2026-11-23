@@ -22,19 +22,19 @@ const TABS: Array<{ id: SettingsTab; label: string; icon: ReactNode }> = [
 ]
 
 const ACCENTS: Array<{ id: Accent; color: string }> = [
-  { id: 'amber', color: '#f2a33a' },
-  { id: 'coral', color: '#ff7d5c' },
-  { id: 'violet', color: '#a78bfa' },
-  { id: 'blue', color: '#5ea6fb' },
-  { id: 'green', color: '#4ad98a' }
+  { id: 'amber', color: 'var(--project-amber)' },
+  { id: 'coral', color: 'var(--project-coral)' },
+  { id: 'violet', color: 'var(--project-violet)' },
+  { id: 'blue', color: 'var(--project-blue)' },
+  { id: 'green', color: 'var(--project-green)' }
 ]
 
 function Row({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-6 border-b border-line py-4 last:border-0">
       <div className="min-w-0">
-        <p className="text-[13px] font-medium">{title}</p>
-        {description ? <p className="mt-0.5 text-[12px] leading-relaxed text-subtle">{description}</p> : null}
+        <p className="text-ui font-normal">{title}</p>
+        {description ? <p className="mt-0.5 text-secondary leading-relaxed text-subtle">{description}</p> : null}
       </div>
       <div className="shrink-0">{children}</div>
     </div>
@@ -147,7 +147,7 @@ function GeneralTab() {
               aria-pressed={settings.accent === accent.id}
               onClick={() => void update({ accent: accent.id })}
               className={cn(
-                'size-6 rounded-full transition-[transform,box-shadow] duration-150 hover:scale-110',
+                'size-6 rounded-full transition-shadow duration-150 ease-ui',
                 settings.accent === accent.id && 'ring-2 ring-fg ring-offset-2 ring-offset-elevated'
               )}
               style={{ background: accent.color }}
@@ -164,10 +164,10 @@ function GeneralTab() {
             step={0.05}
             value={settings.fontScale}
             onChange={(event) => void update({ fontScale: Number(event.target.value) })}
-            className="w-36 accent-[var(--accent)]"
+            className="w-36"
             aria-label="Message text size"
           />
-          <span className="w-10 text-right font-mono text-[12px] text-muted">{Math.round(settings.fontScale * 100)}%</span>
+          <span className="w-10 text-right font-mono text-secondary text-muted">{Math.round(settings.fontScale * 100)}%</span>
         </div>
       </Row>
       <Row title="Send with Enter" description={settings.sendOnEnter ? 'Shift+Enter adds a new line.' : 'Ctrl+Enter sends; Enter adds a new line.'}>
@@ -234,7 +234,7 @@ function GeneralTab() {
         <>
           <Row title="Built-in search service" description="Starts with the app and restarts itself if it stops.">
             <div className="flex items-center gap-3">
-              <span data-testid="search-status" data-state={status?.state ?? 'unknown'} className={cn('text-[12.5px]', state.tone)}>
+              <span data-testid="search-status" data-state={status?.state ?? 'unknown'} className={cn('text-ui', state.tone)}>
                 {state.text}
               </span>
               <Button
@@ -260,7 +260,7 @@ function GeneralTab() {
             </div>
           </Row>
           {status?.error ? (
-            <p className="selectable border-b border-line py-3 text-[12px] leading-relaxed text-danger">{status.error}</p>
+            <p className="selectable border-b border-line py-3 text-secondary leading-relaxed text-danger">{status.error}</p>
           ) : null}
         </>
       ) : (
@@ -369,14 +369,14 @@ function PersonasTab() {
               key={persona.id}
               type="button"
               onClick={() => select(persona)}
-              className={cn('w-full rounded-lg px-2.5 py-2 text-left', persona.id === selected ? 'bg-active' : 'hover:bg-hover')}
+              className={cn('w-full rounded-control px-2.5 py-2 text-left', persona.id === selected ? 'bg-active' : 'hover:bg-hover')}
             >
-              <span className="block truncate text-[13px]">{persona.name}</span>
-              <span className="block truncate text-[11px] text-subtle">{persona.description || 'No description'}</span>
+              <span className="block truncate text-ui">{persona.name}</span>
+              <span className="block truncate text-meta text-subtle">{persona.description || 'No description'}</span>
             </button>
           ))}
           {isNew && draft ? (
-            <div className="rounded-lg bg-active px-2.5 py-2 text-[13px]">{draft.name || 'New persona'} (new)</div>
+            <div className="rounded-control bg-active px-2.5 py-2 text-ui">{draft.name || 'New persona'} (new)</div>
           ) : null}
         </div>
         <div className="border-t border-line p-2.5">
@@ -396,7 +396,7 @@ function PersonasTab() {
       <div className="min-w-0 flex-1 overflow-y-auto p-6">
         {draft ? (
           <div className="space-y-4">
-            <p className="text-[12.5px] leading-relaxed text-muted">
+            <p className="text-ui leading-relaxed text-muted">
               A persona is a reusable system prompt. Pick one from the chat settings, the composer, or the command palette (Ctrl+K).
             </p>
             <Field label="Name">
@@ -437,7 +437,7 @@ function PersonasTab() {
             </div>
           </div>
         ) : (
-          <p className="pt-10 text-center text-[13px] text-muted">No personas yet.</p>
+          <p className="pt-10 text-center text-ui text-muted">No personas yet.</p>
         )}
       </div>
     </div>
@@ -525,7 +525,7 @@ function DataTab() {
         </Button>
       </Row>
       {info ? (
-        <p className="selectable mt-4 text-[12px] text-subtle">
+        <p className="selectable mt-4 text-secondary text-subtle">
           Data folder: <span className="font-mono">{info.userDataPath}</span>
         </p>
       ) : null}
@@ -550,8 +550,8 @@ function AboutTab() {
       <div className="mb-6 flex items-center gap-4">
         <Logo className="size-12" />
         <div>
-          <h3 className="text-[17px] font-semibold">Roar</h3>
-          <p className="text-[12.5px] text-muted">
+          <h3 className="text-title font-semibold">Roar</h3>
+          <p className="text-ui text-muted">
             Version {info?.version ?? '—'} · Electron {info?.electron ?? '—'} · {info?.platform ?? ''}
           </p>
         </div>
@@ -564,14 +564,14 @@ function AboutTab() {
             : 'Secure storage is unavailable on this system; API keys are stored unencrypted in the data folder.'
         }
       >
-        <span className={cn('rounded-full px-2.5 py-1 text-[11.5px] font-medium', info?.secureStorage ? 'bg-ok/10 text-ok' : 'bg-danger-soft text-danger')}>
+        <span className={cn('rounded-full px-2.5 py-1 text-secondary font-normal', info?.secureStorage ? 'bg-ok/10 text-ok' : 'bg-danger-soft text-danger')}>
           {info?.secureStorage ? 'Encrypted' : 'Unencrypted'}
         </span>
       </Row>
-      <h4 className="mt-6 mb-2 text-[13px] font-semibold">Keyboard shortcuts</h4>
-      <div className="rounded-xl border border-line">
+      <h4 className="mt-6 mb-2 text-ui font-semibold">Keyboard shortcuts</h4>
+      <div className="rounded-card border border-line">
         {SHORTCUTS.map(([label, keys]) => (
-          <div key={label} className="flex items-center justify-between border-b border-line px-3.5 py-2 text-[13px] last:border-0">
+          <div key={label} className="flex items-center justify-between border-b border-line px-3.5 py-2 text-ui last:border-0">
             <span className="text-muted">{label}</span>
             <Kbd>{keys}</Kbd>
           </div>
@@ -589,7 +589,7 @@ export function SettingsModal() {
   return (
     <Modal onClose={close} className="flex h-[min(720px,88vh)] w-[min(980px,94vw)]" labelledBy="settings-title">
       <nav className="flex w-52 shrink-0 flex-col gap-0.5 border-r border-line bg-surface p-2.5">
-        <h2 id="settings-title" className="px-2.5 pt-2 pb-3 text-[15px] font-semibold">
+        <h2 id="settings-title" className="px-2.5 pt-2 pb-3 text-title font-semibold">
           Settings
         </h2>
         {TABS.map((item) => (
@@ -599,8 +599,8 @@ export function SettingsModal() {
             onClick={() => openSettings(item.id)}
             data-testid={`settings-tab-${item.id}`}
             className={cn(
-              'flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-[13px] transition-colors',
-              tab === item.id ? 'bg-active font-medium text-fg' : 'text-muted hover:bg-hover hover:text-fg'
+              'flex h-9 items-center gap-2.5 rounded-control px-2.5 text-ui transition-colors',
+              tab === item.id ? 'bg-active font-normal text-fg' : 'text-muted hover:bg-hover hover:text-fg'
             )}
           >
             {item.icon}

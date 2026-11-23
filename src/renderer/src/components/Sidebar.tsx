@@ -13,11 +13,11 @@ import { SessionStatusMark, describeState, needsReader, sessionStateOf, useSessi
 import { IconButton, Kbd, MenuItem, Popover, Resizer, useDragSize, useMediaQuery, useWindowWidth } from './ui'
 
 const PROJECT_COLOR: Record<Accent, string> = {
-  amber: '#f2a33a',
-  coral: '#ff7d5c',
-  violet: '#a78bfa',
-  blue: '#5ea6fb',
-  green: '#4ad98a'
+  amber: 'var(--project-amber)',
+  coral: 'var(--project-coral)',
+  violet: 'var(--project-violet)',
+  blue: 'var(--project-blue)',
+  green: 'var(--project-green)'
 }
 
 async function exportConversation(id: string, format: 'markdown' | 'json'): Promise<void> {
@@ -57,14 +57,14 @@ export function ConversationMenu({
               props.onClick()
             }}
             className={cn(
-              'hover-reveal flex size-6 shrink-0 items-center justify-center rounded-md text-muted transition-opacity duration-150 hover:bg-active hover:text-fg',
+              'hover-reveal flex size-6 shrink-0 items-center justify-center rounded-control text-muted transition-opacity duration-150 hover:bg-active hover:text-fg',
               open ? 'opacity-100' : 'opacity-0 group-hover/item:opacity-100 group-focus-within/item:opacity-100 focus-visible:opacity-100'
             )}
           >
             <Ellipsis className="size-4" />
           </button>
         ) : (
-          <IconButton label="Session options" size={small ? 'sm' : 'md'} {...props} active={open}>
+          <IconButton label="Session options" {...props} active={open}>
             <Ellipsis className={small ? 'size-3.5' : 'size-4'} />
           </IconButton>
         )
@@ -150,7 +150,7 @@ function RenameInput({ initial, onDone }: { initial: string; onDone: (value: str
         if (event.key === 'Enter') onDone(value)
         else if (event.key === 'Escape') onDone(null)
       }}
-      className="selectable h-8 w-full rounded-md border border-accent/60 bg-bg px-2 text-[13px]"
+      className="selectable h-7 w-full rounded-control border border-focus bg-control px-2 text-ui"
     />
   )
 }
@@ -214,7 +214,7 @@ const SessionRow = memo(function SessionRow({ meta, depth = 0 }: { meta: Convers
       data-session-id={meta.id}
       aria-current={active ? 'true' : undefined}
       className={cn(
-        'group/item relative flex h-8 cursor-pointer items-center gap-2 rounded-md pr-1 text-[13px] transition-colors',
+        'group/item relative flex h-7 cursor-pointer items-center gap-2 rounded-control pr-1 text-ui transition-colors duration-150 ease-ui',
         active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
       )}
       style={{ paddingLeft: `${10 + depth * 12}px` }}
@@ -224,7 +224,7 @@ const SessionRow = memo(function SessionRow({ meta, depth = 0 }: { meta: Convers
         {meta.title || 'Untitled session'}
       </span>
       <SessionStatusMark state={status} />
-      <span className="shrink-0 text-[10.5px] text-subtle tabular-nums group-focus-within/item:hidden group-hover/item:hidden">{relativeTime(meta.updatedAt)}</span>
+      <span className="shrink-0 text-meta text-subtle tabular-nums group-focus-within/item:hidden group-hover/item:hidden">{relativeTime(meta.updatedAt)}</span>
       <span className="menu-slot hidden group-focus-within/item:flex group-hover/item:flex">
         <ConversationMenu meta={meta} onRename={() => setRenaming(true)} trigger="dots" />
       </span>
@@ -240,7 +240,7 @@ function SectionHeader({ children, actions, open, onToggle, count }: { children:
         onClick={onToggle}
         aria-expanded={onToggle ? open : undefined}
         disabled={!onToggle}
-        className="flex min-w-0 flex-1 items-center gap-1 text-left text-[11px] font-medium tracking-wide text-subtle uppercase disabled:cursor-default"
+        className="section-label flex min-w-0 flex-1 items-center gap-1 text-left disabled:cursor-default"
       >
         {onToggle ? <ChevronRight className={cn('size-3 shrink-0 transition-transform', open && 'rotate-90')} /> : null}
         <span className="min-w-0 truncate">{children}</span>
@@ -253,7 +253,7 @@ function SectionHeader({ children, actions, open, onToggle, count }: { children:
 
 function SmallAction({ label, onClick, children, testId }: { label: string; onClick: () => void; children: ReactNode; testId?: string }) {
   return (
-    <button type="button" aria-label={label} title={label} onClick={onClick} data-testid={testId} className="flex size-6 items-center justify-center rounded text-subtle transition-colors duration-150 hover:bg-hover hover:text-fg">
+    <button type="button" aria-label={label} title={label} onClick={onClick} data-testid={testId} className="flex size-6 items-center justify-center rounded-control text-subtle transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg">
       {children}
     </button>
   )
@@ -267,12 +267,12 @@ function ProjectGroup({ project, metas, expanded, onToggle }: { project: Project
 
   return (
     <section className="mb-1" data-testid="project-row" aria-label={`Project ${project.name}`}>
-      <div className={cn('group/section flex h-8 items-center gap-1 rounded-md pr-1 pl-1.5 text-[13px]', target && 'bg-hover')}>
+      <div className={cn('group/section flex h-7 items-center gap-1 rounded-control pr-1 pl-1.5 text-ui', target && 'bg-hover')}>
         <button type="button" onClick={onToggle} aria-expanded={expanded} className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-fg">
           <ChevronRight className={cn('size-3 shrink-0 text-subtle transition-transform', expanded && 'rotate-90')} />
-          <span className="size-2.5 shrink-0 rounded-sm" style={{ background: PROJECT_COLOR[project.color] }} />
-          <span className="min-w-0 truncate font-medium">{project.name}</span>
-          <span className="shrink-0 text-[11px] text-subtle tabular-nums">{metas.length}</span>
+          <span className="size-2.5 shrink-0 rounded-swatch" style={{ background: PROJECT_COLOR[project.color] }} />
+          <span className="min-w-0 truncate">{project.name}</span>
+          <span className="shrink-0 text-meta text-subtle tabular-nums">{metas.length}</span>
         </button>
         <span className="flex items-center opacity-0 group-focus-within/section:opacity-100 group-hover/section:opacity-100">
           <SmallAction
@@ -309,7 +309,7 @@ function ProjectGroup({ project, metas, expanded, onToggle }: { project: Project
             ))}
           </div>
         ) : (
-          <p className="animate-fade-in py-1 pl-8 text-[12px] text-subtle">No sessions yet.</p>
+          <p className="animate-fade-in py-1 pl-8 text-secondary text-subtle">No sessions yet.</p>
         )
       ) : null}
     </section>
@@ -341,21 +341,21 @@ function SearchResults({ hits, query, error, onRetry }: { hits: SearchHit[] | nu
   const activeId = useChat((state) => state.activeId)
   if (error !== null) {
     return (
-      <div role="alert" className="px-3 py-4 text-[12.5px] leading-relaxed text-danger">
-        <p className="font-medium">Session search failed.</p>
+      <div role="alert" className="px-3 py-4 text-ui leading-relaxed text-danger">
+        <p className="font-normal">Session search failed.</p>
         <p className="selectable mt-0.5 text-muted">{error}</p>
-        <button type="button" onClick={onRetry} className="mt-2 rounded-md bg-hover px-2.5 py-1 text-[12px] text-fg transition-colors hover:bg-active">
+        <button type="button" onClick={onRetry} className="mt-2 rounded-control bg-hover px-2.5 py-1 text-secondary text-fg transition-colors hover:bg-active">
           Try again
         </button>
       </div>
     )
   }
-  if (hits === null) return <p className="px-3 py-4 text-[12.5px] text-subtle">Searching…</p>
+  if (hits === null) return <p className="px-3 py-4 text-ui text-subtle">Searching…</p>
   if (hits.length === 0) {
     return (
       <div>
         <p role="status" className="sr-only">No sessions match.</p>
-        <p className="px-3 py-4 text-[12.5px] text-subtle">No sessions match “{query}”.</p>
+        <p className="px-3 py-4 text-ui text-subtle">No sessions match “{query}”.</p>
       </div>
     )
   }
@@ -369,13 +369,13 @@ function SearchResults({ hits, query, error, onRetry }: { hits: SearchHit[] | nu
           key={hit.id}
           type="button"
           onClick={(event) => openSession(hit.id, event.ctrlKey || event.metaKey)}
-          className={cn('rounded-md px-2.5 py-2 text-left transition-colors', hit.id === activeId ? 'bg-active' : 'hover:bg-hover')}
+          className={cn('rounded-control px-2.5 py-2 text-left transition-colors', hit.id === activeId ? 'bg-active' : 'hover:bg-hover')}
         >
-          <span className="block truncate text-[13px] text-fg" dir="auto">
+          <span className="block truncate text-ui text-fg" dir="auto">
             {hit.title || 'Untitled session'}
           </span>
           {hit.snippet ? (
-            <span className="mt-0.5 line-clamp-2 block text-[11.5px] leading-snug text-subtle" dir="auto">
+            <span className="mt-0.5 line-clamp-2 block text-secondary leading-snug text-subtle" dir="auto">
               {hit.snippet}
             </span>
           ) : null}
@@ -448,15 +448,15 @@ function Sessions() {
             workbench.set('agents')
           }}
           data-testid="new-chat"
-          className="flex h-8.5 items-center gap-2.5 rounded-md px-2.5 text-[13px] font-medium text-fg transition-colors hover:bg-hover"
+          className="flex h-7 items-center gap-2.5 rounded-control px-2.5 text-ui font-normal text-fg transition-colors duration-150 ease-ui hover:bg-hover"
         >
-          <SquarePen className="size-4 text-accent" />
+          <SquarePen className="size-4 text-icon" />
           <span className="flex-1 text-left">New session</span>
           <Kbd>Ctrl N</Kbd>
         </button>
         {target ? (
-          <div className="flex items-center gap-1.5 rounded-md bg-hover px-2.5 py-1 text-[11.5px] text-muted" data-testid="session-target">
-            <span className="size-2 shrink-0 rounded-sm" style={{ background: PROJECT_COLOR[target.color] }} />
+          <div className="flex items-center gap-1.5 rounded-control bg-hover px-2.5 py-1 text-secondary text-muted" data-testid="session-target">
+            <span className="size-2 shrink-0 rounded-swatch" style={{ background: PROJECT_COLOR[target.color] }} />
             <span className="min-w-0 flex-1 truncate">New sessions start in {target.name}</span>
             <button type="button" aria-label="Start new sessions without a project" onClick={() => setActiveProject(null)} className="relative flex size-5 shrink-0 items-center justify-center text-subtle after:absolute after:-inset-0.5 after:content-[''] hover:text-fg">
               <X className="size-3" />
@@ -475,14 +475,14 @@ function Sessions() {
             aria-label="Search sessions"
             spellCheck={false}
             data-testid="sidebar-search"
-            className="selectable h-8 w-full rounded-md border border-transparent bg-hover pr-8 pl-8 text-[13px] placeholder:text-subtle focus:border-line-strong"
+            className="selectable h-7 w-full rounded-control border border-line bg-control pr-8 pl-8 text-ui placeholder:text-subtle focus:border-focus"
           />
           {searching ? (
             <button
               type="button"
               aria-label="Clear search"
               onClick={() => setQuery('')}
-              className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded text-subtle transition-colors hover:text-fg"
+              className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-control text-subtle transition-colors duration-150 ease-ui hover:text-fg"
             >
               <X className="size-3.5" />
             </button>
@@ -509,7 +509,7 @@ function Sessions() {
               <button
                 type="button"
                 onClick={() => openProjectDialog(null)}
-                className="mb-2 flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] text-subtle hover:bg-hover hover:text-fg"
+                className="mb-2 flex w-full items-center gap-2 rounded-control px-2.5 py-1.5 text-left text-secondary text-subtle hover:bg-hover hover:text-fg"
               >
                 <FolderPlus className="size-3.5" /> Group sessions by project and folder
               </button>
@@ -527,7 +527,7 @@ function Sessions() {
               </div>
             )}
             {metas.length === 0 ? (
-              <p className="px-3 py-5 text-center text-[12.5px] leading-relaxed text-subtle">Sessions you start appear here, with their status.</p>
+              <p className="px-3 py-5 text-center text-ui leading-relaxed text-subtle">Sessions you start appear here, with their status.</p>
             ) : (
               byProject.loose.map((group) => (
                 <section key={group.label} className="mb-2">
@@ -584,7 +584,7 @@ export function Sidebar() {
             type="button"
             onClick={() => openSettings('general')}
             data-testid="open-settings"
-            className="flex h-8 flex-1 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg"
+            className="flex h-7 flex-1 items-center gap-2.5 rounded-control px-2.5 text-ui text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
           >
             <Settings className="size-4" />
             <span className="flex-1 text-left">Settings</span>

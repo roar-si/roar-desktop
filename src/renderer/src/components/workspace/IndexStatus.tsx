@@ -39,9 +39,9 @@ function chipLabel(status: CodebaseStatus | undefined): { text: string; tone: st
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex items-baseline justify-between gap-3 text-[12px]">
+    <div className="flex items-baseline justify-between gap-3 text-secondary">
       <span className="text-subtle">{label}</span>
-      <span className="truncate text-right font-mono text-[11.5px] text-fg tabular-nums">{value}</span>
+      <span className="truncate text-right font-mono text-code text-fg tabular-nums">{value}</span>
     </div>
   )
 }
@@ -68,7 +68,7 @@ export function IndexStatusButton({ rootId }: { rootId: string }) {
           {...props}
           data-testid="index-status"
           data-state={status?.state ?? 'unknown'}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[12px] hover:bg-hover"
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-secondary transition-colors duration-150 ease-ui hover:bg-hover"
           title="Codebase index"
         >
           {busy ? <Spinner className="size-3.5" /> : status?.state === 'error' ? <CircleAlert className="size-3.5 text-danger" /> : status?.state === 'paused' ? <CirclePause className="size-3.5 text-muted" /> : <Database className={cn('size-3.5', label.tone)} />}
@@ -79,10 +79,10 @@ export function IndexStatusButton({ rootId }: { rootId: string }) {
       {(close) => (
         <div className="w-80 p-3.5" data-testid="index-details">
           <div className="mb-2 flex items-center justify-between">
-            <p className="text-[13px] font-semibold">Codebase index</p>
+            <p className="text-heading font-semibold">Codebase index</p>
             <button
               type="button"
-              className="flex items-center gap-1 text-[11.5px] text-subtle hover:text-fg"
+              className="flex items-center gap-1 text-meta text-subtle transition-colors duration-150 ease-ui hover:text-fg"
               onClick={() => {
                 close()
                 openSettings('codebase')
@@ -92,18 +92,18 @@ export function IndexStatusButton({ rootId }: { rootId: string }) {
             </button>
           </div>
           {!status ? (
-            <p className="text-[12px] text-subtle">Checking…</p>
+            <p className="text-secondary text-subtle">Checking…</p>
           ) : (
             <>
-              {status.phase ? <p className="mb-1.5 truncate text-[12px] text-muted" title={status.phase}>{status.phase}</p> : null}
+              {status.phase ? <p className="mb-1.5 truncate text-secondary text-muted" title={status.phase}>{status.phase}</p> : null}
               {done !== null && busy ? (
                 <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-hover" role="progressbar" aria-valuenow={done} aria-valuemin={0} aria-valuemax={100}>
-                  <div className="h-full origin-left rounded-full bg-accent transition-transform duration-300 ease-[cubic-bezier(0.25,1,0.5,1)]" style={{ transform: `scaleX(${done / 100})` }} />
+                  <div className="h-full origin-left rounded-full bg-fg transition-transform duration-150 ease-ui" style={{ transform: `scaleX(${done / 100})` }} />
                 </div>
               ) : null}
-              {status.error ? <p className="selectable mb-2 text-[12px] leading-relaxed text-danger">{status.error}</p> : null}
+              {status.error ? <p className="selectable mb-2 text-secondary leading-relaxed text-danger">{status.error}</p> : null}
               {status.state === 'disabled' ? (
-                <p className="mb-2 text-[12px] leading-relaxed text-muted">Indexing is off. Turn it on in Settings → Codebase to search this folder by meaning, symbols and paths.</p>
+                <p className="mb-2 text-secondary leading-relaxed text-muted">Indexing is off. Turn it on in Settings → Codebase to search this folder by meaning, symbols and paths.</p>
               ) : (
                 <div className="space-y-1">
                   <Stat label="Files" value={`${count(status.files.indexed)}${status.files.pending > 0 ? ` (+${count(status.files.pending)} to go)` : ''}${status.files.failed > 0 ? `, ${count(status.files.failed)} unreadable` : ''}`} />
@@ -115,14 +115,14 @@ export function IndexStatusButton({ rootId }: { rootId: string }) {
                   <Stat label="Live updates" value={status.watching ? (status.stale > 0 ? `${count(status.stale)} change${status.stale === 1 ? '' : 's'} queued` : 'on') : 'off'} />
                 </div>
               )}
-              <div className="mt-3 rounded-lg bg-hover/60 px-2.5 py-2 text-[11.5px] leading-relaxed">
-                <p className="font-medium">{status.semantic.available ? 'Semantic search on' : 'Keyword, symbol and path search'}</p>
+              <div className="mt-3 rounded-card bg-hover px-2.5 py-2 text-secondary leading-relaxed">
+                <p className="font-normal">{status.semantic.available ? 'Semantic search on' : 'Keyword, symbol and path search'}</p>
                 <p className="text-muted">{status.semantic.available ? (status.semantic.model ?? '') : (status.semantic.reason ?? 'Semantic search is not available.')}</p>
               </div>
-              {status.limited ? <p className="mt-2 text-[11.5px] leading-relaxed text-muted">The file limit was reached, so part of this folder is not indexed. Add exclusions (.roarignore or Settings) for folders you do not need.</p> : null}
+              {status.limited ? <p className="mt-2 text-secondary leading-relaxed text-muted">The file limit was reached, so part of this folder is not indexed. Add exclusions (.roarignore or Settings) for folders you do not need.</p> : null}
               {Object.keys(status.excluded).length > 0 ? (
-                <details className="mt-2 text-[11.5px]">
-                  <summary className="cursor-pointer text-subtle hover:text-fg">Left out: {count(Object.values(status.excluded).reduce((sum, value) => sum + value, 0))}</summary>
+                <details className="mt-2 text-secondary">
+                  <summary className="cursor-pointer text-subtle transition-colors duration-150 ease-ui hover:text-fg">Left out: {count(Object.values(status.excluded).reduce((sum, value) => sum + value, 0))}</summary>
                   <div className="mt-1 space-y-0.5 pl-2">
                     {Object.entries(status.excluded).map(([reason, value]) => (
                       <Stat key={reason} label={reason} value={count(value)} />

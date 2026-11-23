@@ -141,8 +141,8 @@ export function summary(call: ToolCall): string {
 function Block({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="min-w-0">
-      <p className="mb-1 text-[10.5px] font-medium tracking-wide text-subtle uppercase">{label}</p>
-      <pre className="selectable max-h-80 overflow-auto rounded-lg bg-hover px-3 py-2 font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap">
+      <p className="section-label mb-1">{label}</p>
+      <pre className="selectable max-h-80 overflow-auto rounded-control bg-hover px-3 py-2 font-mono text-secondary leading-relaxed break-words whitespace-pre-wrap">
         {children}
       </pre>
     </div>
@@ -159,7 +159,7 @@ function InputDetails({ call }: { call: ToolCall }) {
       .join('  ·  ')
     return (
       <>
-        {extras ? <p className="font-mono text-[11.5px] text-subtle">{extras}</p> : null}
+        {extras ? <p className="font-mono text-secondary text-subtle">{extras}</p> : null}
         <Block label="Command">{str(input['command'])}</Block>
       </>
     )
@@ -190,7 +190,7 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
 
   return (
     <div
-      className={cn('animate-message-in rounded-xl border bg-elevated text-[13px] transition-shadow duration-300 data-[flash=true]:ring-2 data-[flash=true]:ring-accent/60', call.isError ? 'border-danger/30' : 'border-line')}
+      className={cn('animate-message-in rounded-card border bg-elevated text-ui transition-shadow duration-150 ease-ui data-[flash=true]:ring-1 data-[flash=true]:ring-focus', call.isError ? 'border-danger/30' : 'border-line')}
       data-tool={call.name}
       data-call-id={call.id}
     >
@@ -201,23 +201,23 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
         className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left transition-colors duration-150 hover:bg-hover/60"
       >
         <Icon className="size-3.5 shrink-0 text-muted" />
-        <span className="shrink-0 font-medium text-muted">{LABELS[call.name] ?? call.name}</span>
-        {shell ? <span className="shrink-0 rounded bg-hover px-1.5 py-px font-mono text-[10.5px] text-subtle">{shell}</span> : null}
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg">{summary(call)}</span>
+        <span className="shrink-0 font-normal text-muted">{LABELS[call.name] ?? call.name}</span>
+        {shell ? <span className="shrink-0 rounded-control bg-hover px-1.5 py-px font-mono text-meta text-subtle">{shell}</span> : null}
+        <span className="min-w-0 flex-1 truncate font-mono text-secondary text-fg">{summary(call)}</span>
         {call.cleared ? (
           <span
-            className="shrink-0 rounded bg-hover px-1.5 py-px text-[10.5px] text-subtle"
+            className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle"
             title="Cleared from the model's context to make room; the model sees a note pointing to the saved file."
           >
             cleared
           </span>
         ) : null}
         {call.durationMs !== undefined && !running ? (
-          <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{formatDuration(call.durationMs)}</span>
+          <span className="shrink-0 font-mono text-meta text-subtle tabular-nums">{formatDuration(call.durationMs)}</span>
         ) : null}
         <span key={running ? 'running' : call.isError ? 'error' : 'done'} className="flex shrink-0 animate-status-in">
           {running ? (
-            <LoaderCircle className="size-3.5 animate-spin text-accent" aria-label="Running" />
+            <LoaderCircle className="size-3.5 animate-spin text-subtle" aria-label="Running" />
           ) : call.isError ? (
             <CircleX className="size-3.5 text-danger" aria-label="Failed" />
           ) : (
@@ -237,7 +237,7 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
         <div className="flex animate-fade-in flex-col gap-2.5 border-t border-line px-3 py-2.5">
           <InputDetails call={call} />
           {call.verification ? <RunDetails run={call.verification} /> : null}
-          {running ? <p className="text-[12px] text-subtle italic">Running…</p> : <Block label={call.isError ? 'Error' : 'Result'}>{call.output}</Block>}
+          {running ? <p className="text-secondary text-subtle italic">Running…</p> : <Block label={call.isError ? 'Error' : 'Result'}>{call.output}</Block>}
           {call.images && call.images.length > 0 ? (
             <div className="flex flex-wrap gap-2">
               {call.images.map((image) => (
@@ -246,7 +246,7 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
             </div>
           ) : null}
           {call.outputPath ? (
-            <p className="selectable font-mono text-[11.5px] break-all text-subtle">
+            <p className="selectable font-mono text-secondary break-all text-subtle">
               {call.cleared ? 'Cleared from context · full result: ' : 'Full result: '}
               {call.outputPath}
             </p>

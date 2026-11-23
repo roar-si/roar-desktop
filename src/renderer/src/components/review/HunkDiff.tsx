@@ -43,10 +43,10 @@ function CommentBox({ onSave, onCancel }: { onSave: (text: string) => void; onCa
             onSave(text)
           }
         }}
-        className="selectable block w-full resize-y rounded-md border border-line bg-bg px-2 py-1.5 text-[12.5px] leading-relaxed"
+        className="selectable block w-full resize-y rounded-control border border-line bg-control px-2 py-1.5 text-ui leading-relaxed"
       />
       <div className="mt-1.5 flex items-center justify-end gap-1.5">
-        <span className="mr-auto text-[11px] text-subtle">Ctrl Enter to add</span>
+        <span className="mr-auto text-meta text-subtle">Ctrl Enter to add</span>
         <Button size="sm" variant="ghost" onClick={onCancel}>
           Cancel
         </Button>
@@ -61,12 +61,12 @@ function CommentBox({ onSave, onCancel }: { onSave: (text: string) => void; onCa
 function CommentNote({ comment }: { comment: ReviewComment }) {
   const remove = useReview((state) => state.removeComment)
   return (
-    <div className="flex items-start gap-2 border-y border-accent/20 bg-accent-soft px-3 py-1.5 font-sans text-[12px]" data-testid="review-comment">
-      <MessageSquarePlus className="mt-0.5 size-3.5 shrink-0 text-accent" />
+    <div className="flex items-start gap-2 border-y border-line bg-hover px-3 py-1.5 font-sans text-secondary" data-testid="review-comment">
+      <MessageSquarePlus className="mt-0.5 size-3.5 shrink-0 text-icon" />
       <p className="selectable min-w-0 flex-1 leading-relaxed break-words whitespace-pre-wrap text-fg" dir="auto">
         {comment.text}
       </p>
-      <button type="button" aria-label="Delete comment" onClick={() => remove(comment.id)} className="relative shrink-0 rounded p-0.5 text-subtle after:absolute after:-inset-1 after:content-[''] hover:text-fg">
+      <button type="button" aria-label="Delete comment" onClick={() => remove(comment.id)} className="relative shrink-0 rounded-control p-0.5 text-subtle transition-colors duration-150 ease-ui after:absolute after:-inset-1 after:content-[''] hover:text-fg">
         <X className="size-3" />
       </button>
     </div>
@@ -86,7 +86,7 @@ export function HunkDiff({ before, after, onUndoHunk, onOpenLine, busy, commentT
   const relevant = commentTarget ? comments.filter((comment) => comment.session === commentTarget.session && comment.path === commentTarget.path) : []
 
   if (diff.hunks.length === 0) {
-    return <p className="px-3 py-2.5 text-[12px] text-subtle">No differences: the file matches its content before this reply.</p>
+    return <p className="px-3 py-2.5 text-secondary text-subtle">No differences: the file matches its content before this reply.</p>
   }
 
   const renderLine = (line: DiffLine, key: string) => {
@@ -104,7 +104,7 @@ export function HunkDiff({ before, after, onUndoHunk, onOpenLine, busy, commentT
                 type="button"
                 aria-label={`Comment on ${side === 'old' ? 'removed ' : ''}line ${number}`}
                 onClick={() => setComposing(id)}
-                className="absolute inset-0 flex items-center justify-center text-accent opacity-0 group-hover/line:opacity-100 focus-visible:opacity-100"
+                className="absolute inset-0 flex items-center justify-center text-muted opacity-0 transition-colors duration-150 ease-ui group-hover/line:opacity-100 focus-visible:opacity-100 hover:text-fg"
               >
                 <MessageSquarePlus className="size-3" />
               </button>
@@ -134,15 +134,15 @@ export function HunkDiff({ before, after, onUndoHunk, onOpenLine, busy, commentT
   const position = new Map(diff.lines.map((line, at) => [line, at]))
   let previousEnd = 0
   return (
-    <div className="overflow-hidden rounded-lg border border-line bg-[var(--code-bg)]" dir="ltr" data-testid="hunk-diff">
-      <div className="flex items-center gap-3 border-b border-line px-3 py-1.5 font-sans text-[11.5px]">
+    <div className="overflow-hidden rounded-card border border-line bg-code-surface" dir="ltr" data-testid="hunk-diff">
+      <div className="flex items-center gap-3 border-b border-line px-3 py-1.5 font-sans text-meta">
         <span className="font-mono text-ok">+{diff.added}</span>
         <span className="font-mono text-danger">−{diff.removed}</span>
         <span className="text-subtle">
           {diff.hunks.length} change{diff.hunks.length === 1 ? '' : 's'}
         </span>
       </div>
-      <div className="max-h-[60vh] overflow-auto font-mono text-[12px] leading-[1.6]">
+      <div className="max-h-[60vh] overflow-auto font-mono text-code leading-relaxed">
         {diff.hunks.map((hunk) => {
           // Context already shown after the previous hunk is not repeated before this one.
           const leading = hunk.before.filter((line) => position.get(line)! >= previousEnd)
@@ -152,7 +152,7 @@ export function HunkDiff({ before, after, onUndoHunk, onOpenLine, busy, commentT
           previousEnd = position.get(lastShown)! + 1
           return (
             <div key={hunk.index} data-testid="hunk">
-              <div className="flex items-center gap-2 border-y border-line bg-hover/60 px-3 py-1 font-sans text-[11px] whitespace-nowrap text-subtle first:border-t-0">
+              <div className="flex items-center gap-2 border-y border-line bg-hover px-3 py-1 font-sans text-meta whitespace-nowrap text-subtle first:border-t-0">
                 <span className="min-w-0 truncate tabular-nums">
                   {gap > 0 ? `${gap} unchanged line${gap === 1 ? '' : 's'} · ` : ''}line {hunk.newStart}
                 </span>
@@ -160,7 +160,7 @@ export function HunkDiff({ before, after, onUndoHunk, onOpenLine, busy, commentT
                 <span className="font-mono text-danger">−{hunk.removed}</span>
                 <span className="flex-1" />
                 {onOpenLine ? (
-                  <button type="button" onClick={() => onOpenLine(hunk.newStart)} className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-active hover:text-fg">
+                  <button type="button" onClick={() => onOpenLine(hunk.newStart)} className="flex items-center gap-1 rounded-control px-1.5 py-0.5 transition-colors duration-150 ease-ui hover:bg-active hover:text-fg">
                     <SquareArrowOutUpRight className="size-3" /> Open
                   </button>
                 ) : null}
@@ -170,7 +170,7 @@ export function HunkDiff({ before, after, onUndoHunk, onOpenLine, busy, commentT
                     disabled={busy}
                     onClick={() => onUndoHunk(hunk.index)}
                     aria-label={`Undo change at line ${hunk.newStart}`}
-                    className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-active hover:text-fg disabled:opacity-40"
+                    className="flex items-center gap-1 rounded-control px-1.5 py-0.5 transition-colors duration-150 ease-ui hover:bg-active hover:text-fg disabled:opacity-40"
                   >
                     <RotateCcw className="size-3" /> Undo
                   </button>

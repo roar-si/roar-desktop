@@ -89,7 +89,7 @@ function handleShortcut(event: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'altK
     return true
   }
   if (key === 'r' && shift) {
-    workbench.toggleReview()
+    workbench.toggleReviewVisible()
     if (mode !== 'agents') workbench.set('agents')
     return true
   }
@@ -226,8 +226,8 @@ export function App() {
     return (
       <div className="drag flex h-full items-center justify-center p-8 text-center">
         <div>
-          <p className="text-[15px] font-semibold">Roar could not start</p>
-          <p className="selectable mt-2 text-[13px] text-muted">{failure}</p>
+          <p className="text-title font-semibold">Roar could not start</p>
+          <p className="selectable mt-2 text-ui text-muted">{failure}</p>
         </div>
       </div>
     )

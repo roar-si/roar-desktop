@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useApp } from '@/store/app'
 import { browserPane } from '@/store/browser'
+import { useReviewVisible } from '@/store/workbench'
 import { Resizer, useDragSize } from '../ui'
 import { BrowserPane } from './BrowserPane'
 
@@ -34,7 +35,7 @@ const RAIL = 36
 export function BrowserDock({ children }: { children: ReactNode }) {
   const browser = useApp((state) => state.settings.layout.browser)
   const mode = useApp((state) => state.settings.layout.workbench)
-  const reviewOpen = useApp((state) => state.settings.layout.agents.reviewOpen)
+  const reviewVisible = useReviewVisible()
   const agentOpen = useApp((state) => state.settings.layout.editor.agentOpen)
   const dockRef = useRef<HTMLDivElement>(null)
   const [box, setBox] = useState({ width: 0, height: 0 })
@@ -59,7 +60,7 @@ export function BrowserDock({ children }: { children: ReactNode }) {
   // without that room the workbench has to float it over the tile, covering the composer.
   const sideNeeds =
     mode === 'agents'
-      ? reviewOpen
+      ? reviewVisible
         ? MIN_TILE + DIVIDER + MIN_REVIEW
         : MIN_TILE + RAIL
       : agentOpen

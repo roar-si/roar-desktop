@@ -26,10 +26,10 @@ export function TurnBrowser({ message }: { message: Message | undefined }) {
   if (shots.length === 0 && !check) return null
   const clean = check && check.errors === 0 && check.failed === 0
   return (
-    <div className="mb-1.5 rounded-lg border border-line bg-elevated px-2.5 py-2" data-testid="turn-browser">
-      <p className="mb-1.5 flex items-center gap-1.5 text-[11.5px] text-muted">
+    <div className="mb-1.5 rounded-card border border-line bg-elevated px-2.5 py-2" data-testid="turn-browser">
+      <p className="mb-1.5 flex items-center gap-1.5 text-secondary text-muted">
         <Globe className="size-3.5 text-subtle" />
-        <span className="font-medium text-fg">Browser</span>
+        <span className="font-normal text-fg">Browser</span>
         {check ? (
           <span className={clean ? 'flex items-center gap-1 text-ok' : 'flex items-center gap-1 text-danger'}>
             {clean ? <CircleCheck className="size-3" /> : <CircleAlert className="size-3" />}

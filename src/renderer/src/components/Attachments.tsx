@@ -41,7 +41,7 @@ function ImageThumb({ attachment, large }: { attachment: Attachment; large?: boo
   return (
     <div
       className={cn(
-        'overflow-hidden rounded-lg border border-line bg-hover',
+        'overflow-hidden rounded-card border border-line bg-hover',
         large ? 'max-h-64 max-w-72' : 'size-14'
       )}
       title={attachment.name}
@@ -59,13 +59,13 @@ function ImageThumb({ attachment, large }: { attachment: Attachment; large?: boo
 
 function FileChip({ attachment }: { attachment: Attachment }) {
   return (
-    <div className="flex h-14 max-w-56 items-center gap-2.5 rounded-lg border border-line bg-hover pr-3 pl-2.5" title={attachment.name}>
-      <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-accent-soft text-accent">
+    <div className="flex h-14 max-w-56 items-center gap-2.5 rounded-card border border-line bg-hover pr-3 pl-2.5" title={attachment.name}>
+      <span className="flex size-8 shrink-0 items-center justify-center rounded-control bg-control text-icon">
         <FileText className="size-4" />
       </span>
       <span className="min-w-0">
-        <span className="block truncate text-[12.5px] font-medium">{attachment.name}</span>
-        <span className="block text-[11px] text-subtle">
+        <span className="block truncate text-ui font-normal">{attachment.name}</span>
+        <span className="block text-meta text-subtle">
           {attachment.kind === 'pdf' ? 'PDF' : 'Text'} · {formatBytes(attachment.size)}
         </span>
       </span>

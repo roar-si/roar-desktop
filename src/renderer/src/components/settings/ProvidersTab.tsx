@@ -73,8 +73,8 @@ function PresetGallery({ onPick, onCancel }: { onPick: (preset: ProviderPreset) 
     <div className="animate-fade-in">
       <div className="mb-4 flex items-start justify-between gap-4">
         <div>
-          <h3 className="text-[15px] font-semibold">Add a provider</h3>
-          <p className="mt-1 text-[13px] text-muted">Pick a preset, or connect any endpoint that speaks one of the three supported APIs.</p>
+          <h3 className="text-title font-semibold">Add a provider</h3>
+          <p className="mt-1 text-ui text-muted">Pick a preset, or connect any endpoint that speaks one of the three supported APIs.</p>
         </div>
         {onCancel ? (
           <Button size="sm" variant="ghost" onClick={onCancel}>
@@ -90,12 +90,12 @@ function PresetGallery({ onPick, onCancel }: { onPick: (preset: ProviderPreset) 
             onClick={() => onPick(preset)}
             data-testid={`preset-${preset.id}`}
             className={cn(
-              'rounded-xl border p-3 text-left transition-colors hover:border-line-strong hover:bg-hover',
+              'rounded-card border p-3 text-left transition-colors hover:border-line-strong hover:bg-hover',
               preset.id.startsWith('custom-') ? 'border-dashed border-line-strong' : 'border-line'
             )}
           >
-            <span className="block text-[13px] font-medium">{preset.name}</span>
-            <span className="mt-0.5 line-clamp-2 block text-[11.5px] leading-snug text-subtle">{preset.description}</span>
+            <span className="block text-ui font-normal">{preset.name}</span>
+            <span className="mt-0.5 line-clamp-2 block text-secondary leading-snug text-subtle">{preset.description}</span>
           </button>
         ))}
       </div>
@@ -136,14 +136,14 @@ function ModelsSection({
   return (
     <section>
       <div className="mb-2 flex items-center justify-between gap-2">
-        <h4 className="text-[13px] font-semibold">
+        <h4 className="text-ui font-semibold">
           Models <span className="font-normal text-subtle">· {models.length}</span>
         </h4>
         <Button size="sm" icon={<RefreshCw className={cn('size-3', fetching && 'animate-spin')} />} onClick={onFetch} disabled={fetching}>
           Fetch from provider
         </Button>
       </div>
-      <div className="overflow-hidden rounded-xl border border-line">
+      <div className="overflow-hidden rounded-card border border-line">
         {models.length > 8 ? (
           <div className="flex items-center gap-2 border-b border-line px-3">
             <Search className="size-3.5 text-subtle" />
@@ -153,29 +153,29 @@ function ModelsSection({
               placeholder="Filter models"
               aria-label="Filter models"
               spellCheck={false}
-              className="h-9 flex-1 bg-transparent text-[13px] placeholder:text-subtle"
+              className="h-9 flex-1 bg-transparent text-ui placeholder:text-subtle"
             />
           </div>
         ) : null}
         <div className="max-h-56 overflow-y-auto">
           {visible.length === 0 ? (
-            <p className="px-3 py-5 text-center text-[12.5px] leading-relaxed text-subtle">
+            <p className="px-3 py-5 text-center text-ui leading-relaxed text-subtle">
               {models.length === 0 ? 'No models yet. Fetch them from the provider, or add a model name below.' : 'No models match.'}
             </p>
           ) : (
             visible.map((model) => (
               <div key={model.id} className="group/model flex h-9 items-center gap-2 border-b border-line px-3 last:border-0">
-                <span className="selectable min-w-0 flex-1 truncate font-mono text-[12px]" title={model.id}>
+                <span className="selectable min-w-0 flex-1 truncate font-mono text-secondary" title={model.id}>
                   {model.id}
                 </span>
-                {model.custom ? <span className="rounded bg-hover px-1.5 py-0.5 text-[10.5px] text-subtle">manual</span> : null}
+                {model.custom ? <span className="rounded-control bg-hover px-1.5 py-0.5 text-meta text-subtle">manual</span> : null}
                 {model.vision ? <Eye className="size-3.5 text-subtle" aria-label="Accepts images" /> : null}
-                {model.contextWindow ? <span className="font-mono text-[10.5px] text-subtle">{formatTokens(model.contextWindow)}</span> : null}
+                {model.contextWindow ? <span className="font-mono text-meta text-subtle">{formatTokens(model.contextWindow)}</span> : null}
                 <button
                   type="button"
                   aria-label={`Remove ${model.id}`}
                   onClick={() => onChange(models.filter((item) => item.id !== model.id))}
-                  className="flex size-6 items-center justify-center rounded text-subtle opacity-0 group-hover/model:opacity-100 hover:bg-hover hover:text-fg focus-visible:opacity-100"
+                  className="flex size-6 items-center justify-center rounded-control text-subtle opacity-0 group-hover/model:opacity-100 hover:bg-hover hover:text-fg focus-visible:opacity-100"
                 >
                   <X className="size-3.5" />
                 </button>
@@ -195,7 +195,7 @@ function ModelsSection({
             }}
             placeholder="Add a model by name, e.g. my-finetune-v2"
             aria-label="Model name to add"
-            className="h-8 font-mono text-[12px]"
+            className="h-8 font-mono text-secondary"
           />
           <Button size="sm" icon={<Plus className="size-3" />} onClick={addManual} disabled={manual.trim().length === 0}>
             Add
@@ -352,10 +352,10 @@ function ProviderEditor({
     <div className="animate-fade-in" data-testid="provider-editor">
       <div className="mb-5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <h3 className="truncate text-[15px] font-semibold">{draft.name || 'Provider'}</h3>
-          <p className="text-[12px] text-subtle">{PROTOCOL_LABELS[draft.protocol]} protocol</p>
+          <h3 className="truncate text-title font-semibold">{draft.name || 'Provider'}</h3>
+          <p className="text-secondary text-subtle">{PROTOCOL_LABELS[draft.protocol]} protocol</p>
         </div>
-        <span className="text-[12px] text-muted">Enabled</span>
+        <span className="text-secondary text-muted">Enabled</span>
         <Toggle label="Enabled" checked={draft.enabled} onChange={(next) => set('enabled', next)} />
       </div>
 
@@ -368,7 +368,7 @@ function ProviderEditor({
             <select
               value={draft.protocol}
               onChange={(event) => set('protocol', event.target.value as ProviderProtocol)}
-              className="h-9 w-full rounded-lg border border-line bg-bg px-2.5 text-[13px]"
+              className="h-9 w-full rounded-control border border-line bg-control px-2.5 text-ui"
             >
               {(Object.keys(PROTOCOL_LABELS) as ProviderProtocol[]).map((protocol) => (
                 <option key={protocol} value={protocol}>
@@ -383,7 +383,7 @@ function ProviderEditor({
           <TextInput
             value={draft.baseUrl}
             onChange={(event) => set('baseUrl', event.target.value)}
-            className="font-mono text-[12.5px]"
+            className="font-mono text-ui"
             data-testid="provider-base-url"
           />
         </Field>
@@ -416,13 +416,13 @@ function ProviderEditor({
                   setKeyInput(event.target.value)
                   setKeyTouched(true)
                 }}
-                className="pr-9 font-mono text-[12.5px]"
+                className="pr-9 font-mono text-ui"
               />
               <button
                 type="button"
                 aria-label={showKey ? 'Hide key' : 'Show key'}
                 onClick={() => setShowKey((value) => !value)}
-                className="absolute top-1/2 right-2 flex size-6 -translate-y-1/2 items-center justify-center rounded text-subtle hover:text-fg"
+                className="absolute top-1/2 right-2 flex size-6 -translate-y-1/2 items-center justify-center rounded-control text-subtle hover:text-fg"
               >
                 {showKey ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
               </button>
@@ -443,12 +443,12 @@ function ProviderEditor({
 
         <ModelsSection models={draft.models} onChange={(models) => set('models', models)} onFetch={() => void runFetch()} fetching={busy === 'fetch'} />
 
-        <section className="rounded-xl border border-line">
+        <section className="rounded-card border border-line">
           <button
             type="button"
             onClick={() => setAdvanced((value) => !value)}
             aria-expanded={advanced}
-            className="flex w-full items-center justify-between px-3.5 py-2.5 text-[13px] font-medium"
+            className="flex w-full items-center justify-between px-3.5 py-2.5 text-ui font-normal"
           >
             Advanced
             <ChevronDown className={cn('size-4 text-subtle transition-transform duration-150', advanced && 'rotate-180')} />
@@ -456,7 +456,7 @@ function ProviderEditor({
           {advanced ? (
             <div className="space-y-4 border-t border-line p-3.5">
               <div>
-                <span className="mb-1.5 block text-xs font-medium text-muted">Custom headers</span>
+                <span className="mb-1.5 block text-secondary font-normal text-muted">Custom headers</span>
                 <div className="space-y-2">
                   {rows.map((row) => (
                     <div key={row.id} className="flex gap-2">
@@ -464,14 +464,14 @@ function ProviderEditor({
                         value={row.key}
                         placeholder="Header"
                         aria-label="Header name"
-                        className="h-8 w-2/5 font-mono text-[12px]"
+                        className="h-8 w-2/5 font-mono text-secondary"
                         onChange={(event) => setRows((current) => current.map((item) => (item.id === row.id ? { ...item, key: event.target.value } : item)))}
                       />
                       <TextInput
                         value={row.value}
                         placeholder="Value"
                         aria-label="Header value"
-                        className="h-8 flex-1 font-mono text-[12px]"
+                        className="h-8 flex-1 font-mono text-secondary"
                         onChange={(event) => setRows((current) => current.map((item) => (item.id === row.id ? { ...item, value: event.target.value } : item)))}
                       />
                       <IconButton label="Remove header" onClick={() => setRows((current) => current.filter((item) => item.id !== row.id))}>
@@ -483,7 +483,7 @@ function ProviderEditor({
                     Add header
                   </Button>
                 </div>
-                <p className="mt-1.5 text-[11.5px] leading-relaxed text-subtle">
+                <p className="mt-1.5 text-secondary leading-relaxed text-subtle">
                   Sent with every request and stored encrypted. Use for gateways, organisation ids, or non-Bearer auth such as Azure's
                   <code className="mx-1 font-mono">api-key</code>.
                 </p>
@@ -494,7 +494,7 @@ function ProviderEditor({
                   value={draft.extraBody}
                   placeholder={'{ "provider": { "sort": "throughput" } }'}
                   onChange={(event) => set('extraBody', event.target.value)}
-                  className="font-mono text-[12px]"
+                  className="font-mono text-secondary"
                   spellCheck={false}
                 />
               </Field>
@@ -504,18 +504,18 @@ function ProviderEditor({
                     <select
                       value={draft.maxTokensParam}
                       onChange={(event) => set('maxTokensParam', event.target.value as Draft['maxTokensParam'])}
-                      className="h-9 w-full rounded-lg border border-line bg-bg px-2.5 font-mono text-[12px]"
+                      className="h-9 w-full rounded-control border border-line bg-control px-2.5 font-mono text-secondary"
                     >
                       <option value="max_tokens">max_tokens</option>
                       <option value="max_completion_tokens">max_completion_tokens</option>
                     </select>
                   </Field>
                   <div>
-                    <span className="mb-1.5 block text-xs font-medium text-muted">Request token usage</span>
+                    <span className="mb-1.5 block text-secondary font-normal text-muted">Request token usage</span>
                     <div className="flex h-9 items-center">
                       <Toggle label="Request token usage" checked={draft.includeUsage} onChange={(next) => set('includeUsage', next)} />
                     </div>
-                    <span className="mt-1.5 block text-xs leading-relaxed text-subtle">Turn off if the server rejects stream_options.</span>
+                    <span className="mt-1.5 block text-secondary leading-relaxed text-subtle">Turn off if the server rejects stream_options.</span>
                   </div>
                 </div>
               ) : null}
@@ -525,7 +525,7 @@ function ProviderEditor({
       </div>
 
       {error ? (
-        <p role="alert" className="mt-4 flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-[12.5px] text-danger">
+        <p role="alert" className="mt-4 flex items-start gap-2 rounded-control bg-danger-soft px-3 py-2 text-ui text-danger">
           <CircleExclamationPoint className="mt-0.5 size-3.5 shrink-0" />
           {error}
         </p>
@@ -535,7 +535,7 @@ function ProviderEditor({
           data-testid="provider-test-result"
           role={test.ok ? 'status' : 'alert'}
           className={cn(
-            'selectable mt-4 flex items-start gap-2 rounded-lg px-3 py-2 text-[12.5px] leading-relaxed',
+            'selectable mt-4 flex items-start gap-2 rounded-control px-3 py-2 text-ui leading-relaxed',
             test.ok ? 'bg-ok/10 text-ok' : 'bg-danger-soft text-danger'
           )}
         >
@@ -629,23 +629,23 @@ export function ProvidersTab() {
                 })
               }
               className={cn(
-                'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors',
+                'flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left transition-colors',
                 !pending && !choosing && provider.id === selected ? 'bg-active' : 'hover:bg-hover'
               )}
             >
-              <span className={cn('size-2 shrink-0 rounded-full', provider.enabled ? (provider.models.length > 0 ? 'bg-ok' : 'bg-accent') : 'bg-subtle/50')} />
+              <span className={cn('size-2 shrink-0 rounded-full', provider.enabled ? (provider.models.length > 0 ? 'bg-ok' : 'bg-subtle') : 'bg-subtle/50')} />
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13px]">{provider.name}</span>
-                <span className="block text-[11px] text-subtle">
+                <span className="block truncate text-ui">{provider.name}</span>
+                <span className="block text-meta text-subtle">
                   {provider.enabled ? `${provider.models.length} model${provider.models.length === 1 ? '' : 's'}` : 'Disabled'}
                 </span>
               </span>
             </button>
           ))}
           {pending ? (
-            <div className="flex items-center gap-2.5 rounded-lg bg-active px-2.5 py-2">
-              <span className="size-2 rounded-full bg-accent" />
-              <span className="truncate text-[13px]">{pending.name} (new)</span>
+            <div className="flex items-center gap-2.5 rounded-control bg-active px-2.5 py-2">
+              <span className="size-2 rounded-full bg-subtle" />
+              <span className="truncate text-ui">{pending.name} (new)</span>
             </div>
           ) : null}
         </div>

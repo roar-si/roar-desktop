@@ -261,7 +261,7 @@ async function main() {
 
     await page.getByTestId('new-chat').click()
     await page.getByTestId('sidebar-search').fill('needle-that-does-not-exist')
-    await page.getByText('No sessions match').waitFor()
+    await page.getByText('No sessions match “needle-that-does-not-exist”.', { exact: true }).waitFor()
     await page.getByTestId('sidebar-search').fill('Hello Roar')
     await page.locator('nav').getByText('Mock Conversation Title').first().waitFor()
     await page.getByTestId('sidebar-search').fill('')

@@ -52,7 +52,7 @@ export const FileReview = memo(function FileReview({ target, defaultOpen = false
   const stats = diff?.state === 'ready' && diff.after !== null && !diff.tooLarge ? diff : null
 
   return (
-    <div className="@container rounded-lg border border-line bg-elevated" data-testid="review-file" data-path={file.path} data-decision={file.decision ?? 'pending'}>
+    <div className="@container rounded-card border border-line bg-elevated" data-testid="review-file" data-path={file.path} data-decision={file.decision ?? 'pending'}>
       <div className="flex min-w-0 items-center gap-1.5 py-1.5 pr-1.5 pl-2.5">
         <button
           type="button"
@@ -61,27 +61,27 @@ export const FileReview = memo(function FileReview({ target, defaultOpen = false
           aria-expanded={open && !closed}
           title={expired ? 'This change was made in an earlier run of Roar. It stayed as written; its saved copy is in the agent output folder.' : undefined}
           data-review-row
-          className="flex min-w-0 flex-1 items-center gap-2 rounded text-left disabled:cursor-default"
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-control text-left disabled:cursor-default"
         >
-          <Icon className={cn('size-3.5 shrink-0', undone ? 'text-subtle' : file.created ? 'text-ok' : 'text-muted')} />
-          <span className="flex min-w-0 flex-1 items-baseline font-mono text-[12px]" title={file.path} dir="ltr">
+          <Icon className={cn('size-3.5 shrink-0', undone ? 'text-subtle' : file.created ? 'text-ok' : 'text-icon')} />
+          <span className="flex min-w-0 flex-1 items-baseline font-mono text-code" title={file.path} dir="ltr">
             {dir ? <span className="hidden min-w-0 truncate text-subtle @[26rem]:inline">{dir}</span> : null}
             <span className={cn('min-w-0 truncate', undone ? 'text-subtle line-through' : 'text-fg')}>{name}</span>
           </span>
-          {commentCount > 0 ? <span className="hidden shrink-0 rounded bg-accent-soft px-1.5 py-px text-[10.5px] text-accent @[22rem]:inline">{commentCount} note{commentCount === 1 ? '' : 's'}</span> : null}
+          {commentCount > 0 ? <span className="hidden shrink-0 rounded-control bg-active px-1.5 py-px text-micro text-fg @[22rem]:inline">{commentCount} note{commentCount === 1 ? '' : 's'}</span> : null}
           <span
             className={cn(
-              'hidden shrink-0 rounded px-1.5 py-px text-[10.5px] @[19rem]:inline',
-              file.decision === 'kept' ? 'bg-ok/10 text-ok' : closed ? 'bg-hover text-subtle' : 'bg-accent-soft text-accent'
+              'hidden shrink-0 rounded-control px-1.5 py-px text-micro @[19rem]:inline',
+              file.decision === 'kept' ? 'bg-ok/10 text-ok' : closed ? 'bg-hover text-subtle' : 'bg-active text-fg'
             )}
           >
             {file.decision ? DECISION_LABEL[file.decision] : file.created ? 'new file' : 'edited'}
           </span>
-          {!closed ? <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} /> : null}
+          {!closed ? <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150 ease-ui', open && 'rotate-180')} /> : null}
         </button>
         {!undone ? (
           <span className="hidden @[18rem]:flex">
-            <IconButton label={`Open ${name} in the editor`} size="sm" onClick={() => void openInEditor(session, file.path)}>
+            <IconButton label={`Open ${name} in the editor`} onClick={() => void openInEditor(session, file.path)}>
               <SquareArrowOutUpRight className="size-3.5" />
             </IconButton>
           </span>
@@ -108,17 +108,17 @@ export const FileReview = memo(function FileReview({ target, defaultOpen = false
       {open && !closed ? (
         <div className="animate-fade-in border-t border-line p-2">
           {diff === undefined || diff.state === 'loading' ? (
-            <p className="flex items-center gap-2 px-1 py-2 text-[12px] text-subtle">
+            <p className="flex items-center gap-2 px-1 py-2 text-secondary text-subtle">
               <LoaderCircle className="size-3.5 animate-spin" /> Loading the change…
             </p>
           ) : diff.state === 'error' ? (
-            <p className="selectable px-1 py-2 text-[12px] text-danger">{diff.message}</p>
+            <p className="selectable px-1 py-2 text-secondary text-danger">{diff.message}</p>
           ) : diff.tooLarge ? (
-            <p className="px-1 py-2 text-[12px] text-subtle">This file is too large to show as a diff. Open it in the editor to review it.</p>
+            <p className="px-1 py-2 text-secondary text-subtle">This file is too large to show as a diff. Open it in the editor to review it.</p>
           ) : diff.after === null ? (
-            <p className="px-1 py-2 text-[12px] text-subtle">The file no longer exists, so there is nothing to show.</p>
+            <p className="px-1 py-2 text-secondary text-subtle">The file no longer exists, so there is nothing to show.</p>
           ) : diff.beforeMissing ? (
-            <p className="px-1 py-2 text-[12px] text-subtle">
+            <p className="px-1 py-2 text-secondary text-subtle">
               The saved copy of this file's previous content cannot be read, so this change cannot be shown or undone; it can only be kept. Open the file to review it.
             </p>
           ) : stats ? (

@@ -24,7 +24,7 @@ const EFFORTS: Array<{ value: ReasoningEffort; label: string; hint: string }> = 
   { value: 'max', label: 'Max', hint: 'No limit on thinking' }
 ]
 
-const TOOL = 'flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[12.5px] transition-colors hover:bg-hover'
+const TOOL = 'flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-secondary font-normal transition-colors duration-150 ease-ui hover:bg-hover'
 
 function EffortControl({ session }: { session: string | null }) {
   const config = useSessionConfig(session)
@@ -43,7 +43,7 @@ function EffortControl({ session }: { session: string | null }) {
           {...props}
           title={`Reasoning effort: ${current.label}`}
           aria-label={`Reasoning effort: ${current.label}`}
-          className={cn(TOOL, config.params.reasoningEffort === 'default' ? 'text-muted' : 'text-accent')}
+          className={cn(TOOL, config.params.reasoningEffort === 'default' ? 'text-muted' : 'text-fg')}
         >
           <Brain className="size-4" />
           <span className="hidden @[30rem]:inline">{current.label}</span>
@@ -53,7 +53,7 @@ function EffortControl({ session }: { session: string | null }) {
     >
       {(close) => (
         <div className="w-60 p-1.5">
-          <p className="px-2.5 pt-1.5 pb-2 text-[11.5px] leading-snug text-subtle">
+          <p className="px-2.5 pt-1.5 pb-2 text-secondary leading-snug text-subtle">
             How hard the model thinks before answering. Higher is slower and uses more tokens.
           </p>
           {EFFORTS.map((effort) => {
@@ -67,11 +67,11 @@ function EffortControl({ session }: { session: string | null }) {
                   updateConfig({ params: { ...config.params, reasoningEffort: effort.value } }, session)
                   close()
                 }}
-                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-hover disabled:opacity-40 disabled:hover:bg-transparent"
+                className="flex min-h-7 w-full items-center gap-2 rounded-control px-2 py-1 text-left transition-colors duration-150 ease-ui hover:bg-hover disabled:opacity-40 disabled:hover:bg-transparent"
               >
                 <span className="flex-1">
-                  <span className="block text-[13px]">{effort.label}</span>
-                  <span className="block text-[11.5px] text-subtle">{unsupported ? 'Not supported by this model' : effort.hint}</span>
+                  <span className="block text-ui">{effort.label}</span>
+                  <span className="block text-secondary text-subtle">{unsupported ? 'Not supported by this model' : effort.hint}</span>
                 </span>
                 {effort.value === config.params.reasoningEffort ? <Check className="size-3.5 text-accent" /> : null}
               </button>
@@ -118,7 +118,7 @@ function SettingsButton({ session }: { session: string | null }) {
         <button type="button" {...props} aria-label="Session settings" title="Session settings" className={cn(TOOL, open ? 'bg-active text-fg' : 'text-muted')}>
           <span className="relative">
             <SlidersHorizontal className="size-4" />
-            {customized ? <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-accent" /> : null}
+            {customized ? <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-fg" /> : null}
           </span>
         </button>
       )}
@@ -135,14 +135,14 @@ function PersonaChip({ session }: { session: string | null }) {
   const persona = personas.find((item) => item.id === config.personaId)
   if (!persona) return null
   return (
-    <span className="flex h-7 max-w-44 min-w-0 animate-pop-in items-center gap-1.5 rounded-lg bg-accent-soft pr-1 pl-2 text-[12px] text-accent">
+    <span className="flex h-7 max-w-44 min-w-0 animate-pop-in items-center gap-1.5 rounded-control bg-control pr-1 pl-2 text-secondary text-fg">
       <UserRound className="size-3.5 shrink-0" />
       <span className="truncate">{persona.name}</span>
       <button
         type="button"
         aria-label="Remove persona"
         onClick={() => updateConfig({ personaId: null, systemPrompt: useApp.getState().settings.defaultSystemPrompt }, session)}
-        className="relative flex size-5 items-center justify-center rounded transition-colors hover:bg-accent/15 after:absolute after:-inset-0.5 after:content-['']"
+        className="relative flex size-5 items-center justify-center rounded-control text-icon transition-colors duration-150 ease-ui after:absolute after:-inset-0.5 after:content-[''] hover:bg-hover hover:text-fg"
       >
         <X className="size-3" />
       </button>
@@ -291,8 +291,8 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
     >
       <div
         className={cn(
-          'rounded-2xl border bg-elevated shadow-float transition-[border-color,box-shadow] duration-200',
-          dragging ? 'border-accent ring-4 ring-accent/15' : 'border-line-strong focus-within:border-accent/50 focus-within:ring-4 focus-within:ring-accent/10'
+          'rounded-composer border bg-elevated shadow-float transition-[border-color,box-shadow] duration-150 ease-ui',
+          dragging ? 'border-accent ring-1 ring-accent' : 'border-line-strong focus-within:border-focus'
         )}
       >
         {attachments.length > 0 ? (
@@ -321,7 +321,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
               void submit()
             }
           }}
-          className="selectable block max-h-80 min-h-[48px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[calc(0.9375rem*var(--font-scale,1))] leading-relaxed placeholder:text-subtle"
+          className="composer-input selectable block max-h-80 min-h-12 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-body leading-relaxed placeholder:text-subtle"
         />
         <div className="flex min-w-0 items-center gap-0.5 px-2 pt-0.5 pb-2">
           <button type="button" onClick={() => void pick()} title="Attach files (images, PDFs, text)" aria-label="Attach files" className={cn(TOOL, 'text-muted hover:text-fg')}>
@@ -334,7 +334,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
           <AgentToggle session={session} />
           <PersonaChip session={session} />
           <div className="flex-1" />
-          {uploading > 0 ? <span className="mr-1 shrink-0 text-[11.5px] text-subtle">Attaching…</span> : null}
+          {uploading > 0 ? <span className="mr-1 shrink-0 text-secondary text-subtle">Attaching…</span> : null}
           <SettingsButton session={session} />
           {streaming && session ? (
             <button
@@ -342,7 +342,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
               onClick={() => stop(session)}
               aria-label="Stop generating"
               title="Stop (Esc)"
-              className="ml-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-transform duration-150 hover:scale-105 active:scale-[0.97] active:duration-100"
+              className="ml-1 flex size-7 shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-colors duration-150 ease-ui hover:bg-fg/90"
             >
               <span key="stop" className="flex animate-icon-in">
                 <Square className="size-3 fill-current" />
@@ -355,22 +355,22 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
               disabled={!canSend}
               aria-label="Send message"
               data-testid="send-button"
-              className="ml-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg transition-[transform,opacity] duration-150 hover:scale-105 active:scale-[0.97] active:duration-100 disabled:scale-100 disabled:opacity-30"
+              className="ml-1 flex size-7 shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-[color,background-color,opacity] duration-150 ease-ui hover:bg-fg/90 disabled:opacity-30"
             >
               <span key="send" className="flex animate-icon-in">
-                <ArrowUp className="size-4" strokeWidth={2.5} />
+                <ArrowUp className="size-4" />
               </span>
             </button>
           )}
         </div>
       </div>
       {dragging ? (
-        <div className="pointer-events-none absolute inset-0 flex animate-fade-in items-center justify-center rounded-2xl bg-accent-soft text-[13px] font-medium text-accent">
+        <div className="pointer-events-none absolute inset-0 flex animate-fade-in items-center justify-center rounded-composer bg-control/95 text-ui text-fg">
           Drop files to attach
         </div>
       ) : null}
       {visionWarning ? (
-        <p className="mt-2 px-2 text-[12px] text-accent">This model may not accept images. Choose a vision model if the request fails.</p>
+        <p className="mt-2 px-2 text-secondary text-warning">This model may not accept images. Choose a vision model if the request fails.</p>
       ) : null}
     </div>
   )

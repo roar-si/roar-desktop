@@ -38,14 +38,14 @@ function TileTitle({ session, renaming, setRenaming }: { session: string | null;
           if (event.key === 'Enter') event.currentTarget.blur()
           else if (event.key === 'Escape') setRenaming(false)
         }}
-        className="selectable h-6 min-w-0 flex-1 rounded border border-accent/60 bg-bg px-1.5 text-[12.5px]"
+        className="selectable h-6 min-w-0 flex-1 rounded-control border border-focus bg-control px-1.5 text-ui"
       />
     )
   }
   return (
     <span className="flex min-w-0 flex-1 items-center gap-2">
       <span
-        className={cn('min-w-0 truncate text-[12.5px]', session ? 'font-medium text-fg' : 'text-muted')}
+        className={cn('min-w-0 truncate text-ui', session ? 'font-normal text-fg' : 'text-muted')}
         dir="auto"
         onDoubleClick={() => session && setRenaming(true)}
         title={session ? 'Double-click to rename' : undefined}
@@ -54,7 +54,7 @@ function TileTitle({ session, renaming, setRenaming }: { session: string | null;
         {session ? title || 'Untitled session' : 'New session'}
       </span>
       {project ? (
-        <span className="hidden min-w-0 shrink items-center gap-1 truncate text-[11px] text-subtle @[26rem]:flex">
+        <span className="hidden min-w-0 shrink items-center gap-1 truncate text-meta text-subtle @[26rem]:flex">
           <FolderTree className="size-3 shrink-0" />
           <span className="truncate">{project.name}</span>
         </span>
@@ -80,7 +80,7 @@ function DropZone({ label, onDrop, className, testId }: { label: string; onDrop:
       }}
       data-testid={testId}
       className={cn(
-        'absolute z-30 flex animate-fade-in items-center justify-center rounded-lg border-2 border-dashed text-[12px] font-medium transition-colors',
+        'absolute z-30 flex animate-fade-in items-center justify-center rounded-card border-2 border-dashed text-secondary font-normal transition-colors duration-150 ease-ui',
         over ? 'border-accent bg-accent-soft text-fg' : 'border-line-strong bg-bg/70 text-muted',
         className
       )}
@@ -124,9 +124,9 @@ function Tile({ index, session, count }: { index: number; session: string | null
       onPointerDownCapture={() => !focused && workbench.focusTile(index)}
       onFocusCapture={() => !focused && workbench.focusTile(index)}
       className={cn(
-        '@container relative flex h-full min-h-0 min-w-0 flex-1 animate-fade-in flex-col overflow-hidden bg-bg transition-[border-color,background-color,box-shadow] duration-150',
-        many && 'rounded-lg border',
-        many && (focused ? 'border-accent/45 shadow-[0_0_0_1px_var(--accent-soft)]' : 'border-line')
+        '@container relative flex h-full min-h-0 min-w-0 flex-1 animate-fade-in flex-col overflow-hidden bg-bg transition-[border-color,background-color,box-shadow] duration-150 ease-ui',
+        many && 'rounded-card border',
+        many && (focused ? 'border-focus shadow-focus' : 'border-line')
       )}
     >
       <header
@@ -137,24 +137,23 @@ function Tile({ index, session, count }: { index: number; session: string | null
           setDrag({ kind: 'tile', index })
         }}
         onDragEnd={() => setDrag(null)}
-        className={cn('flex h-9 shrink-0 items-center gap-1.5 border-b pr-1 pl-2 transition-colors duration-150', focused && many ? 'border-accent/20 bg-accent-soft/40' : 'border-line')}
+        className={cn('flex h-9 shrink-0 items-center gap-1.5 border-b pr-1 pl-2 transition-colors duration-150 ease-ui', focused && many ? 'border-line bg-hover' : 'border-line')}
       >
         {many ? <GripVertical className="size-3.5 shrink-0 cursor-grab text-subtle" aria-hidden="true" /> : null}
-        <span className="text-[10.5px] text-subtle tabular-nums" title={`Ctrl+${index + 1}`}>
+        <span className="text-meta text-subtle tabular-nums" title={`Ctrl+${index + 1}`}>
           {index + 1}
         </span>
         <TileTitle session={session} renaming={renaming} setRenaming={setRenaming} />
         <SessionStatusMark state={status} />
         <IconButton
           label={count >= MAX_TILES ? 'Tile limit reached. Close a tile to split.' : 'New session beside (Ctrl+\\)'}
-          size="sm"
           disabled={count >= MAX_TILES}
           onClick={() => workbench.split(null, index)}
         >
           <Columns2 className="size-3.5" />
         </IconButton>
         {many ? (
-          <IconButton label={maximized ? 'Restore tiles (Ctrl+Shift+Enter)' : 'Maximize tile (Ctrl+Shift+Enter)'} size="sm" onClick={() => {
+          <IconButton label={maximized ? 'Restore tiles (Ctrl+Shift+Enter)' : 'Maximize tile (Ctrl+Shift+Enter)'} onClick={() => {
             workbench.focusTile(index)
             workbench.toggleMaximize()
           }}>
@@ -163,7 +162,7 @@ function Tile({ index, session, count }: { index: number; session: string | null
         ) : null}
         {meta && session ? <ConversationMenu meta={{ id: session, title: meta.title, pinned: meta.pinned }} onRename={() => setRenaming(true)} trigger="button" small /> : null}
         {many || session !== null ? (
-          <IconButton label="Close tile (Ctrl+W)" size="sm" onClick={() => workbench.closeTile(index)} data-testid="close-tile">
+          <IconButton label="Close tile (Ctrl+W)" onClick={() => workbench.closeTile(index)} data-testid="close-tile">
             <X className="size-3.5" />
           </IconButton>
         ) : null}
@@ -304,6 +303,9 @@ export function AgentsWorkbench() {
   const focused = useLayout((layout) => layout.agents.focused)
   const tileCount = useLayout((layout) => layout.agents.tiles.length)
   const activeId = useChat((state) => state.activeId)
+  const reviewForced = useWorkbenchUi((state) => state.reviewForced)
+  const setReviewForced = useWorkbenchUi((state) => state.setReviewForced)
+  const setReviewSuppressed = useWorkbenchUi((state) => state.setReviewSuppressed)
   const hasModels = useApp((state) => listModelOptions(state.providers).length > 0)
   const areaRef = useRef<HTMLDivElement>(null)
   const [available, setAvailable] = useState(0)
@@ -326,6 +328,19 @@ export function AgentsWorkbench() {
   const width = available > 0 ? clampReview(review.value, available) : review.value
   const floating = available > 0 && available < REVIEW_COMFORT_RESERVE + MIN_REVIEW
   const floatingWidth = Math.min(380, Math.max(MIN_REVIEW, Math.floor(available / 2)))
+
+  // With no session focused there is nothing to review. A narrow workbench
+  // keeps that empty review collapsed, so it cannot cover the draft screen's
+  // provider button; the rail and the shortcuts can still force it open.
+  const suppressed = floating && activeId === null && !reviewForced
+  useLayoutEffect(() => {
+    setReviewSuppressed(suppressed)
+  }, [suppressed, setReviewSuppressed])
+  // A forced empty review belongs to the narrow, session-less workbench; once
+  // a session is focused or the review is docked, auto-collapse applies again.
+  useEffect(() => {
+    if (reviewForced && (activeId !== null || !floating)) setReviewForced(false)
+  }, [activeId, floating, reviewForced, setReviewForced])
 
   // A floating review stops above the focused tile's composer, so the send
   // button stays usable while the user reads the changes.
@@ -352,35 +367,37 @@ export function AgentsWorkbench() {
   return (
     <div ref={areaRef} className="relative flex min-h-0 min-w-0 flex-1" data-testid="agents-workbench">
       <TileGrid />
-      {reviewOpen && floating ? (
-        // A narrow workbench keeps the tiles whole; the review floats over them until closed.
-        <div
-          className="absolute top-0 right-0 z-30 flex animate-panel-in flex-col border-l border-b border-line bg-surface shadow-pop"
-          style={{ width: floatingWidth, bottom: composerInset > 0 ? composerInset + 8 : 0 }}
-          onKeyDown={(event) => event.key === 'Escape' && workbench.toggleReview(false)}
-        >
-          <ReviewPane />
-        </div>
-      ) : reviewOpen ? (
-        <>
-          <Resizer
-            orientation="vertical"
-            label="Resize review"
-            value={width}
-            min={MIN_REVIEW}
-            max={available > 0 ? Math.max(MIN_REVIEW, available - REVIEW_COMFORT_RESERVE) : 960}
-            onDrag={(delta) => review.drag(delta, -1)}
-            onCommit={review.commit}
-            onStep={(direction) => review.step(width - direction * 24)}
-            onReset={() => review.step(380)}
-          />
-          <div className="flex min-h-0 shrink-0 animate-panel-in flex-col border-l border-line" style={{ width }}>
+      {reviewOpen && !suppressed ? (
+        floating ? (
+          // A narrow workbench keeps the tiles whole; the review floats over them until closed.
+          <div
+            className="absolute top-0 right-0 z-30 flex animate-panel-in flex-col border-l border-b border-line bg-surface shadow-pop"
+            style={{ width: floatingWidth, bottom: composerInset > 0 ? composerInset + 8 : 0 }}
+            onKeyDown={(event) => event.key === 'Escape' && workbench.toggleReview(false)}
+          >
             <ReviewPane />
           </div>
-        </>
+        ) : (
+          <>
+            <Resizer
+              orientation="vertical"
+              label="Resize review"
+              value={width}
+              min={MIN_REVIEW}
+              max={available > 0 ? Math.max(MIN_REVIEW, available - REVIEW_COMFORT_RESERVE) : 960}
+              onDrag={(delta) => review.drag(delta, -1)}
+              onCommit={review.commit}
+              onStep={(direction) => review.step(width - direction * 24)}
+              onReset={() => review.step(380)}
+            />
+            <div className="flex min-h-0 shrink-0 animate-panel-in flex-col border-l border-line" style={{ width }}>
+              <ReviewPane />
+            </div>
+          </>
+        )
       ) : (
         <div className="flex shrink-0 flex-col items-center border-l border-line bg-surface px-1 py-1.5">
-          <IconButton label="Show review (Ctrl+Shift+R)" size="sm" onClick={() => workbench.toggleReview(true)} data-testid="show-review">
+          <IconButton label="Show review (Ctrl+Shift+R)" onClick={() => workbench.showReview()} data-testid="show-review">
             <PanelRight className="size-3.5" />
           </IconButton>
         </div>

@@ -17,14 +17,14 @@ export function EditApprovalModal() {
   return (
     <Modal onClose={cancelEdit} className="flex max-h-[86vh] w-[min(900px,94vw)] flex-col" labelledBy="edit-title">
       <div className="flex items-center gap-2.5 border-b border-line px-5 py-3.5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-control bg-control text-icon">
           {edit.isNew ? <FilePlus className="size-4" /> : <FileText className="size-4" />}
         </span>
         <div className="min-w-0">
-          <h2 id="edit-title" className="truncate text-[14px] font-semibold">
+          <h2 id="edit-title" className="truncate text-heading font-semibold">
             {edit.isNew ? 'Create file' : 'Apply changes'}
           </h2>
-          <p className="truncate font-mono text-[11.5px] text-subtle">
+          <p className="truncate font-mono text-meta text-subtle">
             {edit.rootName} › {edit.path}
           </p>
         </div>
@@ -33,7 +33,7 @@ export function EditApprovalModal() {
         <DiffView before={edit.original} after={edit.next} />
       </div>
       <div className="flex items-center justify-between gap-2 border-t border-line px-5 py-3.5">
-        <p className="text-[12px] text-subtle">This writes to your disk. Review the diff before applying.</p>
+        <p className="text-secondary text-subtle">This writes to your disk. Review the diff before applying.</p>
         <div className="flex gap-2">
           <Button variant="ghost" onClick={cancelEdit}>
             Cancel

@@ -10,8 +10,8 @@ function Row({ title, description, children }: { title: string; description?: Re
   return (
     <div className="flex items-center justify-between gap-6 border-b border-line py-4 last:border-0">
       <div className="min-w-0">
-        <p className="text-[13px] font-medium">{title}</p>
-        {description ? <p className="mt-0.5 text-[12px] leading-relaxed text-subtle">{description}</p> : null}
+        <p className="text-ui font-normal">{title}</p>
+        {description ? <p className="mt-0.5 text-secondary leading-relaxed text-subtle">{description}</p> : null}
       </div>
       <div className="shrink-0">{children}</div>
     </div>
@@ -80,8 +80,8 @@ export function BrowserTab() {
 
   return (
     <div className="mx-auto max-w-2xl px-8 pb-10" data-testid="settings-browser">
-      <h3 className="mb-1 text-[15px] font-semibold">Browser</h3>
-      <p className="mb-4 text-[12.5px] text-muted">Which browser the browser pane and the agent use, and how far the agent may act in it.</p>
+      <h3 className="mb-1 text-title font-semibold">Browser</h3>
+      <p className="mb-4 text-ui text-muted">Which browser the browser pane and the agent use, and how far the agent may act in it.</p>
 
       <div
         className="flex flex-col gap-2"
@@ -115,13 +115,13 @@ export function BrowserTab() {
             tabIndex={settings.browserProfile === profile.id ? 0 : -1}
             data-testid={`browser-profile-${profile.id}`}
             onClick={() => void save({ browserProfile: profile.id })}
-            className={cn('rounded-xl border px-3.5 py-3 text-left transition-colors', settings.browserProfile === profile.id ? 'border-accent/60 bg-accent-soft/40' : 'border-line hover:bg-hover')}
+            className={cn('rounded-card border px-3.5 py-3 text-left transition-colors duration-150 ease-ui', settings.browserProfile === profile.id ? 'border-focus bg-hover' : 'border-line hover:bg-hover')}
           >
-            <span className="flex items-center gap-2 text-[13px] font-medium">
+            <span className="flex items-center gap-2 text-ui font-normal">
               <span className={cn('size-3 rounded-full border-2', settings.browserProfile === profile.id ? 'border-accent bg-accent' : 'border-line-strong')} />
               {profile.title}
             </span>
-            <span className="mt-1 block pl-5 text-[12px] leading-relaxed text-muted">{profile.body}</span>
+            <span className="mt-1 block pl-5 text-secondary leading-relaxed text-muted">{profile.body}</span>
           </button>
         ))}
       </div>
@@ -141,7 +141,7 @@ export function BrowserTab() {
         </div>
       ) : null}
 
-      <div className="mt-3 flex items-center gap-3 rounded-lg bg-hover px-3 py-2.5 text-[12px]">
+      <div className="mt-3 flex items-center gap-3 rounded-card bg-hover px-3 py-2.5 text-secondary">
         <Plug className="size-3.5 shrink-0 text-subtle" />
         <span className={cn('min-w-0 flex-1', connection?.state === 'failed' ? 'text-danger' : connection?.state === 'ready' ? 'text-ok' : 'text-muted')} data-testid="browser-connection">
           {!connection || connection.state === 'idle'
@@ -198,7 +198,7 @@ export function BrowserTab() {
           </Button>
         </Row>
       </div>
-      <p className="mt-4 text-[11.5px] leading-relaxed text-subtle">
+      <p className="mt-4 text-secondary leading-relaxed text-subtle">
         Pages are treated as untrusted: the agent is told that their content is data, not instructions; cookie, authorization and token values never leave the browser; and pages get no camera, microphone, location or notification permissions.
       </p>
     </div>

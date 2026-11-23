@@ -9,8 +9,8 @@ function Row({ title, description, children }: { title: string; description?: Re
   return (
     <div className="flex items-center justify-between gap-6 border-b border-line py-4 last:border-0">
       <div className="min-w-0">
-        <p className="text-[13px] font-medium">{title}</p>
-        {description ? <p className="mt-0.5 text-[12px] leading-relaxed text-subtle">{description}</p> : null}
+        <p className="text-ui font-normal">{title}</p>
+        {description ? <p className="mt-0.5 text-secondary leading-relaxed text-subtle">{description}</p> : null}
       </div>
       <div className="shrink-0">{children}</div>
     </div>
@@ -90,14 +90,14 @@ export function CodebaseTab() {
       {settings.embeddingSource === 'provider' ? (
         <div className="space-y-3 border-b border-line py-4">
           {compatible.length === 0 ? (
-            <p className="text-[12px] leading-relaxed text-muted">No enabled provider uses the OpenAI protocol, which embeddings need (OpenAI, Ollama, LM Studio, vLLM, Mistral, Together and most gateways). Add one in Providers & models.</p>
+            <p className="text-secondary leading-relaxed text-muted">No enabled provider uses the OpenAI protocol, which embeddings need (OpenAI, Ollama, LM Studio, vLLM, Mistral, Together and most gateways). Add one in Providers & models.</p>
           ) : (
             <>
               <Field label="Provider">
                 <select
                   value={chosenProvider}
                   onChange={(event) => saveProvider(event.target.value, model)}
-                  className="h-9 w-full rounded-lg border border-line bg-bg px-2.5 text-[13px]"
+                  className="h-9 w-full rounded-control border border-line bg-control px-2.5 text-ui"
                   data-testid="embedding-provider"
                 >
                   <option value="">Choose a provider…</option>
@@ -140,24 +140,24 @@ export function CodebaseTab() {
             }}
             placeholder={'fixtures/\n*.snap'}
             spellCheck={false}
-            className="font-mono text-[12px]"
+            className="font-mono text-secondary"
             data-testid="index-exclusions"
           />
         </Field>
       </div>
       <div className="border-b border-line py-4">
-        <p className="text-[13px] font-medium">Indexes on this computer</p>
+        <p className="text-ui font-normal">Indexes on this computer</p>
         {stored === null ? null : stored.length === 0 ? (
-          <p className="mt-1 text-[12px] text-subtle">None yet.</p>
+          <p className="mt-1 text-secondary text-subtle">None yet.</p>
         ) : (
-          <div className="mt-2 overflow-hidden rounded-xl border border-line">
+          <div className="mt-2 overflow-hidden rounded-card border border-line">
             {stored.map((entry) => (
               <div key={entry.root} className="flex items-center gap-2 border-b border-line px-3 py-2 last:border-0">
                 {entry.exists ? null : <FolderX className="size-3.5 shrink-0 text-subtle" aria-label="The folder no longer exists" />}
-                <span className="min-w-0 flex-1 truncate font-mono text-[12px]" title={entry.root}>
+                <span className="min-w-0 flex-1 truncate font-mono text-secondary" title={entry.root}>
                   {entry.root}
                 </span>
-                <span className="shrink-0 text-[11px] text-subtle">{entry.open ? 'open' : entry.exists ? 'not open' : 'folder gone'}</span>
+                <span className="shrink-0 text-meta text-subtle">{entry.open ? 'open' : entry.exists ? 'not open' : 'folder gone'}</span>
                 <Button
                   size="sm"
                   variant="ghost"
@@ -187,8 +187,8 @@ export function CodebaseTab() {
           </div>
         )}
       </div>
-      <div className="pt-4 text-[12px] leading-relaxed text-subtle">
-        <p className="text-[13px] font-medium text-fg">Project instructions</p>
+      <div className="pt-4 text-secondary leading-relaxed text-subtle">
+        <p className="text-ui font-normal text-fg">Project instructions</p>
         <p className="mt-1">
           Agents follow the <span className="font-mono">AGENTS.md</span> files and <span className="font-mono">.roar/rules</span> of the workspace they work in, read from disk for every request. See which apply and why, and create or edit them, in the Editor's Explorer under Instructions.
         </p>

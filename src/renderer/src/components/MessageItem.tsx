@@ -39,8 +39,8 @@ function BranchNav({ conversationId, messageId, siblings, disabled }: { conversa
   const select = useChat((state) => state.selectSibling)
   if (siblings.ids.length < 2) return null
   return (
-    <div className="flex items-center text-[11.5px] text-subtle tabular-nums">
-      <IconButton label="Previous version" size="sm" disabled={disabled || siblings.position === 0} onClick={() => select(conversationId, messageId, -1)}>
+    <div className="flex items-center text-secondary text-subtle tabular-nums">
+      <IconButton label="Previous version" disabled={disabled || siblings.position === 0} onClick={() => select(conversationId, messageId, -1)}>
         <ChevronLeft className="size-3.5" />
       </IconButton>
       <span className="min-w-8 text-center">
@@ -48,7 +48,6 @@ function BranchNav({ conversationId, messageId, siblings, disabled }: { conversa
       </span>
       <IconButton
         label="Next version"
-        size="sm"
         disabled={disabled || siblings.position === siblings.ids.length - 1}
         onClick={() => select(conversationId, messageId, 1)}
       >
@@ -61,7 +60,7 @@ function BranchNav({ conversationId, messageId, siblings, disabled }: { conversa
 function CopyButton({ text }: { text: string }) {
   const [copied, copy] = useCopy()
   return (
-    <IconButton label={copied ? 'Copied' : 'Copy'} size="sm" onClick={() => copy(text)}>
+    <IconButton label={copied ? 'Copied' : 'Copy'} onClick={() => copy(text)}>
       <span key={copied ? 'copied' : 'copy'} className="flex animate-icon-in">
         {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
       </span>
@@ -111,7 +110,7 @@ function UserMessage({ conversationId, message, siblings, busy }: MessageItemPro
     <div className="group/msg flex animate-message-in flex-col items-end gap-1.5" data-role="user">
       {message.attachments && message.attachments.length > 0 ? <MessageAttachments attachments={message.attachments} /> : null}
       {editing ? (
-        <div className="w-full rounded-2xl border border-accent/50 bg-elevated p-2 shadow-float ring-4 ring-accent/10">
+        <div className="w-full rounded-composer border border-focus bg-elevated p-2 shadow-float ring-1 ring-focus">
           <textarea
             ref={inputRef}
             dir="auto"
@@ -135,10 +134,10 @@ function UserMessage({ conversationId, message, siblings, busy }: MessageItemPro
                 }
               }
             }}
-            className="selectable block max-h-90 w-full resize-none bg-transparent px-2 py-1.5 text-[0.9375rem] leading-relaxed"
+            className="selectable block max-h-90 w-full resize-none bg-transparent px-2 py-1.5 text-body leading-relaxed"
           />
           <div className="flex items-center justify-between gap-2 px-1 pt-1">
-            <span className="text-[11.5px] text-subtle">Sending creates a new branch; the original stays available.</span>
+            <span className="text-secondary text-subtle">Sending creates a new branch; the original stays available.</span>
             <div className="flex gap-1.5">
               <Button
                 size="sm"
@@ -159,7 +158,7 @@ function UserMessage({ conversationId, message, siblings, busy }: MessageItemPro
       ) : message.content.length > 0 ? (
         <div
           dir="auto"
-          className="selectable max-w-[85%] rounded-2xl rounded-br-md bg-raised px-4 py-2.5 text-[calc(0.9375rem*var(--font-scale,1))] leading-relaxed break-words whitespace-pre-wrap shadow-float"
+          className="message-text selectable max-w-[85%] rounded-composer rounded-br-control bg-raised px-4 py-2.5 leading-relaxed break-words whitespace-pre-wrap shadow-float"
         >
           {message.content}
         </div>
@@ -170,7 +169,6 @@ function UserMessage({ conversationId, message, siblings, busy }: MessageItemPro
           <CopyButton text={message.content} />
           <IconButton
             label="Edit"
-            size="sm"
             disabled={busy}
             onClick={() => {
               setDraft(message.content)
@@ -203,7 +201,7 @@ function Reasoning({ text, live }: { text: string; live: boolean }) {
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        className="flex items-center gap-1.5 rounded-md py-1 pr-2 text-[12.5px] text-muted hover:text-fg"
+        className="flex items-center gap-1.5 rounded-control py-1 pr-2 text-ui text-muted hover:text-fg"
       >
         <Brain className="size-3.5" />
         <span className={cn(live && 'thinking-label')}>{live ? 'Thinking…' : 'Thought process'}</span>
@@ -212,9 +210,9 @@ function Reasoning({ text, live }: { text: string; live: boolean }) {
       {open ? (
         <div
           ref={bodyRef}
-          className="mt-1 max-h-72 animate-fade-in overflow-y-auto border-l-2 border-line pl-4 text-[13px] leading-relaxed text-muted"
+          className="mt-1 max-h-72 animate-fade-in overflow-y-auto border-l-2 border-line pl-4 text-ui leading-relaxed text-muted"
         >
-          <Markdown content={text} className="text-[13px]! leading-relaxed!" />
+          <Markdown content={text} className="text-ui! leading-relaxed!" />
         </div>
       ) : null}
     </div>
@@ -225,9 +223,9 @@ function Notice({ tone, children }: { tone: 'warn' | 'error' | 'muted'; children
   return (
     <div
       className={cn(
-        'mt-3 flex animate-rise-in items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[13px] leading-relaxed',
+        'mt-3 flex animate-rise-in items-start gap-2 rounded-card border px-3.5 py-2.5 text-ui leading-relaxed',
         tone === 'error' && 'border-danger/25 bg-danger-soft text-fg',
-        tone === 'warn' && 'border-accent/25 bg-accent-soft text-fg',
+        tone === 'warn' && 'border-warning/30 bg-warning-soft text-fg',
         tone === 'muted' && 'border-line bg-hover text-muted'
       )}
     >
@@ -266,9 +264,9 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
 
   return (
     <div className="group/msg animate-message-in" data-role="assistant">
-      <div className="mb-2 flex items-center gap-2 text-[12px] text-subtle">
-        <span className="size-1.5 rounded-full bg-accent" />
-        <span className="font-medium text-muted">{message.modelLabel ?? 'Assistant'}</span>
+      <div className="mb-2 flex items-center gap-2 text-secondary text-subtle">
+        <span className="size-1.5 rounded-full bg-subtle" />
+        <span className="font-normal text-muted">{message.modelLabel ?? 'Assistant'}</span>
       </div>
 
       {/* The plan stays at the top, where it was when the model wrote it, so it
@@ -291,11 +289,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
       ) : streaming && reasoning.length === 0 && !toolRunning && !verifying ? (
         <div className="flex h-7 items-center gap-1" aria-label="Waiting for the response">
           {[0, 1, 2].map((dot) => (
-            <span
-              key={dot}
-              className="size-1.5 animate-bounce rounded-full bg-subtle"
-              style={{ animationDelay: `${dot * 140}ms`, animationDuration: '1s' }}
-            />
+            <span key={dot} className="waiting-dot size-1.5 rounded-full bg-subtle" />
           ))}
         </div>
       ) : null}
@@ -327,7 +321,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
 
       {message.status === 'complete' && message.finishReason === 'length' ? (
         <Notice tone="warn">
-          <CircleExclamationPoint className="mt-0.5 size-4 shrink-0 text-accent" />
+          <CircleExclamationPoint className="mt-0.5 size-4 shrink-0 text-warning" />
           <div className="flex-1">
             <p>{message.finishDetail ?? 'The response reached the output token limit and was cut off.'}</p>
             {isLast ? (
@@ -340,7 +334,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
       ) : null}
       {message.status === 'complete' && (message.finishReason === 'refusal' || message.finishReason === 'content_filter') ? (
         <Notice tone="warn">
-          <CircleExclamationPoint className="mt-0.5 size-4 shrink-0 text-accent" />
+          <CircleExclamationPoint className="mt-0.5 size-4 shrink-0 text-warning" />
           <p className="selectable">
             {message.finishDetail ??
               (message.finishReason === 'refusal'
@@ -350,7 +344,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
         </Notice>
       ) : null}
       {message.status === 'complete' && message.finishReason === 'aborted' ? (
-        <p className="mt-2 text-[12px] text-subtle italic">Stopped</p>
+        <p className="mt-2 text-secondary text-subtle italic">Stopped</p>
       ) : null}
 
       {!streaming ? (
@@ -358,21 +352,20 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
           <Actions visible={isLast}>
             <BranchNav conversationId={conversationId} messageId={message.id} siblings={siblings} disabled={busy} />
             {hasContent ? <CopyButton text={message.content} /> : null}
-            <IconButton label="Regenerate" size="sm" disabled={busy} onClick={() => void regenerate(conversationId, message.id)}>
+            <IconButton label="Regenerate" disabled={busy} onClick={() => void regenerate(conversationId, message.id)}>
               <RefreshCw className="size-3.5" />
             </IconButton>
             <ModelMenu
               value={message.model ?? null}
               onSelect={(ref) => void regenerate(conversationId, message.id, ref)}
               trigger={(props) => (
-                <IconButton label="Regenerate with another model" size="sm" disabled={busy} {...props}>
+                <IconButton label="Regenerate with another model" disabled={busy} {...props}>
                   <Shuffle className="size-3.5" />
                 </IconButton>
               )}
             />
             <IconButton
               label="Delete this response"
-              size="sm"
               disabled={busy}
               onClick={() =>
                 ask({
@@ -390,7 +383,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
             </IconButton>
           </Actions>
           {summary ? (
-            <span className="text-[11px] text-subtle tabular-nums opacity-0 transition-opacity group-hover/msg:opacity-100">{summary}</span>
+            <span className="text-meta text-subtle tabular-nums opacity-0 transition-opacity group-hover/msg:opacity-100">{summary}</span>
           ) : null}
         </div>
       ) : null}

@@ -41,11 +41,11 @@ export function PreviewPanel() {
   const content = (
     <>
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line pr-1 pl-3">
-        <span className="flex-1 truncate text-[12.5px] font-medium">{preview.title}</span>
-        <IconButton label="Reload preview" size="sm" onClick={() => setReloadKey((key) => key + 1)}>
+        <span className="flex-1 truncate text-ui font-normal">{preview.title}</span>
+        <IconButton label="Reload preview" onClick={() => setReloadKey((key) => key + 1)}>
           <RotateCcw className="size-3.5" />
         </IconButton>
-        <IconButton label="Close preview" size="sm" onClick={closePreview}>
+        <IconButton label="Close preview" onClick={closePreview}>
           <X className="size-3.5" />
         </IconButton>
       </div>
@@ -56,7 +56,7 @@ export function PreviewPanel() {
           src={preview.url}
           sandbox="allow-scripts allow-modals allow-forms"
           referrerPolicy="no-referrer"
-          className="size-full rounded-lg border border-line bg-white"
+          className="size-full rounded-control border border-line bg-white"
         />
       </div>
     </>

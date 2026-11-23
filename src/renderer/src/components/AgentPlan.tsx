@@ -7,7 +7,7 @@ type Step = { step: string; status: 'pending' | 'in_progress' | 'done' | 'blocke
 
 const MARK = {
   pending: { icon: CircleDashed, className: 'text-subtle' },
-  in_progress: { icon: LoaderCircle, className: 'text-accent animate-spin' },
+  in_progress: { icon: LoaderCircle, className: 'text-subtle animate-spin' },
   done: { icon: Check, className: 'text-ok' },
   blocked: { icon: CircleSlash, className: 'text-danger' }
 } as const
@@ -42,14 +42,14 @@ export const AgentPlan = memo(function AgentPlan({ rounds, live }: { rounds: Age
   if (!steps) return null
   const done = steps.filter((step) => step.status === 'done').length
   return (
-    <div className="mb-3 rounded-xl border border-line bg-elevated text-[13px]" data-testid="agent-plan">
+    <div className="mb-3 rounded-card border border-line bg-elevated text-ui" data-testid="agent-plan">
       <div className="flex items-center gap-2 border-b border-line px-3 py-2">
         <ListChecks className="size-3.5 shrink-0 text-muted" />
-        <span className="font-medium text-fg">Plan</span>
-        <span className="ml-auto font-mono text-[11px] text-subtle tabular-nums">
+        <span className="text-heading font-semibold text-fg">Plan</span>
+        <span className="ml-auto font-mono text-meta text-subtle tabular-nums">
           {done}/{steps.length}
         </span>
-        {live && done < steps.length ? <LoaderCircle className="size-3.5 shrink-0 animate-spin text-accent" aria-label="Working" /> : null}
+        {live && done < steps.length ? <LoaderCircle className="size-3.5 shrink-0 animate-spin text-subtle" aria-label="Working" /> : null}
       </div>
       <ol className="flex flex-col gap-1 px-3 py-2">
         {steps.map((step, index) => {

@@ -27,7 +27,7 @@ const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp', '
 const BINARY_EXTS = new Set(['exe', 'dll', 'so', 'dylib', 'bin', 'o', 'a', 'class', 'jar', 'wasm', 'node'])
 
 function iconFor(entry: FileEntry, expanded: boolean): ReactNode {
-  if (entry.type === 'dir') return expanded ? <FolderOpen className="size-4 text-accent" /> : <Folder className="size-4 text-accent" />
+  if (entry.type === 'dir') return expanded ? <FolderOpen className="size-4 text-icon" /> : <Folder className="size-4 text-icon" />
   if (IMAGE_EXTS.has(entry.ext)) return <Image className="size-4 text-subtle" />
   if (BINARY_EXTS.has(entry.ext)) return <Binary className="size-4 text-subtle" />
   if (CODE_EXTS.has(entry.ext)) return <FileCode className="size-4 text-subtle" />
@@ -52,7 +52,7 @@ function RowMenu({ rootId, entry }: { rootId: string; entry: FileEntry }) {
             props.onClick()
           }}
           className={cn(
-            'hover-reveal flex size-6 shrink-0 items-center justify-center rounded text-muted transition-opacity duration-150 hover:bg-active hover:text-fg',
+            'hover-reveal flex size-6 shrink-0 items-center justify-center rounded-control text-muted transition-opacity duration-150 ease-ui hover:bg-active hover:text-fg',
             open ? 'opacity-100' : 'opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100'
           )}
         >
@@ -138,13 +138,13 @@ function Row({ rootId, entry, depth }: { rootId: string; entry: FileEntry; depth
         aria-expanded={entry.type === 'dir' ? expanded : undefined}
         aria-current={isActive ? 'true' : undefined}
         className={cn(
-          'group/row flex h-7 cursor-pointer items-center gap-1.5 rounded-md pr-1 text-[13px] transition-colors',
+          'group/row flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1 text-ui transition-colors duration-150 ease-ui',
           isActive ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
         )}
         style={{ paddingLeft: `${6 + depth * 12}px` }}
       >
         {entry.type === 'dir' ? (
-          <ChevronRight className={cn('size-3.5 shrink-0 text-subtle transition-transform', expanded && 'rotate-90')} />
+          <ChevronRight className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150 ease-ui', expanded && 'rotate-90')} />
         ) : (
           <span className="w-3.5 shrink-0" />
         )}
@@ -153,7 +153,7 @@ function Row({ rootId, entry, depth }: { rootId: string; entry: FileEntry; depth
           {entry.name}
         </span>
         {entry.type === 'file' && entry.size > 0 ? (
-          <span className="shrink-0 pr-1 font-mono text-[10px] text-subtle opacity-0 transition-opacity duration-150 group-hover/row:opacity-100">{formatBytes(entry.size)}</span>
+          <span className="shrink-0 pr-1 font-mono text-micro text-subtle opacity-0 transition-opacity duration-150 ease-ui group-hover/row:opacity-100">{formatBytes(entry.size)}</span>
         ) : null}
         <RowMenu rootId={rootId} entry={entry} />
       </div>
@@ -168,14 +168,14 @@ export const FileTree = memo(function FileTree({ rootId, dir, depth }: { rootId:
 
   if (!entries) {
     return loading ? (
-      <div className="flex items-center gap-2 py-1.5 text-[12px] text-subtle" style={{ paddingLeft: `${12 + depth * 12}px` }}>
+      <div className="flex items-center gap-2 py-1.5 text-secondary text-subtle" style={{ paddingLeft: `${12 + depth * 12}px` }}>
         <Spinner className="size-3.5" /> Loading…
       </div>
     ) : null
   }
   if (entries.length === 0) {
     return (
-      <p className="py-1 text-[12px] text-subtle italic" style={{ paddingLeft: `${20 + depth * 12}px` }}>
+      <p className="py-1 text-secondary text-subtle italic" style={{ paddingLeft: `${20 + depth * 12}px` }}>
         empty
       </p>
     )

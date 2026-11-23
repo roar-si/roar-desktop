@@ -44,7 +44,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
     if (option.provider.id !== lastProvider) {
       lastProvider = option.provider.id
       rows.push(
-        <div key={`group-${option.provider.id}`} role="presentation" className="px-2.5 pt-2.5 pb-1 text-[11px] font-medium tracking-wide text-subtle uppercase">
+        <div key={`group-${option.provider.id}`} role="presentation" className="section-label px-2 pt-2 pb-1">
           {option.provider.name}
         </div>
       )
@@ -62,14 +62,14 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
         onMouseMove={() => setCursor(index)}
         onClick={() => choose(option)}
         className={cn(
-          'flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors duration-150',
+          'flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-ui transition-colors duration-150 ease-ui',
           index === cursor ? 'bg-hover' : ''
         )}
       >
         <span className="min-w-0 flex-1 truncate">{modelDisplayName(option.model)}</span>
         {option.model.vision ? <Eye className="size-3.5 shrink-0 text-subtle" aria-label="Accepts images" /> : null}
         {option.model.contextWindow ? (
-          <span className="shrink-0 font-mono text-[10.5px] text-subtle">{formatTokens(option.model.contextWindow)}</span>
+          <span className="shrink-0 font-mono text-meta text-subtle">{formatTokens(option.model.contextWindow)}</span>
         ) : null}
         {selected ? <Check className="size-3.5 shrink-0 text-accent" /> : null}
       </button>
@@ -105,14 +105,14 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
           }}
           placeholder="Search models…"
           spellCheck={false}
-          className="h-10 min-w-0 flex-1 bg-transparent text-[13px] placeholder:text-subtle"
+          className="h-9 min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-subtle"
         />
       </div>
       <div ref={listRef} id={listId} role="listbox" aria-label="Models" className="max-h-80 overflow-y-auto p-1.5">
         {rows.length > 0 ? (
           rows
         ) : (
-          <p role="presentation" className="px-3 py-6 text-center text-[13px] text-muted">
+          <p role="presentation" className="px-3 py-6 text-center text-ui text-muted">
             {options.length === 0 ? 'No models yet. Connect a provider to get started.' : 'No models match your search.'}
           </p>
         )}
@@ -124,7 +124,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
             close()
             openSettings('providers')
           }}
-          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] text-muted transition-colors duration-150 hover:bg-hover hover:text-fg"
+          className="flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-ui text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
         >
           {options.length === 0 ? <Plus className="size-3.5" /> : <Settings2 className="size-3.5" />}
           {options.length === 0 ? 'Add a provider' : 'Manage providers'}
@@ -147,15 +147,15 @@ export function ModelPicker({ value, onChange }: { value: ModelRef | null; onCha
           {...props}
           data-testid="model-picker"
           title={current ? `${modelDisplayName(current.model)} · ${current.provider.name}` : undefined}
-          className="flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-fg"
+          className="flex h-7 max-w-full min-w-0 items-center gap-1.5 rounded-control px-2 text-secondary text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
         >
           {current ? (
             <>
-              <span className="truncate font-medium text-fg">{modelDisplayName(current.model)}</span>
+              <span className="truncate font-normal text-fg">{modelDisplayName(current.model)}</span>
               <span className="hidden shrink-0 truncate text-subtle @[34rem]:inline">· {current.provider.name}</span>
             </>
           ) : (
-            <span className="font-medium text-accent">{value ? 'Model unavailable — choose another' : 'Select a model'}</span>
+            <span className="font-normal text-fg">{value ? 'Model unavailable — choose another' : 'Select a model'}</span>
           )}
           <ChevronDown className="size-3.5 shrink-0 text-subtle" />
         </button>

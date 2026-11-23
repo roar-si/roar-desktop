@@ -27,9 +27,9 @@ function SliderRow({
   return (
     <div>
       <div className="mb-1.5 flex items-center justify-between gap-2">
-        <span className="text-xs font-medium text-muted">{label}</span>
+        <span className="text-secondary font-normal text-muted">{label}</span>
         <span className="flex items-center gap-2">
-          <span className="w-9 text-right font-mono text-[11.5px] text-fg tabular-nums">{enabled ? value.toFixed(2) : 'auto'}</span>
+          <span className="w-9 text-right font-mono text-secondary text-fg tabular-nums">{enabled ? value.toFixed(2) : 'auto'}</span>
           <Toggle label={`Override ${label.toLowerCase()}`} checked={enabled} onChange={(next) => onChange(next ? fallback : null)} />
         </span>
       </div>
@@ -41,10 +41,10 @@ function SliderRow({
         disabled={!enabled}
         value={value ?? fallback}
         onChange={(event) => onChange(Number(event.target.value))}
-        className="w-full accent-[var(--accent)] disabled:opacity-35"
+        className="w-full disabled:opacity-35"
         aria-label={label}
       />
-      <p className="mt-0.5 text-[11px] leading-snug text-subtle">{hint}</p>
+      <p className="mt-0.5 text-meta leading-snug text-subtle">{hint}</p>
     </div>
   )
 }
@@ -64,7 +64,7 @@ export function SessionSettings({ session }: { session: string | null }) {
   return (
     <div className="w-[380px] p-4">
       <div className="mb-4 flex items-center justify-between">
-        <h2 className="text-[14px] font-semibold">Session settings</h2>
+        <h2 className="text-heading font-semibold">Session settings</h2>
         {customized ? (
           <button
             type="button"
@@ -72,14 +72,14 @@ export function SessionSettings({ session }: { session: string | null }) {
               setMaxTokensText('')
               setParams({ temperature: null, topP: null, maxTokens: null })
             }}
-            className="text-[12px] text-muted hover:text-fg"
+            className="text-secondary text-muted hover:text-fg"
           >
             Reset parameters
           </button>
         ) : null}
       </div>
 
-      <label className="mb-1.5 block text-xs font-medium text-muted" htmlFor="persona-select">
+      <label className="mb-1.5 block text-secondary font-normal text-muted" htmlFor="persona-select">
         Persona
       </label>
       <select
@@ -94,7 +94,7 @@ export function SessionSettings({ session }: { session: string | null }) {
             session
           )
         }}
-        className="mb-4 h-9 w-full rounded-lg border border-line bg-bg px-2.5 text-[13px]"
+        className="mb-4 h-9 w-full rounded-control border border-line bg-control px-2.5 text-ui"
       >
         <option value="">None</option>
         {personas.map((persona) => (
@@ -104,7 +104,7 @@ export function SessionSettings({ session }: { session: string | null }) {
         ))}
       </select>
 
-      <label className="mb-1.5 block text-xs font-medium text-muted" htmlFor="system-prompt">
+      <label className="mb-1.5 block text-secondary font-normal text-muted" htmlFor="system-prompt">
         System prompt
       </label>
       <TextArea
@@ -142,7 +142,7 @@ export function SessionSettings({ session }: { session: string | null }) {
           onChange={(topP) => setParams({ topP })}
         />
         <div>
-          <label className="mb-1.5 block text-xs font-medium text-muted" htmlFor="max-tokens">
+          <label className="mb-1.5 block text-secondary font-normal text-muted" htmlFor="max-tokens">
             Max output tokens
           </label>
           <TextInput

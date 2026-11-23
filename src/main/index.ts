@@ -24,8 +24,9 @@ const isDev = !app.isPackaged && process.env['ELECTRON_RENDERER_URL'] !== undefi
 /** Test-only entry point: exercise the network stack, print a report, exit. */
 const NETWORK_SELFCHECK = process.env['ROAR_NETWORK_SELFCHECK'] === '1'
 const TITLE_BAR_HEIGHT = 40
-const BACKGROUND = { dark: '#0f0f11', light: '#faf9f6' }
-const SYMBOL = { dark: '#d6d6dc', light: '#3a3a40' }
+// Native chrome mirrors the renderer's semantic theme tokens before CSS loads.
+const BACKGROUND = { dark: '#141414', light: '#fcfcfc' }
+const SYMBOL = { dark: '#a1a1a1', light: '#666666' }
 
 // Lets the data directory be relocated (portable installs, isolated test runs).
 const customDataDir = process.env['ROAR_USER_DATA']

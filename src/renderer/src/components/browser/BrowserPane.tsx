@@ -32,15 +32,15 @@ function TabButton({ tab, active }: { tab: BrowserTabInfo; active: boolean }) {
         else if (event.key === 'Delete') void api.browser.closeTab(tab.id)
       }}
       className={cn(
-        'group/tab relative flex h-full max-w-48 min-w-0 shrink-0 cursor-pointer items-center gap-1.5 border-r border-line pr-1 pl-2.5 text-[12px] transition-colors focus-visible:outline-offset-[-2px]',
+        'group/tab relative flex h-full max-w-48 min-w-0 shrink-0 cursor-pointer items-center gap-1.5 border-r border-line pr-1 pl-2.5 text-secondary transition-colors focus-visible:outline-offset-[-2px]',
         active ? 'bg-bg text-fg' : 'text-muted hover:bg-hover hover:text-fg'
       )}
     >
       {active ? <span className="absolute inset-x-0 top-0 h-px origin-left animate-tab-line bg-accent" /> : null}
-      {tab.loading ? <LoaderCircle className="size-3 shrink-0 animate-spin text-accent" /> : tab.agent ? <Bot className="size-3 shrink-0 text-accent" aria-label="Opened by the agent" /> : <Globe className="size-3 shrink-0 text-subtle" />}
+      {tab.loading ? <LoaderCircle className="size-3 shrink-0 animate-spin text-subtle" /> : tab.agent ? <Bot className="size-3 shrink-0 text-icon" aria-label="Opened by the agent" /> : <Globe className="size-3 shrink-0 text-icon" />}
       <span className="min-w-0 truncate">{label}</span>
       {tab.errors > 0 ? (
-        <span aria-hidden="true" className="shrink-0 rounded-full bg-danger-soft px-1 text-[10px] leading-4 font-semibold text-danger tabular-nums">
+        <span aria-hidden="true" className="shrink-0 rounded-full bg-danger-soft px-1 text-micro leading-4 font-normal text-danger tabular-nums">
           {tab.errors}
         </span>
       ) : null}
@@ -54,7 +54,7 @@ function TabButton({ tab, active }: { tab: BrowserTabInfo; active: boolean }) {
           void api.browser.closeTab(tab.id)
         }}
         className={cn(
-          'flex size-6 shrink-0 items-center justify-center rounded text-subtle transition-opacity duration-150 hover:bg-active hover:text-fg',
+          'flex size-6 shrink-0 items-center justify-center rounded-control text-icon transition-[color,background-color,opacity] duration-150 ease-ui hover:bg-active hover:text-fg',
           active ? 'pointer-events-auto' : 'pointer-events-none opacity-0 group-hover/tab:pointer-events-auto group-hover/tab:opacity-100'
         )}
       >
@@ -77,11 +77,11 @@ function AdoptMenu({ close }: { close: () => void }) {
   }, [])
   return (
     <div className="w-80 p-1.5">
-      <p className="px-2.5 pt-1 pb-1.5 text-[11.5px] text-subtle">Bring one of your browser's tabs into Roar. Roar and its agent see only the tabs you bring in or open here.</p>
+      <p className="px-2.5 pt-1 pb-1.5 text-secondary text-subtle">Bring one of your browser's tabs into Roar. Roar and its agent see only the tabs you bring in or open here.</p>
       {tabs === null ? (
-        <p className="px-2.5 py-2 text-[12px] text-muted">Listing tabs…</p>
+        <p className="px-2.5 py-2 text-secondary text-muted">Listing tabs…</p>
       ) : tabs.length === 0 ? (
-        <p className="px-2.5 py-2 text-[12px] text-muted">No other tabs are open.</p>
+        <p className="px-2.5 py-2 text-secondary text-muted">No other tabs are open.</p>
       ) : (
         <div className="max-h-72 overflow-y-auto">
           {tabs.map((tab) => (
@@ -94,7 +94,7 @@ function AdoptMenu({ close }: { close: () => void }) {
               }}
             >
               <span className="block truncate">{tab.title || tab.url}</span>
-              <span className="block truncate text-[11px] text-subtle">{tab.url}</span>
+              <span className="block truncate text-meta text-subtle">{tab.url}</span>
             </MenuItem>
           ))}
         </div>
@@ -129,18 +129,18 @@ function TabStrip() {
         ))}
       </div>
       <div className="flex shrink-0 items-center gap-0.5 px-1.5">
-        <IconButton label="New tab (Ctrl+T)" size="sm" onClick={() => void api.browser.newTab().catch((error) => useApp.getState().toast('error', errorMessage(error)))} data-testid="browser-new-tab">
+        <IconButton label="New tab (Ctrl+T)" onClick={() => void api.browser.newTab().catch((error) => useApp.getState().toast('error', errorMessage(error)))} data-testid="browser-new-tab">
           <Plus className="size-3.5" />
         </IconButton>
         {state ? (
-          <span className="hidden rounded bg-hover px-1.5 py-px text-[10.5px] text-subtle @[30rem]:inline" title={state.connection.state === 'ready' ? state.connection.browser : undefined} data-testid="browser-profile">
+          <span className="hidden rounded-control bg-hover px-1.5 py-px text-meta text-subtle @[30rem]:inline" title={state.connection.state === 'ready' ? state.connection.browser : undefined} data-testid="browser-profile">
             {PROFILE_LABEL[state.profile]}
           </span>
         ) : null}
         <Popover
           align="end"
           trigger={(props) => (
-            <IconButton label="Browser menu" size="sm" {...props}>
+            <IconButton label="Browser menu" {...props}>
               <MoreHorizontal className="size-3.5" />
             </IconButton>
           )}
@@ -207,7 +207,7 @@ function TabStrip() {
             </div>
           )}
         </Popover>
-        <IconButton label="Close browser (Ctrl+Shift+B)" size="sm" onClick={() => browserPane.toggle(false)} data-testid="browser-close">
+        <IconButton label="Close browser (Ctrl+Shift+B)" onClick={() => browserPane.toggle(false)} data-testid="browser-close">
           <X className="size-3.5" />
         </IconButton>
       </div>
@@ -297,12 +297,12 @@ function AddressBar({ tab }: { tab: BrowserTabInfo | null }) {
           }
         }}
         className={cn(
-          'selectable h-7 w-full min-w-0 rounded-md border border-line bg-bg/70 px-2.5 font-mono text-[12px] text-fg placeholder:font-sans placeholder:text-subtle focus:border-accent/60',
+          'selectable h-7 w-full min-w-0 rounded-control border border-line bg-control px-2.5 font-mono text-secondary text-fg placeholder:font-sans placeholder:text-subtle focus:border-focus',
           secure && draft === null && 'text-muted'
         )}
       />
       {open ? (
-        <div id={listId} data-overlay="" className="absolute inset-x-0 top-8 z-40 animate-pop-in overflow-hidden rounded-lg border border-line bg-elevated shadow-pop" role="listbox" aria-label="Suggestions">
+        <div id={listId} data-overlay="" className="absolute inset-x-0 top-8 z-40 animate-pop-in overflow-hidden rounded-menu border border-line bg-menu p-1 text-ui shadow-pop" role="listbox" aria-label="Suggestions">
           {suggestions.map((item, index) => (
             <button
               key={item.url}
@@ -315,10 +315,10 @@ function AddressBar({ tab }: { tab: BrowserTabInfo | null }) {
                 event.preventDefault()
                 go(item.url)
               }}
-              className={cn('flex w-full min-w-0 flex-col px-2.5 py-1.5 text-left hover:bg-hover', index === highlight && 'bg-hover')}
+              className={cn('flex w-full min-w-0 flex-col rounded-control px-2 py-1 text-left hover:bg-hover', index === highlight && 'bg-hover')}
             >
-              <span className="truncate text-[12px] text-fg">{item.title || item.url}</span>
-              <span className="truncate font-mono text-[11px] text-subtle">{item.url}</span>
+              <span className="truncate text-secondary text-fg">{item.title || item.url}</span>
+              <span className="truncate font-mono text-meta text-subtle">{item.url}</span>
             </button>
           ))}
         </div>
@@ -341,7 +341,7 @@ function ViewportMenu() {
     <Popover
       align="end"
       trigger={(props) => (
-        <IconButton label={`Viewport: ${viewport.preset === 'fill' ? 'fit the pane' : viewport.preset === 'custom' ? `${viewport.width}×${viewport.height}` : VIEWPORT_PRESETS[viewport.preset].label}`} size="sm" active={viewport.preset !== 'fill'} {...props} data-testid="browser-viewport">
+        <IconButton label={`Viewport: ${viewport.preset === 'fill' ? 'fit the pane' : viewport.preset === 'custom' ? `${viewport.width}×${viewport.height}` : VIEWPORT_PRESETS[viewport.preset].label}`} active={viewport.preset !== 'fill'} {...props} data-testid="browser-viewport">
           <Icon className="size-3.5" />
         </IconButton>
       )}
@@ -385,7 +385,7 @@ function ViewportMenu() {
                 setWidth(event.target.value)
                 setError(null)
               }}
-              className="h-6 w-14 rounded border border-line bg-bg px-1.5 text-[12px]"
+              className="h-6 w-14 rounded-control border border-line bg-control px-1.5 text-secondary"
               inputMode="numeric"
             />
             <span className="text-subtle">×</span>
@@ -399,7 +399,7 @@ function ViewportMenu() {
                 setHeight(event.target.value)
                 setError(null)
               }}
-              className="h-6 w-14 rounded border border-line bg-bg px-1.5 text-[12px]"
+              className="h-6 w-14 rounded-control border border-line bg-control px-1.5 text-secondary"
               inputMode="numeric"
             />
             <Button size="sm" type="submit" className="h-6 px-2">
@@ -407,7 +407,7 @@ function ViewportMenu() {
             </Button>
           </form>
           {error ? (
-            <p id="viewport-error" role="alert" className="px-2.5 pb-1.5 text-[11.5px] leading-snug text-danger">
+            <p id="viewport-error" role="alert" className="px-2.5 pb-1.5 text-secondary leading-snug text-danger">
               {error}
             </p>
           ) : null}
@@ -427,33 +427,33 @@ function Toolbar() {
   const disabled = !tab
   return (
     <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line bg-surface px-1.5">
-      <IconButton label="Back (Alt+←)" size="sm" disabled={!tab?.canGoBack} onClick={() => void api.browser.historyStep(id, -1)} data-testid="browser-back">
+      <IconButton label="Back (Alt+←)" disabled={!tab?.canGoBack} onClick={() => void api.browser.historyStep(id, -1)} data-testid="browser-back">
         <ArrowLeft className="size-3.5" />
       </IconButton>
-      <IconButton label="Forward (Alt+→)" size="sm" disabled={!tab?.canGoForward} onClick={() => void api.browser.historyStep(id, 1)}>
+      <IconButton label="Forward (Alt+→)" disabled={!tab?.canGoForward} onClick={() => void api.browser.historyStep(id, 1)}>
         <ArrowRight className="size-3.5" />
       </IconButton>
       {tab?.loading ? (
-        <IconButton label="Stop" size="sm" onClick={() => void api.browser.stop(id)}>
+        <IconButton label="Stop" onClick={() => void api.browser.stop(id)}>
           <X className="size-3.5" />
         </IconButton>
       ) : (
-        <IconButton label="Reload (Ctrl+R; Shift for a hard reload)" size="sm" disabled={disabled} onClick={(event) => void api.browser.reload(id, event.shiftKey)} data-testid="browser-reload">
+        <IconButton label="Reload (Ctrl+R; Shift for a hard reload)" disabled={disabled} onClick={(event) => void api.browser.reload(id, event.shiftKey)} data-testid="browser-reload">
           <RotateCw className="size-3.5" />
         </IconButton>
       )}
       <AddressBar tab={tab} />
       <ViewportMenu />
-      <IconButton label={picking ? 'Stop selecting elements' : 'Select elements (Design Mode)'} size="sm" active={picking} pressed={picking} disabled={disabled} data-testid="browser-pick" onClick={() => {
+      <IconButton label={picking ? 'Stop selecting elements' : 'Select elements (Design Mode)'} active={picking} pressed={picking} disabled={disabled} data-testid="browser-pick" onClick={() => {
         void api.browser.pick(!picking).catch((error) => useApp.getState().toast('error', errorMessage(error)))
         if (!picking) browserPane.toggleInspector(true, 'design')
       }}>
         <Crosshair className="size-3.5" />
       </IconButton>
-      <IconButton label="Annotate a screenshot" size="sm" aria-haspopup="dialog" disabled={disabled} onClick={() => void annotate()} data-testid="browser-annotate">
+      <IconButton label="Annotate a screenshot" aria-haspopup="dialog" disabled={disabled} onClick={() => void annotate()} data-testid="browser-annotate">
         <Camera className="size-3.5" />
       </IconButton>
-      <IconButton label={inspectorOpen ? 'Hide inspector' : 'Console, network and elements'} size="sm" active={inspectorOpen} pressed={inspectorOpen} className="relative" onClick={() => browserPane.toggleInspector()} data-testid="browser-inspector-toggle">
+      <IconButton label={inspectorOpen ? 'Hide inspector' : 'Console, network and elements'} active={inspectorOpen} pressed={inspectorOpen} className="relative" onClick={() => browserPane.toggleInspector()} data-testid="browser-inspector-toggle">
         <TerminalSquare className="size-3.5" />
         {tab && tab.errors > 0 && !inspectorOpen ? <span className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-danger" /> : null}
       </IconButton>
@@ -525,7 +525,7 @@ function Mirror() {
 
   if (!current) {
     return (
-      <div className="flex flex-1 items-center justify-center text-[12px] text-subtle">
+      <div className="flex flex-1 items-center justify-center text-secondary text-subtle">
         <LoaderCircle className="mr-2 size-3.5 animate-spin" /> Waiting for the page…
       </div>
     )
@@ -533,7 +533,7 @@ function Mirror() {
   return (
     <div
       tabIndex={0}
-      className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-bg outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+      className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-bg outline-none focus-visible:ring-1 focus-visible:ring-focus"
       onKeyDown={key('keyDown')}
       onKeyUp={key('keyUp')}
       onPaste={(event) => {
@@ -578,21 +578,21 @@ function Connection() {
   if (connection.state === 'connecting' || busy) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
-        <LoaderCircle className="size-5 animate-spin text-accent" />
-        <p className="text-[12.5px] text-muted">{connection.state === 'connecting' ? connection.detail : 'Connecting…'}</p>
+        <LoaderCircle className="size-5 animate-spin text-subtle" />
+        <p className="text-ui text-muted">{connection.state === 'connecting' ? connection.detail : 'Connecting…'}</p>
       </div>
     )
   }
   if (connection.state === 'failed') {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center" data-testid="browser-connection-failed">
-        <span className="flex size-10 items-center justify-center rounded-xl bg-danger-soft text-danger">
+        <span className="flex size-10 items-center justify-center rounded-card bg-danger-soft text-danger">
           <Plug className="size-5" />
         </span>
         <div className="max-w-md">
-          <p className="text-[13px] font-medium">The browser is not connected</p>
-          <p className="selectable mt-1 text-[12px] text-muted">{connection.error}</p>
-          {connection.hint ? <p className="mt-2 text-[12px] text-subtle">{connection.hint}</p> : null}
+          <p className="text-heading font-semibold">The browser is not connected</p>
+          <p className="selectable mt-1 text-secondary text-muted">{connection.error}</p>
+          {connection.hint ? <p className="mt-2 text-secondary text-subtle">{connection.hint}</p> : null}
         </div>
         <div className="flex gap-2">
           <Button size="sm" variant="primary" onClick={connect}>
@@ -607,19 +607,19 @@ function Connection() {
   }
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-      <span className="flex size-10 items-center justify-center rounded-xl bg-hover text-subtle">
+      <span className="flex size-10 items-center justify-center rounded-card bg-hover text-icon">
         <Globe className="size-5" />
       </span>
       <div className="max-w-sm">
-        <p className="text-[13px] font-medium">{connection.state === 'ready' ? 'No page open' : 'Browser'}</p>
-        <p className="mt-1 text-[12px] text-muted">
+        <p className="text-heading font-semibold">{connection.state === 'ready' ? 'No page open' : 'Browser'}</p>
+        <p className="mt-1 text-secondary text-muted">
           Open your app (localhost:3000), an API or any site. The agent sees the console, the network and the page, and you can select elements to point it at.
         </p>
       </div>
       <Button size="sm" variant="primary" icon={<Plus className="size-3.5" />} data-testid="browser-start" onClick={() => void api.browser.newTab().catch((error) => useApp.getState().toast('error', errorMessage(error)))}>
         New tab
       </Button>
-      <p className="text-[11px] text-subtle">{PROFILE_LABEL[state.profile]} · change it in Browser settings</p>
+      <p className="text-meta text-subtle">{PROFILE_LABEL[state.profile]} · change it in Browser settings</p>
     </div>
   )
 }
@@ -659,7 +659,7 @@ function PageArea() {
     <div ref={areaRef} className="relative flex min-h-0 flex-1 flex-col bg-bg" data-testid="browser-page-area">
       {!tab || state?.connection.state !== 'ready' ? <Connection /> : state.mirrored ? <Mirror /> : null}
       {showsView && obscured ? (
-        <div className="absolute inset-0 flex items-center justify-center bg-surface/80 text-[12px] text-subtle">
+        <div className="absolute inset-0 flex items-center justify-center bg-surface/80 text-secondary text-subtle">
           <span className="truncate px-4">{tab?.title || tab?.url}</span>
         </div>
       ) : null}

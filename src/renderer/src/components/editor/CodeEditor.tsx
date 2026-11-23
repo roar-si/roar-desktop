@@ -37,11 +37,11 @@ const highlight = HighlightStyle.define([
 ])
 
 const theme = EditorView.theme({
-  '&': { height: '100%', backgroundColor: 'var(--bg)', color: 'var(--fg)', fontSize: 'calc(12.5px * var(--font-scale, 1))' },
+  '&': { height: '100%', backgroundColor: 'var(--bg)', color: 'var(--fg)', fontSize: 'calc(var(--editor-size) * var(--font-scale, 1))' },
   '&.cm-focused': { outline: 'none' },
   '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.6' },
-  '.cm-content': { caretColor: 'var(--accent)', paddingBlock: '6px' },
-  '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--accent)', borderLeftWidth: '2px' },
+  '.cm-content': { caretColor: 'var(--fg)', paddingBlock: '6px' },
+  '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--fg)', borderLeftWidth: '2px' },
   '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': { backgroundColor: 'color-mix(in srgb, var(--accent) 28%, transparent) !important' },
   '.cm-gutters': { backgroundColor: 'var(--bg)', color: 'var(--fg-subtle)', border: 'none' },
   '.cm-lineNumbers .cm-gutterElement': { paddingInline: '12px 8px', minWidth: '40px' },
@@ -54,11 +54,11 @@ const theme = EditorView.theme({
   '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'color-mix(in srgb, var(--accent) 40%, transparent)' },
   '.cm-panels': { backgroundColor: 'var(--surface)', color: 'var(--fg)' },
   '.cm-panels.cm-panels-top': { borderBottom: '1px solid var(--line)' },
-  '.cm-panel.cm-search': { fontFamily: 'var(--font-sans)', fontSize: '12px', padding: '6px 8px' },
-  '.cm-panel.cm-search input, .cm-panel.cm-search button': { fontSize: '12px', borderRadius: '6px' },
+  '.cm-panel.cm-search': { fontFamily: 'var(--font-sans)', fontSize: 'var(--text-secondary)', padding: '6px 8px' },
+  '.cm-panel.cm-search input, .cm-panel.cm-search button': { fontSize: 'var(--text-secondary)', borderRadius: 'var(--radius-control)' },
   '.cm-textfield': { backgroundColor: 'var(--bg)', border: '1px solid var(--line-strong)', color: 'var(--fg)' },
   '.cm-button': { backgroundImage: 'none', backgroundColor: 'var(--hover)', border: '1px solid var(--line)', color: 'var(--fg)' },
-  '.cm-tooltip': { backgroundColor: 'var(--elevated)', border: '1px solid var(--line)', borderRadius: '8px' },
+  '.cm-tooltip': { backgroundColor: 'var(--menu)', border: '1px solid var(--line)', borderRadius: 'var(--radius-menu)', boxShadow: 'var(--shadow-pop)' },
   '.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'var(--accent-soft)', color: 'var(--fg)' }
 })
 
@@ -290,14 +290,14 @@ export function CodeEditor({ doc, autoFocus }: { doc: EditorDoc; autoFocus: bool
           type="button"
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => quoteSelection()}
-          className="absolute right-4 z-10 flex h-7 animate-fade-in items-center gap-1.5 rounded-md border border-line bg-elevated px-2.5 text-[12px] text-fg shadow-pop hover:border-accent/50"
+          className="absolute right-4 z-10 flex h-7 animate-fade-in items-center gap-1.5 rounded-control border border-line bg-elevated px-2.5 text-secondary text-fg shadow-pop transition-colors duration-150 ease-ui hover:border-line-strong"
           style={{ top: selection.top }}
           data-testid="ask-agent-selection"
           title="Quote the selected lines in the agent's message (Ctrl+L)"
         >
-          <MessageSquarePlus className="size-3.5 text-accent" />
+          <MessageSquarePlus className="size-3.5 text-icon" />
           Add {selection.fromLine === selection.toLine ? `line ${selection.fromLine}` : `lines ${selection.fromLine}–${selection.toLine}`} to agent
-          <kbd className="ml-1 font-sans text-[10.5px] text-subtle">Ctrl L</kbd>
+          <kbd className="ml-1 font-sans text-meta text-subtle">Ctrl L</kbd>
         </button>
       ) : null}
     </div>

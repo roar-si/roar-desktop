@@ -12,24 +12,49 @@ interface WorkbenchUi {
   drag: DragItem
   /** Asks a tile to scroll to a tool call of its session (from the activity list). */
   scrollRequest: { session: string; callId: string; tick: number } | null
+  /**
+   * The review is open but not on screen: the workbench is too narrow to dock
+   * it and no session is focused, so there is nothing to review. The rail's
+   * Show review button, Ctrl+Shift+R and the title bar force it back open.
+   */
+  reviewSuppressed: boolean
+  /** The user explicitly asked for the otherwise-empty floating review. */
+  reviewForced: boolean
   setDrag(drag: DragItem): void
   scrollToCall(session: string, callId: string): void
+  setReviewSuppressed(suppressed: boolean): void
+  setReviewForced(forced: boolean): void
 }
 
 /** Short-lived interaction state; nothing here is saved. */
 export const useWorkbenchUi = create<WorkbenchUi>((set) => ({
   drag: null,
   scrollRequest: null,
+  reviewSuppressed: false,
+  reviewForced: false,
   setDrag(drag) {
     set({ drag })
   },
   scrollToCall(session, callId) {
     set((state) => ({ scrollRequest: { session, callId, tick: (state.scrollRequest?.tick ?? 0) + 1 } }))
+  },
+  setReviewSuppressed(reviewSuppressed) {
+    set({ reviewSuppressed })
+  },
+  setReviewForced(reviewForced) {
+    set({ reviewForced })
   }
 }))
 
 export function useLayout<T>(select: (layout: Layout) => T): T {
   return useApp((state) => select(state.settings.layout))
+}
+
+/** Whether the review is actually on screen, including the narrow empty workbench. */
+export function useReviewVisible(): boolean {
+  const reviewOpen = useLayout((layout) => layout.agents.reviewOpen)
+  const suppressed = useWorkbenchUi((state) => state.reviewSuppressed)
+  return reviewOpen && !suppressed
 }
 
 function changeTiles(change: (tiles: TileLayout) => TileLayout): void {
@@ -103,6 +128,22 @@ export const workbench = {
   },
   toggleReview(open?: boolean): void {
     useApp.getState().updateLayout((layout) => ({ ...layout, agents: { ...layout.agents, reviewOpen: open ?? !layout.agents.reviewOpen } }))
+  },
+  /** Opens the review, including an empty floating one the narrow workbench would keep collapsed. */
+  showReview(): void {
+    const ui = useWorkbenchUi.getState()
+    if (ui.reviewSuppressed) ui.setReviewForced(true)
+    workbench.toggleReview(true)
+  },
+  /** Toggles the review as the user sees it, not just the saved open flag. */
+  toggleReviewVisible(): void {
+    const ui = useWorkbenchUi.getState()
+    if (useApp.getState().settings.layout.agents.reviewOpen && !ui.reviewSuppressed) {
+      workbench.toggleReview(false)
+      return
+    }
+    if (ui.reviewSuppressed) ui.setReviewForced(true)
+    workbench.toggleReview(true)
   },
   setReviewWidth(width: number): void {
     useApp.getState().updateLayout((layout) => ({ ...layout, agents: { ...layout.agents, reviewWidth: Math.round(width) } }))

@@ -7,11 +7,11 @@ import { useWorkspace } from '@/store/workspace'
 import { Button, Field, IconButton, Modal, TextArea, TextInput } from './ui'
 
 const ACCENTS: Array<{ id: Accent; color: string }> = [
-  { id: 'amber', color: '#f2a33a' },
-  { id: 'coral', color: '#ff7d5c' },
-  { id: 'violet', color: '#a78bfa' },
-  { id: 'blue', color: '#5ea6fb' },
-  { id: 'green', color: '#4ad98a' }
+  { id: 'amber', color: 'var(--project-amber)' },
+  { id: 'coral', color: 'var(--project-coral)' },
+  { id: 'violet', color: 'var(--project-violet)' },
+  { id: 'blue', color: 'var(--project-blue)' },
+  { id: 'green', color: 'var(--project-green)' }
 ]
 
 export function ProjectDialog({ project, onClose }: { project: Project | null; onClose: () => void }) {
@@ -76,7 +76,7 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
   return (
     <Modal onClose={onClose} className="w-full max-w-lg" labelledBy="project-title">
       <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
-        <h2 id="project-title" className="text-[15px] font-semibold">
+        <h2 id="project-title" className="text-title font-semibold">
           {project ? 'Edit project' : 'New project'}
         </h2>
         <IconButton label="Close" onClick={onClose}>
@@ -99,13 +99,13 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
           />
         </Field>
         {nameError ? (
-          <p id="project-name-error" role="alert" className="-mt-2 text-[12px] leading-relaxed text-danger">
+          <p id="project-name-error" role="alert" className="-mt-2 text-secondary leading-relaxed text-danger">
             {nameError}
           </p>
         ) : null}
 
         <div>
-          <span className="mb-1.5 block text-xs font-medium text-muted">Colour</span>
+          <span className="mb-1.5 block text-secondary font-normal text-muted">Colour</span>
           <div className="flex gap-2">
             {ACCENTS.map((accent) => (
               <button
@@ -114,7 +114,7 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
                 aria-label={accent.id}
                 aria-pressed={color === accent.id}
                 onClick={() => setColor(accent.id)}
-                className={cn('size-6 rounded-full transition-[transform,box-shadow] duration-150 hover:scale-110', color === accent.id && 'ring-2 ring-fg ring-offset-2 ring-offset-elevated')}
+                className={cn('size-6 rounded-full transition-shadow duration-150 ease-ui', color === accent.id && 'ring-2 ring-fg ring-offset-2 ring-offset-elevated')}
                 style={{ background: accent.color }}
               />
             ))}
@@ -122,14 +122,14 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
         </div>
 
         <div>
-          <span className="mb-1.5 block text-xs font-medium text-muted">Workspace folder</span>
+          <span className="mb-1.5 block text-secondary font-normal text-muted">Workspace folder</span>
           {rootPath ? (
-            <div className="flex items-center gap-2 rounded-lg border border-line bg-hover/40 px-3 py-2">
-              <FolderOpen className="size-4 shrink-0 text-accent" />
-              <span className="min-w-0 flex-1 truncate font-mono text-[12px]" dir="ltr" title={rootPath}>
+            <div className="flex items-center gap-2 rounded-control border border-line bg-control px-3 py-2">
+              <FolderOpen className="size-4 shrink-0 text-icon" />
+              <span className="min-w-0 flex-1 truncate font-mono text-secondary" dir="ltr" title={rootPath}>
                 {rootPath}
               </span>
-              <button type="button" onClick={() => setRootPath(null)} className="text-[12px] text-muted hover:text-fg">
+              <button type="button" onClick={() => setRootPath(null)} className="text-secondary text-muted hover:text-fg">
                 Remove
               </button>
             </div>
@@ -138,7 +138,7 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
               Connect a folder
             </Button>
           )}
-          <p className="mt-1.5 text-[11.5px] leading-relaxed text-subtle">
+          <p className="mt-1.5 text-secondary leading-relaxed text-subtle">
             Optional. Lets you browse, edit, and analyze this project's files from the chat. Editing a file always asks before writing to disk.
           </p>
         </div>

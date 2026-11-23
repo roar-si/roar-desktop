@@ -34,35 +34,35 @@ export function ApprovalDialog() {
   return (
     <Modal onClose={deny} className="w-[min(680px,94vw)]" labelledBy="approval-title">
       <div className="flex items-center gap-2.5 border-b border-line px-5 py-3.5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-danger-soft text-danger">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-control bg-danger-soft text-danger">
           <ShieldAlert className="size-4" />
         </span>
         <div className="min-w-0">
-          <h2 id="approval-title" className="text-[14px] font-semibold">
+          <h2 id="approval-title" className="text-heading font-semibold">
             {browser ? 'Let the agent do this in the browser?' : 'Run this command?'}
           </h2>
-          <p className="text-[12px] text-subtle">{browser ? 'Roar flagged this browser action as sensitive. It happens only if you approve.' : 'Roar flagged it as destructive. It runs only if you approve.'}</p>
+          <p className="text-secondary text-subtle">{browser ? 'Roar flagged this browser action as sensitive. It happens only if you approve.' : 'Roar flagged it as destructive. It runs only if you approve.'}</p>
         </div>
       </div>
 
       <div className="flex flex-col gap-3 px-5 py-4">
         <div>
-          <p className="mb-1 flex items-center gap-1.5 text-[10.5px] font-medium tracking-wide text-subtle uppercase">
+          <p className="section-label mb-1 flex items-center gap-1.5">
             {browser ? <Globe className="size-3" /> : <Terminal className="size-3" />} {browser ? 'Action' : 'Command'}
           </p>
-          <pre className="selectable max-h-56 overflow-auto rounded-lg bg-[var(--code-bg)] px-3 py-2 font-mono text-[12.5px] leading-relaxed break-words whitespace-pre-wrap">
+          <pre className="selectable max-h-56 overflow-auto rounded-control bg-code-surface px-3 py-2 font-mono text-ui leading-relaxed break-words whitespace-pre-wrap">
             {request.command}
           </pre>
         </div>
-        <p className="selectable font-mono text-[11.5px] break-all text-subtle">
+        <p className="selectable font-mono text-secondary break-all text-subtle">
           {request.cwd}
           {request.shell ? `  ·  ${request.shell}` : ''}
         </p>
-        <div className="rounded-lg border border-danger/20 bg-danger-soft/50 px-3 py-2">
-          <p className="mb-1 flex items-center gap-1.5 text-[12px] font-medium text-danger">
+        <div className="rounded-control border border-danger/20 bg-danger-soft/50 px-3 py-2">
+          <p className="mb-1 flex items-center gap-1.5 text-secondary font-normal text-danger">
             <TriangleAlert className="size-3.5" /> What it could do
           </p>
-          <ul className="flex list-disc flex-col gap-0.5 pl-5 text-[12px] text-fg">
+          <ul className="flex list-disc flex-col gap-0.5 pl-5 text-secondary text-fg">
             {request.risks.map((risk) => (
               <li key={risk}>{risk}</li>
             ))}
@@ -71,7 +71,7 @@ export function ApprovalDialog() {
       </div>
 
       <div className="flex items-center justify-between gap-2 border-t border-line px-5 py-3.5">
-        <p className="text-[12px] text-subtle">
+        <p className="text-secondary text-subtle">
           {left > 0 ? `Declined automatically in ${left}s if unanswered.` : 'Declining automatically…'}
         </p>
         <div className="flex gap-2">
