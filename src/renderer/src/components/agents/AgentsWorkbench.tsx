@@ -126,7 +126,7 @@ function Tile({ index, session, count }: { index: number; session: string | null
       className={cn(
         '@container relative flex h-full min-h-0 min-w-0 flex-1 animate-fade-in flex-col overflow-hidden bg-bg transition-[border-color,background-color,box-shadow] duration-150 ease-ui',
         many && 'rounded-card border',
-        many && (focused ? 'border-focus shadow-focus' : 'border-line')
+        many && (focused ? 'border-line-strong' : 'border-line')
       )}
     >
       <header
@@ -301,6 +301,7 @@ export function AgentsWorkbench() {
   const reviewOpen = useLayout((layout) => layout.agents.reviewOpen)
   const reviewWidth = useLayout((layout) => layout.agents.reviewWidth)
   const focused = useLayout((layout) => layout.agents.focused)
+  const maximized = useLayout((layout) => layout.agents.maximized)
   const tileCount = useLayout((layout) => layout.agents.tiles.length)
   const activeId = useChat((state) => state.activeId)
   const reviewForced = useWorkbenchUi((state) => state.reviewForced)
@@ -329,49 +330,60 @@ export function AgentsWorkbench() {
   const floating = available > 0 && available < REVIEW_COMFORT_RESERVE + MIN_REVIEW
   const floatingWidth = Math.min(380, Math.max(MIN_REVIEW, Math.floor(available / 2)))
 
-  // With no session focused there is nothing to review. A narrow workbench
-  // keeps that empty review collapsed, so it cannot cover the draft screen's
-  // provider button; the rail and the shortcuts can still force it open.
-  const suppressed = floating && activeId === null && !reviewForced
+  // A narrow workbench collapses the review instead of covering the tiles, so
+  // panels give way in order and nothing overlaps. The rail and the shortcuts
+  // still force it open when the user asks for it.
+  const suppressed = floating && !reviewForced
   useLayoutEffect(() => {
     setReviewSuppressed(suppressed)
   }, [suppressed, setReviewSuppressed])
-  // A forced empty review belongs to the narrow, session-less workbench; once
-  // a session is focused or the review is docked, auto-collapse applies again.
+  // A forced floating review lasts while the workbench is narrow; once the
+  // review can dock again, the saved open flag decides.
   useEffect(() => {
-    if (reviewForced && (activeId !== null || !floating)) setReviewForced(false)
-  }, [activeId, floating, reviewForced, setReviewForced])
+    if (reviewForced && !floating) setReviewForced(false)
+  }, [floating, reviewForced, setReviewForced])
 
   // A floating review stops above the focused tile's composer, so the send
-  // button stays usable while the user reads the changes.
+  // button stays usable while the user reads the changes. The composer is
+  // replaced when a tile is maximized or its session changes, so look it up on
+  // every measurement instead of holding the first one: a detached node
+  // measures as zero and would push the review out of the workbench.
   useLayoutEffect(() => {
     const area = areaRef.current
     if (!area) return
-    const composer = area.querySelector<HTMLElement>('[data-testid="session-tile"][data-tile-focused="true"] [data-composer]')
-    if (!composer) {
-      setComposerInset(0)
-      return
-    }
+    let composer: HTMLElement | null = null
+    const findComposer = (): HTMLElement | null =>
+      area.querySelector<HTMLElement>('[data-testid="session-tile"][data-tile-focused="true"] [data-composer]')
     const update = (): void => {
+      const current = findComposer()
+      if (current !== composer) {
+        if (composer) observer.unobserve(composer)
+        composer = current
+        if (composer) observer.observe(composer)
+      }
+      if (!composer) {
+        setComposerInset(0)
+        return
+      }
       const areaRect = area.getBoundingClientRect()
       const composerRect = composer.getBoundingClientRect()
-      setComposerInset(Math.max(0, Math.round(areaRect.bottom - composerRect.top)))
+      const limit = Math.max(0, Math.round(areaRect.height) - 8)
+      setComposerInset(Math.min(limit, Math.max(0, Math.round(areaRect.bottom - composerRect.top))))
     }
-    update()
     const observer = new ResizeObserver(update)
     observer.observe(area)
-    observer.observe(composer)
+    update()
     return () => observer.disconnect()
-  }, [focused, tileCount, reviewOpen, activeId, hasModels])
+  }, [focused, tileCount, reviewOpen, activeId, hasModels, maximized])
 
   return (
     <div ref={areaRef} className="relative flex min-h-0 min-w-0 flex-1" data-testid="agents-workbench">
       <TileGrid />
       {reviewOpen && !suppressed ? (
         floating ? (
-          // A narrow workbench keeps the tiles whole; the review floats over them until closed.
+          // When the user asks for it in a narrow workbench, the review floats over the tiles rather than squeezing them.
           <div
-            className="absolute top-0 right-0 z-30 flex animate-panel-in flex-col border-l border-b border-line bg-surface shadow-pop"
+            className="absolute top-0 right-0 z-30 flex animate-panel-in flex-col border-l border-b border-line bg-bg shadow-pop"
             style={{ width: floatingWidth, bottom: composerInset > 0 ? composerInset + 8 : 0 }}
             onKeyDown={(event) => event.key === 'Escape' && workbench.toggleReview(false)}
           >
@@ -396,7 +408,7 @@ export function AgentsWorkbench() {
           </>
         )
       ) : (
-        <div className="flex shrink-0 flex-col items-center border-l border-line bg-surface px-1 py-1.5">
+        <div className="flex shrink-0 flex-col items-center border-l border-line bg-bg px-1 py-1.5">
           <IconButton label="Show review (Ctrl+Shift+R)" onClick={() => workbench.showReview()} data-testid="show-review">
             <PanelRight className="size-3.5" />
           </IconButton>

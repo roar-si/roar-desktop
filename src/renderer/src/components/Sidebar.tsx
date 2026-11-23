@@ -1,4 +1,4 @@
-import { ChevronRight, Download, Ellipsis, FileText, FolderOpen, FolderPlus, Moon, Pencil, Pin, PinOff, Plus, Search, Settings, SquarePen, Sun, Trash, X } from 'lucide-react'
+import { ChevronRight, Download, Ellipsis, FileText, FolderOpen, FolderPlus, Keyboard, Moon, Pencil, Pin, PinOff, Plus, Search, Settings, SquarePen, Sun, Trash, X } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Accent, ConversationMeta, Project, SearchHit } from '@shared/schemas'
 import { api, cn, errorMessage, groupByRecency, logError, relativeTime } from '@/lib/utils'
@@ -10,7 +10,7 @@ import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
 import { SESSION_MIME } from './agents/AgentsWorkbench'
 import { Explorer } from './editor/Explorer'
 import { SessionStatusMark, describeState, needsReader, sessionStateOf, useSessionState } from './SessionStatus'
-import { IconButton, Kbd, MenuItem, Popover, Resizer, useDragSize, useMediaQuery, useWindowWidth } from './ui'
+import { IconButton, MenuItem, Popover, Resizer, useDragSize, useMediaQuery, useWindowWidth } from './ui'
 
 const PROJECT_COLOR: Record<Accent, string> = {
   amber: 'var(--project-amber)',
@@ -217,7 +217,7 @@ const SessionRow = memo(function SessionRow({ meta, depth = 0 }: { meta: Convers
         'group/item relative flex h-7 cursor-pointer items-center gap-2 rounded-control pr-1 text-ui transition-colors duration-150 ease-ui',
         active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
       )}
-      style={{ paddingLeft: `${10 + depth * 12}px` }}
+      style={{ paddingLeft: `${8 + depth * 12}px` }}
     >
       {shown ? <span className="absolute top-1.5 bottom-1.5 left-0.5 w-0.5 rounded-full bg-accent/70" aria-hidden="true" /> : null}
       <span className="min-w-0 flex-1 truncate" dir="auto">
@@ -253,7 +253,7 @@ function SectionHeader({ children, actions, open, onToggle, count }: { children:
 
 function SmallAction({ label, onClick, children, testId }: { label: string; onClick: () => void; children: ReactNode; testId?: string }) {
   return (
-    <button type="button" aria-label={label} title={label} onClick={onClick} data-testid={testId} className="flex size-6 items-center justify-center rounded-control text-subtle transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg">
+    <button type="button" aria-label={label} title={label} onClick={onClick} data-testid={testId} className="flex size-6 items-center justify-center rounded-control text-subtle transition-colors duration-150 ease-ui hover:bg-active hover:text-fg">
       {children}
     </button>
   )
@@ -303,7 +303,7 @@ function ProjectGroup({ project, metas, expanded, onToggle }: { project: Project
       </div>
       {expanded ? (
         metas.length > 0 ? (
-          <div className="flex animate-fade-in flex-col gap-px">
+          <div className="flex animate-fade-in flex-col gap-1">
             {metas.map((meta) => (
               <SessionRow key={meta.id} meta={meta} depth={1} />
             ))}
@@ -328,7 +328,7 @@ function NeedsYou({ metas }: { metas: ConversationMeta[] }) {
   return (
     <section className="mb-2 animate-fade-in" aria-label="Needs you" data-testid="needs-you">
       <SectionHeader count={waiting.length}>Needs you</SectionHeader>
-      <div className="flex flex-col gap-px">
+      <div className="flex flex-col gap-1">
         {waiting.map((meta) => (
           <SessionRow key={meta.id} meta={meta} />
         ))}
@@ -448,11 +448,11 @@ function Sessions() {
             workbench.set('agents')
           }}
           data-testid="new-chat"
-          className="flex h-7 items-center gap-2.5 rounded-control px-2.5 text-ui font-normal text-fg transition-colors duration-150 ease-ui hover:bg-hover"
+          className="group flex h-7 items-center gap-2.5 rounded-control px-2.5 text-ui font-normal text-fg transition-colors duration-150 ease-ui hover:bg-hover"
         >
           <SquarePen className="size-4 text-icon" />
           <span className="flex-1 text-left">New session</span>
-          <Kbd>Ctrl N</Kbd>
+          <span className="shrink-0 text-meta text-subtle tabular-nums opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100">Ctrl N</span>
         </button>
         {target ? (
           <div className="flex items-center gap-1.5 rounded-control bg-hover px-2.5 py-1 text-secondary text-muted" data-testid="session-target">
@@ -475,7 +475,7 @@ function Sessions() {
             aria-label="Search sessions"
             spellCheck={false}
             data-testid="sidebar-search"
-            className="selectable h-7 w-full rounded-control border border-line bg-control pr-8 pl-8 text-ui placeholder:text-subtle focus:border-focus"
+            className="selectable h-7 w-full rounded-control border border-transparent bg-transparent pr-8 pl-8 text-ui placeholder:text-subtle transition-colors duration-150 ease-ui hover:bg-hover focus:border-focus"
           />
           {searching ? (
             <button
@@ -535,7 +535,7 @@ function Sessions() {
                     {group.label}
                   </SectionHeader>
                   {collapsed[`g:${group.label}`] ? null : (
-                    <div className="flex animate-fade-in flex-col gap-px">
+                    <div className="flex animate-fade-in flex-col gap-1">
                       {group.items.map((meta) => (
                         <SessionRow key={meta.id} meta={meta} />
                       ))}
@@ -579,22 +579,20 @@ export function Sidebar() {
     <>
       <aside className="flex h-full shrink-0 animate-sidebar-in flex-col bg-surface" style={{ width: size.value }} data-testid="sidebar" aria-label={mode === 'agents' ? 'Sessions' : 'Explorer'}>
         <div className="flex min-h-0 flex-1 flex-col pt-2">{mode === 'agents' ? <Sessions /> : <Explorer />}</div>
-        <div className="flex items-center gap-1 border-t border-line p-1.5">
-          <button
-            type="button"
-            onClick={() => openSettings('general')}
-            data-testid="open-settings"
-            className="flex h-7 flex-1 items-center gap-2.5 rounded-control px-2.5 text-ui text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
-          >
-            <Settings className="size-4" />
-            <span className="flex-1 text-left">Settings</span>
-            <Kbd>Ctrl ,</Kbd>
-          </button>
-          <IconButton label={dark ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => void updateSettings({ theme: dark ? 'light' : 'dark' })}>
-            <span key={dark ? 'sun' : 'moon'} className="flex animate-icon-in">
-              {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
-            </span>
-          </IconButton>
+        <div className="border-t border-line p-2">
+          <div className="flex h-8 items-center justify-end gap-1.5 px-1">
+            <IconButton label="Settings (Ctrl ,)" onClick={() => openSettings('general')} data-testid="open-settings">
+              <Settings className="size-4" />
+            </IconButton>
+            <IconButton label="Keyboard shortcuts" onClick={() => openSettings('about')} data-testid="open-shortcuts">
+              <Keyboard className="size-4" />
+            </IconButton>
+            <IconButton label={dark ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => void updateSettings({ theme: dark ? 'light' : 'dark' })} data-testid="toggle-theme">
+              <span key={dark ? 'sun' : 'moon'} className="flex animate-icon-in">
+                {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+              </span>
+            </IconButton>
+          </div>
         </div>
       </aside>
       <Resizer
@@ -607,7 +605,7 @@ export function Sidebar() {
         onDrag={(delta) => size.drag(delta)}
         onCommit={size.commit}
         onStep={(direction) => size.step(size.value + direction * 16)}
-        onReset={() => size.step(272)}
+        onReset={() => size.step(260)}
       />
     </>
   )

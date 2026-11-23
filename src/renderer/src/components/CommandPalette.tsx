@@ -28,7 +28,7 @@ import { api, cn, errorMessage, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { useWorkspace } from '@/store/workspace'
-import { useReviewVisible, workbench } from '@/store/workbench'
+import { useAgentVisible, useReviewVisible, workbench } from '@/store/workbench'
 import { browserPane } from '@/store/browser'
 import { Kbd, Modal } from './ui'
 
@@ -58,6 +58,7 @@ function Palette() {
   // Labels such as "Hide the review pane" follow the arrangement.
   const layoutKey = useApp((state) => state.settings.layout)
   const reviewVisible = useReviewVisible()
+  const agentVisible = useAgentVisible()
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<SearchHit[]>([])
   const [searchError, setSearchError] = useState<string | null>(null)
@@ -102,7 +103,7 @@ function Palette() {
       { id: 'new', label: 'New session', hint: 'Ctrl N', icon: <SquarePen className="size-4" />, section: 'Actions', run: () => {
         // As Ctrl+N: the new session must be visible wherever it starts.
         chat.newChat()
-        if (layout.workbench === 'editor') workbench.toggleAgentPane(true)
+        if (layout.workbench === 'editor') workbench.showAgent()
       } },
       { id: 'split', label: 'New session beside the focused one', hint: 'Ctrl \\', icon: <Columns2 className="size-4" />, section: 'Actions', run: () => {
         workbench.set('agents')
@@ -120,9 +121,9 @@ function Palette() {
         workbench.set('agents')
         workbench.toggleReviewVisible()
       } },
-      { id: 'agent-pane', label: layout.editor.agentOpen ? 'Hide the agent beside the editor' : 'Show the agent beside the editor', icon: <PanelRight className="size-4" />, section: 'Actions', run: () => {
+      { id: 'agent-pane', label: agentVisible ? 'Hide the agent beside the editor' : 'Show the agent beside the editor', icon: <PanelRight className="size-4" />, section: 'Actions', run: () => {
         workbench.set('editor')
-        workbench.toggleAgentPane()
+        workbench.toggleAgentVisible()
       } },
       { id: 'maximize', label: layout.agents.maximized ? 'Restore all tiles' : 'Maximize the focused tile', hint: 'Ctrl Shift Enter', icon: <Maximize2 className="size-4" />, section: 'Actions', run: workbench.toggleMaximize },
       { id: 'split-editor', label: 'Split the editor', icon: <Columns2 className="size-4" />, section: 'Actions', run: () => {
@@ -205,7 +206,7 @@ function Palette() {
           }))
     return [...filtered, ...chats]
     // `theme` keeps the theme label current.
-  }, [query, hits, metas, personas, theme, layoutKey, reviewVisible])
+  }, [query, hits, metas, personas, theme, layoutKey, reviewVisible, agentVisible])
 
   useEffect(() => setCursor(0), [query, hits])
   useEffect(() => {

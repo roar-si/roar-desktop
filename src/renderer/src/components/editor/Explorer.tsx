@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import type { CodebaseSearchHit } from '@shared/schemas'
 import { cn } from '@/lib/utils'
 import { useWorkspace } from '@/store/workspace'
-import { IconButton, MenuItem, Popover, Spinner } from '../ui'
+import { Button, IconButton, MenuItem, Popover, Spinner } from '../ui'
 import { FileTree } from '../workspace/FileTree'
 import { IndexStatusButton } from '../workspace/IndexStatus'
 
@@ -125,22 +125,13 @@ export function Explorer() {
 
   if (!activeRootId) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center" data-testid="files-panel">
-        <span className="flex size-11 items-center justify-center rounded-card bg-hover text-icon">
-          <FolderTree className="size-5" />
-        </span>
-        <div>
-          <p className="text-ui font-normal">No folder open</p>
-          <p className="mt-1 text-secondary leading-relaxed text-muted">Open a folder to browse, edit, search and analyze its files.</p>
-        </div>
-        <button
-          type="button"
-          onClick={() => void pickRoot()}
-          className="flex h-7 items-center gap-2 rounded-control bg-fg px-3 text-ui font-normal text-bg transition-colors duration-150 ease-ui hover:bg-fg/90"
-          data-testid="open-folder"
-        >
-          <FolderPlus className="size-4" /> Open a folder
-        </button>
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center" data-testid="files-panel">
+        <FolderTree className="size-5 text-subtle" />
+        <p className="text-ui font-normal">No folder open</p>
+        <p className="max-w-64 text-secondary leading-relaxed text-muted">Open a folder to browse, edit, search and analyze its files.</p>
+        <Button variant="secondary" size="sm" className="mt-1" icon={<FolderPlus className="size-4" />} onClick={() => void pickRoot()} data-testid="open-folder">
+          Open a folder
+        </Button>
       </div>
     )
   }
@@ -149,7 +140,7 @@ export function Explorer() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="files-panel">
-      <div className="flex items-center gap-0.5 px-1.5 pb-1.5">
+      <div className="flex h-9 shrink-0 items-center gap-0.5 px-2">
         <div className="flex min-w-0 flex-1 [&>span]:min-w-0 [&>span]:flex-1">
           <RootSwitcher />
         </div>
@@ -167,7 +158,7 @@ export function Explorer() {
         </IconButton>
       </div>
       <div className="relative px-2 pb-1.5">
-        <Search className="pointer-events-none absolute top-1/2 left-4.5 size-3.5 -translate-y-[60%] text-subtle" />
+        <Search className="pointer-events-none absolute top-1/2 left-4.5 size-3.5 -translate-y-1/2 text-subtle" />
         <input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
@@ -176,9 +167,9 @@ export function Explorer() {
           aria-label="Search in folder"
           spellCheck={false}
           data-testid="folder-search"
-          className="selectable h-8 w-full rounded-control border border-transparent bg-control pr-[7.5rem] pl-8 text-ui placeholder:text-subtle transition-colors duration-150 ease-ui focus:border-focus"
+          className="selectable h-7 w-full rounded-control border border-transparent bg-transparent pr-[7.5rem] pl-8 text-ui placeholder:text-subtle transition-colors duration-150 ease-ui hover:bg-hover focus:border-focus"
         />
-        <div className="absolute top-1/2 right-3.5 flex -translate-y-[60%] items-center gap-0.5">
+        <div className="absolute top-1/2 right-3.5 flex -translate-y-1/2 items-center gap-0.5">
           {searching ? (
             <button type="button" aria-label="Clear search" onClick={() => setQuery('')} className="relative flex size-5 items-center justify-center rounded-control text-subtle transition-colors duration-150 ease-ui after:absolute after:-inset-0.5 after:content-[''] hover:text-fg">
               <X className="size-3.5" />

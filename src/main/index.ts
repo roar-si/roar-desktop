@@ -23,7 +23,7 @@ import { WorkspaceManager } from './workspace'
 const isDev = !app.isPackaged && process.env['ELECTRON_RENDERER_URL'] !== undefined
 /** Test-only entry point: exercise the network stack, print a report, exit. */
 const NETWORK_SELFCHECK = process.env['ROAR_NETWORK_SELFCHECK'] === '1'
-const TITLE_BAR_HEIGHT = 40
+const TITLE_BAR_HEIGHT = 36
 // Native chrome mirrors the renderer's semantic theme tokens before CSS loads.
 const BACKGROUND = { dark: '#141414', light: '#fcfcfc' }
 const SYMBOL = { dark: '#a1a1a1', light: '#666666' }
@@ -134,7 +134,7 @@ function createWindow(store: ConfigStore): BrowserWindow {
     backgroundColor: BACKGROUND[initial],
     titleBarStyle: 'hidden',
     ...(process.platform === 'darwin'
-      ? { trafficLightPosition: { x: 14, y: 12 } }
+      ? { trafficLightPosition: { x: 14, y: 11 } }
       : { titleBarOverlay: { color: '#00000000', symbolColor: SYMBOL[initial], height: TITLE_BAR_HEIGHT } }),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),

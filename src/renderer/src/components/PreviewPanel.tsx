@@ -65,7 +65,7 @@ export function PreviewPanel() {
   if (floating) {
     return (
       <aside
-        className="absolute inset-y-0 right-0 z-30 flex animate-panel-in flex-col border-l border-line bg-surface shadow-pop"
+        className="absolute inset-y-0 right-0 z-30 flex animate-panel-in flex-col border-l border-line bg-bg shadow-pop"
         style={{ width: floatingWidth }}
         aria-label="Preview"
       >
@@ -87,7 +87,7 @@ export function PreviewPanel() {
         onCommit={size.commit}
         onStep={(direction) => size.step(width - direction * 24)}
       />
-      <aside className="flex h-full shrink-0 animate-panel-in flex-col bg-surface" style={{ width }} aria-label="Preview">
+      <aside className="flex h-full shrink-0 animate-panel-in flex-col bg-bg" style={{ width }} aria-label="Preview">
         {content}
       </aside>
     </>

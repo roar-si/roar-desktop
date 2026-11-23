@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 're
 import { cn, formatBytes } from '@/lib/utils'
 import { useChat } from '@/store/chat'
 import { isDirty, tabId, useWorkspace, type EditorDoc, type TabRef } from '@/store/workspace'
-import { useLayout, workbench } from '@/store/workbench'
+import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
 import { SessionView } from '../SessionView'
 import { Button, IconButton, Resizer, useDragSize } from '../ui'
 import { AnalysisView } from '../workspace/AnalysisView'
@@ -27,7 +27,7 @@ function TabIcon({ tab }: { tab: TabRef }) {
   return <FileCode className="size-3.5 shrink-0 text-subtle" />
 }
 
-function Tab({ group, index, tab, active, focusedGroup }: { group: number; index: number; tab: TabRef; active: boolean; focusedGroup: boolean }) {
+function Tab({ group, index, tab, active }: { group: number; index: number; tab: TabRef; active: boolean }) {
   const activateTab = useWorkspace((state) => state.activateTab)
   const closeTab = useWorkspace((state) => state.closeTab)
   const moveTab = useWorkspace((state) => state.moveTab)
@@ -88,7 +88,6 @@ function Tab({ group, index, tab, active, focusedGroup }: { group: number; index
         over && 'shadow-diff'
       )}
     >
-      {active ? <span className={cn('absolute inset-x-0 top-0 h-px origin-left animate-tab-line', focusedGroup ? 'bg-accent' : 'bg-line-strong')} /> : null}
       <TabIcon tab={tab} />
       <span className="min-w-0 truncate">
         <TabLabel tab={tab} />
@@ -158,18 +157,14 @@ function FileActions({ doc }: { doc: EditorDoc }) {
 function Unreadable({ doc }: { doc: EditorDoc }) {
   const analyzeFile = useWorkspace((state) => state.analyzeFile)
   return (
-    <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-      <span className="flex size-11 items-center justify-center rounded-card bg-hover text-subtle">
-        <FileX className="size-5" />
-      </span>
-      <div>
-        <p className="text-ui font-normal">{doc.truncated ? 'This file is too large to edit here' : 'This is a binary file'}</p>
-        <p className="mt-1 text-secondary text-muted">
-          {formatBytes(doc.size)}
-          {doc.truncated ? ' · open it in an external editor to change it' : ' · it cannot be edited as text'}
-        </p>
-      </div>
-      <Button size="sm" icon={<ScanSearch className="size-3.5" />} onClick={() => void analyzeFile(doc.rootId, doc.path)}>
+    <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+      <FileX className="size-5 text-subtle" />
+      <p className="text-ui font-normal">{doc.truncated ? 'This file is too large to edit here' : 'This is a binary file'}</p>
+      <p className="max-w-72 text-secondary leading-relaxed text-muted">
+        {formatBytes(doc.size)}
+        {doc.truncated ? ' · open it in an external editor to change it' : ' · it cannot be edited as text'}
+      </p>
+      <Button size="sm" className="mt-1" icon={<ScanSearch className="size-3.5" />} onClick={() => void analyzeFile(doc.rootId, doc.path)}>
         Analyze statically
       </Button>
     </div>
@@ -224,7 +219,7 @@ function Group({ index, count }: { index: number; count: number }) {
           }}
         >
           {group.tabs.map((item, at) => (
-            <Tab key={tabId(item)} group={index} index={at} tab={item} active={at === group.active} focusedGroup={focused && count > 1} />
+            <Tab key={tabId(item)} group={index} index={at} tab={item} active={at === group.active} />
           ))}
         </div>
         <div className="flex shrink-0 items-center gap-0.5 px-1.5">
@@ -253,10 +248,10 @@ function Group({ index, count }: { index: number; count: number }) {
         }}
       >
         {!tab ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-ui text-subtle">
-            <FileCode className="size-6" />
-            <p>{count > 1 ? 'Drag a tab here, or open a file while this group is focused.' : 'Open a file from the Explorer.'}</p>
-            <p className="text-meta">Ctrl+S saves · Ctrl+F finds · Ctrl+L sends a selection to the agent</p>
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+            <FileCode className="size-5 text-subtle" />
+            <p className="text-ui font-normal">{count > 1 ? 'Drag a tab here, or open a file while this group is focused.' : 'Open a file from the Explorer.'}</p>
+            <p className="text-secondary text-muted">Ctrl+S saves · Ctrl+F finds · Ctrl+L sends a selection to the agent</p>
           </div>
         ) : tab.kind === 'analysis' ? (
           <AnalysisView />
@@ -296,7 +291,7 @@ function AgentPane() {
   const newChat = useChat((state) => state.newChat)
   return (
     <aside className="@container flex h-full min-w-0 flex-col bg-bg" aria-label="Agent" data-testid="agent-pane">
-      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line bg-surface pr-1 pl-3">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line bg-bg pr-1 pl-3">
         <span className="text-secondary font-normal">Agent</span>
         <span className="min-w-0 flex-1 truncate text-secondary text-subtle" dir="auto" title={title}>
           {session ? `· ${title || 'Untitled session'}` : '· new session'}
@@ -322,6 +317,9 @@ export function EditorWorkbench() {
   const agentOpen = useLayout((layout) => layout.editor.agentOpen)
   const agentWidth = useLayout((layout) => layout.editor.agentWidth)
   const groupRatio = useLayout((layout) => layout.editor.groupRatio)
+  const agentForced = useWorkbenchUi((state) => state.agentForced)
+  const setAgentSuppressed = useWorkbenchUi((state) => state.setAgentSuppressed)
+  const setAgentForced = useWorkbenchUi((state) => state.setAgentForced)
   const areaRef = useRef<HTMLDivElement>(null)
   const workbenchRef = useRef<HTMLDivElement>(null)
   const [available, setAvailable] = useState(0)
@@ -347,6 +345,15 @@ export function EditorWorkbench() {
   const width = available > 0 ? clampAgent(agent.value, available, groups) : agent.value
   const floating = available > 0 && available < groupNeed(groups) + GROUP_DIVIDER + MIN_AGENT
   const floatingWidth = Math.min(420, Math.max(MIN_AGENT, Math.floor(available / 2)))
+  // A narrow editor collapses the agent to its rail rather than covering an
+  // editor group. The rail, Ctrl+L and the title bar force it open when asked.
+  const suppressed = floating && !agentForced
+  useLayoutEffect(() => {
+    setAgentSuppressed(suppressed)
+  }, [suppressed, setAgentSuppressed])
+  useEffect(() => {
+    if (agentForced && !floating) setAgentForced(false)
+  }, [agentForced, floating, setAgentForced])
 
   return (
     <div ref={workbenchRef} className="relative flex min-h-0 min-w-0 flex-1" data-testid="editor-workbench">
@@ -374,35 +381,37 @@ export function EditorWorkbench() {
           </>
         ) : null}
       </div>
-      {agentOpen && floating ? (
-        // A narrow workbench keeps the editor whole; the agent floats over it until closed.
-        <div
-          className="absolute inset-y-0 right-0 z-30 flex animate-panel-in flex-col border-l border-line bg-bg shadow-pop"
-          style={{ width: floatingWidth }}
-        >
-          <AgentPane />
-        </div>
-      ) : agentOpen ? (
-        <>
-          <Resizer
-            orientation="vertical"
-            label="Resize agent"
-            value={width}
-            min={MIN_AGENT}
-            max={available > 0 ? Math.max(MIN_AGENT, available - (groupNeed(groups) + GROUP_DIVIDER)) : 960}
-            className="border-l border-line"
-            onDrag={(delta) => agent.drag(delta, -1)}
-            onCommit={agent.commit}
-            onStep={(direction) => agent.step(width - direction * 24)}
-            onReset={() => agent.step(420)}
-          />
-          <div className="flex min-h-0 shrink-0 animate-panel-in flex-col" style={{ width }}>
+      {agentOpen && !suppressed ? (
+        floating ? (
+          // When the user asks for it in a narrow editor, the agent floats over the groups rather than squeezing them.
+          <div
+            className="absolute inset-y-0 right-0 z-30 flex animate-panel-in flex-col border-l border-line bg-bg shadow-pop"
+            style={{ width: floatingWidth }}
+          >
             <AgentPane />
           </div>
-        </>
+        ) : (
+          <>
+            <Resizer
+              orientation="vertical"
+              label="Resize agent"
+              value={width}
+              min={MIN_AGENT}
+              max={available > 0 ? Math.max(MIN_AGENT, available - (groupNeed(groups) + GROUP_DIVIDER)) : 960}
+              className="border-l border-line"
+              onDrag={(delta) => agent.drag(delta, -1)}
+              onCommit={agent.commit}
+              onStep={(direction) => agent.step(width - direction * 24)}
+              onReset={() => agent.step(420)}
+            />
+            <div className="flex min-h-0 shrink-0 animate-panel-in flex-col" style={{ width }}>
+              <AgentPane />
+            </div>
+          </>
+        )
       ) : (
-        <div className="flex shrink-0 flex-col items-center border-l border-line bg-surface px-1 py-1.5">
-          <IconButton label="Show agent (Ctrl+L)" onClick={() => workbench.toggleAgentPane(true)} data-testid="show-agent">
+        <div className="flex shrink-0 flex-col items-center border-l border-line bg-bg px-1 py-1.5">
+          <IconButton label="Show agent (Ctrl+L)" onClick={() => workbench.showAgent()} data-testid="show-agent">
             <PanelRight className="size-3.5" />
           </IconButton>
         </div>

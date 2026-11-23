@@ -81,7 +81,7 @@ function handleShortcut(event: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'altK
   }
   if (key === 'n' && !shift) {
     useChat.getState().newChat()
-    if (mode === 'editor') workbench.toggleAgentPane(true)
+    if (mode === 'editor') workbench.showAgent()
     return true
   }
   if (key === 'b' && shift) {
@@ -95,7 +95,7 @@ function handleShortcut(event: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'altK
   }
   if (key === 'l' && !shift && mode === 'editor') {
     // A selection in the editor was already quoted by the editor's own Ctrl+L.
-    workbench.toggleAgentPane()
+    workbench.toggleAgentVisible()
     return true
   }
   if (key === '\\' && !shift) {
@@ -162,7 +162,7 @@ function useShortcuts(): void {
       if (command === 'new-chat') {
         useApp.getState().closeSettings()
         useChat.getState().newChat()
-        if (useApp.getState().settings.layout.workbench === 'editor') workbench.toggleAgentPane(true)
+        if (useApp.getState().settings.layout.workbench === 'editor') workbench.showAgent()
       } else if (command === 'settings') {
         useApp.getState().openSettings('general')
       }

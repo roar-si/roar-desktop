@@ -164,6 +164,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
   const stop = useChat((state) => state.stop)
   const updateConfig = useChat((state) => state.updateConfig)
   const sendOnEnter = useApp((state) => state.settings.sendOnEnter)
+  const fontScale = useApp((state) => state.settings.fontScale)
   const providers = useApp((state) => state.providers)
   const toast = useApp((state) => state.toast)
   const config = useSessionConfig(session)
@@ -179,6 +180,30 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
   }, [])
 
   useEffect(resize, [text, resize])
+  // A font-size change reflows wrapped text without changing the textarea's
+  // border-box width, so the width observer cannot see it. Measure on the next
+  // frame, after the app has applied the new scale to the document.
+  useEffect(() => {
+    const frame = requestAnimationFrame(resize)
+    return () => cancelAnimationFrame(frame)
+  }, [fontScale, resize])
+  // The textarea is re-created when the panes around it change. Re-measure when
+  // its width changes, so a measurement taken at zero width does not leave an
+  // empty composer at the height cap. The border-box width ignores the
+  // textarea's own scrollbar, which would otherwise feed back into the resize.
+  useEffect(() => {
+    const input = inputRef.current
+    if (!input) return
+    let width = input.offsetWidth
+    const observer = new ResizeObserver(() => {
+      if (input.offsetWidth === width) return
+      width = input.offsetWidth
+      resize()
+    })
+    observer.observe(input)
+    resize()
+    return () => observer.disconnect()
+  }, [resize])
   useEffect(() => {
     if (autoFocus) inputRef.current?.focus()
   }, [key, autoFocus])

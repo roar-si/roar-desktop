@@ -14,16 +14,25 @@ interface WorkbenchUi {
   scrollRequest: { session: string; callId: string; tick: number } | null
   /**
    * The review is open but not on screen: the workbench is too narrow to dock
-   * it and no session is focused, so there is nothing to review. The rail's
+   * it, so it collapses to the rail instead of covering the tiles. The rail's
    * Show review button, Ctrl+Shift+R and the title bar force it back open.
    */
   reviewSuppressed: boolean
-  /** The user explicitly asked for the otherwise-empty floating review. */
+  /** The user explicitly asked for the floating review in a narrow workbench. */
   reviewForced: boolean
+  /**
+   * The agent pane is open but not on screen: the editor is too narrow to dock
+   * it, so it collapses to the rail instead of covering the editor groups.
+   */
+  agentSuppressed: boolean
+  /** The user explicitly asked for the floating agent in a narrow editor. */
+  agentForced: boolean
   setDrag(drag: DragItem): void
   scrollToCall(session: string, callId: string): void
   setReviewSuppressed(suppressed: boolean): void
   setReviewForced(forced: boolean): void
+  setAgentSuppressed(suppressed: boolean): void
+  setAgentForced(forced: boolean): void
 }
 
 /** Short-lived interaction state; nothing here is saved. */
@@ -32,6 +41,8 @@ export const useWorkbenchUi = create<WorkbenchUi>((set) => ({
   scrollRequest: null,
   reviewSuppressed: false,
   reviewForced: false,
+  agentSuppressed: false,
+  agentForced: false,
   setDrag(drag) {
     set({ drag })
   },
@@ -43,6 +54,12 @@ export const useWorkbenchUi = create<WorkbenchUi>((set) => ({
   },
   setReviewForced(reviewForced) {
     set({ reviewForced })
+  },
+  setAgentSuppressed(agentSuppressed) {
+    set({ agentSuppressed })
+  },
+  setAgentForced(agentForced) {
+    set({ agentForced })
   }
 }))
 
@@ -50,11 +67,18 @@ export function useLayout<T>(select: (layout: Layout) => T): T {
   return useApp((state) => select(state.settings.layout))
 }
 
-/** Whether the review is actually on screen, including the narrow empty workbench. */
+/** Whether the review is actually on screen, including the narrow workbench. */
 export function useReviewVisible(): boolean {
   const reviewOpen = useLayout((layout) => layout.agents.reviewOpen)
   const suppressed = useWorkbenchUi((state) => state.reviewSuppressed)
   return reviewOpen && !suppressed
+}
+
+/** Whether the editor's agent pane is actually on screen. */
+export function useAgentVisible(): boolean {
+  const agentOpen = useLayout((layout) => layout.editor.agentOpen)
+  const suppressed = useWorkbenchUi((state) => state.agentSuppressed)
+  return agentOpen && !suppressed
 }
 
 function changeTiles(change: (tiles: TileLayout) => TileLayout): void {
@@ -149,7 +173,24 @@ export const workbench = {
     useApp.getState().updateLayout((layout) => ({ ...layout, agents: { ...layout.agents, reviewWidth: Math.round(width) } }))
   },
   toggleAgentPane(open?: boolean): void {
-    useApp.getState().updateLayout((layout) => ({ ...layout, editor: { ...layout.editor, agentOpen: open ?? !layout.editor.agentOpen } }))
+    const next = open ?? !useApp.getState().settings.layout.editor.agentOpen
+    useApp.getState().updateLayout((layout) => (layout.editor.agentOpen === next ? layout : { ...layout, editor: { ...layout.editor, agentOpen: next } }))
+  },
+  /** Opens the agent pane, including a floating one the narrow editor would keep collapsed. */
+  showAgent(): void {
+    const ui = useWorkbenchUi.getState()
+    if (ui.agentSuppressed) ui.setAgentForced(true)
+    workbench.toggleAgentPane(true)
+  },
+  /** Toggles the agent pane as the user sees it, not just the saved open flag. */
+  toggleAgentVisible(): void {
+    const ui = useWorkbenchUi.getState()
+    if (useApp.getState().settings.layout.editor.agentOpen && !ui.agentSuppressed) {
+      workbench.toggleAgentPane(false)
+      return
+    }
+    if (ui.agentSuppressed) ui.setAgentForced(true)
+    workbench.toggleAgentPane(true)
   },
   setAgentWidth(width: number): void {
     useApp.getState().updateLayout((layout) => ({ ...layout, editor: { ...layout.editor, agentWidth: Math.round(width) } }))

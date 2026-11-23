@@ -538,7 +538,7 @@ const ratio = z.number().min(0.15).max(0.85)
  */
 export const layoutSchema = z.object({
   workbench: workbenchSchema.catch('agents'),
-  sidebarWidth: z.number().int().min(200).max(480).catch(272),
+  sidebarWidth: z.number().int().min(200).max(480).catch(260),
   agents: z
     .object({
       /** The session in each tile, left to right then top to bottom; null is the new-session draft. */

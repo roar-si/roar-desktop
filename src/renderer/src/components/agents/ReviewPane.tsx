@@ -30,7 +30,7 @@ function walkRows(event: KeyboardEvent<HTMLDivElement>): void {
 function Empty({ icon, title, body }: { icon: ReactNode; title: string; body: string }) {
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 py-10 text-center">
-      <span className="flex size-10 items-center justify-center rounded-card bg-hover text-subtle">{icon}</span>
+      <span className="text-subtle">{icon}</span>
       <p className="text-ui font-normal">{title}</p>
       <p className="max-w-64 text-secondary leading-relaxed text-muted">{body}</p>
     </div>
@@ -68,7 +68,7 @@ function Changes({ session }: { session: string }) {
             const pending = turn.files.filter(isPending).length
             return (
               <section key={turn.messageId} className="mb-3" aria-label={`Turn ${turn.turn}`}>
-                <div className="sticky top-0 z-[1] flex items-center gap-1.5 bg-surface px-1 pt-1 pb-1.5">
+                <div className="sticky top-0 z-[1] flex items-center gap-1.5 bg-bg px-1 pt-1 pb-1.5">
                   <h3 className="section-label">Turn {turn.turn}</h3>
                   <span className="text-meta text-subtle">
                     · {turn.files.length} file{turn.files.length === 1 ? '' : 's'}
@@ -221,8 +221,8 @@ export function ReviewPane() {
   const [tab, setTab] = useState<Tab>('changes')
 
   return (
-    <aside className="flex h-full min-w-0 flex-col bg-surface" aria-label="Review" data-testid="review-pane">
-      <div className="flex h-10 shrink-0 items-center gap-0.5 border-b border-line pr-1.5 pl-2">
+    <aside className="flex h-full min-w-0 flex-col bg-bg" aria-label="Review" data-testid="review-pane">
+      <div className="flex h-9 shrink-0 items-center gap-0.5 border-b border-line pr-1 pl-2">
         <div
           role="tablist"
           aria-label="Review views"
@@ -247,10 +247,10 @@ export function ReviewPane() {
               tabIndex={tab === id ? 0 : -1}
               onClick={() => setTab(id)}
               data-testid={`review-tab-${id}`}
-              className={cn('flex h-7 items-center gap-1.5 rounded-control px-2.5 text-ui transition-colors duration-150 ease-ui', tab === id ? 'bg-active font-normal text-fg' : 'text-muted hover:text-fg')}
+              className={cn('flex h-7 items-center gap-1.5 rounded-control px-2 text-ui transition-colors duration-150 ease-ui', tab === id ? 'bg-active font-normal text-fg' : 'text-muted hover:bg-hover hover:text-fg')}
             >
               {id === 'changes' ? 'Changes' : 'Activity'}
-              {id === 'changes' && pending > 0 ? <span className="rounded-full bg-raised px-1.5 text-meta leading-4 font-normal text-fg tabular-nums animate-status-in">{pending}</span> : null}
+              {id === 'changes' && pending > 0 ? <span className="rounded-full bg-control px-1.5 text-meta leading-4 font-normal text-fg tabular-nums animate-status-in">{pending}</span> : null}
               {id === 'activity' && running ? <span className="size-1.5 animate-pulse rounded-full bg-subtle" /> : null}
             </button>
           ))}

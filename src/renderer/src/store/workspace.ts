@@ -18,6 +18,7 @@ import { api, errorMessage, logError } from '@/lib/utils'
 import { useApp } from './app'
 import { useChat } from './chat'
 import { composerKey, useComposer } from './composer'
+import { workbench } from './workbench'
 
 /** `text`: an exact substring search of the files; `codebase`: hybrid search of the workspace index. */
 export type SearchMode = 'text' | 'codebase'
@@ -689,6 +690,8 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
         }
         composer.setAttachments(target, [...current, attachment])
         composer.focus(target)
+        // The agent pane must be visible for the attachment to be seen and sent.
+        workbench.showAgent()
         useApp.getState().toast('success', `Added ${attachment.name} to the session.`)
       } catch (error) {
         logError('workspace.addFileToChat', error)
@@ -707,7 +710,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
       useComposer.getState().append(target, quote)
       useComposer.getState().focus(target)
       // The agent pane must be visible for the quote to be seen and sent.
-      useApp.getState().updateLayout((layout) => (layout.editor.agentOpen ? layout : { ...layout, editor: { ...layout.editor, agentOpen: true } }))
+      workbench.showAgent()
     },
 
     openInstructions(rootId) {

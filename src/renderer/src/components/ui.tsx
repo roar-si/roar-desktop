@@ -71,7 +71,7 @@ export function IconButton({ label, active, pressed, className, children, ...res
       {...rest}
       className={cn(
         'no-drag inline-flex size-7 shrink-0 items-center justify-center rounded-control transition-colors duration-150 ease-ui disabled:opacity-40 active:bg-active',
-        active ? 'bg-active text-fg' : 'text-icon hover:bg-hover hover:text-fg',
+        active ? 'bg-active text-fg' : 'text-icon hover:bg-active hover:text-fg',
         className
       )}
     >

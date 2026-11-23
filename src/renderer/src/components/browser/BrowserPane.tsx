@@ -32,11 +32,10 @@ function TabButton({ tab, active }: { tab: BrowserTabInfo; active: boolean }) {
         else if (event.key === 'Delete') void api.browser.closeTab(tab.id)
       }}
       className={cn(
-        'group/tab relative flex h-full max-w-48 min-w-0 shrink-0 cursor-pointer items-center gap-1.5 border-r border-line pr-1 pl-2.5 text-secondary transition-colors focus-visible:outline-offset-[-2px]',
-        active ? 'bg-bg text-fg' : 'text-muted hover:bg-hover hover:text-fg'
+        'group/tab relative flex h-full max-w-48 min-w-0 shrink-0 cursor-pointer items-center gap-1.5 border-r border-line pr-1 pl-2.5 text-ui transition-colors focus-visible:outline-offset-[-2px]',
+        active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
       )}
     >
-      {active ? <span className="absolute inset-x-0 top-0 h-px origin-left animate-tab-line bg-accent" /> : null}
       {tab.loading ? <LoaderCircle className="size-3 shrink-0 animate-spin text-subtle" /> : tab.agent ? <Bot className="size-3 shrink-0 text-icon" aria-label="Opened by the agent" /> : <Globe className="size-3 shrink-0 text-icon" />}
       <span className="min-w-0 truncate">{label}</span>
       {tab.errors > 0 ? (
@@ -108,7 +107,7 @@ function TabStrip() {
   const dock = useApp((app) => app.settings.layout.browser.dock)
   const tabs = state?.tabs ?? []
   return (
-    <div className="flex h-9 shrink-0 items-stretch border-b border-line bg-surface">
+    <div className="flex h-9 shrink-0 items-stretch border-b border-line bg-bg">
       <div
         role="tablist"
         aria-label="Browser tabs"
@@ -426,7 +425,7 @@ function Toolbar() {
   const picking = state?.picking ?? false
   const disabled = !tab
   return (
-    <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line bg-surface px-1.5">
+    <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line bg-bg px-1.5">
       <IconButton label="Back (Alt+←)" disabled={!tab?.canGoBack} onClick={() => void api.browser.historyStep(id, -1)} data-testid="browser-back">
         <ArrowLeft className="size-3.5" />
       </IconButton>
@@ -585,16 +584,12 @@ function Connection() {
   }
   if (connection.state === 'failed') {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center" data-testid="browser-connection-failed">
-        <span className="flex size-10 items-center justify-center rounded-card bg-danger-soft text-danger">
-          <Plug className="size-5" />
-        </span>
-        <div className="max-w-md">
-          <p className="text-heading font-semibold">The browser is not connected</p>
-          <p className="selectable mt-1 text-secondary text-muted">{connection.error}</p>
-          {connection.hint ? <p className="mt-2 text-secondary text-subtle">{connection.hint}</p> : null}
-        </div>
-        <div className="flex gap-2">
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center" data-testid="browser-connection-failed">
+        <Plug className="size-5 text-subtle" />
+        <p className="text-ui font-normal">The browser is not connected</p>
+        <p className="selectable max-w-md text-secondary leading-relaxed text-muted">{connection.error}</p>
+        {connection.hint ? <p className="max-w-md text-secondary text-subtle">{connection.hint}</p> : null}
+        <div className="mt-1 flex gap-2">
           <Button size="sm" variant="primary" onClick={connect}>
             Retry
           </Button>
@@ -606,17 +601,13 @@ function Connection() {
     )
   }
   return (
-    <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-      <span className="flex size-10 items-center justify-center rounded-card bg-hover text-icon">
-        <Globe className="size-5" />
-      </span>
-      <div className="max-w-sm">
-        <p className="text-heading font-semibold">{connection.state === 'ready' ? 'No page open' : 'Browser'}</p>
-        <p className="mt-1 text-secondary text-muted">
-          Open your app (localhost:3000), an API or any site. The agent sees the console, the network and the page, and you can select elements to point it at.
-        </p>
-      </div>
-      <Button size="sm" variant="primary" icon={<Plus className="size-3.5" />} data-testid="browser-start" onClick={() => void api.browser.newTab().catch((error) => useApp.getState().toast('error', errorMessage(error)))}>
+    <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
+      <Globe className="size-5 text-subtle" />
+      <p className="text-ui font-normal">{connection.state === 'ready' ? 'No page open' : 'Browser'}</p>
+      <p className="max-w-sm text-secondary leading-relaxed text-muted">
+        Open your app (localhost:3000), an API or any site. The agent sees the console, the network and the page, and you can select elements to point it at.
+      </p>
+      <Button size="sm" variant="primary" className="mt-1" icon={<Plus className="size-3.5" />} data-testid="browser-start" onClick={() => void api.browser.newTab().catch((error) => useApp.getState().toast('error', errorMessage(error)))}>
         New tab
       </Button>
       <p className="text-meta text-subtle">{PROFILE_LABEL[state.profile]} · change it in Browser settings</p>
@@ -659,7 +650,7 @@ function PageArea() {
     <div ref={areaRef} className="relative flex min-h-0 flex-1 flex-col bg-bg" data-testid="browser-page-area">
       {!tab || state?.connection.state !== 'ready' ? <Connection /> : state.mirrored ? <Mirror /> : null}
       {showsView && obscured ? (
-        <div className="absolute inset-0 flex items-center justify-center bg-surface/80 text-secondary text-subtle">
+        <div className="absolute inset-0 flex items-center justify-center bg-bg/80 text-secondary text-subtle">
           <span className="truncate px-4">{tab?.title || tab?.url}</span>
         </div>
       ) : null}
