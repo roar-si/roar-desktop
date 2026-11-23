@@ -1,5 +1,5 @@
-import { ArrowDown, Binary, Bug, ChevronRight, CornerDownLeft, FolderSearch, Plug, ShieldCheck } from 'lucide-react'
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDown, Binary, Bug, FolderSearch, Plug, ShieldCheck } from 'lucide-react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { foldsForIds } from '@shared/context'
 import { buildChildIndex, siblingsOf } from '@shared/tree'
 import { cn } from '@/lib/utils'
@@ -40,11 +40,9 @@ const STARTERS = [
   }
 ]
 
-function StarterAccordion() {
+function StarterChips() {
   const setText = useComposer((state) => state.setText)
   const focus = useComposer((state) => state.focus)
-  const [open, setOpen] = useState<string | null>(null)
-  const panelId = useId()
 
   const insert = (prompt: string): void => {
     setText(composerKey(null), prompt)
@@ -52,36 +50,19 @@ function StarterAccordion() {
   }
 
   return (
-    <div className="mt-3 w-full overflow-hidden rounded-card border border-line bg-elevated" data-testid="starters">
-      {STARTERS.map(({ icon: Icon, label, detail, prompt }, position) => {
-        const expanded = open === label
-        const id = `${panelId}-${position}`
-        return (
-          <div key={label} className={cn(position > 0 && 'border-t border-line', expanded && 'bg-elevated')}>
-            <h2>
-              <button
-                type="button"
-                aria-expanded={expanded}
-                aria-controls={expanded ? id : undefined}
-                onClick={() => setOpen(expanded ? null : label)}
-                className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover/60"
-              >
-                <Icon className={cn('size-4 shrink-0 text-icon transition-colors duration-150 ease-ui', expanded && 'text-fg')} />
-                <span className="min-w-0 flex-1 truncate text-ui">{label}</span>
-                <ChevronRight className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', expanded && 'rotate-90')} />
-              </button>
-            </h2>
-            {expanded ? (
-              <div id={id} className="animate-fade-in px-3 pb-2.5">
-                <p className="text-secondary leading-relaxed text-muted">{detail}</p>
-                <Button variant="secondary" size="sm" className="mt-2" icon={<CornerDownLeft className="size-3.5" />} onClick={() => insert(prompt)}>
-                  Insert prompt
-                </Button>
-              </div>
-            ) : null}
-          </div>
-        )
-      })}
+    <div className="mt-3 flex w-full flex-wrap items-center justify-center gap-1.5" data-testid="starters">
+      {STARTERS.map(({ icon: Icon, label, detail, prompt }) => (
+        <button
+          key={label}
+          type="button"
+          title={detail}
+          onClick={() => insert(prompt)}
+          className="flex h-7 max-w-full items-center gap-1.5 rounded-full border border-line-strong px-2.5 text-ui leading-[1.125rem] whitespace-nowrap text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
+        >
+          <Icon className="size-3.5 shrink-0" />
+          <span className="truncate">{label}</span>
+        </button>
+      ))}
     </div>
   )
 }
@@ -96,12 +77,12 @@ function DraftStart({ compact }: { compact: boolean }) {
   // `my-auto` centres while there is room and stops clipping the top when the tile is shorter
   // than the draft screen, which is exactly the short workbench of a bottom-docked browser.
   return (
-    <div className="flex flex-1 flex-col items-center overflow-y-auto px-5 pt-5 pb-[8vh]">
-      <div className="my-auto w-full max-w-2xl animate-rise-in">
-        <div className={cn('flex flex-col items-center text-center', compact ? 'mb-5' : 'mb-7')}>
-          <Logo className={cn('mb-4', compact ? 'size-8' : 'size-10')} />
-          <h1 className={cn('font-semibold tracking-tight', compact ? 'text-heading' : 'text-title')}>{hasModels ? 'New session' : 'Welcome to Roar'}</h1>
-          <p className="mt-1.5 text-ui text-muted">
+    <div className="flex flex-1 flex-col items-center overflow-y-auto px-5 pt-5 pb-[4vh]">
+      <div className="my-auto w-full max-w-[607px] animate-rise-in">
+        <div className={cn('flex flex-col items-center text-center', compact ? 'mb-4' : 'mb-5')}>
+          <Logo className={cn('mb-3.5', compact ? 'size-7' : 'size-8')} />
+          <h1 className="text-heading font-semibold tracking-tight text-muted">{hasModels ? 'New session' : 'Welcome to Roar'}</h1>
+          <p className="mt-1 text-secondary leading-relaxed text-subtle">
             {hasModels
               ? project
                 ? `Working in ${project.name}${project.rootPath ? '' : ' (no folder)'}.`
@@ -113,7 +94,7 @@ function DraftStart({ compact }: { compact: boolean }) {
         {hasModels ? (
           <div>
             <Composer session={null} autoFocus />
-            {compact ? null : <StarterAccordion />}
+            {compact ? null : <StarterChips />}
           </div>
         ) : (
           <div className="mx-auto max-w-md rounded-card border border-line bg-elevated p-6 text-center shadow-float">
@@ -264,7 +245,7 @@ export function SessionView({ session, compact = false }: { session: string | nu
         className="min-h-0 flex-1 overflow-y-auto"
         data-testid="message-list"
       >
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-7 px-5 pt-5 pb-8">
+        <div className="mx-auto flex w-full max-w-[770px] flex-col gap-4 px-4 pt-6 pb-8">
           {folds.length > 0 ? <FoldBanners folds={folds} /> : null}
           {thread.map((message, position) => (
             <MessageItem
@@ -290,13 +271,13 @@ export function SessionView({ session, compact = false }: { session: string | nu
             scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
           }}
           className={cn(
-            'absolute -top-11 left-1/2 z-10 flex size-7 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-elevated text-icon shadow-pop transition-[opacity,transform,color,background-color] duration-150 ease-ui hover:bg-hover hover:text-fg',
+            'absolute -top-12 left-1/2 z-10 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-elevated text-icon shadow-pop transition-[opacity,transform,color,background-color] duration-150 ease-ui hover:bg-hover hover:text-fg',
             atBottom ? 'pointer-events-none translate-y-2 opacity-0' : 'opacity-100'
           )}
         >
           <ArrowDown className="size-4" />
         </button>
-        <div className="mx-auto w-full max-w-3xl">
+        <div className="mx-auto w-full max-w-[770px]">
           {compacting ? <CompactingNote /> : recapValid ? <SessionRecap text={conversation.recap!} /> : null}
           <Composer session={conversation.id} />
         </div>

@@ -6,7 +6,8 @@ import { CommandPalette } from './components/CommandPalette'
 import { EditorWorkbench } from './components/editor/EditorWorkbench'
 import { PreviewPanel } from './components/PreviewPanel'
 import { ProjectDialog } from './components/ProjectDialog'
-import { SettingsModal } from './components/settings/SettingsModal'
+import { SettingsView } from './components/settings/SettingsView'
+import { navigateSettings, runSettingsNavigation } from './components/settings/unsaved'
 import { Sidebar } from './components/Sidebar'
 import { TitleBar } from './components/TitleBar'
 import { ConfirmDialog, Logo, Toasts } from './components/ui'
@@ -66,11 +67,16 @@ function handleShortcut(event: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'altK
     app.setPalette(!app.paletteOpen)
     return true
   }
+  // A modal owns the keyboard: Ctrl+, must not toggle Settings behind it.
   if (dialogOpen()) return false
   if (key === ',' && !shift) {
-    app.openSettings('general')
+    if (app.settingsTab) runSettingsNavigation(() => app.closeSettings())
+    else app.openSettings('general')
     return true
   }
+  // A full-page Settings view owns the workspace shortcuts; its own controls
+  // still handle keys, and Ctrl+K / Ctrl+, stay available above.
+  if (app.settingsTab) return false
   if (key === 'b' && !shift) {
     void app.updateSettings({ sidebarOpen: !app.settings.sidebarOpen })
     return true
@@ -160,11 +166,13 @@ function useShortcuts(): void {
     })
     const unsubscribe = api.onMenuCommand((command) => {
       if (command === 'new-chat') {
-        useApp.getState().closeSettings()
-        useChat.getState().newChat()
-        if (useApp.getState().settings.layout.workbench === 'editor') workbench.showAgent()
+        runSettingsNavigation(() => {
+          useApp.getState().closeSettings()
+          useChat.getState().newChat()
+          if (useApp.getState().settings.layout.workbench === 'editor') workbench.showAgent()
+        })
       } else if (command === 'settings') {
-        useApp.getState().openSettings('general')
+        navigateSettings(useApp.getState().settingsTab, 'general', () => useApp.getState().openSettings('general'))
       }
     })
     return () => {
@@ -195,6 +203,7 @@ function useDraftModelSync(): void {
 export function App() {
   const ready = useApp((state) => state.ready)
   const sidebarOpen = useApp((state) => state.settings.sidebarOpen)
+  const settingsOpen = useApp((state) => state.settingsTab !== null)
   const mode = useApp((state) => state.settings.layout.workbench)
   const projectDialog = useApp((state) => state.projectDialog)
   const closeProjectDialog = useApp((state) => state.closeProjectDialog)
@@ -245,17 +254,23 @@ export function App() {
     <div className="flex h-full animate-fade-in flex-col">
       <TitleBar />
       <div className="relative flex min-h-0 flex-1">
-        {sidebarOpen ? <Sidebar /> : null}
-        <main className="flex min-w-0 flex-1" aria-label={mode === 'agents' ? 'Agents' : 'Editor'}>
-          <BrowserDock>
-            <div key={mode} className="flex min-h-0 min-w-0 flex-1 animate-fade-in">
-              {mode === 'agents' ? <AgentsWorkbench /> : <EditorWorkbench />}
-            </div>
-          </BrowserDock>
-        </main>
-        <PreviewPanel />
+        <div
+          className="flex min-h-0 min-w-0 flex-1"
+          inert={settingsOpen || undefined}
+          aria-hidden={settingsOpen || undefined}
+        >
+          {sidebarOpen ? <Sidebar /> : null}
+          <main className="flex min-w-0 flex-1" aria-label={mode === 'agents' ? 'Agents' : 'Editor'}>
+            <BrowserDock>
+              <div key={mode} className="flex min-h-0 min-w-0 flex-1 animate-fade-in">
+                {mode === 'agents' ? <AgentsWorkbench /> : <EditorWorkbench />}
+              </div>
+            </BrowserDock>
+          </main>
+          <PreviewPanel />
+        </div>
+        <SettingsView />
       </div>
-      <SettingsModal />
       <CommandPalette />
       <ApprovalDialog />
       <EditApprovalModal />

@@ -9,6 +9,7 @@ import {
   type CSSProperties,
   type InputHTMLAttributes,
   type ReactNode,
+  type SelectHTMLAttributes,
   type TextareaHTMLAttributes
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -21,7 +22,7 @@ type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger'
 
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
   primary: 'border border-fg bg-fg text-bg hover:bg-fg/90 active:bg-fg/80',
-  secondary: 'border border-line bg-control text-fg hover:bg-hover active:bg-active',
+  secondary: 'border border-line bg-transparent text-fg hover:bg-hover active:bg-active',
   ghost: 'text-muted hover:bg-hover hover:text-fg active:bg-active',
   danger: 'border border-danger/20 bg-danger-soft text-danger hover:bg-danger/15 active:bg-danger/20'
 }
@@ -83,7 +84,7 @@ export function IconButton({ label, active, pressed, className, children, ...res
 /* ───────────── Form controls ───────────── */
 
 const FIELD =
-  'w-full rounded-control border border-line bg-control px-3 text-ui text-fg placeholder:text-subtle transition-colors duration-150 ease-ui selectable focus:border-focus'
+  'w-full rounded-control border border-line bg-control px-3 text-ui text-fg placeholder:text-subtle transition-colors duration-150 ease-ui selectable focus:border-fg/25 focus-visible:outline-none'
 
 export function TextInput({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
   return <input spellCheck={false} {...rest} className={cn(FIELD, 'h-9', className)} />
@@ -91,6 +92,14 @@ export function TextInput({ className, ...rest }: InputHTMLAttributes<HTMLInputE
 
 export function TextArea({ className, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
   return <textarea dir="auto" {...rest} className={cn(FIELD, 'resize-y py-2 leading-relaxed', className)} />
+}
+
+export function Select({ className, children, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
+  return (
+    <select {...rest} className={cn(FIELD, 'h-7 cursor-pointer py-0 pr-2', className)}>
+      {children}
+    </select>
+  )
 }
 
 export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
@@ -103,26 +112,66 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
   )
 }
 
-export function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (next: boolean) => void; label: string }) {
+export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (next: boolean) => void; label: string; disabled?: boolean }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cn(
-        'relative h-6 w-10 shrink-0 rounded-full transition-colors duration-150 ease-ui',
-        checked ? 'bg-accent' : 'bg-active'
+        'relative h-5 w-8 shrink-0 rounded-full transition-colors duration-150 ease-ui disabled:opacity-40',
+        checked ? 'bg-accent' : 'bg-line-strong'
       )}
     >
       <span
         className={cn(
-          'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-knob transition-transform duration-150 ease-ui',
-          checked && 'translate-x-4'
+          'absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow-knob transition-transform duration-150 ease-ui',
+          checked && 'translate-x-3'
         )}
       />
     </button>
+  )
+}
+
+export function Range({
+  value,
+  min,
+  max,
+  step = 1,
+  onChange,
+  label,
+  disabled,
+  className,
+  id
+}: {
+  value: number
+  min: number
+  max: number
+  step?: number
+  onChange: (next: number) => void
+  label: string
+  disabled?: boolean
+  className?: string
+  id?: string
+}) {
+  const fill = max > min ? ((value - min) / (max - min)) * 100 : 0
+  return (
+    <input
+      id={id}
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      disabled={disabled}
+      aria-label={label}
+      onChange={(event) => onChange(Number(event.target.value))}
+      className={cn('settings-range', className)}
+      style={{ '--range-fill': `${fill}%` } as CSSProperties}
+    />
   )
 }
 
@@ -136,7 +185,7 @@ export function Segmented<Value extends string>({
   onChange: (next: Value) => void
 }) {
   return (
-    <div className="inline-flex rounded-control border border-line bg-control p-0.5">
+    <div className="inline-flex h-7 rounded-control border border-line bg-transparent p-0.5">
       {options.map((option) => (
         <button
           key={option.value}
@@ -144,7 +193,7 @@ export function Segmented<Value extends string>({
           aria-pressed={option.value === value}
           onClick={() => onChange(option.value)}
           className={cn(
-            'h-7 rounded-control px-2.5 text-secondary transition-colors duration-150 ease-ui',
+            'h-6 rounded-[4px] px-2.5 text-secondary transition-colors duration-150 ease-ui',
             option.value === value ? 'bg-active text-fg' : 'text-muted hover:text-fg'
           )}
         >
@@ -283,7 +332,7 @@ export function Popover({ trigger, children, align = 'start', side = 'bottom', c
               style={style}
               data-overlay=""
               className={cn(
-                'no-drag fixed z-50 animate-pop-in rounded-menu border border-line bg-menu text-ui shadow-pop',
+                'no-drag fixed z-50 animate-pop-in rounded-menu bg-menu text-ui shadow-pop',
                 className
               )}
               onKeyDown={(event) => {

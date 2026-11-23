@@ -73,8 +73,13 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const filePath = !streaming ? detectFilePath(String(elementProps['data-meta'] ?? '')) : null
 
   return (
-    <div className="group/code my-4 overflow-hidden rounded-card border border-line bg-code-surface" dir="ltr">
-      <div className="flex h-9 items-center gap-1 border-b border-line pr-1.5 pl-3.5">
+    <div className="group/code relative my-4 overflow-hidden rounded-card border border-line bg-code-surface" dir="ltr">
+      <div
+        className={cn(
+          'pointer-events-none absolute inset-x-0 top-0 z-10 flex h-9 items-center gap-1 bg-gradient-to-b from-code-surface via-code-surface/95 to-transparent px-2 opacity-0 transition-opacity duration-150 group-hover/code:pointer-events-auto group-hover/code:opacity-100 group-focus-within/code:pointer-events-auto group-focus-within/code:opacity-100',
+          copied && 'opacity-100'
+        )}
+      >
         <span className="min-w-0 flex-1 truncate font-mono text-meta tracking-wide text-subtle">
           {filePath ?? language ?? 'text'}
         </span>
@@ -109,7 +114,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
         <button
           type="button"
           onClick={() => copy(code)}
-          className="flex h-6 items-center gap-1.5 rounded-control px-2 text-meta text-muted hover:bg-hover hover:text-fg"
+          className="flex h-6 items-center gap-1.5 rounded-control bg-control px-2 text-meta text-muted hover:bg-active hover:text-fg"
         >
           <span key={copied ? 'copied' : 'copy'} className="flex animate-icon-in">
             {copied ? <Check className="size-3 text-ok" /> : <Copy className="size-3" />}

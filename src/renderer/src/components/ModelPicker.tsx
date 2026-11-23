@@ -44,7 +44,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
     if (option.provider.id !== lastProvider) {
       lastProvider = option.provider.id
       rows.push(
-        <div key={`group-${option.provider.id}`} role="presentation" className="section-label px-2 pt-2 pb-1">
+        <div key={`group-${option.provider.id}`} role="presentation" className="section-label truncate px-2 pt-2 pb-1">
           {option.provider.name}
         </div>
       )
@@ -62,7 +62,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
         onMouseMove={() => setCursor(index)}
         onClick={() => choose(option)}
         className={cn(
-          'flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-ui transition-colors duration-150 ease-ui',
+          'flex h-[30px] w-full items-center gap-2 rounded-control px-2 text-left text-ui transition-colors duration-150 ease-ui',
           index === cursor ? 'bg-hover' : ''
         )}
       >
@@ -77,8 +77,8 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
   })
 
   return (
-    <div className="flex w-84 flex-col">
-      <div className="flex items-center gap-2 border-b border-line px-3">
+    <div className="flex w-[230px] flex-col">
+      <div className="flex h-[43px] items-center gap-2 border-b border-line px-3.5">
         <Search className="size-3.5 shrink-0 text-subtle" />
         <input
           autoFocus
@@ -105,7 +105,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
           }}
           placeholder="Search models…"
           spellCheck={false}
-          className="h-9 min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-subtle"
+          className="h-full min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-subtle"
         />
       </div>
       <div ref={listRef} id={listId} role="listbox" aria-label="Models" className="max-h-80 overflow-y-auto p-1.5">
@@ -124,7 +124,7 @@ function ModelList({ value, onSelect, close }: { value: ModelRef | null; onSelec
             close()
             openSettings('providers')
           }}
-          className="flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-ui text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
+          className="flex h-[30px] w-full items-center gap-2 rounded-control px-2 text-left text-ui text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
         >
           {options.length === 0 ? <Plus className="size-3.5" /> : <Settings2 className="size-3.5" />}
           {options.length === 0 ? 'Add a provider' : 'Manage providers'}
@@ -147,17 +147,17 @@ export function ModelPicker({ value, onChange }: { value: ModelRef | null; onCha
           {...props}
           data-testid="model-picker"
           title={current ? `${modelDisplayName(current.model)} · ${current.provider.name}` : undefined}
-          className="flex h-7 max-w-full min-w-0 items-center gap-1.5 rounded-control px-2 text-secondary text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
+          className="flex h-6 max-w-full min-w-0 items-center gap-1 rounded-control px-1.5 text-ui leading-[1.125rem] text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
         >
           {current ? (
             <>
               <span className="truncate font-normal text-fg">{modelDisplayName(current.model)}</span>
-              <span className="hidden shrink-0 truncate text-subtle @[34rem]:inline">· {current.provider.name}</span>
+              <span className="hidden shrink-0 truncate text-muted @[34rem]:inline">· {current.provider.name}</span>
             </>
           ) : (
             <span className="font-normal text-fg">{value ? 'Model unavailable — choose another' : 'Select a model'}</span>
           )}
-          <ChevronDown className="size-3.5 shrink-0 text-subtle" />
+          <ChevronDown className="size-3 shrink-0 text-subtle" />
         </button>
       )}
     >

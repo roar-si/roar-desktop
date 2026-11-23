@@ -125,6 +125,16 @@ async function waitForText(page, text, timeout = 20_000) {
   await page.getByTestId('message-list').getByText(text, { exact: false }).last().waitFor({ timeout })
 }
 
+/**
+ * Runs a code-block action. The toolbar only accepts the pointer once its
+ * block is hovered, so hover the block first, as a reader would.
+ */
+async function clickCodeAction(page, name) {
+  const button = page.getByRole('button', { name, exact: true }).last()
+  await button.locator('xpath=../..').hover()
+  await button.click()
+}
+
 async function main() {
   await mkdir(artifacts, { recursive: true })
   const mock = await startMockServer()
@@ -210,7 +220,7 @@ async function main() {
 
     await send(page, 'make html')
     await waitForText(page, 'Done.')
-    await page.getByRole('button', { name: 'Preview' }).last().click()
+    await clickCodeAction(page, 'Preview')
     const frame = await (async () => {
       for (let attempt = 0; attempt < 50; attempt++) {
         const found = page.frames().find((item) => item.url().startsWith('roar-preview://'))
@@ -348,7 +358,7 @@ async function main() {
     await chooseModel(page, 'mock-gpt')
     await send(page, 'edit the notes file')
     await waitForText(page, 'Apply it when ready.')
-    await page.getByRole('button', { name: 'Apply', exact: true }).last().click()
+    await clickCodeAction(page, 'Apply')
     await page.getByRole('button', { name: 'Apply to disk' }).click()
     await page.getByText('Updated notes.txt').waitFor({ timeout: 10_000 })
     assert(
@@ -418,6 +428,93 @@ async function main() {
     await page.screenshot({ path: join(artifacts, '08d-settings-codebase.png') })
     await page.keyboard.press('Escape')
     log('deleted the index after confirming, rebuilt it with Sync, and saw it listed in Settings → Codebase')
+
+    // ── Settings navigation regressions ──
+    // A search result opens its section, scrolls the row into view and focuses it.
+    await page.keyboard.press('Control+,')
+    await page.getByTestId('settings-search').fill('API key')
+    await page
+      .locator('[data-settings-result]')
+      .filter({ has: page.getByText('API key', { exact: true }) })
+      .click()
+    await page.waitForFunction(() => document.querySelector('[data-testid="settings-tab-providers"]')?.getAttribute('aria-current') === 'page')
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-setting-title') === 'API key')
+    assert((await page.getByTestId('settings-search').inputValue()) === '', 'the search cleared after opening a result')
+    assert(
+      await page.evaluate(() => {
+        const row = document.querySelector('[data-setting-title="API key"]')
+        const main = row?.closest('main')
+        if (!row || !main) return false
+        const a = row.getBoundingClientRect()
+        const b = main.getBoundingClientRect()
+        return a.top >= b.top && a.bottom <= b.bottom
+      }),
+      'the searched row was scrolled into view'
+    )
+    log('a settings search result opened its section, focused the row and scrolled it into view')
+
+    // Closing clears the query; the next opening shows the section itself.
+    await page.getByTestId('settings-search').fill('theme')
+    await page.getByRole('button', { name: 'Back', exact: true }).click()
+    await page.getByTestId('settings-view').waitFor({ state: 'detached' })
+    await page.keyboard.press('Control+,')
+    assert((await page.getByTestId('settings-search').inputValue()) === '', 'the search was empty when Settings reopened')
+    assert((await page.getByTestId('settings-tab-general').getAttribute('aria-current')) === 'page', 'Settings reopened on General')
+    await page.keyboard.press('Escape')
+    await page.getByTestId('settings-view').waitFor({ state: 'detached' })
+    log('closing Settings cleared its search, and the next opening showed the section')
+
+    // Closing returns focus to the control that opened Settings.
+    await page.getByTestId('open-settings').click()
+    await page.getByTestId('settings-view').waitFor()
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'open-settings')
+    log('closing Settings returned focus to the button that opened it')
+
+    // A modal owns Ctrl+,; Settings must not open behind it.
+    await page.keyboard.press('Control+K')
+    await page.locator('#palette-input').waitFor()
+    await page.keyboard.press('Control+,')
+    assert((await page.getByTestId('settings-view').count()) === 0, 'Ctrl+, did not open Settings behind the palette')
+    assert(await page.locator('#palette-input').isVisible(), 'the palette stayed open')
+    await page.keyboard.press('Escape')
+    await page.locator('#palette-input').waitFor({ state: 'detached' })
+    log('Ctrl+, was ignored while the command palette owned the keyboard')
+
+    // Escape closes Settings even while a native select has focus.
+    await page.keyboard.press('Control+,')
+    await page.getByTestId('settings-tab-providers').click()
+    await page.locator('#provider-protocol').focus()
+    await page.keyboard.press('Escape')
+    await page.getByTestId('settings-view').waitFor({ state: 'detached' })
+    log('Escape closed Settings while a select had focus')
+
+    // An unsaved provider draft survives a search, and leaving the section asks first.
+    await page.keyboard.press('Control+,')
+    await page.getByTestId('settings-tab-providers').click()
+    const providerName = page.getByTestId('provider-name')
+    const originalName = await providerName.inputValue()
+    await providerName.fill('Unsaved provider name')
+    await page.getByTestId('settings-search').fill('theme')
+    assert(!(await providerName.isVisible()), 'the section was hidden while results showed')
+    await page.getByRole('button', { name: 'Clear search' }).click()
+    assert((await providerName.inputValue()) === 'Unsaved provider name', 'the draft survived the search')
+    await page.getByTestId('settings-tab-general').click()
+    const discard = page.getByRole('dialog')
+    await discard.getByText('Discard changes?').waitFor()
+    assert((await page.getByTestId('settings-tab-providers').getAttribute('aria-current')) === 'page', 'leaving was held until the user decided')
+    await discard.getByRole('button', { name: 'Cancel' }).click()
+    await discard.waitFor({ state: 'detached' })
+    assert((await providerName.inputValue()) === 'Unsaved provider name', 'Cancel kept the draft')
+    await page.getByTestId('settings-tab-general').click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Discard' }).click()
+    await page.waitForFunction(() => document.querySelector('[data-testid="settings-tab-general"]')?.getAttribute('aria-current') === 'page')
+    await page.getByTestId('settings-tab-providers').click()
+    await page.getByTestId('provider-name').waitFor()
+    assert((await page.getByTestId('provider-name').inputValue()) === originalName, 'Discard left the saved provider unchanged')
+    await page.keyboard.press('Escape')
+    await page.getByTestId('settings-view').waitFor({ state: 'detached' })
+    log('an unsaved provider draft survived search, and leaving asked before discarding it')
 
     await panel.getByTestId('files-tab-instructions').click()
     await page.getByTestId('instructions-view').getByRole('button', { name: 'Create one' }).click()

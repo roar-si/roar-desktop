@@ -142,7 +142,7 @@ function Block({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="min-w-0">
       <p className="section-label mb-1">{label}</p>
-      <pre className="selectable max-h-80 overflow-auto rounded-control bg-hover px-3 py-2 font-mono text-secondary leading-relaxed break-words whitespace-pre-wrap">
+      <pre className="selectable max-h-80 overflow-auto rounded-control bg-code-surface px-3 py-2 font-mono text-secondary leading-relaxed break-words whitespace-pre-wrap">
         {children}
       </pre>
     </div>
@@ -190,7 +190,9 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
 
   return (
     <div
-      className={cn('animate-message-in rounded-card border bg-elevated text-ui transition-shadow duration-150 ease-ui data-[flash=true]:ring-1 data-[flash=true]:ring-focus', call.isError ? 'border-danger/30' : 'border-line')}
+      className={cn(
+        'group/tool animate-message-in rounded-control text-ui transition-[background-color,box-shadow] duration-150 ease-ui data-[flash=true]:bg-hover data-[flash=true]:ring-1 data-[flash=true]:ring-focus'
+      )}
       data-tool={call.name}
       data-call-id={call.id}
     >
@@ -198,15 +200,15 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left transition-colors duration-150 hover:bg-hover/60"
+        className="flex min-h-7 w-full min-w-0 items-center gap-2 rounded-control px-1.5 py-1 text-left transition-colors duration-150 ease-ui hover:bg-hover/60"
       >
-        <Icon className="size-3.5 shrink-0 text-muted" />
-        <span className="shrink-0 font-normal text-muted">{LABELS[call.name] ?? call.name}</span>
-        {shell ? <span className="shrink-0 rounded-control bg-hover px-1.5 py-px font-mono text-meta text-subtle">{shell}</span> : null}
-        <span className="min-w-0 flex-1 truncate font-mono text-secondary text-fg">{summary(call)}</span>
+        <Icon className={cn('size-3.5 shrink-0', call.isError ? 'text-danger' : 'text-subtle')} />
+        <span className={cn('shrink-0 font-normal', call.isError ? 'text-danger' : 'text-muted')}>{LABELS[call.name] ?? call.name}</span>
+        {shell ? <span className="shrink-0 font-mono text-meta text-subtle">{shell}</span> : null}
+        <span className="min-w-0 flex-1 truncate font-mono text-secondary text-muted">{summary(call)}</span>
         {call.cleared ? (
           <span
-            className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle"
+            className="shrink-0 text-meta text-subtle"
             title="Cleared from the model's context to make room; the model sees a note pointing to the saved file."
           >
             cleared
@@ -221,20 +223,20 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
           ) : call.isError ? (
             <CircleX className="size-3.5 text-danger" aria-label="Failed" />
           ) : (
-            <CircleCheck className="size-3.5 text-ok" aria-label="Done" />
+            <CircleCheck className="size-3 text-subtle opacity-60" aria-label="Done" />
           )}
         </span>
-        <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} />
+        <ChevronDown className={cn('size-3 shrink-0 text-subtle opacity-0 transition-[transform,opacity] duration-150 group-hover/tool:opacity-100 group-focus-within/tool:opacity-100', open && 'rotate-180 opacity-100')} />
       </button>
       {!open && call.images && call.images.length > 0 ? (
-        <div className="flex flex-wrap gap-2 border-t border-line px-3 py-2">
+        <div className="flex flex-wrap gap-2 pb-1.5 pl-7">
           {call.images.map((image) => (
             <Screenshot key={image.path} image={image} caption={summary(call)} />
           ))}
         </div>
       ) : null}
       {open ? (
-        <div className="flex animate-fade-in flex-col gap-2.5 border-t border-line px-3 py-2.5">
+        <div className="ml-3 flex animate-fade-in flex-col gap-2.5 border-l border-line py-2 pr-1 pl-3">
           <InputDetails call={call} />
           {call.verification ? <RunDetails run={call.verification} /> : null}
           {running ? <p className="text-secondary text-subtle italic">Running…</p> : <Block label={call.isError ? 'Error' : 'Result'}>{call.output}</Block>}
@@ -263,7 +265,7 @@ export function ToolCallList({ calls }: { calls: ToolCall[] }) {
   const visible = calls.filter((call) => call.name !== 'update_plan' || call.isError)
   if (visible.length === 0) return null
   return (
-    <div className="my-2.5 flex flex-col gap-1.5">
+    <div className="my-1.5 flex flex-col gap-0.5">
       {visible.map((call) => (
         <ToolCallCard key={call.id} call={call} />
       ))}

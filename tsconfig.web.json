@@ -16,5 +16,12 @@
     "noEmit": true,
     "paths": { "@shared/*": ["./src/shared/*"], "@/*": ["./src/renderer/src/*"] }
   },
-  "include": ["src/renderer/src/**/*", "src/shared/**/*", "tests/unit/session-store.test.ts", "tests/unit/workbench.test.ts"]
+  "include": [
+    "src/renderer/src/**/*",
+    "src/shared/**/*",
+    "tests/unit/session-store.test.ts",
+    "tests/unit/workbench.test.ts",
+    "tests/unit/settings-navigation.test.ts",
+    "tests/unit/settings-search.test.ts"
+  ]
 }

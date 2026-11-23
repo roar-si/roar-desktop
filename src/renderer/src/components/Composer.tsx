@@ -24,7 +24,7 @@ const EFFORTS: Array<{ value: ReasoningEffort; label: string; hint: string }> = 
   { value: 'max', label: 'Max', hint: 'No limit on thinking' }
 ]
 
-const TOOL = 'flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-secondary font-normal transition-colors duration-150 ease-ui hover:bg-hover'
+const TOOL = 'flex h-6 shrink-0 items-center gap-1 rounded-control px-1.5 text-ui leading-[1.125rem] font-normal transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg'
 
 function EffortControl({ session }: { session: string | null }) {
   const config = useSessionConfig(session)
@@ -45,7 +45,7 @@ function EffortControl({ session }: { session: string | null }) {
           aria-label={`Reasoning effort: ${current.label}`}
           className={cn(TOOL, config.params.reasoningEffort === 'default' ? 'text-muted' : 'text-fg')}
         >
-          <Brain className="size-4" />
+          <Brain className="size-3.5" />
           <span className="hidden @[30rem]:inline">{current.label}</span>
           <ChevronDown className="size-3 opacity-60" />
         </button>
@@ -96,7 +96,7 @@ function AgentToggle({ session }: { session: string | null }) {
       title={config.agent ? 'Agent mode on: the model can work with files and run commands on this computer' : 'Agent mode off: chat only'}
       className={cn(TOOL, config.agent ? 'text-accent' : 'text-muted')}
     >
-      <Terminal className="size-4" />
+      <Terminal className="size-3.5" />
       <span className="hidden @[30rem]:inline">Agent</span>
     </button>
   )
@@ -117,7 +117,7 @@ function SettingsButton({ session }: { session: string | null }) {
       trigger={(props, open) => (
         <button type="button" {...props} aria-label="Session settings" title="Session settings" className={cn(TOOL, open ? 'bg-active text-fg' : 'text-muted')}>
           <span className="relative">
-            <SlidersHorizontal className="size-4" />
+            <SlidersHorizontal className="size-3.5" />
             {customized ? <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-fg" /> : null}
           </span>
         </button>
@@ -135,14 +135,14 @@ function PersonaChip({ session }: { session: string | null }) {
   const persona = personas.find((item) => item.id === config.personaId)
   if (!persona) return null
   return (
-    <span className="flex h-7 max-w-44 min-w-0 animate-pop-in items-center gap-1.5 rounded-control bg-control pr-1 pl-2 text-secondary text-fg">
+    <span className="flex h-6 max-w-36 min-w-0 animate-pop-in items-center gap-1 rounded-control px-1.5 text-ui leading-[1.125rem] text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg">
       <UserRound className="size-3.5 shrink-0" />
       <span className="truncate">{persona.name}</span>
       <button
         type="button"
         aria-label="Remove persona"
         onClick={() => updateConfig({ personaId: null, systemPrompt: useApp.getState().settings.defaultSystemPrompt }, session)}
-        className="relative flex size-5 items-center justify-center rounded-control text-icon transition-colors duration-150 ease-ui after:absolute after:-inset-0.5 after:content-[''] hover:bg-hover hover:text-fg"
+        className="relative flex size-4 items-center justify-center rounded-control text-icon transition-colors duration-150 ease-ui after:absolute after:-inset-0.5 after:content-[''] hover:bg-active hover:text-fg"
       >
         <X className="size-3" />
       </button>
@@ -302,7 +302,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
 
   return (
     <div
-      className="relative"
+      className="relative w-full"
       data-composer=""
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes('Files')) return
@@ -317,7 +317,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
       <div
         className={cn(
           'rounded-composer border bg-elevated shadow-float transition-[border-color,box-shadow] duration-150 ease-ui',
-          dragging ? 'border-accent ring-1 ring-accent' : 'border-line-strong focus-within:border-focus'
+          dragging ? 'border-accent ring-1 ring-accent' : 'border-line-strong focus-within:border-fg/25'
         )}
       >
         {attachments.length > 0 ? (
@@ -346,28 +346,34 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
               void submit()
             }
           }}
-          className="composer-input selectable block max-h-80 min-h-12 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-body leading-relaxed placeholder:text-subtle"
+          className="composer-input selectable block max-h-80 min-h-16 w-full resize-none bg-transparent px-3 pt-2.5 pb-0 text-body leading-6 placeholder:text-muted focus-visible:outline-none"
         />
-        <div className="flex min-w-0 items-center gap-0.5 px-2 pt-0.5 pb-2">
-          <button type="button" onClick={() => void pick()} title="Attach files (images, PDFs, text)" aria-label="Attach files" className={cn(TOOL, 'text-muted hover:text-fg')}>
-            <Paperclip className="size-4" />
+        <div className="flex h-10 min-w-0 items-center gap-0.5 px-2.5 pb-2">
+          <button
+            type="button"
+            onClick={() => void pick()}
+            title="Attach files (images, PDFs, text)"
+            aria-label="Attach files"
+            className="relative flex size-5 shrink-0 items-center justify-center rounded-full text-muted transition-colors duration-150 ease-ui after:absolute after:-inset-1.5 after:content-[''] hover:bg-hover hover:text-fg"
+          >
+            <Paperclip className="size-3.5" />
           </button>
+          <div className="min-w-0 flex-1" />
+          <PersonaChip session={session} />
+          <EffortControl session={session} />
+          <AgentToggle session={session} />
+          <SettingsButton session={session} />
           <div className="min-w-0 shrink">
             <ModelPicker value={config.model} onChange={(model) => updateConfig({ model }, session)} />
           </div>
-          <EffortControl session={session} />
-          <AgentToggle session={session} />
-          <PersonaChip session={session} />
-          <div className="flex-1" />
-          {uploading > 0 ? <span className="mr-1 shrink-0 text-secondary text-subtle">Attaching…</span> : null}
-          <SettingsButton session={session} />
+          {uploading > 0 ? <span className="mr-0.5 shrink-0 text-secondary text-subtle">Attaching…</span> : null}
           {streaming && session ? (
             <button
               type="button"
               onClick={() => stop(session)}
               aria-label="Stop generating"
               title="Stop (Esc)"
-              className="ml-1 flex size-7 shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-colors duration-150 ease-ui hover:bg-fg/90"
+              className="ml-0.5 flex size-[25px] shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-colors duration-150 ease-ui hover:bg-fg/90"
             >
               <span key="stop" className="flex animate-icon-in">
                 <Square className="size-3 fill-current" />
@@ -380,7 +386,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
               disabled={!canSend}
               aria-label="Send message"
               data-testid="send-button"
-              className="ml-1 flex size-7 shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-[color,background-color,opacity] duration-150 ease-ui hover:bg-fg/90 disabled:opacity-30"
+              className="ml-0.5 flex size-[25px] shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-[color,background-color,opacity] duration-150 ease-ui hover:bg-fg/90 active:bg-fg/80 disabled:bg-fg/10 disabled:text-muted"
             >
               <span key="send" className="flex animate-icon-in">
                 <ArrowUp className="size-4" />
@@ -395,7 +401,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
         </div>
       ) : null}
       {visionWarning ? (
-        <p className="mt-2 px-2 text-secondary text-warning">This model may not accept images. Choose a vision model if the request fails.</p>
+        <p className="mt-2 px-1 text-secondary text-warning">This model may not accept images. Choose a vision model if the request fails.</p>
       ) : null}
     </div>
   )

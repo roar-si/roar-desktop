@@ -68,11 +68,12 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
-function Actions({ children, visible }: { children: ReactNode; visible: boolean }) {
+function Actions({ children, visible, className }: { children: ReactNode; visible: boolean; className?: string }) {
   return (
     <div
       className={cn(
-        'message-actions flex items-center gap-0.5 transition-opacity duration-150',
+        'message-actions flex items-center gap-0.5 transition-opacity duration-150 [&_button]:size-6',
+        className,
         visible ? 'opacity-100' : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'
       )}
     >
@@ -134,7 +135,7 @@ function UserMessage({ conversationId, message, siblings, busy }: MessageItemPro
                 }
               }
             }}
-            className="selectable block max-h-90 w-full resize-none bg-transparent px-2 py-1.5 text-body leading-relaxed"
+            className="selectable block max-h-90 w-full resize-none bg-transparent px-2 py-1.5 text-body leading-6"
           />
           <div className="flex items-center justify-between gap-2 px-1 pt-1">
             <span className="text-secondary text-subtle">Sending creates a new branch; the original stays available.</span>
@@ -155,30 +156,32 @@ function UserMessage({ conversationId, message, siblings, busy }: MessageItemPro
             </div>
           </div>
         </div>
-      ) : message.content.length > 0 ? (
-        <div
-          dir="auto"
-          className="message-text selectable max-w-[85%] rounded-composer rounded-br-control bg-raised px-4 py-2.5 leading-relaxed break-words whitespace-pre-wrap shadow-float"
-        >
-          {message.content}
+      ) : (
+        <div className="flex w-full min-w-0 items-end justify-end gap-1.5">
+          {message.content.length > 0 ? (
+            <div
+              dir="auto"
+              className="message-text selectable min-w-0 max-w-[85%] rounded-[20px] bg-raised px-3 py-2 leading-6 break-words whitespace-pre-wrap"
+            >
+              {message.content}
+            </div>
+          ) : null}
+          <Actions visible={false} className="order-first">
+            <BranchNav conversationId={conversationId} messageId={message.id} siblings={siblings} disabled={busy} />
+            <CopyButton text={message.content} />
+            <IconButton
+              label="Edit"
+              disabled={busy}
+              onClick={() => {
+                setDraft(message.content)
+                setEditing(true)
+              }}
+            >
+              <Pencil className="size-3.5" />
+            </IconButton>
+          </Actions>
         </div>
-      ) : null}
-      {!editing ? (
-        <Actions visible={false}>
-          <BranchNav conversationId={conversationId} messageId={message.id} siblings={siblings} disabled={busy} />
-          <CopyButton text={message.content} />
-          <IconButton
-            label="Edit"
-            disabled={busy}
-            onClick={() => {
-              setDraft(message.content)
-              setEditing(true)
-            }}
-          >
-            <Pencil className="size-3.5" />
-          </IconButton>
-        </Actions>
-      ) : null}
+      )}
     </div>
   )
 }
@@ -265,7 +268,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
   return (
     <div className="group/msg animate-message-in" data-role="assistant">
       <div className="mb-2 flex items-center gap-2 text-secondary text-subtle">
-        <span className="size-1.5 rounded-full bg-subtle" />
+        <span className="size-1.5 rounded-full bg-subtle opacity-60" />
         <span className="font-normal text-muted">{message.modelLabel ?? 'Assistant'}</span>
       </div>
 
@@ -348,7 +351,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
       ) : null}
 
       {!streaming ? (
-        <div className="mt-2 flex items-center justify-between gap-2">
+        <div className="mt-1.5 flex items-center justify-between gap-2">
           <Actions visible={isLast}>
             <BranchNav conversationId={conversationId} messageId={message.id} siblings={siblings} disabled={busy} />
             {hasContent ? <CopyButton text={message.content} /> : null}

@@ -15,6 +15,17 @@ import { api, errorMessage, logError, uid } from '@/lib/utils'
 
 export type SettingsTab = 'general' | 'codebase' | 'browser' | 'providers' | 'personas' | 'data' | 'about'
 
+/**
+ * The control that had focus when Settings opened. It is captured before the
+ * shell turns inert, which would otherwise report <body> as the focused element.
+ */
+let settingsOpener: HTMLElement | null = null
+
+/** Where focus returns when Settings closes: the control that opened it. */
+export function settingsReturnFocus(): HTMLElement | null {
+  return settingsOpener
+}
+
 export interface Toast {
   id: string
   kind: 'info' | 'success' | 'error'
@@ -217,6 +228,10 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   openSettings(tab = 'general', providerId) {
+    // Capture before the shell becomes inert; afterwards the focused element is <body>.
+    if (get().settingsTab === null) {
+      settingsOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    }
     set({ settingsTab: tab, settingsFocusProvider: providerId ?? null, paletteOpen: false })
   },
   closeSettings() {

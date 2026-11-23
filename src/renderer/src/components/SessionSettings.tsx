@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { ChatParams } from '@shared/schemas'
 import { findModel, useApp } from '@/store/app'
 import { useChat, useSessionConfig } from '@/store/chat'
-import { TextArea, TextInput, Toggle } from './ui'
+import { TextArea, TextInput, Toggle, Range, Select } from './ui'
 
 function SliderRow({
   label,
@@ -33,16 +33,15 @@ function SliderRow({
           <Toggle label={`Override ${label.toLowerCase()}`} checked={enabled} onChange={(next) => onChange(next ? fallback : null)} />
         </span>
       </div>
-      <input
-        type="range"
+      <Range
+        label={label}
         min={min}
         max={max}
         step={step}
         disabled={!enabled}
         value={value ?? fallback}
-        onChange={(event) => onChange(Number(event.target.value))}
-        className="w-full disabled:opacity-35"
-        aria-label={label}
+        onChange={onChange}
+        className="mt-0.5"
       />
       <p className="mt-0.5 text-meta leading-snug text-subtle">{hint}</p>
     </div>
@@ -62,9 +61,9 @@ export function SessionSettings({ session }: { session: string | null }) {
     config.params.temperature !== null || config.params.topP !== null || config.params.maxTokens !== null
 
   return (
-    <div className="w-[380px] p-4">
-      <div className="mb-4 flex items-center justify-between">
-        <h2 className="text-heading font-semibold">Session settings</h2>
+    <div className="w-[360px] p-3">
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <h2 className="text-ui font-semibold">Session settings</h2>
         {customized ? (
           <button
             type="button"
@@ -72,7 +71,7 @@ export function SessionSettings({ session }: { session: string | null }) {
               setMaxTokensText('')
               setParams({ temperature: null, topP: null, maxTokens: null })
             }}
-            className="text-secondary text-muted hover:text-fg"
+            className="rounded-control px-1.5 py-0.5 text-secondary text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
           >
             Reset parameters
           </button>
@@ -82,7 +81,7 @@ export function SessionSettings({ session }: { session: string | null }) {
       <label className="mb-1.5 block text-secondary font-normal text-muted" htmlFor="persona-select">
         Persona
       </label>
-      <select
+      <Select
         id="persona-select"
         value={config.personaId ?? ''}
         onChange={(event) => {
@@ -94,7 +93,7 @@ export function SessionSettings({ session }: { session: string | null }) {
             session
           )
         }}
-        className="mb-4 h-9 w-full rounded-control border border-line bg-control px-2.5 text-ui"
+        className="mb-3"
       >
         <option value="">None</option>
         {personas.map((persona) => (
@@ -102,7 +101,7 @@ export function SessionSettings({ session }: { session: string | null }) {
             {persona.name}
           </option>
         ))}
-      </select>
+      </Select>
 
       <label className="mb-1.5 block text-secondary font-normal text-muted" htmlFor="system-prompt">
         System prompt
@@ -113,7 +112,7 @@ export function SessionSettings({ session }: { session: string | null }) {
         value={config.systemPrompt}
         placeholder="Instructions the model follows for this whole session…"
         onChange={(event) => updateConfig({ systemPrompt: event.target.value, personaId: null }, session)}
-        className="mb-4 max-h-60"
+        className="mb-3 max-h-60"
       />
 
       <div className="space-y-4">
@@ -150,6 +149,7 @@ export function SessionSettings({ session }: { session: string | null }) {
             inputMode="numeric"
             value={maxTokensText}
             placeholder="Auto"
+            className="h-8"
             onChange={(event) => {
               const digits = event.target.value.replace(/[^0-9]/g, '')
               setMaxTokensText(digits)
