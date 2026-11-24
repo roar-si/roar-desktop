@@ -12,6 +12,8 @@ import { ChatManager } from './chat'
 import { CodebaseService, embeddingBundleRoot } from './codebase/service'
 import { openExternalSafely, registerIpc } from './ipc'
 import { log } from './logger'
+import { runNetworkProxySelfCheck } from './network/selfcheck'
+import { NetworkService } from './network/service'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
 import { holdQuitForCleanup } from './shutdown'
 import { SearchController, SearchService, resolveBundleRoot, searchPaths } from './search'
@@ -25,6 +27,8 @@ import { WorkspaceManager } from './workspace'
 const isDev = !app.isPackaged && process.env['ELECTRON_RENDERER_URL'] !== undefined
 /** Test-only entry point: exercise the network stack, print a report, exit. */
 const NETWORK_SELFCHECK = process.env['ROAR_NETWORK_SELFCHECK'] === '1'
+/** Test-only entry point: exercise Roar's proxy through real Chromium traffic. */
+const NETWORK_PROXY_SELFCHECK = process.env['ROAR_NETWORK_PROXY_SELFCHECK'] === '1'
 
 // Lets the data directory be relocated (portable installs, isolated test runs).
 const customDataDir = process.env['ROAR_USER_DATA']
@@ -44,6 +48,7 @@ let agent: AgentRuntime | null = null
 let search: SearchController | null = null
 let codebase: CodebaseService | null = null
 let browser: BrowserManager | null = null
+let network: NetworkService | null = null
 /** A quit has begun (the person may close the splash while Roar is still starting). */
 let quitting = false
 app.on('before-quit', () => {
@@ -242,6 +247,17 @@ async function bootstrap(): Promise<void> {
     return
   }
 
+  if (NETWORK_PROXY_SELFCHECK) {
+    // `npm run test:network`: the same, for Roar's own proxy, with an isolated
+    // Chromium session routed through it. The service owns its temporary data.
+    const report = await runNetworkProxySelfCheck(log)
+    const line = `ROAR-NETWORK-PROXY-REPORT ${JSON.stringify(report)}\n`
+    await new Promise<void>((resolve) => process.stdout.write(line, () => resolve()))
+    await log.flush()
+    app.exit(report.ok ? 0 : 1)
+    return
+  }
+
   const store = new ConfigStore(dataDir, vault, log)
   await store.load()
   config = store
@@ -343,6 +359,24 @@ async function bootstrap(): Promise<void> {
   })
   browser = browserManager
 
+  // Roar's own network environment: a loopback proxy, TLS authority, flows,
+  // rules, breakpoints and packet captures, all kept in the user-data folder.
+  // Its browser integration is the manager above; the agent reaches it through
+  // the same service the window does.
+  const networkService = await NetworkService.open({
+    dataDir,
+    log,
+    settings: () => store.getSettings(),
+    emit: (event) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.networkEvent, event)
+    },
+    browser: browserManager,
+    persistSettings: async (patch) => {
+      await store.updateSettings(patch)
+    }
+  })
+  network = networkService
+
   const runtime = new AgentRuntime(
     log,
     fetchImpl,
@@ -365,6 +399,10 @@ async function bootstrap(): Promise<void> {
         const current = store.getSettings()
         return { enabled: current.browserAgent, approvals: current.browserApprovals }
       }
+    },
+    {
+      service: networkService,
+      settings: () => ({ enabled: store.getSettings().network.agent })
     }
   )
   agent = runtime
@@ -389,16 +427,18 @@ async function bootstrap(): Promise<void> {
     previews,
     codebase: codebaseService,
     browser: browserManager,
+    network: networkService,
     agentOutputs: agentPaths.outputs,
     search: {
       status: () => searchController.status(),
       restart: () => searchController.restart(),
       test: () => searchController.test()
     },
-    onSettingsChanged: (_settings, patch) => {
+    onSettingsChanged: (settings, patch) => {
       if ('searchBackend' in patch || 'searxngUrl' in patch) void searchController.sync()
       void codebaseService.settingsChanged(patch).catch((error) => log.warn('Codebase settings could not be applied', error))
       browserManager.settingsChanged(patch)
+      networkService.settingsChanged(settings.network)
     },
     getWindow: () => mainWindow,
     applyTheme: (theme) => applyTheme(theme),
@@ -407,6 +447,8 @@ async function bootstrap(): Promise<void> {
 
   buildMenu()
   createWindow(store, splash)
+  // Capture resumes after the window exists, so the first events reach the UI.
+  void networkService.startIfEnabled()
   void searchController.sync()
 }
 
@@ -439,6 +481,8 @@ if (!app.requestSingleInstanceLock()) {
       chat?.stopAll()
       agent?.dispose()
       search?.dispose()
+      // Capture stops first: it puts the system proxy back and releases held flows.
+      await network?.dispose()
       await browser?.dispose()
       await codebase?.dispose()
     },

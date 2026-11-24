@@ -1,5 +1,6 @@
 import type { BrowserInput, ConsoleEntry, ElementInfo, NetworkDetail, NetworkEntry, SourceLocation, Viewport } from '@shared/browser'
 import { VIEWPORT_PRESETS } from '@shared/browser'
+import { TAB_HEADER } from '@shared/network'
 import { CdpError, type CdpSession } from './cdp'
 import { DESCRIBE_NODE, ELEMENT_FACTS, SAME_TARGET, SELECT_CONTENT, SELECT_OPTIONS } from './page'
 import type { ElementFacts } from './policy'
@@ -340,6 +341,16 @@ export class BrowserTab {
 
   get isPicking(): boolean {
     return this.picking
+  }
+
+  /**
+   * Adds the header the proxy uses to name this tab, or removes it. The header
+   * is only safe while every request travels through the proxy and is stripped
+   * there; sent directly, it would tell the site which Roar tab made a request.
+   */
+  async setNetworkTag(enabled: boolean): Promise<void> {
+    if (this.closed) return
+    await this.session.send('Network.setExtraHTTPHeaders', { headers: enabled ? { [TAB_HEADER]: this.id } : {} })
   }
 
   /** Turns on the domains the tab records. */

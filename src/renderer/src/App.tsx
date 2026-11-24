@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AgentsWorkbench } from './components/agents/AgentsWorkbench'
 import { BrowserDock } from './components/browser/BrowserDock'
+import { NetworkDock } from './components/network/NetworkDock'
 import { ApprovalDialog } from './components/ApprovalDialog'
 import { CommandPalette } from './components/CommandPalette'
 import { EditorWorkbench } from './components/editor/EditorWorkbench'
@@ -18,6 +19,7 @@ import { findModel, flushLayout, listModelOptions, useApp } from './store/app'
 import { useChat } from './store/chat'
 import { useWorkspace } from './store/workspace'
 import { browserPane, onBrowserKey, useBrowser } from './store/browser'
+import { networkPane, useNetwork } from './store/network'
 import { startWorkbench, workbench } from './store/workbench'
 
 function useTheme(): void {
@@ -95,6 +97,10 @@ function handleShortcut(event: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'altK
   }
   if (key === 'b' && shift) {
     browserPane.toggle()
+    return true
+  }
+  if (key === 'n' && shift) {
+    networkPane.toggle()
     return true
   }
   if (key === 'r' && shift) {
@@ -237,6 +243,12 @@ export function App() {
     })()
   }, [])
 
+  // The panel's state is kept current from launch, so a paused exchange is
+  // visible in the title bar even before the panel is first opened.
+  useEffect(() => {
+    useNetwork.getState().start()
+  }, [])
+
   if (failure) {
     return (
       <div className="drag flex h-full items-center justify-center p-8 text-center">
@@ -282,6 +294,7 @@ export function App() {
                 {mode === 'agents' ? <AgentsWorkbench /> : <EditorWorkbench />}
               </div>
             </BrowserDock>
+            <NetworkDock />
           </main>
           <PreviewPanel />
         </div>

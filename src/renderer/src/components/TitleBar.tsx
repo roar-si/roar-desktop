@@ -1,10 +1,11 @@
-import { Bot, Code2, Globe, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, Search } from 'lucide-react'
+import { Bot, Code2, Globe, Network, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, Search } from 'lucide-react'
 import type { Workbench } from '@shared/schemas'
 import { cn } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { useWorkspace, isDirty } from '@/store/workspace'
 import { browserPane, useBrowser } from '@/store/browser'
+import { networkPane, useNetwork } from '@/store/network'
 import { useAgentVisible, useLayout, useReviewVisible, workbench } from '@/store/workbench'
 import { BrandSymbol, IconButton } from './ui'
 
@@ -51,6 +52,8 @@ export function TitleBar() {
   const rightOpen = mode === 'agents' ? reviewVisible : agentVisible
   const browserOpen = useLayout((layout) => layout.browser.open)
   const browserErrors = useBrowser((state) => state.state?.tabs.reduce((sum, tab) => sum + tab.errors, 0) ?? 0)
+  const networkOpen = useLayout((layout) => layout.network.open)
+  const paused = useNetwork((state) => state.breakpoints.length)
 
   return (
     <header className={cn('drag flex h-9 shrink-0 items-center gap-2 border-b border-line bg-surface', mac ? 'pl-20' : 'pl-2.5', mac ? 'pr-2.5' : 'pr-[146px]')}>
@@ -113,6 +116,16 @@ export function TitleBar() {
       >
         <Globe className="size-4" />
         {browserErrors > 0 && !browserOpen ? <span className="absolute top-1 right-1 size-1.5 animate-status-in rounded-full bg-danger" aria-label={`${browserErrors} console errors`} /> : null}
+      </IconButton>
+      <IconButton
+        label={networkOpen ? 'Hide network panel (Ctrl+Shift+N)' : 'Show network panel (Ctrl+Shift+N)'}
+        active={networkOpen}
+        className="relative"
+        onClick={() => networkPane.toggle()}
+        data-testid="toggle-network"
+      >
+        <Network className="size-4" />
+        {paused > 0 ? <span className="absolute top-1 right-1 size-1.5 animate-status-in rounded-full bg-danger" aria-label={`${paused} paused exchanges`} /> : null}
       </IconButton>
       <IconButton
         label={mode === 'agents' ? (reviewVisible ? 'Hide review (Ctrl+Shift+R)' : 'Show review (Ctrl+Shift+R)') : agentVisible ? 'Hide agent (Ctrl+L)' : 'Show agent (Ctrl+L)'}

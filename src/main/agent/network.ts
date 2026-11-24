@@ -1,0 +1,1021 @@
+import { z } from 'zod'
+import type {
+  BreakpointResume,
+  NetworkBodyInfo,
+  NetworkBodyRequest,
+  NetworkBreakpoint,
+  NetworkCertificateInfo,
+  NetworkDiagnostic,
+  NetworkFlowDetail,
+  NetworkFlowQuery,
+  NetworkFlowSummary,
+  NetworkHeader,
+  NetworkPacketCapture,
+  NetworkPacketSummary,
+  NetworkRule,
+  NetworkRuleAction,
+  NetworkRuleDraft,
+  NetworkRuleMatch,
+  NetworkRuleState,
+  NetworkRuleTrace,
+  NetworkSendRequest,
+  NetworkStatus
+} from '@shared/network'
+import type { NetworkService } from '../network/service'
+import { NetworkServiceError } from '../network/service'
+import type { ToolDefinition } from '../providers/types'
+import { redactSecrets, secretPathReason } from './policy'
+import { bool, int, object, str, strings } from './toolSchema'
+
+/**
+ * The agent's network tools. They operate Roar's local capture environment:
+ * start and stop it, read flows and body ranges, send and replay requests,
+ * compare exchanges, manage the ordered rules, answer breakpoints and import
+ * packet captures. The service masks credential-shaped values before anything
+ * reaches these tools, and the output is bounded so a large body or capture is
+ * read in ranges rather than copied into the context.
+ */
+
+/** What the tools need from the network environment (the main process's NetworkService). */
+export interface NetworkAccess {
+  service: NetworkService
+  /** The user lets the agent use the network tools (Settings → Network → Agent). */
+  settings(): { enabled: boolean }
+}
+
+export interface NetworkToolContext {
+  resultLimit: number
+}
+
+export interface NetworkOutcome {
+  output: string
+  isError: boolean
+}
+
+const DEFAULT_FLOWS = 50
+const MAX_FLOWS = 200
+const DEFAULT_BODY_BYTES = 4_000
+const MAX_BODY_BYTES = 65_536
+const MAX_BINARY_PREVIEW = 2_000
+const DEFAULT_PACKET_CONNECTIONS = 50
+const MAX_PACKET_CONNECTIONS = 500
+const MAX_TRACE_ENTRIES = 30
+const MAX_MESSAGES = 20
+const MAX_BREAKPOINT_BODY = 2_000
+
+const idField = z.string().min(1).max(64)
+
+const ruleMatchInput = z.object({
+  methods: z.array(z.string().trim().min(1).max(20)).max(20).optional(),
+  url: z.string().max(8192).optional(),
+  hosts: z.array(z.string().trim().min(1).max(300)).max(50).optional(),
+  header: z.object({ name: z.string().trim().min(1).max(200), value: z.string().max(4000).optional() }).optional(),
+  status: z.array(z.number().int().min(100).max(599)).max(50).optional(),
+  body_contains: z.string().max(10_000).optional(),
+  protocols: z.array(z.enum(['http/1.1', 'http/2'])).max(2).optional()
+})
+
+const ruleActionInput = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('set_header'), name: z.string().trim().min(1).max(200), value: z.string().max(20_000) }),
+  z.object({ type: z.literal('remove_header'), name: z.string().trim().min(1).max(200) }),
+  z.object({ type: z.literal('rewrite_url'), url: z.string().trim().min(1).max(8192) }),
+  z.object({
+    type: z.literal('redirect'),
+    to: z.string().trim().min(1).max(8192),
+    status: z.union([z.literal(301), z.literal(302), z.literal(307), z.literal(308)])
+  }),
+  z.object({ type: z.literal('block'), reason: z.string().max(2000).optional() }),
+  z.object({ type: z.literal('abort') }),
+  z.object({
+    type: z.literal('mock'),
+    status: z.number().int().min(100).max(599),
+    headers: z.record(z.string().max(200), z.string().max(20_000)).optional(),
+    body: z.string().max(2_000_000).optional(),
+    mime_type: z.string().max(200).optional()
+  }),
+  z.object({ type: z.literal('delay'), ms: z.number().int().min(0).max(300_000) }),
+  z.object({ type: z.literal('set_body'), body: z.string().max(2_000_000), mime_type: z.string().max(200).optional() }),
+  z.object({ type: z.literal('breakpoint') })
+])
+
+const breakpointMockInput = z.object({
+  status: z.number().int().min(100).max(599),
+  headers: z.record(z.string().max(200), z.string().max(20_000)).optional(),
+  body: z.string().max(2_000_000).optional(),
+  mime_type: z.string().max(200).optional()
+})
+
+export const networkInputs = {
+  network_status: z.object({}),
+  network_capture: z.object({
+    action: z.enum(['start', 'stop', 'clear', 'new_session', 'sessions', 'delete_session', 'export_har']),
+    session_id: idField.optional(),
+    name: z.string().trim().max(200).optional(),
+    confirm: z.boolean().optional()
+  }),
+  network_flows: z.object({
+    flow_id: idField.optional(),
+    search: z.string().max(2000).optional(),
+    methods: z.array(z.string().trim().min(1).max(20)).max(20).optional(),
+    status: z.enum(['all', 'success', 'redirect', 'client-error', 'server-error', 'failed', 'pending']).optional(),
+    host: z.string().trim().min(1).max(300).optional(),
+    since: z.number().int().min(0).optional(),
+    session_id: idField.optional(),
+    tab_id: idField.optional(),
+    changed: z.boolean().optional(),
+    limit: z.number().int().min(1).max(MAX_FLOWS).optional()
+  }),
+  network_body: z.object({
+    flow_id: idField,
+    part: z.enum(['request', 'response']),
+    offset: z.number().int().min(0).optional(),
+    length: z.number().int().min(1).max(MAX_BODY_BYTES).optional()
+  }),
+  network_send: z.object({
+    method: z.string().trim().min(1).max(20).optional(),
+    url: z.string().trim().min(1).max(8192).optional(),
+    headers: z.record(z.string().max(200), z.string().max(20_000)).optional(),
+    body: z.string().max(2_000_000).optional(),
+    body_base64: z.string().max(4_000_000).optional(),
+    apply_rules: z.boolean().optional(),
+    replay_of: idField.optional(),
+    timeout_ms: z.number().int().min(1_000).max(300_000).optional()
+  }),
+  network_compare: z.object({ a: idField, b: idField }),
+  network_rules: z.object({
+    action: z.enum(['list', 'history', 'validate', 'create', 'update', 'enable', 'disable', 'remove', 'restore']),
+    rule_id: idField.optional(),
+    version: z.number().int().min(1).optional(),
+    name: z.string().trim().min(1).max(200).optional(),
+    stage: z.enum(['request', 'response']).optional(),
+    match: ruleMatchInput.optional(),
+    actions: z.array(ruleActionInput).min(1).max(50).optional(),
+    enabled: z.boolean().optional(),
+    order: z.number().int().min(0).max(100_000).optional(),
+    stop: z.boolean().optional(),
+    note: z.string().max(500).optional()
+  }),
+  network_breakpoints: z.object({
+    action: z.enum(['list', 'resume', 'clear']),
+    breakpoint_id: idField.optional(),
+    url: z.string().trim().min(1).max(8192).optional(),
+    headers: z.array(z.object({ name: z.string().min(1).max(200), value: z.string().max(20_000) })).max(500).optional(),
+    remove_headers: z.array(z.string().min(1).max(200)).max(500).optional(),
+    body: z.string().max(2_000_000).optional(),
+    mock: breakpointMockInput.optional(),
+    drop: z.boolean().optional()
+  }),
+  network_packets: z.object({
+    action: z.enum(['list', 'show', 'import', 'remove', 'clear', 'export']),
+    id: idField.optional(),
+    path: z.string().trim().min(1).max(4096).optional(),
+    limit: z.number().int().min(1).max(MAX_PACKET_CONNECTIONS).optional(),
+    confirm: z.boolean().optional()
+  })
+} as const
+
+export type NetworkToolName = keyof typeof networkInputs
+
+export const NETWORK_TOOLS = Object.keys(networkInputs) as NetworkToolName[]
+
+/** Calls that only read captured data; they run alongside the other reads of a turn. */
+export function networkCallReadsOnly(name: string, input: Record<string, unknown>): boolean {
+  if (name === 'network_status' || name === 'network_flows' || name === 'network_body' || name === 'network_compare') return true
+  if (name === 'network_rules') return input['action'] === 'list' || input['action'] === 'history' || input['action'] === 'validate'
+  if (name === 'network_breakpoints') return input['action'] === 'list'
+  if (name === 'network_packets') return input['action'] === 'list' || input['action'] === 'show'
+  return false
+}
+
+export function networkDefinitions(): ToolDefinition[] {
+  return [
+    {
+      name: 'network_status',
+      description:
+        "Roar's local network environment: whether capture is running, the loopback proxy address, the certificate authority and its trust, whether Roar's browser and the system proxy are routed through it, the current session, flow and byte counts, the history limits, how many rules are enabled, how many flows wait at breakpoints, and the most recent diagnostics (trust, pinning, upstream TLS, proxy). Start here before capturing, and when a request the user expected is missing.",
+      parameters: object({}, [])
+    },
+    {
+      name: 'network_capture',
+      description:
+        "Control local capture. start begins the proxy, starts a session and routes Roar's browser through it (the system proxy only when the user enabled it in Settings); stop keeps every captured flow. new_session ends the current session and starts another while capture continues; sessions lists them; delete_session removes one and its flows and needs confirm: true. clear removes flows: session_id clears that session, while clearing every session needs confirm: true. export_har writes the captured flows to a HAR file in Roar's exports folder with credential-shaped values hidden. Everything stays on this computer.",
+      parameters: object(
+        {
+          action: {
+            type: 'string',
+            enum: ['start', 'stop', 'clear', 'new_session', 'sessions', 'delete_session', 'export_har'],
+            description: 'What to do.'
+          },
+          session_id: str('The session to clear, delete or export.'),
+          name: str('new_session: a name for the session (default: the time it started).'),
+          confirm: bool('Confirm a destructive clear or delete.')
+        },
+        ['action']
+      )
+    },
+    {
+      name: 'network_flows',
+      description:
+        'Captured HTTP flows. Without flow_id: a list of matching flows, oldest first, with number, id, method, status, duration, size, protocol and address, plus flags for rules, mocks, WebSocket, SSE, replays, the browser tab and the process that made the request. Filters: search (text the address contains, or /regex/), methods, status, host, since (a sequence number), session_id, tab_id, changed (only flows a rule changed or mocked), limit (default 50, at most 200). With flow_id: one flow in full — request and response headers, TLS, connection, process, body sizes, rule match trace and WebSocket/SSE messages. Addresses and credential header values are hidden. Use network_body for body content.',
+      parameters: object(
+        {
+          flow_id: str('A flow id from the list, for that flow in full.'),
+          search: str('Text the address contains, or /regular expression/.'),
+          methods: strings('Only these methods, such as ["GET", "POST"].'),
+          status: { type: 'string', enum: ['all', 'success', 'redirect', 'client-error', 'server-error', 'failed', 'pending'], description: 'Which statuses. Default all.' },
+          host: str('Only this host.'),
+          since: int('Only flows after this sequence number.'),
+          session_id: str('Only flows of this session.'),
+          tab_id: str("Only requests from this Roar browser tab."),
+          changed: bool('Only flows a rule changed or mocked.'),
+          limit: int('Most flows to list (default 50, at most 200).')
+        },
+        []
+      )
+    },
+    {
+      name: 'network_body',
+      description:
+        "Read a range of a flow's request or response body. Text is returned as text; binary as base64. offset and length select the range: the default length is 4000 bytes and the maximum 65536. The result states the stored size, whether more remains, and how to continue, so a large body is read in ranges rather than copied into the context. Credential-shaped values are hidden before the text is returned.",
+      parameters: object(
+        {
+          flow_id: str('The flow whose body to read.'),
+          part: { type: 'string', enum: ['request', 'response'], description: 'Which body.' },
+          offset: int('Byte offset to start at (default 0).'),
+          length: int('Bytes to return (default 4000, at most 65536).')
+        },
+        ['flow_id', 'part']
+      )
+    },
+    {
+      name: 'network_send',
+      description:
+        "Send an HTTP request through Roar's network stack, recorded as a flow. url and method are required unless replay_of names an existing flow, whose address, method and headers are the starting point; headers, body (UTF-8) or body_base64 add to or replace them. apply_rules (default true) runs the request and response rules, so mocks, redirects, rewrites and breakpoints apply. Use it to test an endpoint, replay a request after a change, or confirm a rule. Returns the status, response headers, a bounded masked body preview, timing, the new flow id and the rules that changed the exchange.",
+      parameters: object(
+        {
+          method: str('The HTTP method. Required unless replay_of supplies it.'),
+          url: str('An absolute http or https address. Required unless replay_of supplies it.'),
+          headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Headers to add or replace.' },
+          body: str('A UTF-8 request body.'),
+          body_base64: str('A base64 request body, for binary payloads.'),
+          apply_rules: bool('Run the rules (default true).'),
+          replay_of: str('A flow id to base the request on.'),
+          timeout_ms: int('How long to wait for the response (default 60000, at most 300000).')
+        },
+        []
+      )
+    },
+    {
+      name: 'network_compare',
+      description:
+        'Compare two captured flows: response status, response headers, response bodies (a byte comparison of what was stored) and timing. Use it before and after a change, or to see what a rule changed. Credential header values are hidden, so a difference in a hidden value is not visible here.',
+      parameters: object({ a: str('The first flow id.'), b: str('The second flow id.') }, ['a', 'b'])
+    },
+    {
+      name: 'network_rules',
+      description:
+        'Manage the ordered rules that rewrite, redirect, block, mock, delay or pause traffic. list shows every rule in the order it runs, with its conditions and actions; history shows the saved versions; validate checks a draft without saving it; create and update save one (a complete draft: name, stage, match, actions); enable and disable; remove; restore replaces the whole set with a saved version. Every change is versioned and takes effect immediately. A rule with an empty match matches every exchange, so give it conditions unless that is intended. Matching sees the exchange as earlier rules left it, and the flow detail records why each rule did or did not match.',
+      parameters: object(
+        {
+          action: {
+            type: 'string',
+            enum: ['list', 'history', 'validate', 'create', 'update', 'enable', 'disable', 'remove', 'restore'],
+            description: 'What to do.'
+          },
+          rule_id: str('The rule for update, enable, disable and remove.'),
+          version: int('restore: the saved version to restore.'),
+          name: str('create and update: the rule name.'),
+          stage: { type: 'string', enum: ['request', 'response'], description: 'create and update: which stage the rule applies to.' },
+          match: {
+            type: 'object',
+            description: 'create and update: the conditions, all of which must match. An empty object matches every exchange.',
+            properties: {
+              methods: strings('Uppercase methods; empty matches every method.'),
+              url: str('A URL glob (* and ?) or /regular expression/.'),
+              hosts: strings('Host globs, matched case-insensitively.'),
+              header: {
+                type: 'object',
+                description: 'A request header that must be present (and, with value, match).',
+                properties: { name: str('The header name.'), value: str('A glob or /regular expression/ the value must match.') },
+                required: ['name']
+              },
+              status: { type: 'array', items: { type: 'integer' }, description: 'Response statuses; response rules only.' },
+              body_contains: str('Text the request or response body must contain.'),
+              protocols: { type: 'array', items: { type: 'string', enum: ['http/1.1', 'http/2'] }, description: 'Downstream protocols; empty matches both.' }
+            },
+            required: []
+          },
+          actions: {
+            type: 'array',
+            description: 'What the rule does, in order. mock, redirect, block and abort answer without the server and end the stage.',
+            items: {
+              type: 'object',
+              properties: {
+                type: {
+                  type: 'string',
+                  enum: ['set_header', 'remove_header', 'rewrite_url', 'redirect', 'block', 'abort', 'mock', 'delay', 'set_body', 'breakpoint']
+                },
+                name: str('set_header and remove_header: the header name.'),
+                value: str('set_header: the header value.'),
+                url: str('rewrite_url: the new absolute http or https address.'),
+                to: str('redirect: where the client is sent.'),
+                status: int('redirect: 301, 302, 307 or 308. mock: the response status.'),
+                reason: str('block: the message returned to the client.'),
+                headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'mock: response headers.' },
+                body: str('mock and set_body: the body.'),
+                mime_type: str('mock and set_body: the content type.'),
+                ms: int('delay: milliseconds to wait (0 to 300000).')
+              },
+              required: ['type']
+            }
+          },
+          enabled: bool('create and update: whether the rule starts enabled (default true).'),
+          order: int('create and update: lower runs first (default: after the last rule).'),
+          stop: bool('Stop evaluating later rules of this stage after this one matches.'),
+          note: str('A note for the saved version.')
+        },
+        ['action']
+      )
+    },
+    {
+      name: 'network_breakpoints',
+      description:
+        'Flows paused by a breakpoint rule. list shows each held flow with its headers, a body preview and when it expires (120 s by default, after which the exchange ends). resume lets one continue, optionally changing the address (request stage), setting or removing headers, replacing the body, answering with a mock (request stage) or replacing the response (response stage), or dropping the exchange. headers is a change, not a replacement: every other header stays as it is, so masked values are never written back. clear releases every held flow, and each ends without continuing.',
+      parameters: object(
+        {
+          action: { type: 'string', enum: ['list', 'resume', 'clear'], description: 'What to do.' },
+          breakpoint_id: str('resume: the breakpoint id from list.'),
+          url: str('resume: a new absolute address (request stage only).'),
+          headers: {
+            type: 'array',
+            description: 'resume: headers to set or replace; others are left alone.',
+            items: { type: 'object', properties: { name: str('The header name.'), value: str('The new value.') }, required: ['name', 'value'] }
+          },
+          remove_headers: strings('resume: header names to remove.'),
+          body: str('resume: a new request or response body.'),
+          mock: {
+            type: 'object',
+            description: 'resume: answer without the server (request) or replace the response (response).',
+            properties: {
+              status: int('The response status.'),
+              headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Response headers.' },
+              body: str('The response body.'),
+              mime_type: str('The response content type.')
+            },
+            required: ['status']
+          },
+          drop: bool('resume: fail the exchange instead of continuing.')
+        },
+        ['action']
+      )
+    },
+    {
+      name: 'network_packets',
+      description:
+        "Packet captures (pcap and pcapng files) correlated with captured flows. list shows the imported captures; show lists their TCP connections with RTT, SYN/FIN/RST counts and the flow ids each carried; import reads a file from disk; export writes a JSON copy in Roar's exports folder; remove deletes one; clear deletes every capture and needs confirm: true. Live capture needs elevated privileges and is not offered: capture with Wireshark or tcpdump, then import the file. Correlation uses the proxy's upstream socket and the times of both records, so a capture that excludes the proxy's traffic will not match.",
+      parameters: object(
+        {
+          action: { type: 'string', enum: ['list', 'show', 'import', 'remove', 'clear', 'export'], description: 'What to do.' },
+          id: str('The capture for show, remove or export.'),
+          path: str('import: the absolute path of a .pcap or .pcapng file.'),
+          limit: int('show: most connections to list (default 50, at most 500).'),
+          confirm: bool('clear: confirm deleting every capture.')
+        },
+        ['action']
+      )
+    }
+  ]
+}
+
+/* ───────────── Formatting ───────────── */
+
+function formatBytes(bytes: number | undefined): string {
+  if (bytes === undefined) return '-'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} kB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function formatDuration(ms: number | undefined): string {
+  if (ms === undefined) return '-'
+  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`
+}
+
+function formatTime(at: number): string {
+  return new Date(at).toISOString()
+}
+
+function formatRemaining(expiresAt: number, now = Date.now()): string {
+  return `${Math.max(0, Math.round((expiresAt - now) / 1000))} s`
+}
+
+function headerLines(headers: NetworkHeader[]): string[] {
+  return headers.length > 0 ? headers.map((header) => `  ${header.name}: ${header.value}`) : ['  (none)']
+}
+
+function bodyInfo(info: NetworkBodyInfo | null): string {
+  if (!info) return 'none'
+  const size = info.truncated ? `${formatBytes(info.stored)} stored of ${formatBytes(info.size)} (cut at the capture limit)` : formatBytes(info.size)
+  return `${size} · ${info.contentType ?? 'unknown type'}${info.encoding ? ` · ${info.encoding}` : ''}${info.binary ? ' · binary' : ''}`
+}
+
+function flowFlags(flow: NetworkFlowSummary): string[] {
+  const flags: string[] = []
+  if (flow.mocked) flags.push('mocked')
+  if (flow.websocket) flags.push('websocket')
+  if (flow.sse) flags.push('sse')
+  if (flow.replayOf) flags.push(`replay of ${flow.replayOf}`)
+  if (flow.rules.length > 0) flags.push(`rules: ${flow.rules.join(', ')}`)
+  if (flow.tabId) flags.push(`tab ${flow.tabId}`)
+  if (flow.process) flags.push(`pid ${flow.process.pid} ${flow.process.name}`)
+  if (flow.error) flags.push(`error: ${flow.error}`)
+  return flags
+}
+
+function flowLine(flow: NetworkFlowSummary): string {
+  const status = flow.status !== undefined ? `${flow.status}${flow.statusText ? ` ${flow.statusText}` : ''}` : 'pending'
+  const flags = flowFlags(flow)
+  return `#${flow.seq} ${flow.id} ${flow.method} ${status} ${formatDuration(flow.durationMs)} ${formatBytes(flow.requestBytes + flow.responseBytes)} ${flow.protocol} ${flow.url}${flags.length > 0 ? `  [${flags.join('; ')}]` : ''}`
+}
+
+function formatTrace(trace: NetworkRuleTrace[]): string[] {
+  if (trace.length === 0) return ['Rule trace: no rule was evaluated for this stage.']
+  const lines = [`Rule trace (${trace.length} rule${trace.length === 1 ? '' : 's'} evaluated):`]
+  for (const entry of trace.slice(0, MAX_TRACE_ENTRIES)) {
+    const reasons = entry.reasons.join(' ')
+    if (entry.matched) lines.push(`  matched ${entry.name} (${entry.ruleId}): ${reasons} ${entry.actions.join(' ')}`.trim())
+    else lines.push(`  skipped ${entry.name} (${entry.ruleId}): ${reasons}`.trim())
+  }
+  if (trace.length > MAX_TRACE_ENTRIES) lines.push(`  … ${trace.length - MAX_TRACE_ENTRIES} more rules.`)
+  return lines
+}
+
+function formatDetail(flow: NetworkFlowDetail): string {
+  const lines = [flowLine(flow), `Started: ${formatTime(flow.startedAt)} · ${flow.scheme}`]
+  const client = [`${flow.client.address}:${flow.client.port}`]
+  if (flow.client.tabId) client.push(`tab ${flow.client.tabId}`)
+  if (flow.client.process) client.push(`pid ${flow.client.process.pid} ${flow.client.process.name}`)
+  lines.push(`Client: ${client.join(' · ')}`)
+  lines.push(`Server: ${flow.server.address}:${flow.server.port}${flow.upstreamLocalPort !== null ? ` · upstream local port ${flow.upstreamLocalPort}` : ''}`)
+  if (flow.tls) {
+    const parts = [
+      flow.tls.version ?? 'version unknown',
+      flow.tls.cipher ?? 'cipher unknown',
+      flow.tls.alpn ? `client ${flow.tls.alpn}` : '',
+      flow.tls.upstreamProtocol ? `upstream ${flow.tls.upstreamProtocol}` : '',
+      flow.tls.upstreamReused ? 'upstream reused' : '',
+      flow.tls.upstreamSubject ? `server certificate ${flow.tls.upstreamSubject}` : '',
+      flow.tls.verificationError ? `server certificate rejected: ${flow.tls.verificationError}` : ''
+    ].filter(Boolean)
+    lines.push(`TLS: ${parts.join(' · ')}`)
+  } else {
+    lines.push('TLS: none (plain HTTP)')
+  }
+  if (flow.pausedAt) lines.push(`Paused at the ${flow.pausedAt} breakpoint.`)
+  if (flow.rewritten) lines.push('A rule or breakpoint replaced the request or response body.')
+  if (flow.error) lines.push(`Error: ${flow.error}`)
+  lines.push('', 'Request headers:', ...headerLines(flow.requestHeaders))
+  lines.push('', 'Response headers:', ...headerLines(flow.responseHeaders))
+  lines.push('', `Bodies: request ${bodyInfo(flow.bodies.request)}; response ${bodyInfo(flow.bodies.response)}`)
+  if (flow.messages.length > 0) {
+    const shown = flow.messages.slice(-MAX_MESSAGES)
+    lines.push('', `Messages (${flow.messages.length} total, the newest ${shown.length}):`)
+    for (const message of shown) {
+      const direction = message.direction === 'up' ? 'up' : 'down'
+      const cut = message.truncated ? ' (cut)' : ''
+      lines.push(`  ${direction} #${message.seq} ${message.kind} ${formatBytes(message.bytes)}${cut} ${message.text.slice(0, 400)}`)
+    }
+  }
+  lines.push('', ...formatTrace(flow.ruleTrace))
+  return redactSecrets(lines.join('\n'))
+}
+
+function formatCertificate(ca: NetworkCertificateInfo | null): string {
+  if (!ca) return 'Certificate: not created yet; it is created when capture starts.'
+  const trust = ca.trusted ? `trusted (${ca.trustStore ?? 'system'} store)` : 'not trusted'
+  return `Certificate: ${ca.subject} · SHA-256 ${ca.fingerprint} · ${trust} · valid until ${formatTime(ca.notAfter).slice(0, 10)}`
+}
+
+function formatStatus(status: NetworkStatus): string {
+  const lines: string[] = []
+  lines.push(
+    status.state === 'running'
+      ? 'Network capture: running'
+      : status.state === 'starting'
+        ? 'Network capture: starting'
+        : status.state === 'failed'
+          ? 'Network capture: failed'
+          : 'Network capture: stopped'
+  )
+  if (status.error) lines.push(`Error: ${status.error}`)
+  if (status.proxy) lines.push(`Proxy: ${status.proxy.host}:${status.proxy.port} (loopback only)`)
+  lines.push(`Roar's browser: ${status.browserProxied ? 'routed through the proxy' : 'not routed through the proxy'}`)
+  lines.push(
+    `System proxy: ${status.systemProxy.enabled ? `on${status.systemProxy.detail ? ` (${status.systemProxy.detail})` : ''}` : status.systemProxy.supported ? 'off' : 'not supported on this platform'}${status.systemProxy.error ? ` — ${status.systemProxy.error}` : ''}`
+  )
+  lines.push(formatCertificate(status.ca))
+  if (status.ca && !status.ca.trusted) lines.push(`  ${status.ca.installHint}`)
+  const capture = status.capture
+  lines.push(
+    `Capture: ${capture.sessionName ? `session ${JSON.stringify(capture.sessionName)} (${capture.sessionId})` : 'no session'}${capture.startedAt !== null ? ` since ${formatTime(capture.startedAt)}` : ''} · ${capture.flows} flow${capture.flows === 1 ? '' : 's'} · ${formatBytes(capture.bytes)} on disk${capture.dropped > 0 ? ` · ${capture.dropped} dropped at a limit` : ''}`
+  )
+  lines.push(`Rules: ${status.rules} enabled`)
+  lines.push(`Waiting at breakpoints: ${status.paused}`)
+  lines.push(`Agent access: ${status.agent ? 'on' : 'off (Settings → Network → Agent)'}`)
+  lines.push(`Limits: ${status.limits.maxFlows} flows · ${formatBytes(status.limits.maxBodyBytes)} per body · ${formatBytes(status.limits.maxTotalBytes)} total`)
+  return lines.join('\n')
+}
+
+function formatDiagnostics(diagnostics: NetworkDiagnostic[]): string {
+  if (diagnostics.length === 0) return 'No diagnostics have been recorded.'
+  const newest = [...diagnostics].reverse().slice(0, 10)
+  const lines = [`Recent diagnostics (newest first; ${diagnostics.length} recorded):`]
+  for (const entry of newest) {
+    const host = entry.host ? ` ${entry.host}` : ''
+    lines.push(`  [${entry.severity}] ${entry.kind}${host}: ${entry.message}${entry.detail ? ` — ${entry.detail}` : ''}`)
+  }
+  return redactSecrets(lines.join('\n'))
+}
+
+function describeMatch(match: NetworkRuleMatch): string {
+  const parts: string[] = []
+  if (match.methods?.length) parts.push(`methods ${match.methods.join(', ')}`)
+  if (match.url) parts.push(`url ${match.url}`)
+  if (match.hosts?.length) parts.push(`hosts ${match.hosts.join(', ')}`)
+  if (match.header) parts.push(`header ${match.header.name}${match.header.value ? ` matching ${match.header.value}` : ' present'}`)
+  if (match.status?.length) parts.push(`status ${match.status.join(', ')}`)
+  if (match.bodyContains !== undefined) parts.push(`body contains ${JSON.stringify(match.bodyContains.slice(0, 120))}`)
+  if (match.protocols?.length) parts.push(`protocols ${match.protocols.join(', ')}`)
+  return parts.length > 0 ? parts.join(' · ') : 'every exchange (no conditions)'
+}
+
+function describeAction(action: NetworkRuleAction): string {
+  switch (action.type) {
+    case 'set_header':
+      return `set header ${action.name}=${JSON.stringify(action.value.slice(0, 80))}`
+    case 'remove_header':
+      return `remove header ${action.name}`
+    case 'rewrite_url':
+      return `rewrite the address to ${action.url}`
+    case 'redirect':
+      return `redirect ${action.status} to ${action.to}`
+    case 'block':
+      return `block${action.reason ? ` (${action.reason.slice(0, 80)})` : ''}`
+    case 'abort':
+      return 'abort the connection'
+    case 'mock':
+      return `mock ${action.status}${action.mimeType ? ` ${action.mimeType}` : ''}${action.body !== undefined ? ` with ${action.body.length} characters` : ''}`
+    case 'delay':
+      return `delay ${action.ms} ms`
+    case 'set_body':
+      return `replace the body with ${action.body.length} characters${action.mimeType ? ` (${action.mimeType})` : ''}`
+    case 'breakpoint':
+      return 'pause at a breakpoint'
+  }
+}
+
+function formatRule(rule: NetworkRule): string {
+  const flags = [rule.enabled ? 'enabled' : 'disabled', rule.stage]
+  if (rule.stop) flags.push('stops later rules')
+  return `#${rule.order} ${rule.id} ${JSON.stringify(rule.name)} · ${flags.join(' · ')}\n  match: ${describeMatch(rule.match)}\n  do: ${rule.actions.map(describeAction).join('; ')}`
+}
+
+function formatDraft(draft: NetworkRuleDraft): string {
+  const flags = [draft.enabled === false ? 'disabled' : 'enabled', draft.stage]
+  if (draft.stop) flags.push('stops later rules')
+  return `${JSON.stringify(draft.name)} · ${flags.join(' · ')}\n  match: ${describeMatch(draft.match)}\n  do: ${draft.actions.map(describeAction).join('; ')}`
+}
+
+function formatRuleState(state: NetworkRuleState): string {
+  const enabled = state.rules.filter((rule) => rule.enabled).length
+  const lines = [`Rules version ${state.version}: ${state.rules.length} rule${state.rules.length === 1 ? '' : 's'} (${enabled} enabled), in the order they run.`]
+  if (state.rules.length === 0) lines.push('No rules are defined. Create one with network_rules action create.')
+  for (const rule of state.rules) lines.push('', formatRule(rule))
+  if (state.history.length > 0) lines.push('', `${state.history.length} saved version${state.history.length === 1 ? '' : 's'} are kept (network_rules action history).`)
+  return redactSecrets(lines.join('\n'))
+}
+
+function formatBreakpoint(held: NetworkBreakpoint): string {
+  const status = held.status !== undefined ? ` → ${held.status}` : ''
+  const lines = [
+    `${held.id} · flow ${held.flowId} · ${held.method} ${held.url}${status} · ${held.stage} stage · expires in ${formatRemaining(held.expiresAt)} (${formatTime(held.expiresAt)})`
+  ]
+  if (held.reason) lines.push(`  rule: ${held.reason}`)
+  lines.push('  headers:', ...held.headers.map((header) => `    ${header.name}: ${header.value}`))
+  if (held.body !== null) lines.push(`  body${held.bodyTruncated ? ' (preview, cut)' : ''}: ${held.body.slice(0, MAX_BREAKPOINT_BODY)}`)
+  return redactSecrets(lines.join('\n'))
+}
+
+function sessionLine(session: { id: string; name: string; startedAt: number; endedAt: number | null; flows: number; bytes: number }): string {
+  return `${session.id} ${JSON.stringify(session.name)} · ${formatTime(session.startedAt)} → ${session.endedAt === null ? 'now' : formatTime(session.endedAt)} · ${session.flows} flows · ${formatBytes(session.bytes)}`
+}
+
+function packetLine(summary: NetworkPacketSummary): string {
+  return `${summary.id} ${JSON.stringify(summary.name)} · ${summary.format} · ${summary.packets} packets · ${formatBytes(summary.bytes)} · ${formatTime(summary.firstAt)} → ${formatTime(summary.lastAt)} · ${summary.connections} connections · ${summary.correlatedFlows} correlated flows${summary.truncated ? ' · cut at the import limit' : ''}`
+}
+
+function formatPacketCapture(capture: NetworkPacketCapture, limit: number): string {
+  const { summary, connections } = capture
+  const lines = [packetLine(summary), '', `Connections (${connections.length} total${connections.length > limit ? `, the first ${limit} shown` : ''}):`]
+  for (const connection of connections.slice(0, limit)) {
+    const rtt = connection.rttMs === null ? 'RTT -' : `RTT ${connection.rttMs.toFixed(1)} ms`
+    const flags = `SYN ${connection.syn} · FIN ${connection.fin} · RST ${connection.reset}`
+    const flows = connection.flowIds.length > 0 ? ` · flows ${connection.flowIds.join(', ')}` : ''
+    lines.push(`  ${connection.key} · ${connection.packets} packets · ${formatBytes(connection.bytes)} · ${rtt} · ${flags}${flows}`)
+  }
+  if (connections.length > limit) lines.push(`  … ${connections.length - limit} more connections; raise limit to see more (at most ${MAX_PACKET_CONNECTIONS}).`)
+  return lines.join('\n')
+}
+
+/* ───────────── The tools ───────────── */
+
+function mapAction(action: z.infer<typeof ruleActionInput>): NetworkRuleAction {
+  switch (action.type) {
+    case 'set_header':
+      return { type: 'set_header', name: action.name, value: action.value }
+    case 'remove_header':
+      return { type: 'remove_header', name: action.name }
+    case 'rewrite_url':
+      return { type: 'rewrite_url', url: action.url }
+    case 'redirect':
+      return { type: 'redirect', to: action.to, status: action.status }
+    case 'block':
+      return { type: 'block', ...(action.reason !== undefined ? { reason: action.reason } : {}) }
+    case 'abort':
+      return { type: 'abort' }
+    case 'mock':
+      return {
+        type: 'mock',
+        status: action.status,
+        ...(action.headers ? { headers: action.headers } : {}),
+        ...(action.body !== undefined ? { body: action.body } : {}),
+        ...(action.mime_type ? { mimeType: action.mime_type } : {})
+      }
+    case 'delay':
+      return { type: 'delay', ms: action.ms }
+    case 'set_body':
+      return { type: 'set_body', body: action.body, ...(action.mime_type ? { mimeType: action.mime_type } : {}) }
+    case 'breakpoint':
+      return { type: 'breakpoint' }
+  }
+}
+
+/** The complete draft a create, update or validate needs; every part is explicit. */
+function draftFrom(args: z.infer<typeof networkInputs.network_rules>): NetworkRuleDraft {
+  if (!args.name) throw new NetworkServiceError('create and update need the rule name (name).')
+  if (!args.stage) throw new NetworkServiceError('create and update need the stage: request or response.')
+  if (!args.match) throw new NetworkServiceError('create and update need match. Pass {} only when the rule should match every exchange.')
+  if (!args.actions || args.actions.length === 0) throw new NetworkServiceError('create and update need at least one action.')
+  const match: NetworkRuleMatch = {
+    ...(args.match.methods ? { methods: args.match.methods } : {}),
+    ...(args.match.url !== undefined ? { url: args.match.url } : {}),
+    ...(args.match.hosts ? { hosts: args.match.hosts } : {}),
+    ...(args.match.header
+      ? { header: { name: args.match.header.name, ...(args.match.header.value !== undefined ? { value: args.match.header.value } : {}) } }
+      : {}),
+    ...(args.match.status ? { status: args.match.status } : {}),
+    ...(args.match.body_contains !== undefined ? { bodyContains: args.match.body_contains } : {}),
+    ...(args.match.protocols ? { protocols: args.match.protocols } : {})
+  }
+  return {
+    name: args.name,
+    stage: args.stage,
+    match,
+    actions: args.actions.map(mapAction),
+    ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+    ...(args.order !== undefined ? { order: args.order } : {}),
+    ...(args.stop !== undefined ? { stop: args.stop } : {})
+  }
+}
+
+export class NetworkTools {
+  constructor(private readonly access: NetworkAccess) {}
+
+  enabled(): boolean {
+    return this.access.settings().enabled
+  }
+
+  private get service(): NetworkService {
+    return this.access.service
+  }
+
+  async run(name: NetworkToolName, input: unknown, context: NetworkToolContext): Promise<NetworkOutcome> {
+    if (!this.enabled()) return { output: 'The network tools are turned off for the agent in Settings → Network.', isError: true }
+    try {
+      return await this.dispatch(name, input, context)
+    } catch (error) {
+      if (error instanceof NetworkServiceError) return { output: error.message, isError: true }
+      return { output: `The network environment could not do this: ${error instanceof Error ? error.message : String(error)}`, isError: true }
+    }
+  }
+
+  private async dispatch(name: NetworkToolName, input: unknown, context: NetworkToolContext): Promise<NetworkOutcome> {
+    switch (name) {
+      case 'network_status':
+        return await this.status()
+      case 'network_capture':
+        return await this.capture(input as z.infer<typeof networkInputs.network_capture>)
+      case 'network_flows':
+        return this.flows(input as z.infer<typeof networkInputs.network_flows>)
+      case 'network_body':
+        return await this.body(input as z.infer<typeof networkInputs.network_body>, context)
+      case 'network_send':
+        return await this.send(input as z.infer<typeof networkInputs.network_send>)
+      case 'network_compare':
+        return await this.compare(input as z.infer<typeof networkInputs.network_compare>)
+      case 'network_rules':
+        return await this.rules(input as z.infer<typeof networkInputs.network_rules>)
+      case 'network_breakpoints':
+        return this.breakpoints(input as z.infer<typeof networkInputs.network_breakpoints>)
+      case 'network_packets':
+        return await this.packets(input as z.infer<typeof networkInputs.network_packets>)
+    }
+    return { output: `Unknown network tool ${String(name)}`, isError: true }
+  }
+
+  private async status(): Promise<NetworkOutcome> {
+    const status = await this.service.status()
+    const lines = [formatStatus(status), '', formatDiagnostics(this.service.diagnostics())]
+    if (status.state !== 'running') lines.push('', 'Capture is not running. Start it with network_capture action start.')
+    return { output: lines.join('\n'), isError: false }
+  }
+
+  private async capture(args: z.infer<typeof networkInputs.network_capture>): Promise<NetworkOutcome> {
+    switch (args.action) {
+      case 'start': {
+        const status = await this.service.start()
+        return { output: `Network capture started.\n\n${formatStatus(status)}`, isError: false }
+      }
+      case 'stop': {
+        const status = await this.service.stop()
+        return { output: `Network capture stopped. Captured flows are kept.\n\n${formatStatus(status)}`, isError: false }
+      }
+      case 'new_session': {
+        const session = await this.service.startSession(args.name?.trim() || undefined)
+        return { output: `Started session ${JSON.stringify(session.name)} (${session.id}). The previous session ended; its flows are kept.`, isError: false }
+      }
+      case 'sessions': {
+        const sessions = this.service.sessions()
+        if (sessions.length === 0) return { output: 'No capture sessions yet. One starts when capture starts.', isError: false }
+        return { output: ['Sessions (newest first):', ...sessions.map(sessionLine)].join('\n'), isError: false }
+      }
+      case 'delete_session': {
+        if (!args.session_id) throw new NetworkServiceError('delete_session needs session_id.')
+        if (args.confirm !== true) {
+          throw new NetworkServiceError(`Deleting session ${args.session_id} removes its flows. Pass confirm: true to do it.`)
+        }
+        const result = await this.service.deleteSession(args.session_id)
+        return { output: `Deleted session ${args.session_id} and ${result.removed} flow${result.removed === 1 ? '' : 's'}.`, isError: false }
+      }
+      case 'clear': {
+        if (args.session_id === undefined && args.confirm !== true) {
+          throw new NetworkServiceError('Clearing every session removes all captured flows. Pass session_id to clear one session, or confirm: true to clear every session.')
+        }
+        const result = await this.service.clearFlows(args.session_id)
+        return {
+          output: `Removed ${result.removed} flow${result.removed === 1 ? '' : 's'}${args.session_id ? ` from session ${args.session_id}` : ' from every session'}.`,
+          isError: false
+        }
+      }
+      case 'export_har': {
+        const result = await this.service.exportHar(args.session_id ? { sessionId: args.session_id } : {})
+        return { output: `Wrote ${result.flows} flow${result.flows === 1 ? '' : 's'} to ${result.path}. Credential-shaped values are hidden in the file.`, isError: false }
+      }
+    }
+  }
+
+  private flows(args: z.infer<typeof networkInputs.network_flows>): NetworkOutcome {
+    if (args.flow_id) return { output: formatDetail(this.service.detail(args.flow_id)), isError: false }
+    const query: NetworkFlowQuery = {
+      ...(args.search ? { search: args.search } : {}),
+      ...(args.methods?.length ? { methods: args.methods } : {}),
+      ...(args.status ? { status: args.status } : {}),
+      ...(args.host ? { host: args.host } : {}),
+      ...(args.since !== undefined ? { since: args.since } : {}),
+      ...(args.session_id ? { sessionId: args.session_id } : {}),
+      ...(args.tab_id ? { tabId: args.tab_id } : {}),
+      ...(args.changed !== undefined ? { changed: args.changed } : {}),
+      limit: Math.min(args.limit ?? DEFAULT_FLOWS, MAX_FLOWS)
+    }
+    const page = this.service.listFlows(query)
+    if (page.flows.length === 0) {
+      return {
+        output: 'No flows match this query. Check network_status: capture may be stopped, the flows may belong to another session, or they may be older than the history limit.',
+        isError: false
+      }
+    }
+    const shown = page.total > page.flows.length ? `the newest ${page.flows.length} of ${page.total} matching flows, oldest first` : `${page.total} matching flow${page.total === 1 ? '' : 's'}, oldest first`
+    const lines = [`Showing ${shown}. Latest sequence: ${page.latest}.`, ...page.flows.map(flowLine)]
+    lines.push('', 'Read one with network_flows flow_id; read a body with network_body; compare two with network_compare.')
+    return { output: lines.join('\n'), isError: false }
+  }
+
+  private async body(args: z.infer<typeof networkInputs.network_body>, context: NetworkToolContext): Promise<NetworkOutcome> {
+    // Leave room for the header and the continuation note inside the result budget.
+    const requested = args.length ?? Math.min(DEFAULT_BODY_BYTES, Math.max(1_000, context.resultLimit - 1_000))
+    const length = Math.min(requested, MAX_BODY_BYTES)
+    const request: NetworkBodyRequest = {
+      flowId: args.flow_id,
+      part: args.part,
+      ...(args.offset !== undefined ? { offset: args.offset } : {}),
+      length
+    }
+    const result = await this.service.body(request)
+    const header = `${result.flowId} ${result.part} body: bytes ${result.offset}–${result.offset + result.length} of ${result.total}${result.truncated ? ' (cut or more remains)' : ''} · ${result.contentType ?? 'unknown type'}${result.encoding ? ` · ${result.encoding}` : ''}${result.redacted ? ' · credential-shaped values hidden' : ''}`
+    const more = result.offset + result.length < result.total
+    const next = more ? `\n\n[Read more with offset: ${result.offset + result.length}.]` : ''
+    if (result.text !== null) return { output: `${header}\n\n${result.text}${next}`, isError: false }
+    if (result.base64 !== null) {
+      if (result.length > MAX_BINARY_PREVIEW) {
+        return {
+          output: `${header}\n\nThe body is binary (${formatBytes(result.total)}). Request a range of at most ${MAX_BINARY_PREVIEW} bytes to see it as base64, or export the flows as HAR.${next}`,
+          isError: false
+        }
+      }
+      return { output: `${header}\n\n${result.base64}${next}`, isError: false }
+    }
+    return { output: `${header}\n\n(no body)`, isError: false }
+  }
+
+  private async send(args: z.infer<typeof networkInputs.network_send>): Promise<NetworkOutcome> {
+    const request: NetworkSendRequest = {
+      ...(args.method ? { method: args.method } : {}),
+      ...(args.url ? { url: args.url } : {}),
+      ...(args.headers ? { headers: args.headers } : {}),
+      ...(args.body !== undefined ? { body: args.body } : {}),
+      ...(args.body_base64 !== undefined ? { bodyBase64: args.body_base64 } : {}),
+      ...(args.apply_rules !== undefined ? { applyRules: args.apply_rules } : {}),
+      ...(args.replay_of ? { replayOf: args.replay_of } : {}),
+      ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {})
+    }
+    const result = await this.service.send(request)
+    const what = args.url ?? (args.replay_of ? `replay of ${args.replay_of}` : 'request')
+    const lines = [
+      `Sent ${args.method ?? 'request'} to ${what} → ${result.status} ${result.statusText} in ${formatDuration(result.durationMs)}${result.mocked ? ' (answered by a rule)' : ''}${result.rules.length > 0 ? ` · rules: ${result.rules.join(', ')}` : ''}`,
+      `Flow: ${result.flowId}`,
+      `Body: ${bodyInfo(result.body)}`,
+      '',
+      'Response headers:',
+      ...headerLines(result.headers)
+    ]
+    if (result.preview) lines.push('', 'Response preview:', result.preview)
+    return { output: redactSecrets(lines.join('\n')), isError: false }
+  }
+
+  private async compare(args: z.infer<typeof networkInputs.network_compare>): Promise<NetworkOutcome> {
+    const result = await this.service.compare(args.a, args.b)
+    const lines = [`Comparing ${result.a} and ${result.b}`]
+    lines.push(`Status: ${result.status.a ?? 'pending'} → ${result.status.b ?? 'pending'} (${result.status.same ? 'same' : 'different'})`)
+    const differing = result.headers.filter((header) => !header.same)
+    if (differing.length === 0) lines.push(`Headers: ${result.headers.length} compared, none differ.`)
+    else {
+      lines.push(`Headers that differ (${differing.length} of ${result.headers.length}):`)
+      for (const header of differing) {
+        const a = header.a.length > 0 ? header.a.join(', ') : '(absent)'
+        const b = header.b.length > 0 ? header.b.join(', ') : '(absent)'
+        lines.push(`  ${header.name}: ${a} → ${b}`)
+      }
+    }
+    lines.push(`Body: ${result.body.same ? 'same' : 'different'} — ${result.body.note}`)
+    lines.push(`Timing: ${formatDuration(result.timing.a)} → ${formatDuration(result.timing.b)}`)
+    lines.push(`Note: ${result.note}`)
+    return { output: redactSecrets(lines.join('\n')), isError: false }
+  }
+
+  private async rules(args: z.infer<typeof networkInputs.network_rules>): Promise<NetworkOutcome> {
+    switch (args.action) {
+      case 'list':
+        return { output: formatRuleState(this.service.ruleState()), isError: false }
+      case 'history': {
+        const state = this.service.ruleState()
+        if (state.history.length === 0) return { output: `Rules are at version ${state.version}; no earlier versions are kept.`, isError: false }
+        const newest = [...state.history].reverse()
+        const lines = [`Rules are at version ${state.version}. Saved versions (newest first):`]
+        for (const revision of newest.slice(0, 20)) {
+          lines.push(`  v${revision.version} · ${formatTime(revision.at)} · ${revision.rules.length} rules · ${revision.note || '(no note)'}`)
+        }
+        if (newest.length > 20) lines.push(`  … ${newest.length - 20} older versions.`)
+        lines.push('Restore one with network_rules action restore, version N.')
+        return { output: redactSecrets(lines.join('\n')), isError: false }
+      }
+      case 'validate': {
+        const validation = this.service.validateRule(draftFrom(args))
+        return validation.valid && validation.rule
+          ? { output: `The rule is valid and would be saved as:\n${formatDraft(validation.rule)}`, isError: false }
+          : { output: `The rule is not valid: ${validation.error}`, isError: true }
+      }
+      case 'create': {
+        const rule = await this.service.createRule(draftFrom(args), args.note)
+        return { output: `Created rule ${rule.id} at version ${this.service.ruleState().version}. It takes effect immediately.\n\n${formatRule(rule)}`, isError: false }
+      }
+      case 'update': {
+        if (!args.rule_id) throw new NetworkServiceError('update needs rule_id.')
+        const rule = await this.service.updateRule(args.rule_id, draftFrom(args), args.note)
+        return { output: `Updated rule ${rule.id} at version ${this.service.ruleState().version}. It takes effect immediately.\n\n${formatRule(rule)}`, isError: false }
+      }
+      case 'enable':
+      case 'disable': {
+        if (!args.rule_id) throw new NetworkServiceError(`${args.action} needs rule_id.`)
+        const rule = await this.service.setRuleEnabled(args.rule_id, args.action === 'enable')
+        return { output: `${rule.enabled ? 'Enabled' : 'Disabled'} rule ${rule.id} at version ${this.service.ruleState().version}.\n\n${formatRule(rule)}`, isError: false }
+      }
+      case 'remove': {
+        if (!args.rule_id) throw new NetworkServiceError('remove needs rule_id.')
+        const removed = await this.service.removeRule(args.rule_id, args.note)
+        return removed
+          ? { output: `Removed rule ${args.rule_id} at version ${this.service.ruleState().version}. Earlier versions are kept (network_rules action history).`, isError: false }
+          : { output: `There is no rule ${args.rule_id}; nothing was removed.`, isError: true }
+      }
+      case 'restore': {
+        if (args.version === undefined) throw new NetworkServiceError('restore needs version.')
+        const state = await this.service.restoreRules(args.version)
+        return { output: `Restored the rules of version ${args.version} as version ${state.version}.\n\n${formatRuleState(state)}`, isError: false }
+      }
+    }
+  }
+
+  private breakpoints(args: z.infer<typeof networkInputs.network_breakpoints>): NetworkOutcome {
+    switch (args.action) {
+      case 'list': {
+        const held = this.service.breakpoints()
+        if (held.length === 0) return { output: 'No flows are waiting at a breakpoint.', isError: false }
+        return { output: ['Flows waiting at breakpoints (each ends when it expires unless resumed):', ...held.map(formatBreakpoint)].join('\n\n'), isError: false }
+      }
+      case 'resume': {
+        if (!args.breakpoint_id) throw new NetworkServiceError('resume needs breakpoint_id.')
+        const decision: BreakpointResume = {
+          ...(args.url ? { url: args.url } : {}),
+          ...(args.headers ? { headers: args.headers } : {}),
+          ...(args.remove_headers ? { removeHeaders: args.remove_headers } : {}),
+          ...(args.body !== undefined ? { body: args.body } : {}),
+          ...(args.mock
+            ? {
+                mock: {
+                  status: args.mock.status,
+                  ...(args.mock.headers ? { headers: args.mock.headers } : {}),
+                  ...(args.mock.body !== undefined ? { body: args.mock.body } : {}),
+                  ...(args.mock.mime_type ? { mimeType: args.mock.mime_type } : {})
+                }
+              }
+            : {}),
+          ...(args.drop !== undefined ? { drop: args.drop } : {})
+        }
+        const resumed = this.service.resumeBreakpoint(args.breakpoint_id, decision)
+        const how = args.drop ? ' and the exchange was dropped' : args.mock ? ' with the mock' : ''
+        return { output: `Resumed ${resumed.id}: ${resumed.method} ${resumed.url} (${resumed.stage} stage) continued${how}.`, isError: false }
+      }
+      case 'clear': {
+        const count = this.service.breakpoints().length
+        this.service.clearBreakpoints()
+        return { output: `Released ${count} flow${count === 1 ? '' : 's'} waiting at breakpoints; each ended without continuing.`, isError: false }
+      }
+    }
+  }
+
+  private async packets(args: z.infer<typeof networkInputs.network_packets>): Promise<NetworkOutcome> {
+    switch (args.action) {
+      case 'list': {
+        const captures = this.service.packets()
+        if (captures.length === 0) {
+          return {
+            output:
+              'No packet captures are imported. Capture with Wireshark or tcpdump, then import the .pcap or .pcapng file with network_packets action import. Live capture needs elevated privileges and is not offered.',
+            isError: false
+          }
+        }
+        return { output: ['Packet captures (newest first):', ...captures.map(packetLine), '', 'Show one with network_packets action show, id …'].join('\n'), isError: false }
+      }
+      case 'show': {
+        if (!args.id) throw new NetworkServiceError('show needs the capture id.')
+        const capture = this.service.packet(args.id)
+        return { output: formatPacketCapture(capture, Math.min(args.limit ?? DEFAULT_PACKET_CONNECTIONS, MAX_PACKET_CONNECTIONS)), isError: false }
+      }
+      case 'import': {
+        if (!args.path) throw new NetworkServiceError('import needs path: the .pcap or .pcapng file to read.')
+        const secret = secretPathReason(args.path)
+        if (secret) throw new NetworkServiceError(`${args.path} is not available to the agent: ${secret}. Credential files are protected in every mode.`)
+        const capture = await this.service.importPackets({ path: args.path })
+        return {
+          output: `Imported ${capture.summary.name} as ${capture.summary.id}: ${capture.summary.packets} packets, ${capture.summary.connections} connections, ${capture.summary.correlatedFlows} correlated with captured flows${capture.summary.truncated ? ' (the capture was cut at the import limit)' : ''}.`,
+          isError: false
+        }
+      }
+      case 'remove': {
+        if (!args.id) throw new NetworkServiceError('remove needs the capture id.')
+        const removed = await this.service.removePackets(args.id)
+        return removed ? { output: `Removed packet capture ${args.id}.`, isError: false } : { output: `There is no packet capture ${args.id}; nothing was removed.`, isError: true }
+      }
+      case 'clear': {
+        if (args.confirm !== true) throw new NetworkServiceError('Clearing removes every imported packet capture. Pass confirm: true to do it.')
+        const count = this.service.packets().length
+        await this.service.clearPackets()
+        return { output: `Removed ${count} packet capture${count === 1 ? '' : 's'}.`, isError: false }
+      }
+      case 'export': {
+        if (!args.id) throw new NetworkServiceError('export needs the capture id.')
+        const result = await this.service.exportPackets(args.id)
+        return { output: `Wrote ${result.packets} packets to ${result.path}.`, isError: false }
+      }
+    }
+  }
+}

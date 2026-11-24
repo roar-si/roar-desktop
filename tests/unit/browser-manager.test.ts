@@ -10,6 +10,8 @@ import { DEFAULT_SETTINGS, type AppSettings } from '../../src/shared/schemas'
  * uses: embedded views whose debugger answers like a blank page, and sessions.
  */
 
+const cdp = vi.hoisted(() => ({ calls: [] as Array<{ method: string; params: Record<string, unknown> }> }))
+
 vi.mock('electron', () => {
   class FakeContents {
     url = 'about:blank'
@@ -29,6 +31,7 @@ vi.mock('electron', () => {
         if (event === 'message') this.debugger.messages.push(listener)
       },
       sendCommand: async (method: string, params: Record<string, unknown>) => {
+        cdp.calls.push({ method, params })
         if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'MAIN', url: this.url } } }
         if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1, url: this.url, title: '' }] }
         if (method === 'Page.navigate') {
@@ -66,6 +69,8 @@ vi.mock('electron', () => {
       setPermissionCheckHandler: () => undefined,
       getUserAgent: () => 'Mozilla/5.0 Chrome/140 Electron/45.0.0 roar/1.0.0',
       setUserAgent: () => undefined,
+      setProxy: async () => undefined,
+      setCertificateVerifyProc: () => undefined,
       webRequest: { onBeforeRequest: () => undefined },
       on: () => undefined,
       clearStorageData: async () => undefined,
@@ -87,9 +92,14 @@ function manager() {
   return new BrowserManager({ dataDir: dir, log: silent, fetch: globalThis.fetch, settings: () => settings, getWindow: () => window as never, emit: () => undefined })
 }
 
+function headerCalls(): Array<Record<string, string>> {
+  return cdp.calls.filter((call) => call.method === 'Network.setExtraHTTPHeaders').map((call) => call.params['headers'] as Record<string, string>)
+}
+
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'roar-manager-'))
   settings = { ...DEFAULT_SETTINGS }
+  cdp.calls.length = 0
 })
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
@@ -111,6 +121,31 @@ describe('BrowserManager', () => {
     await browser.ready()
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(browser.state().tabs.map((tab) => tab.url)).toEqual(['https://a.example/', 'https://b.example/'])
+    await browser.dispose()
+  })
+
+  it('tags a tab for the proxy only while the proxy runs and decrypts HTTPS', async () => {
+    const browser = manager()
+    const tab = await browser.newTab('https://a.example/')
+    // With no proxy, a fresh tab carries no tag: the header is cleared, not set.
+    expect(headerCalls().at(-1)).toEqual({})
+
+    await browser.setNetworkProxy({ host: '127.0.0.1', port: 8899 })
+    expect(headerCalls().at(-1)).toEqual({ 'x-roar-tab': tab.id })
+
+    // Decryption off leaves CONNECT tunnels opaque, so the tag would reach the
+    // site; it is removed even though the proxy still runs.
+    settings = { ...settings, network: { ...settings.network, captureHttps: false } }
+    await browser.setNetworkProxy({ host: '127.0.0.1', port: 8899 })
+    expect(headerCalls().at(-1)).toEqual({})
+
+    settings = { ...settings, network: { ...settings.network, captureHttps: true } }
+    await browser.setNetworkProxy({ host: '127.0.0.1', port: 8899 })
+    expect(headerCalls().at(-1)).toEqual({ 'x-roar-tab': tab.id })
+
+    // Stopping the proxy clears the tag from tabs that are already open.
+    await browser.setNetworkProxy(null)
+    expect(headerCalls().at(-1)).toEqual({})
     await browser.dispose()
   })
 

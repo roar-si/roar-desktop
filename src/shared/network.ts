@@ -1,0 +1,605 @@
+import { z } from 'zod'
+
+/**
+ * Roar's network environment, as the main process, the agent and the UI share
+ * it. Traffic reaches the local proxy from Roar's browser, the system proxy or
+ * an application configured by hand; the proxy records every exchange as a
+ * flow, applies the ordered rules, and can hold a flow at a breakpoint for the
+ * agent or the person to inspect and change.
+ *
+ * Everything here is local: the proxy listens on loopback only, bodies are
+ * kept in Roar's private data folder, and values that look like credentials
+ * are hidden before a flow is shown or returned to the agent.
+ */
+
+/** The proxy binds loopback only: no other machine can use it. */
+export const NETWORK_PROXY_HOST = '127.0.0.1'
+
+/** A tab header Roar's browser adds to each request, stripped by the proxy before forwarding. */
+export const TAB_HEADER = 'x-roar-tab'
+/** The flow id the proxy adds to each response, so the browser's network panel can name the flow. */
+export const FLOW_HEADER = 'x-roar-flow'
+
+export type NetworkState = 'stopped' | 'starting' | 'running' | 'failed'
+
+export interface NetworkCertificateInfo {
+  /** The certificate's subject, such as "CN=Roar Network CA". */
+  subject: string
+  /** SHA-256 fingerprint of the DER certificate, lowercase hex. */
+  fingerprint: string
+  /** The certificate's serial number, hexadecimal. */
+  serial: string
+  notBefore: number
+  notAfter: number
+  /** The authority is in the operating system's trust store (or the user's NSS store on Linux). */
+  trusted: boolean
+  /** Where trust was found, when it was. */
+  trustStore: 'system' | 'login' | 'nss' | null
+  /** What installing trust would do on this platform, for the UI and the agent. */
+  installHint: string
+}
+
+export interface NetworkSystemProxyState {
+  /** The operating system is sending traffic through Roar's proxy. */
+  enabled: boolean
+  /** Roar can control the system proxy on this platform. */
+  supported: boolean
+  /** The platform service Roar changed, such as "Wi-Fi" on macOS. */
+  detail: string | null
+  error: string | null
+}
+
+export interface NetworkCaptureState {
+  flows: number
+  /** Bytes of captured bodies on disk. */
+  bytes: number
+  sessionId: string | null
+  sessionName: string | null
+  startedAt: number | null
+  /** Flows that were not kept because a limit was reached. */
+  dropped: number
+}
+
+export interface NetworkStatus {
+  state: NetworkState
+  proxy: { host: string; port: number } | null
+  ca: NetworkCertificateInfo | null
+  /** Roar's own browser profile is routed through the proxy. */
+  browserProxied: boolean
+  systemProxy: NetworkSystemProxyState
+  capture: NetworkCaptureState
+  limits: { maxFlows: number; maxBodyBytes: number; maxTotalBytes: number }
+  /** Flows waiting at a breakpoint. */
+  paused: number
+  /** Rules that are enabled and therefore applied. */
+  rules: number
+  /** Whether the agent may use the network tools. */
+  agent: boolean
+  error: string | null
+}
+
+export interface NetworkSession {
+  id: string
+  name: string
+  startedAt: number
+  endedAt: number | null
+  flows: number
+  bytes: number
+}
+
+export interface NetworkHeader {
+  name: string
+  value: string
+}
+
+export interface NetworkProcessInfo {
+  pid: number
+  name: string
+}
+
+export interface NetworkFlowSummary {
+  id: string
+  seq: number
+  sessionId: string
+  startedAt: number
+  /** From the first byte of the request to the last byte of the response. */
+  durationMs?: number
+  protocol: 'http/1.1' | 'http/2'
+  scheme: 'http' | 'https'
+  method: string
+  /** The address, with credential-shaped query values hidden. */
+  url: string
+  host: string
+  port: number
+  status?: number
+  statusText?: string
+  requestBytes: number
+  responseBytes: number
+  mimeType?: string
+  /** The Roar browser tab that made the request, when the request came from it. */
+  tabId?: string
+  process?: NetworkProcessInfo
+  /** Rules that matched and changed something, by name. */
+  rules: string[]
+  error?: string
+  /** The response came from a rule (a mock, block or redirect) rather than the server. */
+  mocked?: boolean
+  websocket?: boolean
+  /** The response is a Server-Sent Events stream. */
+  sse?: boolean
+  /** This exchange was sent by network_send from another flow. */
+  replayOf?: string
+}
+
+export interface NetworkBodyInfo {
+  /** Bytes of the body as it travelled. */
+  size: number
+  /** Bytes kept on disk (at most the capture limit). */
+  stored: number
+  truncated: boolean
+  /** Content-Encoding the bytes are in, such as gzip or br. */
+  encoding: string | null
+  contentType: string | null
+  /** The body is not text (an image, a font, a protobuf…). */
+  binary: boolean
+}
+
+export interface NetworkRuleTrace {
+  ruleId: string
+  name: string
+  matched: boolean
+  /** Why the rule did or did not match, one line per condition. */
+  reasons: string[]
+  /** What the rule did, such as `set request header x-debug=1`. */
+  actions: string[]
+}
+
+export interface NetworkMessage {
+  seq: number
+  at: number
+  direction: 'up' | 'down'
+  /** WebSocket text/binary message, an SSE event, or a capture notice. */
+  kind: 'text' | 'binary' | 'event' | 'open' | 'close' | 'notice'
+  /** Text content, or a description of binary content. */
+  text: string
+  bytes: number
+  truncated: boolean
+}
+
+export interface NetworkTlsInfo {
+  version: string | null
+  cipher: string | null
+  /** The protocol negotiated with the client: h2 or http/1.1. */
+  alpn: string | null
+  /** The protocol used to the server; Roar's upstream connections are HTTP/1.1. */
+  upstreamProtocol: 'http/1.1' | null
+  /** The upstream connection was reused rather than opened for this flow. */
+  upstreamReused: boolean
+  /** The server certificate's subject, when the handshake completed. */
+  upstreamSubject: string | null
+  /** Why the server certificate was rejected, when it was. */
+  verificationError: string | null
+}
+
+export interface NetworkClientInfo {
+  address: string
+  port: number
+  tabId?: string
+  process?: NetworkProcessInfo
+}
+
+export interface NetworkServerInfo {
+  address: string
+  port: number
+}
+
+export interface NetworkFlowDetail extends NetworkFlowSummary {
+  requestHeaders: NetworkHeader[]
+  responseHeaders: NetworkHeader[]
+  client: NetworkClientInfo
+  server: NetworkServerInfo
+  tls: NetworkTlsInfo | null
+  ruleTrace: NetworkRuleTrace[]
+  bodies: { request: NetworkBodyInfo | null; response: NetworkBodyInfo | null }
+  messages: NetworkMessage[]
+  /** The upstream connection's local port, which packet captures correlate with. */
+  upstreamLocalPort: number | null
+  /** A breakpoint is holding this flow. */
+  pausedAt: 'request' | 'response' | null
+  /** When set, the request or response body was replaced by a rule or breakpoint. */
+  rewritten: boolean
+}
+
+/* ───────────── Rules ───────────── */
+
+export type NetworkRuleAction =
+  | { type: 'set_header'; name: string; value: string }
+  | { type: 'remove_header'; name: string }
+  | { type: 'rewrite_url'; url: string }
+  | { type: 'redirect'; to: string; status: 301 | 302 | 307 | 308 }
+  | { type: 'block'; reason?: string }
+  | { type: 'abort' }
+  | { type: 'mock'; status: number; headers?: Record<string, string>; body?: string; mimeType?: string }
+  | { type: 'delay'; ms: number }
+  | { type: 'set_body'; body: string; mimeType?: string }
+  | { type: 'breakpoint' }
+
+export type NetworkRuleStage = 'request' | 'response'
+
+export interface NetworkRuleMatch {
+  /** Uppercase methods; empty matches every method. */
+  methods?: string[]
+  /** A URL glob (`*` and `?`) or a /regular expression/. */
+  url?: string
+  /** Host globs, matched case-insensitively against the request's host. */
+  hosts?: string[]
+  /** A request header must exist, and with `value`, match it as a glob or /regex/. */
+  header?: { name: string; value?: string }
+  /** Response statuses; only for response rules. */
+  status?: number[]
+  /** The request or response body (text) must contain this text. */
+  bodyContains?: string
+  /** Which downstream protocols; empty matches both. */
+  protocols?: Array<'http/1.1' | 'http/2'>
+}
+
+export interface NetworkRule {
+  id: string
+  name: string
+  enabled: boolean
+  /** Lower runs first. */
+  order: number
+  stage: NetworkRuleStage
+  match: NetworkRuleMatch
+  actions: NetworkRuleAction[]
+  /** Stop evaluating later rules of this stage after this one matches. */
+  stop: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+export interface NetworkRuleRevision {
+  version: number
+  at: number
+  note: string
+  rules: NetworkRule[]
+}
+
+export interface NetworkRuleState {
+  version: number
+  rules: NetworkRule[]
+  /** The newest snapshots, oldest first. */
+  history: NetworkRuleRevision[]
+}
+
+/** The result of checking a rule draft without saving it. */
+export interface NetworkRuleValidation {
+  valid: boolean
+  /** Why the draft would be rejected, or null when it is valid. */
+  error: string | null
+  /** The normalized draft, when valid. */
+  rule: NetworkRuleDraft | null
+}
+
+const ruleActionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('set_header'), name: z.string().trim().min(1).max(200), value: z.string().max(20_000) }),
+  z.object({ type: z.literal('remove_header'), name: z.string().trim().min(1).max(200) }),
+  z.object({ type: z.literal('rewrite_url'), url: z.string().trim().min(1).max(8192) }),
+  z.object({ type: z.literal('redirect'), to: z.string().trim().min(1).max(8192), status: z.union([z.literal(301), z.literal(302), z.literal(307), z.literal(308)]) }),
+  z.object({ type: z.literal('block'), reason: z.string().max(2000).optional() }),
+  z.object({ type: z.literal('abort') }),
+  z.object({
+    type: z.literal('mock'),
+    status: z.number().int().min(100).max(599),
+    headers: z.record(z.string().max(200), z.string().max(20_000)).optional(),
+    body: z.string().max(2_000_000).optional(),
+    mimeType: z.string().max(200).optional()
+  }),
+  z.object({ type: z.literal('delay'), ms: z.number().int().min(0).max(300_000) }),
+  z.object({ type: z.literal('set_body'), body: z.string().max(2_000_000), mimeType: z.string().max(200).optional() }),
+  z.object({ type: z.literal('breakpoint') })
+])
+
+const ruleMatchSchema = z.object({
+  methods: z.array(z.string().trim().min(1).max(20)).max(20).optional(),
+  url: z.string().max(8192).optional(),
+  hosts: z.array(z.string().trim().min(1).max(300)).max(50).optional(),
+  header: z.object({ name: z.string().trim().min(1).max(200), value: z.string().max(4000).optional() }).optional(),
+  status: z.array(z.number().int().min(100).max(599)).max(50).optional(),
+  bodyContains: z.string().max(10_000).optional(),
+  protocols: z.array(z.enum(['http/1.1', 'http/2'])).max(2).optional()
+})
+
+/** What the UI and the agent submit to create or replace a rule. */
+export const networkRuleDraftSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  enabled: z.boolean().optional(),
+  order: z.number().int().min(0).max(100_000).optional(),
+  stage: z.enum(['request', 'response']),
+  match: ruleMatchSchema,
+  actions: z.array(ruleActionSchema).min(1).max(50),
+  stop: z.boolean().optional()
+})
+export type NetworkRuleDraft = z.infer<typeof networkRuleDraftSchema>
+
+export const networkRuleSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(200),
+  enabled: z.boolean(),
+  order: z.number().int().min(0).max(100_000),
+  stage: z.enum(['request', 'response']),
+  match: ruleMatchSchema,
+  actions: z.array(ruleActionSchema).min(1).max(50),
+  stop: z.boolean(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative()
+})
+export type NetworkRuleInput = z.infer<typeof networkRuleSchema>
+
+/* ───────────── Breakpoints ───────────── */
+
+export interface NetworkBreakpoint {
+  id: string
+  flowId: string
+  stage: 'request' | 'response'
+  createdAt: number
+  expiresAt: number
+  method: string
+  url: string
+  status?: number
+  /** The request or response headers as they stand. */
+  headers: NetworkHeader[]
+  /** A text preview of the body, bounded and masked. */
+  body: string | null
+  bodyTruncated: boolean
+  reason: string
+}
+
+/**
+ * What a person or the agent changes before letting a paused flow continue.
+ *
+ * `headers` is a change, not a replacement: each named header is set or
+ * replaced and every other header stays as it was. This matters because the
+ * headers shown in a breakpoint are masked; copying them back wholesale would
+ * write `[redacted]` over a real credential. Use `removeHeaders` to delete a
+ * header. `mock` answers at the request stage and replaces the response at the
+ * response stage.
+ */
+export const breakpointResumeSchema = z.object({
+  /** Replace the URL (request stage only). */
+  url: z.string().trim().min(1).max(8192).optional(),
+  /** Headers to set or replace; others are left alone. */
+  headers: z.array(z.object({ name: z.string().min(1).max(200), value: z.string().max(20_000) })).max(500).optional(),
+  /** Header names to remove. */
+  removeHeaders: z.array(z.string().min(1).max(200)).max(500).optional(),
+  body: z.string().max(2_000_000).optional(),
+  /** Answer without the server (request) or replace the response (response). */
+  mock: z
+    .object({ status: z.number().int().min(100).max(599), headers: z.record(z.string().max(200), z.string().max(20_000)).optional(), body: z.string().max(2_000_000).optional(), mimeType: z.string().max(200).optional() })
+    .optional(),
+  /** Fail the exchange instead of continuing. */
+  drop: z.boolean().optional()
+})
+export type BreakpointResume = z.infer<typeof breakpointResumeSchema>
+
+/* ───────────── Packets ───────────── */
+
+export interface NetworkPacketSummary {
+  id: string
+  name: string
+  format: 'pcap' | 'pcapng'
+  importedAt: number
+  packets: number
+  bytes: number
+  firstAt: number
+  lastAt: number
+  connections: number
+  /** Connections matched to captured flows. */
+  correlatedFlows: number
+  /** The capture ended at a bound before every packet was read. */
+  truncated?: boolean
+}
+
+export interface NetworkPacketConnection {
+  /** `clientIp:port -> serverIp:port`. */
+  key: string
+  clientAddress: string
+  clientPort: number
+  serverAddress: string
+  serverPort: number
+  packets: number
+  bytes: number
+  firstAt: number
+  lastAt: number
+  /** TCP handshake round-trip time, when the handshake is in the capture. */
+  rttMs: number | null
+  /** Packets with SYN, FIN and RST set. */
+  syn: number
+  fin: number
+  reset: number
+  /** Flows this connection carried. */
+  flowIds: string[]
+}
+
+export interface NetworkPacketCapture {
+  summary: NetworkPacketSummary
+  connections: NetworkPacketConnection[]
+}
+
+/* ───────────── Diagnostics ───────────── */
+
+export type NetworkDiagnosticKind = 'trust' | 'pinning' | 'tls-upstream' | 'proxy' | 'system-proxy' | 'capture'
+
+export interface NetworkDiagnostic {
+  id: string
+  at: number
+  kind: NetworkDiagnosticKind
+  severity: 'info' | 'warning' | 'error'
+  /** The host the problem concerns, when it has one. */
+  host?: string
+  message: string
+  /** What to try, or what it means. */
+  detail?: string
+}
+
+/* ───────────── Queries and control ───────────── */
+
+export interface NetworkFlowQuery {
+  /** Text in the address, or /regular expression/. */
+  search?: string
+  methods?: string[]
+  status?: 'all' | 'success' | 'redirect' | 'client-error' | 'server-error' | 'failed' | 'pending'
+  host?: string
+  /** Only flows after this sequence number. */
+  since?: number
+  sessionId?: string
+  tabId?: string
+  /** Only flows a rule changed or mocked. */
+  changed?: boolean
+  limit?: number
+}
+
+export interface NetworkFlowPage {
+  flows: NetworkFlowSummary[]
+  /** The highest sequence number in the store, for the next `since`. */
+  latest: number
+  /** Flows in the store matching the query, before the limit. */
+  total: number
+}
+
+export interface NetworkBodyRequest {
+  flowId: string
+  part: 'request' | 'response'
+  /** Byte offset into the body as it travelled (after decoding, for display). */
+  offset?: number
+  /** Bytes to return; bounded by the service. */
+  length?: number
+}
+
+export interface NetworkBodyResult {
+  flowId: string
+  part: 'request' | 'response'
+  offset: number
+  length: number
+  total: number
+  /** Text, when the body is text. */
+  text: string | null
+  /** Base64, when the body is binary. */
+  base64: string | null
+  truncated: boolean
+  binary: boolean
+  /** Credential-shaped values in the text were replaced before it was returned. */
+  redacted: boolean
+  contentType: string | null
+  encoding: string | null
+}
+
+export interface NetworkSendRequest {
+  /** Required unless `replayOf` supplies it. */
+  method?: string
+  /** Required unless `replayOf` supplies it; an absolute http or https address. */
+  url?: string
+  headers?: Record<string, string>
+  /** A text body, sent as UTF-8. */
+  body?: string
+  /** Base64 body, for binary payloads. */
+  bodyBase64?: string
+  /** Send through the proxy's upstream machinery, applying request rules (default true). */
+  applyRules?: boolean
+  /** The flow this request is based on; its URL, method and headers are used unless overridden. */
+  replayOf?: string
+  timeoutMs?: number
+}
+
+export interface NetworkSendResult {
+  flowId: string
+  status: number
+  statusText: string
+  headers: NetworkHeader[]
+  body: NetworkBodyInfo | null
+  /** The first part of the response body as text (masked), bounded. */
+  preview: string
+  durationMs: number
+  /** A rule answered instead of the server. */
+  mocked: boolean
+  /** Rules that changed the exchange, by name. */
+  rules: string[]
+}
+
+export interface NetworkCompareResult {
+  a: string
+  b: string
+  status: { a: number | undefined; b: number | undefined; same: boolean }
+  headers: Array<{ name: string; a: string[]; b: string[]; same: boolean }>
+  /** The request or response bodies differ (after decoding to text where possible). */
+  body: { same: boolean; a: NetworkBodyInfo | null; b: NetworkBodyInfo | null; note: string }
+  timing: { a: number | undefined; b: number | undefined }
+  /** What the comparison does not show, such as hidden credential values. */
+  note: string
+}
+
+export type NetworkEvent =
+  | { type: 'status'; status: NetworkStatus }
+  | { type: 'flow'; flow: NetworkFlowSummary }
+  | { type: 'flows-removed'; ids: string[] }
+  | { type: 'breakpoint'; breakpoint: NetworkBreakpoint }
+  | { type: 'breakpoint-gone'; id: string }
+  | { type: 'diagnostic'; diagnostic: NetworkDiagnostic }
+  | { type: 'rules'; version: number }
+  | { type: 'packets' }
+  | { type: 'cleared' }
+
+export interface NetworkPcapImport {
+  /** A file the user picked; the main process reads it. */
+  path?: string
+  /** Raw bytes, when the renderer read the file itself. */
+  data?: ArrayBuffer
+  name?: string
+}
+
+/* ───────────── UI requests ───────────── */
+
+/** The window's flow query, checked before the main process runs it. */
+export const networkFlowQuerySchema = z.object({
+  search: z.string().max(2_000).optional(),
+  methods: z.array(z.string().trim().min(1).max(20)).max(20).optional(),
+  status: z.enum(['all', 'success', 'redirect', 'client-error', 'server-error', 'failed', 'pending']).optional(),
+  host: z.string().trim().min(1).max(300).optional(),
+  since: z.number().int().min(0).optional(),
+  sessionId: z.string().min(1).max(64).optional(),
+  tabId: z.string().min(1).max(64).optional(),
+  changed: z.boolean().optional(),
+  limit: z.number().int().min(1).max(1_000).optional()
+})
+
+export const networkBodyRequestSchema = z.object({
+  flowId: z.string().min(1).max(64),
+  part: z.enum(['request', 'response']),
+  offset: z.number().int().min(0).optional(),
+  length: z.number().int().min(1).max(1_000_000).optional()
+})
+
+export const networkSendRequestSchema = z
+  .object({
+    method: z.string().trim().min(1).max(20).optional(),
+    url: z.string().trim().min(1).max(8_192).optional(),
+    headers: z.record(z.string().max(200), z.string().max(20_000)).optional(),
+    body: z.string().max(2_000_000).optional(),
+    bodyBase64: z.string().max(4_000_000).optional(),
+    applyRules: z.boolean().optional(),
+    replayOf: z.string().min(1).max(64).optional(),
+    timeoutMs: z.number().int().min(1_000).max(300_000).optional()
+  })
+  .refine((value) => Boolean(value.replayOf || (value.url && value.method)), {
+    message: 'Give a method and URL, or the id of a flow to replay.'
+  })
+
+/** An address is accepted by network_send only when it is http or https. */
+export function parseNetworkUrl(raw: string): URL | null {
+  try {
+    const url = new URL(raw)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url : null
+  } catch {
+    return null
+  }
+}

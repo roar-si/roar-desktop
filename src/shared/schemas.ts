@@ -593,11 +593,55 @@ export const layoutSchema = z.object({
       inspectorTab: z.enum(['console', 'network', 'design']).catch('console'),
       inspectorHeight: z.number().int().min(120).max(1200).catch(240)
     })
-    .catch({ open: false, dock: 'right', size: 560, inspectorOpen: false, inspectorTab: 'console', inspectorHeight: 240 })
+    .catch({ open: false, dock: 'right', size: 560, inspectorOpen: false, inspectorTab: 'console', inspectorHeight: 240 }),
+  /** The network panel, beside the workbench. */
+  network: z
+    .object({
+      open: z.boolean().catch(false),
+      width: z.number().int().min(360).max(1400).catch(620)
+    })
+    .catch({ open: false, width: 620 })
 })
 export type Layout = z.infer<typeof layoutSchema>
 
 export const DEFAULT_LAYOUT: Layout = layoutSchema.parse({ agents: {}, editor: {} })
+
+/**
+ * Roar's network environment: the local proxy, what it captures, and what the
+ * agent may do with it. Every field has a default so an older or hand-edited
+ * config keeps working.
+ */
+export const networkSettingsSchema = z.object({
+  /** The proxy runs and captures traffic. */
+  enabled: z.boolean().catch(false),
+  /** Loopback port the proxy listens on. */
+  port: z.number().int().min(1024).max(65535).catch(8899),
+  /** Decrypt HTTPS. With this off, CONNECT tunnels are forwarded without inspection. */
+  captureHttps: z.boolean().catch(true),
+  /** Roar's own browser profile sends its traffic through the proxy. */
+  browserProxy: z.boolean().catch(true),
+  /** Set the operating system's proxy while the proxy runs, and restore it when it stops. */
+  systemProxy: z.boolean().catch(false),
+  /** The agent may use the network_* tools. */
+  agent: z.boolean().catch(true),
+  /** Bytes kept of each request and response body. */
+  bodyLimit: z.number().int().min(1024).max(16_777_216).catch(2_097_152),
+  /** Flows kept on disk; the oldest are removed first. */
+  historyFlows: z.number().int().min(100).max(100_000).catch(5000),
+  /** Megabytes of captured bodies kept on disk. */
+  historyMb: z.number().int().min(16).max(4096).catch(512),
+  /** Capture sessions kept; older sessions and their flows are removed. */
+  keepSessions: z.number().int().min(1).max(100).catch(20),
+  /** Header names whose values are hidden in the UI and from the agent, comma-separated. */
+  redactHeaders: z
+    .string()
+    .max(4000)
+    .catch('authorization,cookie,set-cookie,proxy-authorization,x-api-key,x-auth-token,x-csrf-token,x-xsrf-token'),
+  /** Redact credential-shaped values in captured bodies before showing them. */
+  redactBodies: z.boolean().catch(true)
+})
+export type NetworkSettings = z.infer<typeof networkSettingsSchema>
+export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = networkSettingsSchema.parse({})
 
 export const settingsSchema = z.object({
   theme: z.enum(['system', 'light', 'dark']),
@@ -670,7 +714,9 @@ export const settingsSchema = z.object({
   /** The page size the browser emulates. */
   browserViewport: viewportSchema.catch({ preset: 'fill', width: 1280, height: 800 }),
   /** The address a new tab opens. */
-  browserHome: z.string().max(2048).catch('about:blank')
+  browserHome: z.string().max(2048).catch('about:blank'),
+  /** The local network environment: proxy, capture, rules and the agent's access. */
+  network: networkSettingsSchema.catch(() => structuredClone(DEFAULT_NETWORK_SETTINGS))
 })
 export type AppSettings = z.infer<typeof settingsSchema>
 export const settingsPatchSchema = settingsSchema.partial()
@@ -704,7 +750,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   browserAgent: true,
   browserApprovals: 'sensitive',
   browserViewport: { preset: 'fill', width: 1280, height: 800 },
-  browserHome: 'about:blank'
+  browserHome: 'about:blank',
+  network: DEFAULT_NETWORK_SETTINGS
 }
 
 /* ───────────── First-launch onboarding ───────────── */

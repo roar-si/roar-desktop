@@ -112,6 +112,10 @@ export class BrowserManager {
   private saveTimer: NodeJS.Timeout | null = null
   private readonly configured = new Set<string>()
   private disposed = false
+  /** The network proxy Roar's own profiles use, when the network environment is running. */
+  private networkProxy: { host: string; port: number } | null = null
+  /** Whether a certificate is one Roar's network proxy issued for that host. */
+  private acceptsCertificate: ((host: string, pem: string) => boolean) | null = null
   /** Bumped by every reset: a connection begun before it is abandoned. */
   private generation = 0
   /** Closing tabs while disconnecting must not overwrite the saved tabs. */
@@ -185,7 +189,7 @@ export class BrowserManager {
     const stale = (): boolean => generation !== this.generation || this.disposed
     try {
       if (this.profile === 'roar' || this.profile === 'private') {
-        this.configureSession(PARTITIONS[this.profile])
+        await this.configureSession(PARTITIONS[this.profile])
         this.setConnection({ state: 'ready', browser: `Chromium ${process.versions.chrome ?? ''} (embedded, ${this.profile === 'roar' ? "Roar's profile" : 'private profile'})`.replace('  ', ' ') })
         if (this.profile === 'roar') await this.restoreTabs()
         return
@@ -285,9 +289,20 @@ export class BrowserManager {
     throw new Error(`${program} did not open its DevTools endpoint within 20 seconds.`)
   }
 
-  private configureSession(partition: string): void {
+  private async configureSession(partition: string): Promise<void> {
     if (this.configured.has(partition)) return
     this.configured.add(partition)
+    try {
+      await this.configurePartition(partition)
+    } catch (error) {
+      // The partition is not configured, so a retry configures it again rather
+      // than connecting a browser whose proxy setting was never applied.
+      this.configured.delete(partition)
+      throw error
+    }
+  }
+
+  private async configurePartition(partition: string): Promise<void> {
     const ses = electronSession.fromPartition(partition)
     // Pages ask; nothing beyond fullscreen and writing to the clipboard is granted.
     const allowed = new Set(['fullscreen', 'clipboard-sanitized-write'])
@@ -303,6 +318,66 @@ export class BrowserManager {
     ses.on('will-download', (_event, item) => {
       // Without a save path Electron asks the user where to save, so nothing is written unseen.
       this.options.log.info(`Browser download requested (${item.getMimeType() || 'unknown type'}, ${item.getTotalBytes()} bytes)`)
+    })
+    await this.applyProxy(partition)
+    this.applyCertificateTrust(partition)
+  }
+
+  /**
+   * Routes Roar's own browser profiles through the network proxy, or back to
+   * the operating system's settings. A browser Roar attached to belongs to the
+   * user and is never reconfigured: its traffic reaches the proxy through the
+   * system proxy or an application setting, and its certificates through the
+   * platform trust store.
+   */
+  async setNetworkProxy(proxy: { host: string; port: number } | null): Promise<void> {
+    this.networkProxy = proxy
+    await Promise.all([...this.configured].map((partition) => this.applyProxy(partition)))
+    // Tabs that were open before the proxy started, or before decryption was
+    // turned on, gain or lose the tag with the setting.
+    for (const entry of this.entries.values()) this.applyNetworkTag(entry)
+  }
+
+  /**
+   * The tab header is only added while Roar routes the tab through the proxy
+   * and decrypts HTTPS. With decryption off, a CONNECT tunnel is opaque to the
+   * proxy and the header would reach the site. A mirrored tab belongs to the
+   * user's browser, whose routing Roar does not control, so it is never tagged.
+   */
+  private applyNetworkTag(entry: TabEntry): void {
+    const enabled = entry.view !== undefined && this.networkProxy !== null && this.options.settings().network.captureHttps
+    void entry.tab.setNetworkTag(enabled).catch((error) => this.options.log.debug('The network tab header could not be updated', error))
+  }
+
+  private async applyProxy(partition: string): Promise<void> {
+    const ses = electronSession.fromPartition(partition)
+    const proxy = this.networkProxy
+    // A failure is reported to the caller: a browser that silently bypasses the
+    // proxy would look captured while its traffic never reached Roar.
+    await ses.setProxy(proxy ? { proxyRules: `${proxy.host}:${proxy.port}`, proxyBypassRules: '<-loopback>' } : { mode: 'system' })
+  }
+
+  /**
+   * Trusts exactly the leaves the network proxy issued, for Roar's own
+   * profiles. Every other certificate follows Chromium's normal verification,
+   * so the profile behaves like a browser that has not installed the authority.
+   */
+  setCertificateTrust(accepts: ((host: string, pem: string) => boolean) | null): void {
+    this.acceptsCertificate = accepts
+    for (const partition of this.configured) this.applyCertificateTrust(partition)
+  }
+
+  private applyCertificateTrust(partition: string): void {
+    const ses = electronSession.fromPartition(partition)
+    const accepts = this.acceptsCertificate
+    if (!accepts) {
+      ses.setCertificateVerifyProc(null)
+      return
+    }
+    ses.setCertificateVerifyProc((request, callback) => {
+      // 0 accepts the certificate; -3 keeps Chromium's own result, so a
+      // certificate Roar did not issue is judged as it normally would be.
+      callback(request.certificate && accepts(request.hostname, request.certificate.data) ? 0 : -3)
     })
   }
 
@@ -408,6 +483,7 @@ export class BrowserManager {
       this.closeEntry(id)
       throw error
     }
+    this.applyNetworkTag(entry)
     if (!options.background || this.active === null) this.activate(id)
     this.changed()
     if (url && url !== 'about:blank') void entry.tab.navigate(url).catch((error) => this.options.log.debug('Navigation failed', error))

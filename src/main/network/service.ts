@@ -1,0 +1,1722 @@
+import { isIP } from 'node:net'
+import { join } from 'node:path'
+import type { Readable } from 'node:stream'
+
+import { privateDir } from '../agent/output'
+import { redactSecrets } from '../agent/policy'
+import { maskHeaders, maskUrl } from '../browser/policy'
+import type { Logger } from '../logger'
+import { newId, writeFileAtomic } from '../store/atomic'
+import type { AppSettings, NetworkSettings } from '../../shared/schemas'
+import {
+  NETWORK_PROXY_HOST,
+  parseNetworkUrl,
+  type BreakpointResume,
+  type NetworkBodyInfo,
+  type NetworkBodyRequest,
+  type NetworkBodyResult,
+  type NetworkCertificateInfo,
+  type NetworkCompareResult,
+  type NetworkDiagnostic,
+  type NetworkEvent,
+  type NetworkFlowDetail,
+  type NetworkFlowPage,
+  type NetworkFlowQuery,
+  type NetworkFlowSummary,
+  type NetworkHeader,
+  type NetworkPacketCapture,
+  type NetworkPacketSummary,
+  type NetworkPcapImport,
+  type NetworkRule,
+  type NetworkRuleDraft,
+  type NetworkRuleState,
+  type NetworkRuleTrace,
+  type NetworkRuleValidation,
+  type NetworkSendRequest,
+  type NetworkSendResult,
+  type NetworkServerInfo,
+  type NetworkSession,
+  type NetworkStatus,
+  type NetworkSystemProxyState,
+  type NetworkTlsInfo
+} from '../../shared/network'
+import { bodyFromText, emptyBody, prepareBody, textOf, type CapturedBody } from './body'
+import { BreakpointController, BreakpointError } from './breakpoints'
+import { CertificateAuthority, CertificateError, type CommandRunner } from './certificates'
+import { FlowStore, FlowStoreError, type FlowFinish, type FlowStart } from './flowStore'
+import { contentTypeOf, headerValue, removeHeader, replaceHostHeader, setHeader, statusHasBody, stripRoarHeaders } from './headers'
+import { PacketError, PacketStore, type ParsedConnection } from './packets'
+import { normalizeAddress, ProcessResolver } from './processes'
+import { isTlsFailure, NetworkProxy, tlsFailureMessage } from './proxy'
+import { RuleEngine, type MutableRequest, type MutableResponse, type RuleContext } from './ruleEngine'
+import { RuleError, RuleStore, validateDraft } from './rules'
+import { SystemProxyController } from './systemProxy'
+import { closeUpstreamAgents, executeUpstream, type UpstreamResponse, type UpstreamTls } from './upstream'
+
+/**
+ * The network environment's main-process service: it owns the proxy, the
+ * captured history, the ordered rules, breakpoints, certificates, packet
+ * captures and the system proxy, and gives the IPC layer and the agent one
+ * coherent, masked view of them.
+ *
+ * Masking happens here, at the boundary: the store keeps what was captured, so
+ * evidence can be inspected, while every summary, detail, body range, send
+ * result and HAR this service returns has credential-shaped values hidden.
+ */
+
+const MAX_PREVIEW_CHARS = 4_000
+const MAX_EXPORT_FLOWS = 500
+const MAX_EXPORT_BYTES = 64 * 1024 * 1024
+const MAX_EXPORT_CANDIDATES = 1_000
+const MAX_DIAGNOSTICS = 200
+const MAX_DIAGNOSTIC_KEYS = 500
+const DIAGNOSTIC_DEDUPE_MS = 10_000
+const MIN_SEND_TIMEOUT_MS = 1_000
+const DEFAULT_SEND_TIMEOUT_MS = 60_000
+const MAX_SEND_TIMEOUT_MS = 300_000
+const CORRELATION_SLACK_MS = 1_500
+const MAX_CORRELATED_FLOWS = 50
+const MAX_CORRELATION_CACHE = 20_000
+
+const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/
+
+/** What the network service needs from Roar's browser, implemented by BrowserManager. */
+export interface NetworkBrowserIntegration {
+  /** Routes the browser profiles through the proxy, or back to the system when null. */
+  setNetworkProxy(proxy: { host: string; port: number } | null): Promise<void>
+  /** Trusts only the leaves this authority issued, or restores Chromium's own verification. */
+  setCertificateTrust(accepts: ((host: string, pem: string) => boolean) | null): void
+}
+
+export interface NetworkServiceOptions {
+  /** Roar's user-data folder; the network environment lives in its `network` child. */
+  dataDir: string
+  log: Logger
+  settings: () => AppSettings
+  /** Sends a network event to the UI; called from the proxy, breakpoints and this service. */
+  emit: (event: NetworkEvent) => void
+  browser?: NetworkBrowserIntegration
+  /** Saves `network.enabled` when the environment starts or stops from the agent or the UI. */
+  persistSettings?: (patch: Partial<AppSettings>) => Promise<void>
+  now?: () => number
+  platform?: NodeJS.Platform
+  runner?: CommandRunner
+  processResolver?: ProcessResolver
+}
+
+export class NetworkServiceError extends Error {}
+
+interface BoundedRead {
+  data: Buffer
+  /** Bytes seen, including any beyond the kept limit. */
+  total: number
+  /** The body was longer than the limit or the connection failed before it ended. */
+  truncated: boolean
+  /** A stream failure; the data is what arrived before it. */
+  error: Error | null
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Turns a store, rule, breakpoint, packet or certificate failure into the service's error type. */
+function serviceError(error: unknown): Error {
+  if (error instanceof NetworkServiceError) return error
+  if (error instanceof FlowStoreError || error instanceof RuleError || error instanceof BreakpointError || error instanceof PacketError || error instanceof CertificateError) {
+    return new NetworkServiceError(error.message)
+  }
+  return error instanceof Error ? error : new Error(String(error))
+}
+
+function mbToBytes(mb: number): number {
+  return mb * 1024 * 1024
+}
+
+function limitsOf(settings: NetworkSettings): NetworkStatus['limits'] {
+  return {
+    maxFlows: settings.historyFlows,
+    maxBodyBytes: settings.bodyLimit,
+    maxTotalBytes: mbToBytes(settings.historyMb)
+  }
+}
+
+function sendTimeout(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return DEFAULT_SEND_TIMEOUT_MS
+  return Math.max(MIN_SEND_TIMEOUT_MS, Math.min(Math.floor(value), MAX_SEND_TIMEOUT_MS))
+}
+
+function decodeBase64(value: string): Buffer {
+  const compact = value.replace(/\s+/g, '')
+  if (!BASE64.test(compact) || compact.length % 4 === 1) {
+    throw new NetworkServiceError('The base64 body is not valid base64. Encode the bytes with standard base64 (A–Z, a–z, 0–9, +, / and optional = padding).')
+  }
+  return Buffer.from(compact, 'base64')
+}
+
+function checkHeaderName(name: string): void {
+  if (!TOKEN.test(name)) throw new NetworkServiceError(`"${name}" is not a valid header name.`)
+}
+
+function checkHeaderValue(name: string, value: string): void {
+  if (/[\r\n]/.test(value)) throw new NetworkServiceError(`The value for ${name} contains a line break, which a header value cannot hold.`)
+}
+
+/** The URL's host without the brackets an IPv6 literal carries. */
+function hostOf(url: URL): string {
+  const hostname = url.hostname
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
+}
+
+function portOf(url: URL): number {
+  if (url.port) return Number(url.port)
+  return url.protocol === 'https:' ? 443 : 80
+}
+
+function bodyInfo(body: CapturedBody): NetworkBodyInfo {
+  return {
+    size: body.size,
+    stored: body.data.length,
+    truncated: body.truncated,
+    encoding: body.encoding,
+    contentType: body.contentType,
+    binary: body.binary
+  }
+}
+
+/** Stored metadata already has this shape; copying keeps the private fields out of the response. */
+function bodyInfoOf(meta: NetworkBodyInfo): NetworkBodyInfo {
+  return {
+    size: meta.size,
+    stored: meta.stored,
+    truncated: meta.truncated,
+    encoding: meta.encoding,
+    contentType: meta.contentType,
+    binary: meta.binary
+  }
+}
+
+function tlsInfoOf(tls: UpstreamTls): NetworkTlsInfo {
+  return {
+    version: tls.version,
+    cipher: tls.cipher,
+    alpn: null,
+    upstreamProtocol: tls.upstreamProtocol,
+    upstreamReused: tls.upstreamReused,
+    upstreamSubject: tls.upstreamSubject,
+    verificationError: tls.verificationError
+  }
+}
+
+function networkEquals(left: NetworkSettings, right: NetworkSettings): boolean {
+  return (
+    left.enabled === right.enabled &&
+    left.port === right.port &&
+    left.captureHttps === right.captureHttps &&
+    left.browserProxy === right.browserProxy &&
+    left.systemProxy === right.systemProxy &&
+    left.agent === right.agent &&
+    left.bodyLimit === right.bodyLimit &&
+    left.historyFlows === right.historyFlows &&
+    left.historyMb === right.historyMb &&
+    left.keepSessions === right.keepSessions &&
+    left.redactHeaders === right.redactHeaders &&
+    left.redactBodies === right.redactBodies
+  )
+}
+
+function dedupe(values: string[]): string[] {
+  return [...new Set(values)]
+}
+
+function numberHeader(headers: NetworkHeader[], name: string): number | null {
+  const value = headerValue(headers, name)
+  if (value === null) return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : null
+}
+
+function isIpAddress(value: string): boolean {
+  return isIP(value) !== 0
+}
+
+/**
+ * A flow's server address is compared with the capture's address when both are
+ * IP addresses. A hostname cannot be compared, so the port pair and time decide
+ * in that case.
+ */
+function addressesCompatible(flowAddress: string, captureAddress: string): boolean {
+  const left = normalizeAddress(flowAddress)
+  const right = normalizeAddress(captureAddress)
+  if (left === right) return true
+  if (!isIpAddress(left) || !isIpAddress(right)) return true
+  return false
+}
+
+function overlaps(startedAt: number, endedAt: number | null, firstAt: number, lastAt: number): boolean {
+  const end = endedAt ?? Number.POSITIVE_INFINITY
+  return startedAt <= lastAt + CORRELATION_SLACK_MS && end >= firstAt - CORRELATION_SLACK_MS
+}
+
+function fileStamp(at: number): string {
+  return new Date(at).toISOString().replace(/[:.]/g, '-')
+}
+
+/**
+ * Reads at most `limit` bytes and stops, so a large or endless response never
+ * grows memory. A stream failure resolves with what arrived and the error, so
+ * the flow can record the partial evidence.
+ */
+function readBounded(stream: Readable, limit: number, timeoutMs: number): Promise<BoundedRead> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = []
+    let kept = 0
+    let total = 0
+    let truncated = false
+    let settled = false
+    let timer: NodeJS.Timeout | null = null
+    const settle = (error: Error | null, destroy = false): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      stream.off('data', onData)
+      stream.off('end', onEnd)
+      stream.off('error', onError)
+      stream.off('close', onClose)
+      if (destroy) stream.destroy()
+      resolve({ data: Buffer.concat(chunks), total, truncated, error })
+    }
+    const onData = (chunk: Buffer): void => {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += buffer.length
+      if (kept >= limit) {
+        truncated = true
+        settle(null, true)
+        return
+      }
+      const take = Math.min(buffer.length, limit - kept)
+      if (take > 0) {
+        chunks.push(buffer.subarray(0, take))
+        kept += take
+      }
+      if (take < buffer.length) {
+        truncated = true
+        settle(null, true)
+      }
+    }
+    const onEnd = (): void => settle(null)
+    const onError = (error: Error): void => settle(error)
+    const onClose = (): void => settle(new Error('The connection closed before the response body finished.'))
+    timer = setTimeout(() => {
+      settle(new NetworkServiceError(`The response body did not finish within ${Math.round(timeoutMs / 1000)} seconds.`), true)
+    }, timeoutMs)
+    timer.unref?.()
+    stream.on('data', onData)
+    stream.once('end', onEnd)
+    stream.once('error', onError)
+    stream.once('close', onClose)
+  })
+}
+
+export class NetworkService {
+  private readonly options: NetworkServiceOptions
+  private readonly store: FlowStore
+  private readonly rules: RuleStore
+  private readonly packetStore: PacketStore
+  private readonly certificates: CertificateAuthority
+  private readonly systemProxy: SystemProxyController
+  private readonly processes: ProcessResolver
+  private readonly exportsDir: string
+  private readonly now: () => number
+  private readonly breakpointController: BreakpointController
+  private readonly engine: RuleEngine
+
+  private proxy: NetworkProxy | null = null
+  private proxyPort: number | null = null
+  private sessionId: string | null = null
+  private state: NetworkStatus['state'] = 'stopped'
+  private error: string | null = null
+  private browserProxied = false
+  private applied: NetworkSettings
+  private lifecycle: Promise<unknown> = Promise.resolve()
+  private disposed = false
+  private systemProxyDetected = false
+
+  private readonly diagnosticLog: NetworkDiagnostic[] = []
+  private readonly recentDiagnostics = new Map<string, number>()
+  private redactedHeaders: { source: string; names: Set<string> } | null = null
+
+  /** Correlating a large capture asks the store once per connection; cache until flows change. */
+  private correlationEpoch = 0
+  private readonly correlationCache = new Map<string, { epoch: number; ids: string[] }>()
+
+  private constructor(
+    options: NetworkServiceOptions,
+    store: FlowStore,
+    rules: RuleStore,
+    packets: PacketStore,
+    certificates: CertificateAuthority,
+    systemProxy: SystemProxyController,
+    processes: ProcessResolver,
+    exportsDir: string
+  ) {
+    this.options = options
+    this.store = store
+    this.rules = rules
+    this.packetStore = packets
+    this.certificates = certificates
+    this.systemProxy = systemProxy
+    this.processes = processes
+    this.exportsDir = exportsDir
+    this.now = options.now ?? Date.now
+    this.engine = new RuleEngine(rules.rules())
+    this.breakpointController = new BreakpointController({
+      log: options.log,
+      emit: this.emitEvent,
+      maskUrl: (url) => maskUrl(url),
+      maskHeaders: (headers) => this.maskHeaderList(headers),
+      redactText: (text) => this.maskText(text),
+      now: this.now
+    })
+    this.applied = options.settings().network
+  }
+
+  static async open(options: NetworkServiceOptions): Promise<NetworkService> {
+    const base = join(options.dataDir, 'network')
+    const caDir = join(base, 'ca')
+    const flowsDir = join(base, 'flows')
+    const rulesDir = join(base, 'rules')
+    const packetsDir = join(base, 'packets')
+    const exportsDir = join(base, 'exports')
+    for (const dir of [base, caDir, flowsDir, rulesDir, packetsDir, exportsDir]) await privateDir(dir)
+
+    const network = options.settings().network
+    const store = await FlowStore.open({
+      dir: flowsDir,
+      log: options.log,
+      maxFlows: network.historyFlows,
+      maxTotalBytes: mbToBytes(network.historyMb),
+      keepSessions: network.keepSessions
+    })
+
+    let service: NetworkService
+    try {
+      const ruleStore = await RuleStore.open({ dir: rulesDir, log: options.log })
+      const packetStore = await PacketStore.open({ dir: packetsDir, log: options.log, now: options.now })
+      const certificates = new CertificateAuthority({ dir: caDir, log: options.log, runner: options.runner, platform: options.platform })
+      const systemProxy = new SystemProxyController({ dir: base, log: options.log, runner: options.runner, platform: options.platform, now: options.now })
+      const processes = options.processResolver ?? new ProcessResolver({ log: options.log, runner: options.runner, platform: options.platform, now: options.now })
+      service = new NetworkService(options, store, ruleStore, packetStore, certificates, systemProxy, processes, exportsDir)
+      packetStore.setCorrelator(service.correlate)
+      try {
+        // A previous run may have exited without putting the system proxy back.
+        await systemProxy.restoreStale()
+      } catch (error) {
+        options.log.warn('A previous system proxy setting could not be restored', error)
+      }
+    } catch (error) {
+      store.close()
+      throw error
+    }
+    return service
+  }
+
+  /* ───────────── Lifecycle ───────────── */
+
+  /** Starts capture if the setting says it should be running. Used once at app startup. */
+  async startIfEnabled(): Promise<void> {
+    if (!this.currentSettings().enabled) return
+    try {
+      await this.start()
+    } catch (error) {
+      this.options.log.warn('The network environment could not start automatically', error)
+    }
+  }
+
+  async start(): Promise<NetworkStatus> {
+    if (this.disposed) throw new NetworkServiceError('The network environment is shutting down.')
+    await this.persistEnabled(true)
+    return this.enqueue(async () => {
+      await this.startNow()
+      return this.status()
+    })
+  }
+
+  async stop(): Promise<NetworkStatus> {
+    if (this.disposed) throw new NetworkServiceError('The network environment is shutting down.')
+    await this.persistEnabled(false)
+    return this.enqueue(async () => {
+      await this.stopNow()
+      return this.status()
+    })
+  }
+
+  /** Applies settings changed by the UI or another part of the app. */
+  settingsChanged(next: NetworkSettings): void {
+    if (this.disposed) return
+    const previous = this.applied
+    if (networkEquals(previous, next)) return
+    this.applied = next
+    this.redactedHeaders = null
+
+    const limitsChanged = previous.historyFlows !== next.historyFlows || previous.historyMb !== next.historyMb || previous.keepSessions !== next.keepSessions
+    if (limitsChanged) {
+      try {
+        const removed = this.store.configure({
+          maxFlows: next.historyFlows,
+          maxTotalBytes: mbToBytes(next.historyMb),
+          keepSessions: next.keepSessions
+        })
+        if (removed.length > 0) this.emitEvent({ type: 'flows-removed', ids: removed })
+      } catch (error) {
+        this.options.log.error('The network history limits could not be applied', error)
+        this.diagnose({ kind: 'capture', severity: 'error', message: 'The network history limits could not be applied.', detail: errorMessage(error) })
+      }
+    }
+
+    if (previous.enabled !== next.enabled) {
+      if (next.enabled) {
+        void this.start().catch((error) => this.options.log.warn('The network environment could not start after a settings change', error))
+      } else {
+        void this.stop().catch((error) => this.options.log.warn('The network environment could not stop after a settings change', error))
+      }
+      return
+    }
+
+    if (this.state !== 'running') {
+      void this.emitStatus()
+      return
+    }
+
+    void this.enqueue(async () => {
+      if (this.state !== 'running') return
+      if (previous.port !== next.port) {
+        await this.changePort()
+      } else {
+        // The tab header is only safe while HTTPS is decrypted and stripped, so
+        // a change to decryption re-applies the browser integration and its tag.
+        if (previous.browserProxy !== next.browserProxy || previous.captureHttps !== next.captureHttps) await this.applyBrowserProxy()
+        if (previous.systemProxy !== next.systemProxy) await this.applySystemProxy()
+      }
+      await this.emitStatus()
+    })
+  }
+
+  /** Stops capture and releases every resource. Safe to call more than once. */
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    await this.enqueue(async () => {
+      try {
+        await this.stopNow()
+      } catch (error) {
+        this.options.log.warn('The network environment did not stop cleanly', error)
+      }
+    })
+    this.store.close()
+  }
+
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.lifecycle.then(work, work)
+    this.lifecycle = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  private async startNow(): Promise<void> {
+    if (this.state === 'running') return
+    this.state = 'starting'
+    this.error = null
+    await this.emitStatus()
+    try {
+      await this.certificates.ensure()
+      this.sessionId = this.store.startSession().id
+      await this.ensureProxy()
+      await this.applyBrowserProxy()
+      await this.applySystemProxy()
+      this.state = 'running'
+      await this.diagnoseTrust()
+      await this.emitStatus()
+      this.options.log.info(`Network capture started on ${NETWORK_PROXY_HOST}:${this.proxyPort ?? this.currentSettings().port}`)
+    } catch (error) {
+      const message = redactSecrets(errorMessage(error))
+      this.options.log.error('Network capture could not start', error)
+      await this.rollbackStart()
+      this.state = 'failed'
+      this.error = message
+      this.diagnose({ kind: 'proxy', severity: 'error', message: 'The network environment could not start.', detail: message })
+      await this.emitStatus()
+      throw new NetworkServiceError(message)
+    }
+  }
+
+  private async stopNow(): Promise<void> {
+    this.breakpointController.clear()
+    await this.releaseBrowser()
+    try {
+      const state = await this.systemProxy.disable()
+      if (state.error) this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be reset.', detail: state.error })
+    } catch (error) {
+      this.options.log.warn('The system proxy could not be reset', error)
+      this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be reset.', detail: errorMessage(error) })
+    }
+    await this.stopProxy()
+    closeUpstreamAgents()
+    this.processes.clear()
+    if (this.sessionId !== null) {
+      try {
+        this.store.endSession()
+      } catch (error) {
+        this.options.log.error('The network capture session could not be closed', error)
+        this.diagnose({ kind: 'capture', severity: 'error', message: 'The capture session could not be closed.', detail: errorMessage(error) })
+      }
+      this.sessionId = null
+    }
+    this.state = 'stopped'
+    this.error = null
+    await this.emitStatus()
+    this.options.log.info('Network capture stopped')
+  }
+
+  /** Undoes everything a failed start may have changed, without throwing. */
+  private async rollbackStart(): Promise<void> {
+    await this.releaseBrowser()
+    try {
+      await this.systemProxy.disable()
+    } catch (error) {
+      this.options.log.warn('The system proxy could not be reset after a failed start', error)
+    }
+    await this.stopProxy()
+    closeUpstreamAgents()
+    this.processes.clear()
+    this.breakpointController.clear()
+    if (this.sessionId !== null) {
+      try {
+        this.store.endSession()
+      } catch (error) {
+        this.options.log.warn('The capture session could not be closed after a failed start', error)
+      }
+      this.sessionId = null
+    }
+  }
+
+  private async persistEnabled(enabled: boolean): Promise<void> {
+    const current = this.currentSettings()
+    if (current.enabled === enabled) return
+    const next = { ...current, enabled }
+    if (this.options.persistSettings) {
+      try {
+        await this.options.persistSettings({ network: next })
+      } catch (error) {
+        throw new NetworkServiceError(`The network setting could not be saved: ${errorMessage(error)}`)
+      }
+    }
+    this.applied = next
+  }
+
+  private currentSettings(): NetworkSettings {
+    return this.options.settings().network
+  }
+
+  private async ensureProxy(): Promise<void> {
+    if (this.proxy) return
+    const settings = this.currentSettings()
+    const proxy = new NetworkProxy({
+      host: NETWORK_PROXY_HOST,
+      port: settings.port,
+      store: this.store,
+      certificates: this.certificates,
+      engine: () => this.engine,
+      sessionId: () => this.sessionId,
+      settings: () => this.currentSettings(),
+      log: this.options.log,
+      emit: this.emitEvent,
+      breakpoints: this.breakpointController,
+      diagnostic: (diagnostic) => this.diagnose(diagnostic),
+      maskUrl: (url) => maskUrl(url),
+      maskHeaders: (headers) => this.maskHeaderList(headers),
+      redactText: (text) => this.maskText(text),
+      processFor: (address, port) => this.processes.lookup(address, port),
+      now: this.now
+    })
+    try {
+      await proxy.start()
+    } catch (error) {
+      try {
+        await proxy.stop()
+      } catch (stopError) {
+        this.options.log.debug('A failed proxy listener could not be closed', stopError)
+      }
+      throw error
+    }
+    this.proxy = proxy
+    this.proxyPort = proxy.port()
+  }
+
+  private async stopProxy(): Promise<void> {
+    const proxy = this.proxy
+    this.proxy = null
+    this.proxyPort = null
+    if (!proxy) return
+    try {
+      await proxy.stop()
+    } catch (error) {
+      this.options.log.warn('The network proxy did not stop cleanly', error)
+    }
+  }
+
+  /** Recreates the proxy on the new port and re-points the browser and system proxy at it. */
+  private async changePort(): Promise<void> {
+    const settings = this.currentSettings()
+    try {
+      await this.stopProxy()
+      if (settings.systemProxy) {
+        // enable() is a no-op while it believes the old port is still applied.
+        await this.systemProxy.disable()
+      }
+      await this.ensureProxy()
+      await this.applyBrowserProxy()
+      await this.applySystemProxy()
+      this.options.log.info(`The network proxy moved to ${NETWORK_PROXY_HOST}:${this.proxyPort}`)
+    } catch (error) {
+      const message = redactSecrets(errorMessage(error))
+      this.options.log.error('The network proxy could not move to the new port', error)
+      await this.releaseBrowser()
+      await this.stopProxy()
+      this.state = 'failed'
+      this.error = message
+      this.diagnose({ kind: 'proxy', severity: 'error', message: 'The network proxy could not listen on the new port.', detail: message })
+    }
+  }
+
+  private async applyBrowserProxy(): Promise<void> {
+    const browser = this.options.browser
+    this.browserProxied = false
+    if (!browser) return
+    if (!this.currentSettings().browserProxy) {
+      try {
+        await browser.setNetworkProxy(null)
+      } catch (error) {
+        this.options.log.warn('The browser proxy could not be cleared', error)
+        this.diagnose({ kind: 'proxy', severity: 'warning', message: 'Roar could not clear its browser proxy setting.', detail: errorMessage(error) })
+      }
+      browser.setCertificateTrust(null)
+      return
+    }
+    if (!this.proxy || this.proxyPort === null) return
+    try {
+      await browser.setNetworkProxy({ host: NETWORK_PROXY_HOST, port: this.proxyPort })
+      browser.setCertificateTrust((host, pem) => this.certificates.acceptsCertificate(host, pem))
+      this.browserProxied = true
+    } catch (error) {
+      this.options.log.warn('The browser could not be routed through the network proxy', error)
+      this.diagnose({ kind: 'proxy', severity: 'warning', message: 'Roar could not route its browser through the network proxy.', detail: errorMessage(error) })
+      try {
+        await browser.setNetworkProxy(null)
+      } catch (resetError) {
+        this.options.log.debug('The browser proxy could not be cleared after a failure', resetError)
+      }
+      browser.setCertificateTrust(null)
+    }
+  }
+
+  private async releaseBrowser(): Promise<void> {
+    this.browserProxied = false
+    const browser = this.options.browser
+    if (!browser) return
+    try {
+      await browser.setNetworkProxy(null)
+    } catch (error) {
+      this.options.log.warn('The browser proxy could not be reset', error)
+      this.diagnose({ kind: 'proxy', severity: 'warning', message: 'Roar could not reset its browser proxy setting.', detail: errorMessage(error) })
+    }
+    try {
+      browser.setCertificateTrust(null)
+    } catch (error) {
+      this.options.log.warn('The browser certificate trust could not be reset', error)
+    }
+  }
+
+  private async applySystemProxy(): Promise<void> {
+    const settings = this.currentSettings()
+    try {
+      if (settings.systemProxy && this.proxy && this.proxyPort !== null) {
+        const state = await this.systemProxy.enable(NETWORK_PROXY_HOST, this.proxyPort)
+        this.systemProxyDetected = true
+        if (state.error) this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be enabled.', detail: state.error })
+        else if (state.enabled) this.options.log.info(`The system proxy now points at Roar (${state.detail ?? 'system'})`)
+        else this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy was not changed.', detail: state.detail ?? undefined })
+      } else {
+        const state = await this.systemProxy.disable()
+        if (state.error) this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be reset.', detail: state.error })
+      }
+    } catch (error) {
+      this.options.log.warn('The system proxy could not be changed', error)
+      this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be changed.', detail: errorMessage(error) })
+    }
+  }
+
+  private async diagnoseTrust(): Promise<void> {
+    try {
+      const info = await this.certificates.info()
+      if (info.trusted) return
+      this.diagnose({
+        kind: 'trust',
+        severity: 'info',
+        message: 'The Roar certificate authority is not in the system trust store. Roar’s browser trusts it; other applications will reject its certificates until it is installed.',
+        detail: info.installHint
+      })
+    } catch (error) {
+      this.options.log.debug('The certificate trust state could not be read', error)
+    }
+  }
+
+  private async systemProxyState(): Promise<NetworkSystemProxyState> {
+    if (!this.systemProxyDetected) {
+      this.systemProxyDetected = true
+      try {
+        await this.systemProxy.detect()
+      } catch (error) {
+        this.options.log.debug('The system proxy could not be detected', error)
+      }
+    }
+    return this.systemProxy.state()
+  }
+
+  /* ───────────── Status and events ───────────── */
+
+  async status(): Promise<NetworkStatus> {
+    const settings = this.currentSettings()
+    if (this.disposed) {
+      return {
+        state: 'stopped',
+        proxy: null,
+        ca: null,
+        browserProxied: false,
+        systemProxy: this.systemProxy.state(),
+        capture: { flows: 0, bytes: 0, sessionId: null, sessionName: null, startedAt: null, dropped: 0 },
+        limits: limitsOf(settings),
+        paused: 0,
+        rules: 0,
+        agent: settings.agent,
+        error: null
+      }
+    }
+    let ca: NetworkCertificateInfo | null = null
+    try {
+      ca = await this.certificates.info()
+    } catch (error) {
+      this.options.log.debug('The network certificate could not be read', error)
+    }
+    const stats = this.store.stats()
+    return {
+      state: this.state,
+      proxy: this.proxy ? { host: NETWORK_PROXY_HOST, port: this.proxyPort ?? this.proxy.port() } : null,
+      ca,
+      browserProxied: this.browserProxied,
+      systemProxy: await this.systemProxyState(),
+      capture: {
+        flows: stats.flows,
+        bytes: stats.bytes,
+        sessionId: this.sessionId,
+        sessionName: this.sessionId !== null ? stats.sessionName : null,
+        startedAt: this.sessionId !== null ? stats.startedAt : null,
+        dropped: stats.dropped
+      },
+      limits: limitsOf(settings),
+      paused: this.breakpointController.count(),
+      rules: this.rules.rules().filter((rule) => rule.enabled).length,
+      agent: settings.agent,
+      error: this.error
+    }
+  }
+
+  diagnostics(): NetworkDiagnostic[] {
+    return this.diagnosticLog.map((diagnostic) => ({ ...diagnostic }))
+  }
+
+  private emitEvent = (event: NetworkEvent): void => {
+    if (event.type === 'flow' || event.type === 'flows-removed' || event.type === 'cleared') this.correlationEpoch++
+    if (this.disposed) return
+    this.options.emit(event)
+  }
+
+  private async emitStatus(): Promise<void> {
+    try {
+      this.emitEvent({ type: 'status', status: await this.status() })
+    } catch (error) {
+      this.options.log.warn('The network status could not be sent', error)
+    }
+  }
+
+  private emitFlow(flow: NetworkFlowSummary): void {
+    this.emitEvent({
+      type: 'flow',
+      flow: {
+        ...flow,
+        url: maskUrl(flow.url),
+        ...(flow.error ? { error: redactSecrets(flow.error) } : {})
+      }
+    })
+  }
+
+  private diagnose(input: Omit<NetworkDiagnostic, 'id' | 'at'>): void {
+    const key = `${input.kind}|${input.host ?? ''}|${input.message}`
+    const now = this.now()
+    const last = this.recentDiagnostics.get(key)
+    if (last !== undefined && now - last < DIAGNOSTIC_DEDUPE_MS) return
+    this.recentDiagnostics.set(key, now)
+    if (this.recentDiagnostics.size > MAX_DIAGNOSTIC_KEYS) {
+      for (const [stale, at] of this.recentDiagnostics) {
+        if (now - at >= DIAGNOSTIC_DEDUPE_MS) this.recentDiagnostics.delete(stale)
+      }
+    }
+    const diagnostic: NetworkDiagnostic = {
+      id: `diag_${newId()}`,
+      at: now,
+      ...input,
+      ...(input.detail ? { detail: redactSecrets(input.detail) } : {})
+    }
+    this.diagnosticLog.push(diagnostic)
+    if (this.diagnosticLog.length > MAX_DIAGNOSTICS) this.diagnosticLog.shift()
+    if (input.severity === 'error') this.options.log.error(`Network diagnostic: ${input.message}`, diagnostic.detail)
+    else if (input.severity === 'warning') this.options.log.warn(`Network diagnostic: ${input.message}`, diagnostic.detail)
+    else this.options.log.info(`Network diagnostic: ${input.message}`, diagnostic.detail)
+    this.emitEvent({ type: 'diagnostic', diagnostic })
+  }
+
+  /* ───────────── Masking ───────────── */
+
+  private redactedHeaderNames(): Set<string> {
+    const source = this.currentSettings().redactHeaders
+    if (this.redactedHeaders?.source === source) return this.redactedHeaders.names
+    const names = new Set<string>()
+    for (const part of source.split(',')) {
+      const name = part.trim().toLowerCase()
+      if (name && TOKEN.test(name)) names.add(name)
+    }
+    this.redactedHeaders = { source, names }
+    return names
+  }
+
+  private maskHeaderList(headers: NetworkHeader[]): NetworkHeader[] {
+    const extra = this.redactedHeaderNames()
+    return headers.map((header) => {
+      if (extra.has(header.name.toLowerCase())) return { name: header.name, value: `[hidden: ${header.value.length} characters]` }
+      const masked = maskHeaders({ [header.name]: header.value })[header.name]
+      return { name: header.name, value: masked ?? '' }
+    })
+  }
+
+  private maskText(text: string): string {
+    return this.currentSettings().redactBodies ? redactSecrets(text) : text
+  }
+
+  private maskTrace(trace: NetworkRuleTrace[]): NetworkRuleTrace[] {
+    return trace.map((entry) => ({
+      ...entry,
+      reasons: entry.reasons.map((reason) => redactSecrets(reason)),
+      actions: entry.actions.map((action) => redactSecrets(action))
+    }))
+  }
+
+  private previewText(body: CapturedBody): string {
+    if (body.binary) return `[binary body: ${body.size} bytes]`
+    const masked = this.maskText(textOf(body.data, body.charset))
+    return masked.length > MAX_PREVIEW_CHARS ? `${masked.slice(0, MAX_PREVIEW_CHARS)}…` : masked
+  }
+
+  /* ───────────── Flows ───────────── */
+
+  listFlows(query: NetworkFlowQuery): NetworkFlowPage {
+    const page = this.store.list(query)
+    return {
+      ...page,
+      flows: page.flows.map((flow) => ({
+        ...flow,
+        url: maskUrl(flow.url),
+        ...(flow.error ? { error: redactSecrets(flow.error) } : {})
+      }))
+    }
+  }
+
+  detail(id: string): NetworkFlowDetail {
+    const flow = this.store.detail(id)
+    if (!flow) throw new NetworkServiceError(`Flow ${id} was not found. It may have been removed by the history limit.`)
+    return {
+      ...flow,
+      url: maskUrl(flow.url),
+      requestHeaders: this.maskHeaderList(flow.requestHeaders),
+      responseHeaders: this.maskHeaderList(flow.responseHeaders),
+      ruleTrace: this.maskTrace(flow.ruleTrace),
+      messages: flow.messages.map((message) => ({ ...message, text: this.maskText(message.text) })),
+      ...(flow.error ? { error: redactSecrets(flow.error) } : {})
+    }
+  }
+
+  async body(request: NetworkBodyRequest): Promise<NetworkBodyResult> {
+    try {
+      // Masking is a whole-body operation: a value that spans a range boundary
+      // must be replaced as one value, not missed by both ranges.
+      return await this.store.body(request, this.currentSettings().redactBodies ? redactSecrets : undefined)
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  async compare(aId: string, bId: string): Promise<NetworkCompareResult> {
+    const a = this.detail(aId)
+    const b = this.detail(bId)
+    const leftHeaders = a.responseHeaders
+    const rightHeaders = b.responseHeaders
+    const names: string[] = []
+    const seen = new Set<string>()
+    for (const header of [...leftHeaders, ...rightHeaders]) {
+      const lower = header.name.toLowerCase()
+      if (seen.has(lower)) continue
+      seen.add(lower)
+      names.push(header.name)
+    }
+    const headers = names.map((name) => {
+      const lower = name.toLowerCase()
+      const aValues = leftHeaders.filter((header) => header.name.toLowerCase() === lower).map((header) => header.value)
+      const bValues = rightHeaders.filter((header) => header.name.toLowerCase() === lower).map((header) => header.value)
+      return {
+        name,
+        a: aValues,
+        b: bValues,
+        same: aValues.length === bValues.length && aValues.every((value, index) => value === bValues[index])
+      }
+    })
+
+    let bodyA: { data: Buffer; meta: NetworkBodyInfo } | null
+    let bodyB: { data: Buffer; meta: NetworkBodyInfo } | null
+    try {
+      bodyA = await this.store.bodyData(aId, 'response')
+      bodyB = await this.store.bodyData(bId, 'response')
+    } catch (error) {
+      throw serviceError(error)
+    }
+    let bodySame: boolean
+    const bodyNotes: string[] = []
+    if (!bodyA && !bodyB) {
+      bodySame = true
+      bodyNotes.push('Neither flow has a stored response body.')
+    } else if (!bodyA || !bodyB) {
+      bodySame = false
+      bodyNotes.push('Only one flow has a stored response body.')
+    } else {
+      bodySame = bodyA.data.equals(bodyB.data)
+      if (bodyA.meta.truncated || bodyB.meta.truncated) {
+        bodyNotes.push('A stored response body was cut at the capture limit, so the comparison covers the stored bytes only.')
+      }
+    }
+    if (bodyNotes.length === 0) bodyNotes.push(bodySame ? 'The stored response bodies are byte-for-byte equal.' : 'The stored response bodies differ.')
+
+    return {
+      a: aId,
+      b: bId,
+      status: { a: a.status, b: b.status, same: a.status === b.status },
+      headers,
+      body: {
+        same: bodySame,
+        a: bodyA ? bodyInfoOf(bodyA.meta) : null,
+        b: bodyB ? bodyInfoOf(bodyB.meta) : null,
+        note: bodyNotes.join(' ')
+      },
+      timing: { a: a.durationMs, b: b.durationMs },
+      note:
+        'Response status, headers and body are compared. Credential header values are hidden before comparison, so a difference in a hidden value is not visible here.'
+    }
+  }
+
+  /* ───────────── Sending ───────────── */
+
+  async send(request: NetworkSendRequest): Promise<NetworkSendResult> {
+    if (this.disposed) throw new NetworkServiceError('The network environment is shutting down.')
+    // Capture it now: stopping capture while this send is in flight must not
+    // leave the flow pointing at a session that no longer exists.
+    const sessionId = this.sessionId
+    if (this.state !== 'running' || sessionId === null) {
+      throw new NetworkServiceError('Network capture is not running. Start it before sending a request.')
+    }
+    const settings = this.currentSettings()
+    const limit = settings.bodyLimit
+    const timeoutMs = sendTimeout(request.timeoutMs)
+    const startedAt = this.now()
+
+    let replay: Awaited<ReturnType<FlowStore['rawRequest']>> = null
+    if (request.replayOf) {
+      try {
+        replay = await this.store.rawRequest(request.replayOf)
+      } catch (error) {
+        throw serviceError(error)
+      }
+      if (!replay) throw new NetworkServiceError(`Flow ${request.replayOf} was not found, so there is nothing to replay.`)
+    }
+
+    const explicitBody = request.body !== undefined || request.bodyBase64 !== undefined
+    if (request.body !== undefined && request.bodyBase64 !== undefined) {
+      throw new NetworkServiceError('Send either a text body or a base64 body, not both.')
+    }
+    if (replay?.bodyTruncated && !explicitBody) {
+      throw new NetworkServiceError(
+        `The request body of flow ${request.replayOf} was cut at the capture limit, so it cannot be replayed exactly. Send the request again with an explicit body.`
+      )
+    }
+    if (replay && replay.bodySize > 0 && !replay.body && !explicitBody) {
+      throw new NetworkServiceError(
+        `The stored request body of flow ${request.replayOf} could not be read from disk, so it cannot be replayed. Send the request again with an explicit body.`
+      )
+    }
+
+    const rawMethod = request.method ?? replay?.method
+    if (!rawMethod) throw new NetworkServiceError('A method is required when the request is not a replay.')
+    const method = rawMethod.trim().toUpperCase()
+    if (!TOKEN.test(method)) throw new NetworkServiceError(`"${rawMethod}" is not a valid HTTP method.`)
+
+    const rawUrl = request.url ?? replay?.url
+    if (!rawUrl) throw new NetworkServiceError('An address is required when the request is not a replay.')
+    const initialUrl = parseNetworkUrl(rawUrl)
+    if (!initialUrl) throw new NetworkServiceError(`"${rawUrl}" is not an absolute http or https address.`)
+
+    const headers = (replay?.headers ?? []).map((header) => ({ name: header.name, value: header.value }))
+    const explicit = request.headers ?? {}
+    const explicitNames = new Set<string>()
+    for (const [name, value] of Object.entries(explicit)) {
+      checkHeaderName(name)
+      checkHeaderValue(name, value)
+      explicitNames.add(name.toLowerCase())
+      setHeader(headers, name, value)
+    }
+    const hostOverridden = explicitNames.has('host')
+    removeHeader(headers, 'content-length')
+    removeHeader(headers, 'transfer-encoding')
+
+    let body: Buffer | null = null
+    if (request.bodyBase64 !== undefined) body = decodeBase64(request.bodyBase64)
+    else if (request.body !== undefined) body = Buffer.from(request.body, 'utf8')
+    else if (replay) body = replay.body
+    const usingStoredBody = !explicitBody && replay !== null && replay.body !== null
+    const storedBodyIsEncoded = usingStoredBody && replay !== null && !replay.bodyDecoded
+    if (!explicitNames.has('content-encoding') && !storedBodyIsEncoded) removeHeader(headers, 'content-encoding')
+
+    let requestCaptured: CapturedBody | null = null
+    if (body !== null) {
+      try {
+        requestCaptured = await prepareBody(body, {
+          contentType: contentTypeOf(headers),
+          contentEncoding: headerValue(headers, 'content-encoding'),
+          receivedBytes: body.length,
+          limit
+        })
+      } catch (error) {
+        throw new NetworkServiceError(`The request body could not be read: ${redactSecrets(errorMessage(error))}`)
+      }
+    }
+    let requestText = requestCaptured !== null && !requestCaptured.binary ? textOf(requestCaptured.data, requestCaptured.charset) : null
+
+    const mutable: MutableRequest = { method, url: initialUrl, headers, bodyText: requestText }
+
+    const start: FlowStart = {
+      sessionId,
+      protocol: 'http/1.1',
+      scheme: initialUrl.protocol === 'https:' ? 'https' : 'http',
+      method,
+      url: initialUrl.toString(),
+      host: hostOf(initialUrl),
+      port: portOf(initialUrl),
+      requestHeaders: headers.map((header) => ({ ...header })),
+      // There is no client socket: the agent or the UI asked Roar to send this.
+      clientAddress: 'local',
+      clientPort: 0,
+      serverAddress: hostOf(initialUrl),
+      serverPort: portOf(initialUrl),
+      replayOf: request.replayOf ?? null,
+      startedAt
+    }
+    let inserted: ReturnType<FlowStore['insert']>
+    try {
+      inserted = this.store.insert(start)
+    } catch (error) {
+      throw serviceError(error)
+    }
+    this.emitFlow(inserted.flow)
+    if (inserted.removed.length > 0) this.emitEvent({ type: 'flows-removed', ids: inserted.removed })
+
+    let requestHeaders = start.requestHeaders
+    let responseHeaders: NetworkHeader[] = []
+    let responseBody: CapturedBody | null = null
+    let ruleTrace: NetworkRuleTrace[] = []
+    let rulesApplied: string[] = []
+    let status: number | undefined
+    let statusText: string | undefined
+    let tls: NetworkTlsInfo | null = null
+    let upstreamLocalPort: number | null = null
+    let server: NetworkServerInfo | null = null
+    let mocked = false
+    let rewritten = false
+
+    const finish = async (error: string | null, extra: Partial<FlowFinish> = {}): Promise<NetworkFlowSummary | null> => {
+      const finish: FlowFinish = {
+        status,
+        statusText,
+        requestHeaders,
+        responseHeaders,
+        requestBody: requestCaptured,
+        responseBody,
+        tls,
+        ruleTrace,
+        rules: rulesApplied,
+        error,
+        endedAt: this.now(),
+        mocked,
+        rewritten,
+        upstreamLocalPort,
+        server,
+        ...extra
+      }
+      try {
+        const result = await this.store.finish(inserted.flow.id, finish)
+        if (result.flow) this.emitFlow(result.flow)
+        if (result.removed.length > 0) this.emitEvent({ type: 'flows-removed', ids: result.removed })
+        return result.flow
+      } catch (storeError) {
+        this.options.log.error('The sent exchange could not be recorded', storeError)
+        this.diagnose({ kind: 'capture', severity: 'error', message: 'A sent exchange could not be recorded.', detail: errorMessage(storeError) })
+        return null
+      }
+    }
+
+    const result = (finished: NetworkFlowSummary | null): NetworkSendResult => {
+      if (status === undefined) throw new NetworkServiceError('The server did not return an HTTP status.')
+      return {
+        flowId: inserted.flow.id,
+        status,
+        statusText: statusText ?? '',
+        headers: this.maskHeaderList(responseHeaders),
+        body: responseBody ? bodyInfo(responseBody) : null,
+        preview: responseBody ? this.previewText(responseBody) : '',
+        durationMs: finished?.durationMs ?? Math.max(0, this.now() - startedAt),
+        mocked,
+        rules: rulesApplied
+      }
+    }
+
+    let requestContext: RuleContext | null = null
+    if (request.applyRules !== false) {
+      requestContext = { stage: 'request', protocol: 'http/1.1', request: mutable }
+      try {
+        const requestResult = await this.engine.request(requestContext)
+        ruleTrace = requestResult.trace
+        rulesApplied = requestResult.matched
+        if (requestResult.terminal === 'abort') {
+          await finish('Aborted by a network rule.')
+          throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
+        }
+      } catch (error) {
+        if (error instanceof NetworkServiceError) throw error
+        const message = redactSecrets(errorMessage(error))
+        await finish(message)
+        throw new NetworkServiceError(`The network rules could not be applied: ${message}`)
+      }
+    }
+    // The stored request shows what the rules produced, even when a mock answers it.
+    requestHeaders = mutable.headers.map((header) => ({ ...header }))
+
+    if (requestContext?.response) {
+      const local = requestContext.response
+      let localResponse: MutableResponse = {
+        status: local.status,
+        statusText: local.statusText,
+        headers: local.headers.map((header) => ({ ...header })),
+        bodyText: local.bodyText
+      }
+      if (request.applyRules !== false && this.engine.hasRules('response')) {
+        const responseContext: RuleContext = { stage: 'response', protocol: 'http/1.1', request: mutable, response: localResponse }
+        try {
+          const responseResult = await this.engine.response(responseContext)
+          ruleTrace = [...ruleTrace, ...responseResult.trace]
+          rulesApplied = dedupe([...rulesApplied, ...responseResult.matched])
+          if (responseResult.terminal === 'abort') {
+            await finish('Aborted by a network rule.')
+            throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
+          }
+          localResponse = responseContext.response ?? localResponse
+        } catch (error) {
+          if (error instanceof NetworkServiceError) throw error
+          const message = redactSecrets(errorMessage(error))
+          await finish(message)
+          throw new NetworkServiceError(`The network response rules could not be applied: ${message}`)
+        }
+      }
+      status = localResponse.status
+      statusText = localResponse.statusText
+      responseHeaders = localResponse.headers
+      const allowsBody = statusHasBody(status)
+      const text = allowsBody ? (localResponse.bodyText ?? '') : ''
+      responseBody = allowsBody ? bodyFromText(text, contentTypeOf(responseHeaders), limit) : emptyBody(contentTypeOf(responseHeaders))
+      if (allowsBody) setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(text, 'utf8')))
+      else removeHeader(responseHeaders, 'content-length')
+      rewritten = rewritten || localResponse.bodyText !== local.bodyText
+      mocked = true
+      const finished = await finish(null)
+      return result(finished)
+    }
+
+    if (mutable.bodyText !== requestText) {
+      rewritten = true
+      body = Buffer.from(mutable.bodyText ?? '', 'utf8')
+      requestCaptured = bodyFromText(mutable.bodyText ?? '', contentTypeOf(mutable.headers), limit)
+      requestText = mutable.bodyText
+      removeHeader(mutable.headers, 'content-encoding')
+    }
+
+    mutable.headers = stripRoarHeaders(mutable.headers).headers
+    // A rule that rewrote the address already replaced the host header, and a
+    // later rule may have set it deliberately; only fill in a stale host from a
+    // replay or a missing one when the address itself came from the caller.
+    if (!hostOverridden && mutable.url.toString() === initialUrl.toString()) {
+      const currentHost = headerValue(mutable.headers, 'host')
+      const replayHost = replay ? headerValue(replay.headers, 'host') : null
+      if (currentHost === null || currentHost === replayHost) replaceHostHeader(mutable.headers, mutable.url)
+    }
+    removeHeader(mutable.headers, 'content-length')
+    removeHeader(mutable.headers, 'transfer-encoding')
+    requestHeaders = mutable.headers
+
+    let upstream: UpstreamResponse
+    try {
+      upstream = await executeUpstream({ url: mutable.url, method: mutable.method, headers: mutable.headers, body, timeoutMs }, this.options.log)
+    } catch (error) {
+      const tlsError = isTlsFailure(error)
+      const message = tlsError ? tlsFailureMessage(error) : redactSecrets(errorMessage(error))
+      if (tlsError) {
+        this.diagnose({
+          kind: 'tls-upstream',
+          severity: 'error',
+          host: mutable.url.hostname,
+          message: 'The server certificate could not be verified.',
+          detail: message
+        })
+      }
+      await finish(message)
+      throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
+    }
+
+    status = upstream.status
+    statusText = upstream.statusText
+    responseHeaders = upstream.headers.map((header) => ({ ...header }))
+    tls = tlsInfoOf(upstream.tls)
+    upstreamLocalPort = upstream.upstreamLocalPort
+    server = upstream.server
+
+    const read = await readBounded(upstream.stream, limit, timeoutMs)
+    if (read.truncated || read.error) upstream.cancel()
+    const contentLength = numberHeader(responseHeaders, 'content-length')
+    // A HEAD response carries the length of the representation it describes,
+    // not of a body, so it must not be reported as a truncated body.
+    const expectsBody = statusHasBody(status) && mutable.method !== 'HEAD'
+    try {
+      responseBody = await prepareBody(read.data, {
+        contentType: contentTypeOf(responseHeaders),
+        contentEncoding: headerValue(responseHeaders, 'content-encoding'),
+        receivedBytes: expectsBody ? (contentLength ?? read.total) : read.total,
+        truncated: read.truncated || read.error !== null || (expectsBody && contentLength !== null && read.total < contentLength),
+        limit
+      })
+    } catch (error) {
+      upstream.cancel()
+      const message = redactSecrets(errorMessage(error))
+      await finish(message)
+      throw new NetworkServiceError(`The response body could not be read: ${message} Flow ${inserted.flow.id} records the status.`)
+    }
+    if (read.error) {
+      const message = redactSecrets(errorMessage(read.error))
+      await finish(message)
+      throw new NetworkServiceError(`The response body could not be read completely: ${message} Flow ${inserted.flow.id} records the status and the partial body.`)
+    }
+    const originalText = responseBody.binary ? null : textOf(responseBody.data, responseBody.charset)
+
+    if (request.applyRules !== false && this.engine.hasRules('response')) {
+      const responseContext: RuleContext = {
+        stage: 'response',
+        protocol: 'http/1.1',
+        request: mutable,
+        response: {
+          status,
+          statusText,
+          headers: responseHeaders.map((header) => ({ ...header })),
+          bodyText: originalText
+        }
+      }
+      try {
+        const responseResult = await this.engine.response(responseContext)
+        ruleTrace = [...ruleTrace, ...responseResult.trace]
+        rulesApplied = dedupe([...rulesApplied, ...responseResult.matched])
+        if (responseResult.terminal === 'abort') {
+          upstream.cancel()
+          await finish('Aborted by a network rule.')
+          throw new NetworkServiceError(`A network rule aborted the response. Flow ${inserted.flow.id} records the rule trace.`)
+        }
+      } catch (error) {
+        if (error instanceof NetworkServiceError) throw error
+        upstream.cancel()
+        const message = redactSecrets(errorMessage(error))
+        await finish(message)
+        throw new NetworkServiceError(`The network response rules could not be applied: ${message}`)
+      }
+      const finalResponse = responseContext.response
+      if (!finalResponse) throw new NetworkServiceError('The response rules removed the response.')
+      status = finalResponse.status
+      statusText = finalResponse.statusText
+      responseHeaders = finalResponse.headers
+      if (!statusHasBody(status)) {
+        responseBody = emptyBody(contentTypeOf(responseHeaders))
+      } else if (finalResponse.bodyText !== originalText) {
+        rewritten = true
+        responseBody = bodyFromText(finalResponse.bodyText ?? '', contentTypeOf(responseHeaders), limit)
+        removeHeader(responseHeaders, 'content-encoding')
+        setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(finalResponse.bodyText ?? '', 'utf8')))
+      }
+    }
+
+    const finished = await finish(null)
+    return result(finished)
+  }
+
+  /* ───────────── Rules ───────────── */
+
+  ruleState(): NetworkRuleState {
+    return this.rules.state()
+  }
+
+  validateRule(draft: NetworkRuleDraft): NetworkRuleValidation {
+    try {
+      return { valid: true, error: null, rule: validateDraft(draft) }
+    } catch (error) {
+      return { valid: false, error: errorMessage(error), rule: null }
+    }
+  }
+
+  async createRule(draft: NetworkRuleDraft, note?: string): Promise<NetworkRule> {
+    return this.mutateRules(() => this.rules.create(draft, note))
+  }
+
+  async updateRule(id: string, draft: NetworkRuleDraft, note?: string): Promise<NetworkRule> {
+    return this.mutateRules(() => this.rules.update(id, draft, note))
+  }
+
+  async setRuleEnabled(id: string, enabled: boolean): Promise<NetworkRule> {
+    return this.mutateRules(() => this.rules.setEnabled(id, enabled))
+  }
+
+  async removeRule(id: string, note?: string): Promise<boolean> {
+    return this.mutateRules(() => this.rules.remove(id, note))
+  }
+
+  async restoreRules(version: number): Promise<NetworkRuleState> {
+    return this.mutateRules(() => this.rules.restore(version))
+  }
+
+  private async mutateRules<T>(mutate: () => Promise<T>): Promise<T> {
+    if (this.disposed) throw new NetworkServiceError('The network environment is shutting down.')
+    let result: T
+    try {
+      result = await mutate()
+    } catch (error) {
+      throw serviceError(error)
+    }
+    let failure: Error | null = null
+    try {
+      this.refreshEngine()
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error))
+    }
+    // The rules were saved either way, so the UI and the agent must hear about
+    // the new version even when the proxy could not prepare them.
+    this.emitEvent({ type: 'rules', version: this.rules.state().version })
+    await this.emitStatus()
+    if (failure) throw failure
+    return result
+  }
+
+  private refreshEngine(): void {
+    try {
+      this.engine.setRules(this.rules.rules())
+    } catch (error) {
+      this.options.log.error('The network rules could not be prepared', error)
+      this.diagnose({
+        kind: 'proxy',
+        severity: 'error',
+        message: 'The network rules could not be prepared, so the previous rules remain in effect.',
+        detail: errorMessage(error)
+      })
+      throw new NetworkServiceError(`The rules were saved, but the proxy could not prepare them: ${errorMessage(error)}`)
+    }
+  }
+
+  /* ───────────── Breakpoints ───────────── */
+
+  breakpoints(): ReturnType<BreakpointController['list']> {
+    return this.breakpointController.list()
+  }
+
+  resumeBreakpoint(id: string, decision: BreakpointResume): ReturnType<BreakpointController['resume']> {
+    try {
+      const breakpoint = this.breakpointController.resume(id, decision)
+      void this.emitStatus()
+      return breakpoint
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  clearBreakpoints(): void {
+    this.breakpointController.clear()
+    void this.emitStatus()
+  }
+
+  /* ───────────── Certificates ───────────── */
+
+  async certificateInfo(): Promise<NetworkCertificateInfo> {
+    try {
+      return await this.certificates.info()
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  /** The authority certificate in PEM, for a store Roar cannot install into itself. */
+  async certificatePem(): Promise<string> {
+    try {
+      return await this.certificates.certificatePem()
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  async installCertificateTrust(): Promise<NetworkCertificateInfo> {
+    try {
+      await this.certificates.installTrust()
+    } catch (error) {
+      throw serviceError(error)
+    }
+    await this.emitStatus()
+    return this.certificateInfo()
+  }
+
+  async uninstallCertificateTrust(): Promise<NetworkCertificateInfo> {
+    try {
+      await this.certificates.uninstallTrust()
+    } catch (error) {
+      throw serviceError(error)
+    }
+    await this.emitStatus()
+    return this.certificateInfo()
+  }
+
+  async resetCertificateAuthority(): Promise<NetworkCertificateInfo> {
+    try {
+      await this.certificates.reset()
+    } catch (error) {
+      throw serviceError(error)
+    }
+    this.diagnose({
+      kind: 'trust',
+      severity: 'warning',
+      message: 'The certificate authority was replaced. Install the new one where its trust is needed.',
+      detail: this.certificates.installHint()
+    })
+    await this.emitStatus()
+    return this.certificateInfo()
+  }
+
+  /* ───────────── Sessions and history ───────────── */
+
+  sessions(): NetworkSession[] {
+    return this.store.sessions()
+  }
+
+  async startSession(name?: string): Promise<NetworkSession> {
+    if (this.disposed) throw new NetworkServiceError('The network environment is shutting down.')
+    if (this.state !== 'running') throw new NetworkServiceError('Start network capture before beginning a new session.')
+    let session: NetworkSession
+    try {
+      session = this.store.startSession(name)
+    } catch (error) {
+      throw serviceError(error)
+    }
+    this.sessionId = session.id
+    await this.emitStatus()
+    this.options.log.info(`Started network capture session ${session.name}`)
+    return session
+  }
+
+  async deleteSession(id: string): Promise<{ removed: number }> {
+    let removed: string[]
+    try {
+      removed = this.store.deleteSession(id)
+    } catch (error) {
+      throw serviceError(error)
+    }
+    if (removed.length > 0) this.emitEvent({ type: 'flows-removed', ids: removed })
+    await this.emitStatus()
+    return { removed: removed.length }
+  }
+
+  async clearFlows(sessionId?: string): Promise<{ removed: number }> {
+    let removed: string[]
+    try {
+      removed = this.store.clear(sessionId)
+    } catch (error) {
+      throw serviceError(error)
+    }
+    this.breakpointController.clear()
+    if (removed.length > 0) this.emitEvent({ type: 'flows-removed', ids: removed })
+    if (sessionId === undefined) this.emitEvent({ type: 'cleared' })
+    await this.emitStatus()
+    return { removed: removed.length }
+  }
+
+  async exportHar(options: { sessionId?: string; path?: string } = {}): Promise<{ path: string; flows: number }> {
+    const page = this.store.list({ ...(options.sessionId ? { sessionId: options.sessionId } : {}), limit: MAX_EXPORT_CANDIDATES })
+    const ids: string[] = []
+    let bytes = 0
+    for (const flow of page.flows) {
+      if (ids.length >= MAX_EXPORT_FLOWS || bytes + flow.requestBytes + flow.responseBytes > MAX_EXPORT_BYTES) break
+      ids.push(flow.id)
+      bytes += flow.requestBytes + flow.responseBytes
+    }
+    if (ids.length === 0) {
+      throw new NetworkServiceError(
+        page.flows.length === 0
+          ? 'There are no flows to export.'
+          : `The newest flow is larger than the ${Math.round(MAX_EXPORT_BYTES / (1024 * 1024))} MB export limit, so it cannot be written as one HAR file.`
+      )
+    }
+    let exported: { json: string; flows: number }
+    try {
+      exported = await this.store.exportHar({
+        ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+        ids,
+        redact: {
+          url: (url) => maskUrl(url),
+          headers: (headers) => this.maskHeaderList(headers),
+          text: (text) => this.maskText(text)
+        }
+      })
+    } catch (error) {
+      throw serviceError(error)
+    }
+    const path = options.path?.trim() || join(this.exportsDir, `roar-${fileStamp(this.now())}.har`)
+    try {
+      await writeFileAtomic(path, exported.json)
+    } catch (error) {
+      throw new NetworkServiceError(`The HAR file could not be written to ${path}: ${errorMessage(error)}`)
+    }
+    this.options.log.info(`Exported ${exported.flows} network flows to ${path}`)
+    return { path, flows: exported.flows }
+  }
+
+  /* ───────────── Packets ───────────── */
+
+  packets(): NetworkPacketSummary[] {
+    return this.packetStore.list()
+  }
+
+  packet(id: string): NetworkPacketCapture {
+    const capture = this.packetStore.get(id)
+    if (!capture) throw new NetworkServiceError(`Packet capture ${id} was not found.`)
+    return capture
+  }
+
+  async importPackets(input: NetworkPcapImport): Promise<NetworkPacketCapture> {
+    try {
+      let capture: NetworkPacketCapture
+      if (input.path) {
+        capture = await this.packetStore.importFile(input.path, input.name)
+      } else if (input.data) {
+        capture = await this.packetStore.importBuffer(Buffer.from(input.data), input.name?.trim() || 'capture')
+      } else {
+        throw new NetworkServiceError('Choose a packet capture file to import.')
+      }
+      this.emitEvent({ type: 'packets' })
+      this.options.log.info(`Imported packet capture ${capture.summary.name} (${capture.summary.packets} packets)`)
+      return capture
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  async removePackets(id: string): Promise<boolean> {
+    try {
+      const removed = await this.packetStore.remove(id)
+      if (removed) this.emitEvent({ type: 'packets' })
+      return removed
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  async clearPackets(): Promise<void> {
+    try {
+      await this.packetStore.clear()
+    } catch (error) {
+      throw serviceError(error)
+    }
+    this.emitEvent({ type: 'packets' })
+  }
+
+  async exportPackets(id: string, path?: string): Promise<{ path: string; packets: number }> {
+    const capture = this.packet(id)
+    const payload = JSON.stringify({ format: 'roar-packets', version: 1, exportedAt: this.now(), capture }, null, 2)
+    const target = path?.trim() || join(this.exportsDir, `${id}.json`)
+    try {
+      await writeFileAtomic(target, payload)
+    } catch (error) {
+      throw new NetworkServiceError(`The packet capture could not be written to ${target}: ${errorMessage(error)}`)
+    }
+    this.options.log.info(`Exported packet capture ${id} to ${target}`)
+    return { path: target, packets: capture.summary.packets }
+  }
+
+  /**
+   * Correlates a captured TCP connection with flows by the upstream socket's
+   * local port and the server's address and port, then by time overlap. The
+   * capture's orientation is also tried reversed, because a capture without a
+   * handshake cannot always tell the client from the server.
+   */
+  private correlate = (connection: ParsedConnection): string[] => {
+    const key = `${connection.key}|${connection.firstAt}|${connection.lastAt}|${connection.packets}`
+    const cached = this.correlationCache.get(key)
+    if (cached && cached.epoch === this.correlationEpoch) return cached.ids
+    const ids = this.correlateNow(connection)
+    if (this.correlationCache.size > MAX_CORRELATION_CACHE) this.correlationCache.clear()
+    this.correlationCache.set(key, { epoch: this.correlationEpoch, ids })
+    return ids
+  }
+
+  private correlateNow(connection: ParsedConnection): string[] {
+    const matches = new Map<string, number>()
+    const consider = (
+      flows: Array<{ id: string; startedAt: number; endedAt: number | null; serverAddress: string }>,
+      serverAddress: string
+    ): void => {
+      for (const flow of flows) {
+        if (!addressesCompatible(flow.serverAddress, serverAddress)) continue
+        if (!overlaps(flow.startedAt, flow.endedAt, connection.firstAt, connection.lastAt)) continue
+        matches.set(flow.id, flow.startedAt)
+      }
+    }
+    consider(this.store.flowsForUpstream(connection.clientPort, connection.serverPort), connection.serverAddress)
+    consider(this.store.flowsForUpstream(connection.serverPort, connection.clientPort), connection.clientAddress)
+    return [...matches.entries()]
+      .sort((left, right) => left[1] - right[1])
+      .map(([id]) => id)
+      .slice(0, MAX_CORRELATED_FLOWS)
+  }
+}

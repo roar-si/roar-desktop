@@ -1,0 +1,348 @@
+import { useEffect, useState } from 'react'
+import type { NetworkSettings } from '@shared/schemas'
+import { api, errorMessage } from '@/lib/utils'
+import { useApp } from '@/store/app'
+import { useNetwork } from '@/store/network'
+import { Button, TextInput, Toggle } from '../ui'
+import { SettingsBanner, SettingsField, SettingsGroup, SettingsNote, SettingsPage, SettingsRow } from './layout'
+
+const MIB = 1024 * 1024
+
+export function NetworkTab() {
+  const settings = useApp((state) => state.settings)
+  const update = useApp((state) => state.updateSettings)
+  const toast = useApp((state) => state.toast)
+  const ask = useApp((state) => state.ask)
+  const status = useNetwork((state) => state.status)
+  const net = settings.network
+
+  const [port, setPort] = useState(String(net.port))
+  const [bodyMb, setBodyMb] = useState(String(Math.round(net.bodyLimit / MIB)))
+  const [historyFlows, setHistoryFlows] = useState(String(net.historyFlows))
+  const [historyMb, setHistoryMb] = useState(String(net.historyMb))
+  const [keepSessions, setKeepSessions] = useState(String(net.keepSessions))
+  const [headers, setHeaders] = useState(net.redactHeaders)
+  const [certBusy, setCertBusy] = useState<'install' | 'uninstall' | 'reset' | null>(null)
+
+  useEffect(() => {
+    useNetwork.getState().start()
+  }, [])
+
+  useEffect(() => {
+    setPort(String(net.port))
+    setBodyMb(String(Math.round(net.bodyLimit / MIB)))
+    setHistoryFlows(String(net.historyFlows))
+    setHistoryMb(String(net.historyMb))
+    setKeepSessions(String(net.keepSessions))
+    setHeaders(net.redactHeaders)
+  }, [net.port, net.bodyLimit, net.historyFlows, net.historyMb, net.keepSessions, net.redactHeaders])
+
+  const save = async (patch: Partial<NetworkSettings>): Promise<void> => {
+    try {
+      await update({ network: { ...net, ...patch } })
+    } catch (error) {
+      toast('error', errorMessage(error))
+    }
+  }
+
+  const commitNumber = (
+    raw: string,
+    min: number,
+    max: number,
+    current: number,
+    reset: (value: number) => void,
+    apply: (value: number) => void
+  ): void => {
+    const value = Number(raw)
+    if (!Number.isInteger(value) || value < min || value > max) {
+      reset(current)
+      toast('error', `Enter a whole number between ${min} and ${max}.`)
+      return
+    }
+    reset(value)
+    if (value !== current) apply(value)
+  }
+
+  const installTrust = async (): Promise<void> => {
+    setCertBusy('install')
+    try {
+      await api.network.installCertificateTrust()
+      await useNetwork.getState().refreshStatus()
+      toast('success', 'The certificate authority is trusted.')
+    } catch (error) {
+      toast('error', errorMessage(error))
+    } finally {
+      setCertBusy(null)
+    }
+  }
+
+  const uninstallTrust = (): void => {
+    ask({
+      title: 'Remove the certificate trust?',
+      message: 'Apps that trusted Roar will reject the certificates it issues until it is installed again. HTTPS inspection stops working in those apps.',
+      confirmLabel: 'Remove trust',
+      danger: true,
+      onConfirm: async () => {
+        setCertBusy('uninstall')
+        try {
+          await api.network.uninstallCertificateTrust()
+          await useNetwork.getState().refreshStatus()
+          toast('success', 'The certificate trust was removed.')
+        } catch (error) {
+          toast('error', errorMessage(error))
+        } finally {
+          setCertBusy(null)
+        }
+      }
+    })
+  }
+
+  const saveCertificate = async (): Promise<void> => {
+    try {
+      const path = await api.network.saveCertificate()
+      if (path) toast('success', `Wrote the certificate to ${path}.`)
+    } catch (error) {
+      toast('error', errorMessage(error))
+    }
+  }
+
+  const resetAuthority = (): void => {
+    ask({
+      title: 'Replace the certificate authority?',
+      message: 'Every certificate it signed becomes invalid, so its trust has to be installed again wherever it was. Apps using the proxy may fail their TLS handshakes until then.',
+      confirmLabel: 'Replace authority',
+      danger: true,
+      onConfirm: async () => {
+        setCertBusy('reset')
+        try {
+          await api.network.resetCertificateAuthority()
+          await useNetwork.getState().refreshStatus()
+          toast('success', 'A new certificate authority was created.')
+        } catch (error) {
+          toast('error', errorMessage(error))
+        } finally {
+          setCertBusy(null)
+        }
+      }
+    })
+  }
+
+  const ca = status?.ca ?? null
+  const unsupportedSystemProxy = status !== null && !status.systemProxy.supported
+
+  return (
+    <SettingsPage
+      title="Network"
+      description="Roar's local proxy records, inspects and changes HTTP traffic for you and the agent. Everything stays on this computer, and captured values that look like credentials are hidden."
+      testId="settings-network"
+    >
+      {status?.state === 'failed' ? (
+        <SettingsBanner tone="danger" title="Capture is not running">
+          {status.error ?? 'The proxy could not start. Check the proxy port and try again.'}
+        </SettingsBanner>
+      ) : null}
+      {ca && net.captureHttps && !ca.trusted ? (
+        <SettingsBanner
+          tone="warning"
+          title="HTTPS inspection needs the certificate trusted"
+          action={
+            <Button size="sm" variant="primary" loading={certBusy === 'install'} onClick={() => void installTrust()}>
+              Install trust
+            </Button>
+          }
+        >
+          Apps reject the certificates Roar issues until its authority is trusted. Roar&rsquo;s own browser trusts it without this step.
+        </SettingsBanner>
+      ) : null}
+
+      <SettingsGroup label="Capture">
+        <SettingsRow title="Capture network traffic" description="Run the local proxy and record the requests that pass through it.">
+          <Toggle checked={net.enabled} onChange={(next) => void save({ enabled: next })} label="Capture network traffic" />
+        </SettingsRow>
+        <SettingsRow title="Proxy port" description="The loopback port apps and the system proxy use. Changing it restarts the proxy.">
+          <TextInput
+            value={port}
+            inputMode="numeric"
+            aria-label="Proxy port"
+            className="h-7 w-24 text-right font-mono"
+            onChange={(event) => setPort(event.target.value)}
+            onBlur={() => commitNumber(port, 1024, 65535, net.port, (value) => setPort(String(value)), (value) => void save({ port: value }))}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow
+          title="Decrypt HTTPS"
+          description="Inspect TLS by issuing certificates from Roar's local authority. Without it, HTTPS connections are forwarded as opaque tunnels."
+        >
+          <Toggle checked={net.captureHttps} onChange={(next) => void save({ captureHttps: next })} label="Decrypt HTTPS" />
+        </SettingsRow>
+        <SettingsRow title="Proxy Roar's browser" description="Send the embedded browser's traffic through the proxy, so its requests are captured and can be replayed.">
+          <Toggle checked={net.browserProxy} onChange={(next) => void save({ browserProxy: next })} label="Proxy Roar's browser" />
+        </SettingsRow>
+        <SettingsRow
+          title="Set the system proxy"
+          description={
+            unsupportedSystemProxy
+              ? 'Roar cannot change the system proxy on this platform. Point applications at the proxy address instead.'
+              : "Send the operating system's traffic through the proxy while capture runs, and restore the previous setting when it stops."
+          }
+        >
+          <Toggle
+            checked={net.systemProxy}
+            disabled={unsupportedSystemProxy}
+            onChange={(next) => void save({ systemProxy: next })}
+            label="Set the system proxy"
+          />
+        </SettingsRow>
+        <SettingsRow title="Let the agent use network tools" description="Allow agent sessions to inspect flows, send requests, manage rules and read packet captures.">
+          <Toggle checked={net.agent} onChange={(next) => void save({ agent: next })} label="Let the agent use network tools" />
+        </SettingsRow>
+      </SettingsGroup>
+
+      <SettingsGroup label="Certificate authority">
+        {ca ? (
+          <>
+            <SettingsRow
+              title="Trusted"
+              description={
+                ca.trusted
+                  ? `Trusted in the ${ca.trustStore === 'nss' ? 'NSS' : ca.trustStore === 'login' ? 'login keychain' : 'system'} store. ${ca.installHint}`
+                  : ca.installHint
+              }
+            >
+              {ca.trusted ? (
+                <Button size="sm" loading={certBusy === 'uninstall'} onClick={uninstallTrust}>
+                  Remove trust
+                </Button>
+              ) : (
+                <Button size="sm" variant="primary" loading={certBusy === 'install'} onClick={() => void installTrust()}>
+                  Install trust
+                </Button>
+              )}
+            </SettingsRow>
+            <SettingsRow title="Subject" description="The authority certificate that signs each inspected host.">
+              <span className="selectable font-mono text-secondary">{ca.subject}</span>
+            </SettingsRow>
+            <SettingsRow title="Valid until" description={`Created certificates expire with the authority. Serial ${ca.serial}.`}>
+              {new Date(ca.notBefore).toLocaleDateString()} – {new Date(ca.notAfter).toLocaleDateString()}
+            </SettingsRow>
+            <SettingsField
+              title="Fingerprint"
+              description="SHA-256 of the certificate, for a store Roar cannot change itself. Firefox on Windows and macOS keeps its own store: save the certificate and import it there."
+            >
+              <p className="selectable font-mono text-secondary break-all">{ca.fingerprint}</p>
+              <div className="mt-2 flex items-center gap-2">
+                <Button size="sm" onClick={() => void saveCertificate()}>
+                  Save certificate…
+                </Button>
+                <Button size="sm" variant="danger" loading={certBusy === 'reset'} onClick={resetAuthority}>
+                  Replace authority
+                </Button>
+              </div>
+            </SettingsField>
+          </>
+        ) : (
+          <SettingsNote title="No authority yet">
+            Roar creates its certificate authority the first time capture starts. Until then there is nothing to trust.
+          </SettingsNote>
+        )}
+      </SettingsGroup>
+
+      <SettingsGroup label="Storage">
+        <SettingsRow title="Body limit" description="Bytes kept of each request and response body. Larger bodies are recorded as truncated.">
+          <TextInput
+            value={bodyMb}
+            inputMode="numeric"
+            aria-label="Body limit in megabytes"
+            className="h-7 w-20 text-right font-mono"
+            onChange={(event) => setBodyMb(event.target.value)}
+            onBlur={() =>
+              commitNumber(bodyMb, 1, 16, Math.round(net.bodyLimit / MIB), (value) => setBodyMb(String(value)), (value) => void save({ bodyLimit: value * MIB }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow title="Flows kept" description="The oldest flows are removed first when the history reaches this many.">
+          <TextInput
+            value={historyFlows}
+            inputMode="numeric"
+            aria-label="Flows kept"
+            className="h-7 w-24 text-right font-mono"
+            onChange={(event) => setHistoryFlows(event.target.value)}
+            onBlur={() =>
+              commitNumber(historyFlows, 100, 100_000, net.historyFlows, (value) => setHistoryFlows(String(value)), (value) => void save({ historyFlows: value }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow title="Body storage" description="Megabytes of captured bodies kept on disk. Older bodies are removed first.">
+          <TextInput
+            value={historyMb}
+            inputMode="numeric"
+            aria-label="Body storage in megabytes"
+            className="h-7 w-20 text-right font-mono"
+            onChange={(event) => setHistoryMb(event.target.value)}
+            onBlur={() =>
+              commitNumber(historyMb, 16, 4096, net.historyMb, (value) => setHistoryMb(String(value)), (value) => void save({ historyMb: value }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow title="Sessions kept" description="Older sessions and their flows are removed when this many are stored.">
+          <TextInput
+            value={keepSessions}
+            inputMode="numeric"
+            aria-label="Sessions kept"
+            className="h-7 w-20 text-right font-mono"
+            onChange={(event) => setKeepSessions(event.target.value)}
+            onBlur={() =>
+              commitNumber(keepSessions, 1, 100, net.keepSessions, (value) => setKeepSessions(String(value)), (value) => void save({ keepSessions: value }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
+      </SettingsGroup>
+
+      <SettingsGroup label="Privacy">
+        <SettingsField
+          title="Hidden headers"
+          description="Comma-separated header names whose values are replaced before a flow reaches the window, the agent or an export."
+        >
+          <TextInput
+            value={headers}
+            aria-label="Hidden headers"
+            onChange={(event) => setHeaders(event.target.value)}
+            onBlur={() => {
+              const next = headers.trim()
+              if (next !== net.redactHeaders) void save({ redactHeaders: next })
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+            className="font-mono text-secondary"
+          />
+        </SettingsField>
+        <SettingsRow
+          title="Hide credential values in bodies"
+          description="Replace values that look like tokens, passwords and keys in captured bodies, including WebSocket and SSE messages."
+        >
+          <Toggle checked={net.redactBodies} onChange={(next) => void save({ redactBodies: next })} label="Hide credential values in bodies" />
+        </SettingsRow>
+        <SettingsNote>
+          Masking happens in the main process, before anything reaches the window or the agent. Rule traces, breakpoints and HAR exports use the same
+          masked values. The proxy itself still forwards the original request.
+        </SettingsNote>
+      </SettingsGroup>
+    </SettingsPage>
+  )
+}

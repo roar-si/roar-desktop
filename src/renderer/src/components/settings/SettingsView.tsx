@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Globe,
   Info,
+  Network,
   Palette,
   Plug,
   Plus,
@@ -27,6 +28,7 @@ import { useChat } from '@/store/chat'
 import { BrandSymbol, BrandWordmark, Button, Kbd, Range, Segmented, TextArea, TextInput, Toggle } from '../ui'
 import { BrowserTab } from './BrowserTab'
 import { CodebaseTab } from './CodebaseTab'
+import { NetworkTab } from './NetworkTab'
 import { ProvidersTab } from './ProvidersTab'
 import { SettingsBanner, SettingsEmpty, SettingsField, SettingsGroup, SettingsPage, SettingsRow } from './layout'
 import { filterSettingsSearch, SETTINGS_SECTION_LABELS, type SettingsSearchEntry } from './search'
@@ -36,6 +38,7 @@ const TABS: Array<{ id: SettingsTab; label: string; icon: ReactNode }> = [
   { id: 'general', label: SETTINGS_SECTION_LABELS.general, icon: <Palette className="size-4" /> },
   { id: 'codebase', label: SETTINGS_SECTION_LABELS.codebase, icon: <SearchCode className="size-4" /> },
   { id: 'browser', label: SETTINGS_SECTION_LABELS.browser, icon: <Globe className="size-4" /> },
+  { id: 'network', label: SETTINGS_SECTION_LABELS.network, icon: <Network className="size-4" /> },
   { id: 'providers', label: SETTINGS_SECTION_LABELS.providers, icon: <Plug className="size-4" /> },
   { id: 'personas', label: SETTINGS_SECTION_LABELS.personas, icon: <UserRound className="size-4" /> },
   { id: 'data', label: SETTINGS_SECTION_LABELS.data, icon: <Database className="size-4" /> },
@@ -873,6 +876,7 @@ export function SettingsView() {
               {tab === 'general' ? <GeneralTab /> : null}
               {tab === 'codebase' ? <CodebaseTab /> : null}
               {tab === 'browser' ? <BrowserTab /> : null}
+              {tab === 'network' ? <NetworkTab /> : null}
               {tab === 'providers' ? <ProvidersTab /> : null}
               {tab === 'personas' ? <PersonasTab /> : null}
               {tab === 'data' ? <DataTab /> : null}

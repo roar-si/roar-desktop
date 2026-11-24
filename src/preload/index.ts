@@ -3,6 +3,7 @@ import type { IpcRendererEvent } from 'electron'
 import { IPC, type RoarApi, type SearchServiceStatus } from '@shared/ipc'
 import type { ChatEvent, CodebaseStatus } from '@shared/schemas'
 import type { BrowserEvent } from '@shared/browser'
+import type { NetworkEvent } from '@shared/network'
 
 /**
  * The only bridge between the sandboxed UI and the main process. It exposes a
@@ -159,6 +160,48 @@ const api: RoarApi = {
       const handler = (_event: IpcRendererEvent, payload: BrowserEvent): void => listener(payload)
       ipcRenderer.on(IPC.browserEvent, handler)
       return () => ipcRenderer.removeListener(IPC.browserEvent, handler)
+    }
+  },
+  network: {
+    status: () => ipcRenderer.invoke(IPC.networkStatus),
+    start: () => ipcRenderer.invoke(IPC.networkStart),
+    stop: () => ipcRenderer.invoke(IPC.networkStop),
+    diagnostics: () => ipcRenderer.invoke(IPC.networkDiagnostics),
+    flows: (query) => ipcRenderer.invoke(IPC.networkFlows, query),
+    flow: (id) => ipcRenderer.invoke(IPC.networkFlow, id),
+    body: (request) => ipcRenderer.invoke(IPC.networkBody, request),
+    compare: (a, b) => ipcRenderer.invoke(IPC.networkCompare, a, b),
+    send: (request) => ipcRenderer.invoke(IPC.networkSend, request),
+    clearFlows: (sessionId) => ipcRenderer.invoke(IPC.networkClearFlows, sessionId),
+    exportHar: (sessionId) => ipcRenderer.invoke(IPC.networkExportHar, sessionId),
+    sessions: () => ipcRenderer.invoke(IPC.networkSessions),
+    startSession: (name) => ipcRenderer.invoke(IPC.networkStartSession, name),
+    deleteSession: (id) => ipcRenderer.invoke(IPC.networkDeleteSession, id),
+    rules: () => ipcRenderer.invoke(IPC.networkRules),
+    validateRule: (draft) => ipcRenderer.invoke(IPC.networkRuleValidate, draft),
+    createRule: (draft, note) => ipcRenderer.invoke(IPC.networkRuleCreate, draft, note),
+    updateRule: (id, draft, note) => ipcRenderer.invoke(IPC.networkRuleUpdate, id, draft, note),
+    setRuleEnabled: (id, enabled) => ipcRenderer.invoke(IPC.networkRuleEnable, id, enabled),
+    removeRule: (id, note) => ipcRenderer.invoke(IPC.networkRuleRemove, id, note),
+    restoreRules: (version) => ipcRenderer.invoke(IPC.networkRuleRestore, version),
+    breakpoints: () => ipcRenderer.invoke(IPC.networkBreakpoints),
+    resumeBreakpoint: (id, decision) => ipcRenderer.invoke(IPC.networkResumeBreakpoint, id, decision),
+    clearBreakpoints: () => ipcRenderer.invoke(IPC.networkClearBreakpoints),
+    certificate: () => ipcRenderer.invoke(IPC.networkCertificate),
+    saveCertificate: () => ipcRenderer.invoke(IPC.networkSaveCertificate),
+    installCertificateTrust: () => ipcRenderer.invoke(IPC.networkInstallCertificate),
+    uninstallCertificateTrust: () => ipcRenderer.invoke(IPC.networkUninstallCertificate),
+    resetCertificateAuthority: () => ipcRenderer.invoke(IPC.networkResetCertificate),
+    packets: () => ipcRenderer.invoke(IPC.networkPackets),
+    packet: (id) => ipcRenderer.invoke(IPC.networkPacket, id),
+    importPackets: (path) => ipcRenderer.invoke(IPC.networkImportPackets, path),
+    removePackets: (id) => ipcRenderer.invoke(IPC.networkRemovePackets, id),
+    clearPackets: () => ipcRenderer.invoke(IPC.networkClearPackets),
+    exportPackets: (id) => ipcRenderer.invoke(IPC.networkExportPackets, id),
+    onEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, payload: NetworkEvent): void => listener(payload)
+      ipcRenderer.on(IPC.networkEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.networkEvent, handler)
     }
   },
   onMenuCommand: (listener) => {

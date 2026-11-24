@@ -1,5 +1,5 @@
 import { readFile, realpath, stat, writeFile } from 'node:fs/promises'
-import { isAbsolute, relative } from 'node:path'
+import { isAbsolute, join, relative } from 'node:path'
 import { BrowserWindow, app, clipboard, dialog, ipcMain, nativeTheme, safeStorage, shell } from 'electron'
 import type { IpcMainInvokeEvent } from 'electron'
 import { z } from 'zod'
@@ -42,6 +42,8 @@ import type { BrowserManager } from './browser/manager'
 import { maskBody, maskHeaders, maskUrl, userUrl } from './browser/policy'
 import { findSource } from './browser/source'
 import { TabError } from './browser/tab'
+import { breakpointResumeSchema, networkBodyRequestSchema, networkFlowQuerySchema, networkRuleDraftSchema, networkSendRequestSchema } from '@shared/network'
+import { NetworkServiceError, type NetworkService } from './network/service'
 
 /** A verification log or screenshot that cannot be opened (gone, or not one the agent saved). */
 class EvidenceError extends Error {}
@@ -58,7 +60,8 @@ function isExpected(error: unknown): boolean {
     error instanceof WorkspaceError ||
     error instanceof AnalysisError ||
     error instanceof SearchServiceError ||
-    error instanceof TabError
+    error instanceof TabError ||
+    error instanceof NetworkServiceError
   )
 }
 
@@ -80,6 +83,8 @@ export interface IpcDependencies {
   codebase: CodebaseService
   /** The integrated browser. */
   browser?: BrowserManager
+  /** Roar's local network environment: proxy, flows, rules, breakpoints and packet captures. */
+  network?: NetworkService
   /** The agent's output folder: verification logs and screenshots can be opened from there. */
   agentOutputs?: string
   /** Called after settings are saved so dependent services can react. */
@@ -410,6 +415,7 @@ export function registerIpc(deps: IpcDependencies): void {
   handle(IPC.previewCreate, z.tuple([z.string().max(5_000_000)]), ([html]) => previews.create(html))
 
   registerBrowser(handle, deps)
+  registerNetwork(handle, deps)
 }
 
 /** The browser pane's calls. Every one names a tab Roar opened, or the active tab with null. */
@@ -511,4 +517,95 @@ function registerBrowser(on: Handle, deps: IpcDependencies): void {
   on(IPC.browserSuggestions, z.tuple([z.string().max(500)]), ([query]) => browser.suggestions(query))
   on(IPC.browserClearData, none, () => browser.clearBrowsingData())
   on(IPC.browserDevTools, z.tuple([tabId]), ([id]) => browser.openDevTools(id))
+}
+
+/** The network environment's calls: capture, flows, rules, breakpoints, trust and packets. */
+function registerNetwork(on: Handle, deps: IpcDependencies): void {
+  const network = deps.network
+  if (!network) return
+  const none = z.tuple([])
+  const id = z.string().min(1).max(64)
+  const note = z.string().max(2_000).optional()
+  const fileStamp = (): string => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+
+  /** Asks where to save, or writes into a known folder in a headless test run. */
+  const pickSavePath = async (defaultName: string, extension: string, label: string): Promise<string | null> => {
+    const forced = process.env['ROAR_E2E_SAVE_DIR']
+    if (forced) return join(forced, `${defaultName}.${extension}`)
+    const window = deps.getWindow()
+    if (!window) return null
+    const result = await dialog.showSaveDialog(window, {
+      defaultPath: `${defaultName}.${extension}`,
+      filters: [{ name: label, extensions: [extension] }]
+    })
+    return result.canceled || !result.filePath ? null : result.filePath
+  }
+
+  on(IPC.networkStatus, none, () => network.status())
+  on(IPC.networkStart, none, () => network.start())
+  on(IPC.networkStop, none, () => network.stop())
+  on(IPC.networkDiagnostics, none, () => network.diagnostics())
+  on(IPC.networkFlows, z.tuple([networkFlowQuerySchema]), ([query]) => network.listFlows(query))
+  on(IPC.networkFlow, z.tuple([id]), ([flowId]) => network.detail(flowId))
+  on(IPC.networkBody, z.tuple([networkBodyRequestSchema]), ([request]) => network.body(request))
+  on(IPC.networkCompare, z.tuple([id, id]), ([a, b]) => network.compare(a, b))
+  on(IPC.networkSend, z.tuple([networkSendRequestSchema]), ([request]) => network.send(request))
+  on(IPC.networkClearFlows, z.tuple([id.optional()]), ([sessionId]) => network.clearFlows(sessionId))
+  on(IPC.networkExportHar, z.tuple([id.optional()]), async ([sessionId]) => {
+    const path = await pickSavePath(`roar-${fileStamp()}`, 'har', 'HAR file')
+    if (!path) return null
+    return network.exportHar({ ...(sessionId ? { sessionId } : {}), path })
+  })
+
+  on(IPC.networkSessions, none, () => network.sessions())
+  on(IPC.networkStartSession, z.tuple([z.string().trim().min(1).max(100).optional()]), ([name]) => network.startSession(name))
+  on(IPC.networkDeleteSession, z.tuple([id]), ([sessionId]) => network.deleteSession(sessionId))
+
+  on(IPC.networkRules, none, () => network.ruleState())
+  on(IPC.networkRuleValidate, z.tuple([networkRuleDraftSchema]), ([draft]) => network.validateRule(draft))
+  on(IPC.networkRuleCreate, z.tuple([networkRuleDraftSchema, note]), ([draft, memo]) => network.createRule(draft, memo))
+  on(IPC.networkRuleUpdate, z.tuple([id, networkRuleDraftSchema, note]), ([ruleId, draft, memo]) => network.updateRule(ruleId, draft, memo))
+  on(IPC.networkRuleEnable, z.tuple([id, z.boolean()]), ([ruleId, enabled]) => network.setRuleEnabled(ruleId, enabled))
+  on(IPC.networkRuleRemove, z.tuple([id, note]), ([ruleId, memo]) => network.removeRule(ruleId, memo))
+  on(IPC.networkRuleRestore, z.tuple([z.number().int().min(0)]), ([version]) => network.restoreRules(version))
+
+  on(IPC.networkBreakpoints, none, () => network.breakpoints())
+  on(IPC.networkResumeBreakpoint, z.tuple([id, breakpointResumeSchema]), ([breakpointId, decision]) => network.resumeBreakpoint(breakpointId, decision))
+  on(IPC.networkClearBreakpoints, none, () => network.clearBreakpoints())
+
+  on(IPC.networkCertificate, none, () => network.certificateInfo())
+  on(IPC.networkSaveCertificate, none, async () => {
+    const path = await pickSavePath('roar-network-ca', 'pem', 'Certificate')
+    if (!path) return null
+    await writeFile(path, await network.certificatePem(), { encoding: 'utf8' })
+    return path
+  })
+  on(IPC.networkInstallCertificate, none, () => network.installCertificateTrust())
+  on(IPC.networkUninstallCertificate, none, () => network.uninstallCertificateTrust())
+  on(IPC.networkResetCertificate, none, () => network.resetCertificateAuthority())
+
+  on(IPC.networkPackets, none, () => network.packets())
+  on(IPC.networkPacket, z.tuple([id]), ([packetId]) => network.packet(packetId))
+  on(IPC.networkImportPackets, z.tuple([z.string().min(1).max(4096).optional()]), async ([chosen]) => {
+    // A path is only passed by tests; the person always picks through the dialog.
+    const path = chosen ?? process.env['ROAR_E2E_PICK_PCAP']
+    if (path) return network.importPackets({ path })
+    const window = deps.getWindow()
+    if (!window) return null
+    const result = await dialog.showOpenDialog(window, {
+      properties: ['openFile'],
+      title: 'Choose a packet capture',
+      filters: [{ name: 'Packet capture', extensions: ['pcap', 'pcapng', 'cap'] }]
+    })
+    const picked = result.filePaths[0]
+    if (result.canceled || !picked) return null
+    return network.importPackets({ path: picked })
+  })
+  on(IPC.networkRemovePackets, z.tuple([id]), ([packetId]) => network.removePackets(packetId))
+  on(IPC.networkClearPackets, none, () => network.clearPackets())
+  on(IPC.networkExportPackets, z.tuple([id]), async ([packetId]) => {
+    const path = await pickSavePath(`roar-packets-${fileStamp()}`, 'json', 'Packet capture data')
+    if (!path) return null
+    return network.exportPackets(packetId, path)
+  })
 }

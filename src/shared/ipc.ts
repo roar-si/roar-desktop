@@ -25,6 +25,29 @@ import type {
   WorkspaceSearchHit
 } from './schemas'
 import type { BrowserCapture, BrowserEvent, BrowserInput, BrowserState, ConsoleEntry, ElementInfo, NetworkDetail, NetworkEntry, SourceLocation } from './browser'
+import type {
+  BreakpointResume,
+  NetworkBodyRequest,
+  NetworkBodyResult,
+  NetworkBreakpoint,
+  NetworkCertificateInfo,
+  NetworkCompareResult,
+  NetworkDiagnostic,
+  NetworkEvent,
+  NetworkFlowDetail,
+  NetworkFlowPage,
+  NetworkFlowQuery,
+  NetworkPacketCapture,
+  NetworkPacketSummary,
+  NetworkRule,
+  NetworkRuleDraft,
+  NetworkRuleState,
+  NetworkRuleValidation,
+  NetworkSendRequest,
+  NetworkSendResult,
+  NetworkSession,
+  NetworkStatus
+} from './network'
 
 export const IPC = {
   appInfo: 'app:info',
@@ -125,6 +148,42 @@ export const IPC = {
   browserClearData: 'browser:clear-data',
   browserDevTools: 'browser:devtools',
   browserEvent: 'browser:event',
+  networkStatus: 'network:status',
+  networkStart: 'network:start',
+  networkStop: 'network:stop',
+  networkDiagnostics: 'network:diagnostics',
+  networkFlows: 'network:flows',
+  networkFlow: 'network:flow',
+  networkBody: 'network:body',
+  networkCompare: 'network:compare',
+  networkSend: 'network:send',
+  networkClearFlows: 'network:clear-flows',
+  networkExportHar: 'network:export-har',
+  networkSessions: 'network:sessions',
+  networkStartSession: 'network:start-session',
+  networkDeleteSession: 'network:delete-session',
+  networkRules: 'network:rules',
+  networkRuleValidate: 'network:rule-validate',
+  networkRuleCreate: 'network:rule-create',
+  networkRuleUpdate: 'network:rule-update',
+  networkRuleEnable: 'network:rule-enable',
+  networkRuleRemove: 'network:rule-remove',
+  networkRuleRestore: 'network:rule-restore',
+  networkBreakpoints: 'network:breakpoints',
+  networkResumeBreakpoint: 'network:resume-breakpoint',
+  networkClearBreakpoints: 'network:clear-breakpoints',
+  networkCertificate: 'network:certificate',
+  networkSaveCertificate: 'network:save-certificate',
+  networkInstallCertificate: 'network:install-certificate',
+  networkUninstallCertificate: 'network:uninstall-certificate',
+  networkResetCertificate: 'network:reset-certificate',
+  networkPackets: 'network:packets',
+  networkPacket: 'network:packet',
+  networkImportPackets: 'network:import-packets',
+  networkRemovePackets: 'network:remove-packets',
+  networkClearPackets: 'network:clear-packets',
+  networkExportPackets: 'network:export-packets',
+  networkEvent: 'network:event',
   menuCommand: 'menu:command'
 } as const
 
@@ -360,6 +419,56 @@ export interface RoarApi {
     clearData(): Promise<void>
     devTools(tabId: string | null): Promise<void>
     onEvent(listener: (event: BrowserEvent) => void): () => void
+  }
+  /**
+   * Roar's own network environment: the loopback proxy, decrypted flows, the
+   * ordered rules, breakpoints and imported packet captures. Everything is
+   * local and masked before it reaches this side of the bridge.
+   */
+  network: {
+    status(): Promise<NetworkStatus>
+    start(): Promise<NetworkStatus>
+    stop(): Promise<NetworkStatus>
+    /** Trust, pinning, proxy and capture problems, newest first. */
+    diagnostics(): Promise<NetworkDiagnostic[]>
+    flows(query: NetworkFlowQuery): Promise<NetworkFlowPage>
+    flow(id: string): Promise<NetworkFlowDetail>
+    body(request: NetworkBodyRequest): Promise<NetworkBodyResult>
+    compare(a: string, b: string): Promise<NetworkCompareResult>
+    /** Sends a request through the proxy's upstream machinery, applying the request rules. */
+    send(request: NetworkSendRequest): Promise<NetworkSendResult>
+    /** Deletes the session's flows, or every flow when no session is named. */
+    clearFlows(sessionId?: string): Promise<{ removed: number }>
+    /** Asks where to save, then writes a HAR of the session (or of every flow). Null when cancelled. */
+    exportHar(sessionId?: string): Promise<{ path: string; flows: number } | null>
+    sessions(): Promise<NetworkSession[]>
+    startSession(name?: string): Promise<NetworkSession>
+    deleteSession(id: string): Promise<{ removed: number }>
+    rules(): Promise<NetworkRuleState>
+    validateRule(draft: NetworkRuleDraft): Promise<NetworkRuleValidation>
+    createRule(draft: NetworkRuleDraft, note?: string): Promise<NetworkRule>
+    updateRule(id: string, draft: NetworkRuleDraft, note?: string): Promise<NetworkRule>
+    setRuleEnabled(id: string, enabled: boolean): Promise<NetworkRule>
+    removeRule(id: string, note?: string): Promise<boolean>
+    restoreRules(version: number): Promise<NetworkRuleState>
+    breakpoints(): Promise<NetworkBreakpoint[]>
+    resumeBreakpoint(id: string, decision: BreakpointResume): Promise<NetworkBreakpoint>
+    clearBreakpoints(): Promise<void>
+    certificate(): Promise<NetworkCertificateInfo>
+    /** Asks where to save the authority certificate, for a store Roar cannot change itself (Firefox). Null when cancelled. */
+    saveCertificate(): Promise<string | null>
+    installCertificateTrust(): Promise<NetworkCertificateInfo>
+    uninstallCertificateTrust(): Promise<NetworkCertificateInfo>
+    resetCertificateAuthority(): Promise<NetworkCertificateInfo>
+    packets(): Promise<NetworkPacketSummary[]>
+    packet(id: string): Promise<NetworkPacketCapture>
+    /** Imports a pcap or pcapng file; opens a picker when no path is given. Null when cancelled. */
+    importPackets(path?: string): Promise<NetworkPacketCapture | null>
+    removePackets(id: string): Promise<boolean>
+    clearPackets(): Promise<void>
+    /** Asks where to save, then writes the capture as JSON. Null when cancelled. */
+    exportPackets(id: string): Promise<{ path: string; packets: number } | null>
+    onEvent(listener: (event: NetworkEvent) => void): () => void
   }
   /** Commands from the native application menu ("new-chat", "settings"). */
   onMenuCommand(listener: (command: string) => void): () => void

@@ -350,7 +350,8 @@ export class ChatManager {
           verifyGate: enforce,
           scope: policy.scope,
           confirmDestructive: policy.confirmDestructive,
-          ...(agent.browserEnabled() ? { browser: { profile: settings.browserProfile, approvals: settings.browserApprovals } } : {})
+          ...(agent.browserEnabled() ? { browser: { profile: settings.browserProfile, approvals: settings.browserApprovals } } : {}),
+          ...(agent.networkEnabled() ? { network: true } : {})
         })
         agentPrompt = prompt
         agent.codebase?.prepare(session.cwd)
