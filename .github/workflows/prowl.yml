@@ -66,6 +66,26 @@ jobs:
       - name: Test with the race detector
         run: go test -race -count=1 -timeout 10m ./...
 
+      # The netlink encoding tests are linux-only, so a mistake in them cannot
+      # fail on a developer's Windows or macOS machine. Assert that they ran
+      # and that none of them silently skipped.
+      - name: Assert the Linux netlink tests ran
+        run: |
+          set -o pipefail
+          go test -count=1 -v -run '^TestLinux' ./internal/routes/ | tee "$RUNNER_TEMP/netlink.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/netlink.log"; then
+            echo '::error::a Linux netlink test skipped'
+            exit 1
+          fi
+          ran=$(grep -c -- '--- PASS' "$RUNNER_TEMP/netlink.log" || true)
+          # TestLinuxSystemAgainstTheKernel skips without its opt-in flag, so the
+          # unprivileged set is the other eighteen.
+          if [ "$ran" -lt 18 ]; then
+            echo "::error::only $ran Linux netlink tests passed, expected at least 18"
+            exit 1
+          fi
+          echo "$ran Linux netlink tests passed"
+
   kernel:
     name: linux/amd64 kernel integration (root)
     runs-on: ubuntu-latest

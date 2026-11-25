@@ -362,8 +362,14 @@ func TestLinuxAttributePadsToTheKernelAlignment(t *testing.T) {
 	if len(next) != 16 {
 		t.Fatalf("the second attribute ends at %d, want 16", len(next))
 	}
-	if kind := binary.NativeEndian.Uint16(next[8:10]); kind != syscall.RTA_OIF {
-		t.Fatalf("the second attribute starts at %d with kind %d, want 8 with RTA_OIF", 8, kind)
+	if length := binary.NativeEndian.Uint16(next[8:10]); length != 8 {
+		t.Fatalf("the second attribute's length is %d, want 8", length)
+	}
+	if kind := binary.NativeEndian.Uint16(next[10:12]); kind != syscall.RTA_OIF {
+		t.Fatalf("the second attribute starts at %d with kind %d, want RTA_OIF", 8, kind)
+	}
+	if value := binary.NativeEndian.Uint32(next[12:16]); value != 7 {
+		t.Fatalf("the second attribute's value is %d, want 7", value)
 	}
 }
 
