@@ -79,7 +79,7 @@ by a substitute elsewhere; they are open.
 | Not run | Reason |
 |---|---|
 | Privileged route changes on **macOS** and **Windows** | No privileged integration test exists for `system_darwin.go` / `system_windows.go`. Their current tests read the route table and encode messages; neither calls `Add`/`Apply`. Writing those tests is part of the platform work, not of this validation. |
-| **`-race` on macOS and Windows** | The race-instrumented build requires cgo. The Windows runner image has no C toolchain by default, and the Linux job already runs the same platform-independent test set with the detector on. The platform-specific files are thin netlink/iphlpapi/route-socket wrappers, so this is a real but small gap. |
+| **`-race` on macOS and Windows** | It runs in the `native` jobs (both runner images provide a C toolchain: `gcc` on Windows, the Xcode toolchain on macOS), but the first run that enabled it was the next commit, so this run's macOS and Windows numbers were produced without it. The Linux job ran the detector over the whole module regardless. |
 | Executing the **linux/arm64** and **darwin/amd64** test binaries | No runner of that architecture is available. These targets are compile-checked only (`go test -c`). |
 | A real **utun device** on macOS | `internal/tun`'s macOS test (`TestDarwinDeviceAgainstTheKernel`) is written and compile-checked, but creating a utun requires root and the `macos-latest` job does not run tests as root. It skips there. Running it is an operator action on a machine where `ROAR_E2E_ALLOW_PRIVILEGED=1` may be set; until then the macOS utun path has unit coverage only. |
 | The Linux **TUN device** on a runner without `/dev/net/tun` | The kernel job runs `TestLinuxDeviceAgainstTheKernel` as root. If a future runner image drops the device node, the test fails with `ErrUnavailable` rather than skipping, and the job's no-skip assertion fails the build, so the loss of coverage is visible. |
@@ -92,9 +92,9 @@ by a substitute elsewhere; they are open.
 ## 3. `internal/tun` — what is proven locally and what only a kernel can prove
 
 **Local, Windows, 2026-11-25.** `go build ./...`, `go vet ./...`, and
-`go test -race -count=1 -timeout 10m ./...` on Windows 11 (amd64, go1.27.4):
-every package passed, including `internal/tun` and the `cmd/roar-prowl`
-suite. `golang.zx2c4.com/wireguard` and `golang.zx2c4.com/wintun` are now direct
+`go test -race -count=1 -timeout 10m ./...` on Windows 11 (amd64, go1.27.4; cgo
+enabled, `gcc` present): every package passed, including `internal/tun` and the
+`cmd/roar-prowl` suite. `golang.zx2c4.com/wireguard` and `golang.zx2c4.com/wintun` are now direct
 requirements (`go mod tidy`), `go mod verify` passes, and the module graph
 records `gvisor.dev/gvisor` as indirect because only the wireguard tun module's
 own tests import it.
@@ -129,3 +129,111 @@ route into the interface and a source address on it. Both belong to the protocol
 stack that assigns addresses (`internal/netstack`), so that direction is
 exercised there rather than by claiming here that `Read` was proven by the kernel
 when nothing routed to it.
+
+---
+
+## 4. Linux and macOS, GitHub Actions, 2026-11-25 — the tunnel and the daemon on real runners
+
+**Why.** Section 3 recorded a Windows run and the *intent* of the kernel job.
+Commit `068360d` was the first version of this tree to be built and executed on
+Linux and macOS at all, and it failed; that run is described below, because what
+it found is part of the record. This entry is the tree with those failures fixed,
+and it is the runtime validation: the pass results below are what replace "CI
+will run it".
+
+**Runner.** GitHub Actions run
+[`45547534750`](https://github.com/roar-si/roar-desktop/actions/runs/45547534750),
+branch `prowl-ci-linux-validation`, commit `8d779f6`.
+
+| Fact | Value |
+|---|---|
+| Linux image | `ubuntu-26.04`, Ubuntu 26.04.1 LTS |
+| Linux kernel | `7.0.0-1020-azure #21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026` (x86_64) |
+| Linux Go toolchain | `go1.27.4 linux/amd64`, `GOTOOLCHAIN=local` |
+| macOS runner | `macos-latest`, `go1.27.4 darwin/arm64` |
+| Starting routing state | `default via 10.1.0.1 dev eth0 metric 100`; rules `local`, `main`, `default` only |
+
+**Commands and results.**
+
+| Job | Commands | Result |
+|---|---|---|
+| `linux/amd64 build, vet, race tests` | `go mod verify`; `go build ./...`; `go vet ./...`; `go test -race -count=1 -timeout 10m ./...`; then `go test -v -run '^TestLinux' ./internal/routes/` with an assertion that ≥18 tests passed and no unexpected skip; then `go test -v ./internal/tun/` with an assertion that only `TestLinuxDeviceAgainstTheKernel` skipped and that it did skip | **pass** — every package passed under `-race`; `18 Linux netlink tests passed`; `32 tunnel tests passed; the privileged device test skipped as expected` |
+| `linux/amd64 kernel integration (root)` | `go test -c` for `internal/routes` and `internal/tun`; each binary under `sudo env ROAR_E2E_ALLOW_PRIVILEGED=1 … -test.run '^TestLinux…AgainstTheKernel$' -test.v`; assert `--- PASS` and no `--- SKIP`; then assert no `lookup 29295` rule, no route in `table 29295`, and no `roar-` interface left | **pass** — `--- PASS: TestLinuxSystemAgainstTheKernel (0.00s)` and `--- PASS: TestLinuxDeviceAgainstTheKernel (0.13s)`; the run left one interface (`lo`, `eth0`) and nothing else |
+| `cross build linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64` | `GOOS`/`GOARCH` `go build`, `go vet`, and `go test -c` for every package | **pass**, all four |
+| `macos-latest build, vet, tests` | native `go build`, `go vet`, `go test -count=1 -timeout 10m ./...` | **pass** — every package, including `internal/tun` and `cmd/roar-prowl` |
+| `windows-latest build, vet, tests` | native `go build`, `go vet`, `go test -count=1` | **pass** |
+
+The `native` jobs were run without `-race` in this run. The runner images do
+provide the C toolchain the detector needs (`gcc` on the Windows image, the Xcode
+toolchain on macOS), so the next commit switches those jobs to
+`go test -race -count=1`, and their next result will be the detector's.
+
+**What the kernel job actually proved about the tunnel.** As root against the
+real kernel: `/dev/net/tun` opened; `TUNSETIFF` yielded the requested
+`roar-t<PID>` name; `MTU()` read 1400 back from the interface table
+(`SIOCGIFMTU`), not from `Config`; the link reported `IFF_UP`; a second `Open`
+of the same name was refused while the first was held; one IPv4 datagram written
+with `Headroom` bytes of front space moved the interface's `rx_packets` counter
+in sysfs, which is the kernel's own account of receiving it; `Close` unblocked a
+waiting `Read` with `ErrClosed`; and `Close` destroyed the interface. The
+unprivileged job is the counter-check: the same binary ran there with the test
+skipped, and the job fails if that skip is missing, so a runner that silently
+loses `/dev/net/tun` is a failed build rather than a quiet loss of coverage.
+
+**The run before this one, and what it found.** Run
+[`45545415122`](https://github.com/roar-si/roar-desktop/actions/runs/45545415122)
+(commit `068360d`) was the first execution on Linux and macOS, and it failed in
+three jobs. Two failures were real defects in the code:
+
+- **A data race on the control listener.** `Server.Serve` closes the listener
+  from its context goroutine to interrupt a blocked `Accept`, and the daemon's
+  own `serve()` closes it again in a `defer`; both closers are by design. The
+  Unix listener did its work unguarded, so the two calls raced on the endpoint
+  lock and `-race` reported it in every test that ends a server. `Close` now
+  runs under `sync.Once` and every caller observes the one result, the Windows
+  pipe listener has the same guarantee, and the `Listener` interface states the
+  contract. Two new tests pin it: a second `Close` returns the first result, and
+  eight concurrent closers all receive the same one.
+- **A cancelled call could be executed.** `Client.Call` sent the request before
+  looking at the context, so an already-cancelled call reached the daemon, and
+  because a local daemon answers in microseconds the reply could win the race
+  against `ctx.Done()` and report a success the caller had abandoned. `Call` now
+  refuses a done context before anything is sent.
+
+The other three were tests that asserted what their platform does not do:
+
+- The stale-socket test built its debris with `net.Listen` and closed it, but
+  Go's unix listener unlinks on close, so there was no debris. It now uses
+  `ListenUnix` with unlink-on-close off, which is what a killed process leaves.
+- The systemd unit path was compared with `serviceName`, the Windows service
+  manager's name (`RoarProwl`). The unit now has `unitName` (`roar-prowl.service`)
+  and both the `systemctl` calls and the assertion use it.
+- The shared `internal/tun` tests hard-coded the name `"test"`, which Linux
+  accepts and macOS's `utun` rule does not, so fifteen of them failed on the
+  macOS runner. They now request the zero name, which `withDefaults` turns into
+  each platform's default.
+
+The first Linux and macOS execution therefore did its job: it found a race and a
+cancellation bug that no Windows run could have found, and it found the tests
+whose assumptions were Windows-shaped. The result above is the tree with those
+fixed.
+
+**What this run does not cover** — each is a capability, not a substitute:
+
+| Not run | Reason |
+|---|---|
+| The **macOS utun device** | `TestDarwinDeviceAgainstTheKernel` needs root; the `macos-latest` job runs unprivileged, so it skips there (and the job does not assert that it ran). Its non-privileged name rules do run. |
+| **`-race` on macOS and Windows** | The `native` jobs run it from the next commit on; this run's numbers were produced without the detector (the Linux job ran it over the whole module). |
+| Executing the **linux/arm64** and **darwin/amd64** test binaries | No runner of that architecture; compile-checked with `go test -c`. |
+| The daemon **binary**, service registration and installer | `cmd/roar-prowl` builds and its suites pass, but no unit/LaunchDaemon/Windows-service is installed; that is Phase 6. |
+
+---
+
+A runner image that loses `/dev/net/tun` does not silently lose coverage: the
+privileged tunnel test fails with `ErrUnavailable` there, and the unprivileged
+job fails if its expected skip is missing.
+
+Section 2's list of what CI cannot run still stands as written; this run closed
+none of its rows. What it changed is the tense of two of them — the Linux TUN
+device and the `internal/tun` suite are now executed by the workflow rather than
+planned to be.

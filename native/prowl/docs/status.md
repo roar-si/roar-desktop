@@ -359,32 +359,37 @@ view of it.
 
 ---
 
-The Linux implementation has now executed on a real kernel. The full record —
-runner identity, kernel version, every command, every result, and the list of
-checks CI cannot run with the reason for each — is in `docs/validation.md`.
-Summary:
+The Linux implementation has now executed on a real kernel, and the tunnel, the
+Unix control listener and the daemon have executed on real Linux and macOS
+runners. The full record — runner identity, kernel version, every command, every
+result, and the list of checks CI cannot run with the reason for each — is in
+`docs/validation.md` (§1 and §4). Summary:
 
 | Check | Where | Result |
 |---|---|---|
 | Go build, vet, `go test -race ./...` on Linux amd64 | GitHub Actions `linux` job, Ubuntu 26.04.1, kernel 7.0.0-1020-azure | pass |
 | Privileged kernel integration (`Read`/`Add`/`Delete`/`Apply`/`Revert` against the real routing table, as root) | GitHub Actions `kernel` job | `--- PASS: TestLinuxSystemAgainstTheKernel`; asserted no `lookup 29295` rule and no intercept-table route left behind |
-| 18 unprivileged Linux netlink tests, and an assertion that at least 18 ran | GitHub Actions `linux` job | pass |
+| Privileged tunnel integration (`/dev/net/tun`, `TUNSETIFF`, MTU read-back, `IFF_UP`, `rx_packets`, `Close` unblocking a read, interface destroyed) | GitHub Actions `kernel` job | `--- PASS: TestLinuxDeviceAgainstTheKernel (0.13s)`; no `roar-` interface left behind |
+| 18 unprivileged Linux netlink tests and 32 unprivileged tunnel tests, each with a no-skip assertion | GitHub Actions `linux` job | pass; the privileged device test skipped there as required |
 | Cross build + vet + test-binary compile: linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | GitHub Actions `cross` jobs | pass |
-| Native build, vet, `go test` on macOS and Windows | GitHub Actions `native` jobs | pass |
+| Native build, vet, `go test` on macOS and Windows | GitHub Actions `native` jobs | pass — including `internal/tun` and `cmd/roar-prowl` on darwin |
 | TypeScript typecheck (unchanged by this work) | this machine | pass |
 | TypeScript unit suite (unchanged by this work) | this machine | 917 pass, 2 fail (both pre-existing, §7) |
 | Dependency pinning: missing file, one-byte alteration, corrupt cache, 404 | this machine, `scripts/prepare-prowl-deps.mjs` | all fail closed; a corrupt cache is re-fetched and re-verified |
 | Signing gate: every branch for win/mac/linux | this machine, `scripts/require-signing.mjs` | release without identity fails; development build marked unsigned; partial notarization refused |
 
-`go test -race` cannot run on this Windows host (no cgo); that coverage comes
-from the Linux CI job, which runs the whole module under the detector. The
-Windows run of this session was `go build ./...`, `go vet ./...` and
-`go test -race -count=1 -timeout 10m ./...`, all green, with the `internal/tun`
-and `cmd/roar-prowl` suites included; the four other targets were cross-vetted
-and their test binaries compiled. The tunnel kernel test is now part of the
-`kernel` CI job (see `docs/validation.md` §3 for what it asserts, and for the
-fact that the macOS utun test skips in CI because that runner does not run tests
-as root).
+The first execution of this tree on Linux and macOS (run `45545415122`) failed,
+and the failures were worth having: a data race between the two by-design
+closers of the control listener, and a cancelled `Client.Call` that was still
+sent. Both are fixed, with tests that pin them; the three remaining failures were
+tests whose assumptions were Windows-shaped (unlink-on-close, the systemd unit
+name, a hard-coded interface name). The detector also runs on this Windows host
+(cgo is enabled and `gcc` is present) and on both native CI runner images, which
+is why the `native` jobs now use `go test -race`; the Linux CI job additionally
+runs the whole module under it. The tunnel kernel test is part of the `kernel`
+CI job; the macOS utun test still skips there because that runner does not run
+tests as root, which `docs/validation.md` §4 records rather than implying
+coverage it does not have.
 
 ### Validation gaps (explicit)
 

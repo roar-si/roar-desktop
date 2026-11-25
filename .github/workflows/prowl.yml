@@ -317,5 +317,9 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # The race detector needs cgo, and both runner images provide it (the
+      # Windows image ships gcc; macOS ships the Xcode toolchain), so the
+      # platform-specific files are checked by the detector where they execute
+      # rather than only on Linux.
       - name: Test
-        run: go test -count=1 -timeout 10m ./...
+        run: go test -race -count=1 -timeout 10m ./...
