@@ -68,18 +68,20 @@ jobs:
 
       # The netlink encoding tests are linux-only, so a mistake in them cannot
       # fail on a developer's Windows or macOS machine. Assert that they ran
-      # and that none of them silently skipped.
+      # and that none of them silently skipped. The kernel test is excluded:
+      # this job is unprivileged, so its skip is the expected outcome and the
+      # kernel job is what proves it runs.
       - name: Assert the Linux netlink tests ran
         run: |
           set -o pipefail
           go test -count=1 -v -run '^TestLinux' ./internal/routes/ | tee "$RUNNER_TEMP/netlink.log"
-          if grep -q -- '--- SKIP' "$RUNNER_TEMP/netlink.log"; then
-            echo '::error::a Linux netlink test skipped'
+          other=$(grep -- '--- SKIP' "$RUNNER_TEMP/netlink.log" | grep -v 'TestLinuxSystemAgainstTheKernel' || true)
+          if [ -n "$other" ]; then
+            echo "::error::a Linux netlink test skipped unexpectedly:"
+            echo "$other"
             exit 1
           fi
           ran=$(grep -c -- '--- PASS' "$RUNNER_TEMP/netlink.log" || true)
-          # TestLinuxSystemAgainstTheKernel skips without its opt-in flag, so the
-          # unprivileged set is the other eighteen.
           if [ "$ran" -lt 18 ]; then
             echo "::error::only $ran Linux netlink tests passed, expected at least 18"
             exit 1
