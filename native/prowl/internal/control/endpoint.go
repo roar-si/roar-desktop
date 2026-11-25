@@ -56,6 +56,11 @@ type Endpoint struct {
 // Listener is a stream listener together with the way to read a peer's
 // identity from the connections it accepts. The daemon consumes this rather
 // than a bare net.Listener so peer inspection cannot be forgotten at a call site.
+//
+// Close is idempotent and safe to call from more than one goroutine: the server
+// closes the listener to unblock Accept when its context ends, and the daemon's
+// teardown closes it again, so an implementation must treat the second call as
+// a repeat rather than as a second close.
 type Listener interface {
 	Accept() (net.Conn, error)
 	Close() error

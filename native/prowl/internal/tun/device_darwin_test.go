@@ -27,19 +27,21 @@ func TestDefaultNameAsksTheKernelToChoose(t *testing.T) {
 // the driver's own error ("Interface name must be utun[0-9]*") arrives only
 // after a socket has been opened and a control connection attempted, and it
 // says nothing about the caller's configuration.
+//
+// The empty name is not a case here: Config.withDefaults supplies "utun" before
+// validateName runs, so validateName is never asked about it.
 func TestValidateNameRefusesWhatTheUtunDriverCannotHold(t *testing.T) {
 	cases := map[string]bool{
-		"utun":         true,
-		"utun0":        true,
-		"utun12":       true,
-		"roar-prowl":   false,
-		"en0":          false,
-		"utunx":        false,
-		"utun-1":       false,
-		"":             false,
-		"utun 1":       false,
-		"utun1\n":      false,
-		"UTUN0":        false,
+		"utun":       true,
+		"utun0":      true,
+		"utun12":     true,
+		"roar-prowl": false,
+		"en0":        false,
+		"utunx":      false,
+		"utun-1":     false,
+		"utun 1":     false,
+		"utun1\n":    false,
+		"UTUN0":      false,
 	}
 	for name, want := range cases {
 		err := validateName(name)

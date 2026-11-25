@@ -31,6 +31,10 @@ func TestDefaultNameFitsTheKernelsLimit(t *testing.T) {
 
 // TestValidateNameRefusesWhatTheKernelCannotHold is why validateName exists: an
 // errno from TUNSETIFF says nothing about which byte was wrong.
+//
+// The empty name is not a case: Config.withDefaults supplies the default before
+// validateName runs, so validateName is never asked about it, and the kernel
+// would auto-assign a name for an empty request anyway.
 func TestValidateNameRefusesWhatTheKernelCannotHold(t *testing.T) {
 	cases := map[string]bool{
 		"roar-prowl":                         true,
@@ -38,7 +42,6 @@ func TestValidateNameRefusesWhatTheKernelCannotHold(t *testing.T) {
 		"a":                                  true,
 		strings.Repeat("a", unix.IFNAMSIZ-1): true,
 		strings.Repeat("a", unix.IFNAMSIZ):   false,
-		"":                                   false,
 		"two words":                          false,
 		"tab\there":                          false,
 		"line\nbreak":                        false,
@@ -217,7 +220,7 @@ func udpPacket(source, destination net.IP, sourcePort, destinationPort int, payl
 	copy(packet[12:16], source.To4())
 	copy(packet[16:20], destination.To4())
 	total := len(packet)
-	packet[0] = 0x45           // IPv4, 5-word header
+	packet[0] = 0x45             // IPv4, 5-word header
 	packet[2] = byte(total >> 8) // total length
 	packet[3] = byte(total)
 	packet[8] = 64 // TTL
@@ -249,7 +252,7 @@ func checksum(header []byte) uint16 {
 	if len(header)%2 == 1 {
 		sum += uint32(header[len(header)-1]) << 8
 	}
-	for sum >> 16 != 0 {
+	for sum>>16 != 0 {
 		sum = sum&0xffff + sum>>16
 	}
 	return ^uint16(sum)

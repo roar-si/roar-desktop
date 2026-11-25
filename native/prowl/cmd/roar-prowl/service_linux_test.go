@@ -154,7 +154,13 @@ func TestUnitPathIsUnderEtc(t *testing.T) {
 	if !strings.HasPrefix(unitPath, "/etc/systemd/system/") {
 		t.Fatalf("unitPath = %q, want it under /etc/systemd/system", unitPath)
 	}
-	if filepath.Base(unitPath) != serviceName+".service" {
-		t.Fatalf("unitPath = %q, want it named after %s", unitPath, serviceName)
+	// The unit is named by unitName, which is systemd's spelling, not serviceName,
+	// which is the Windows service manager's. Conflating the two would put a
+	// capitalized name in a systemd path and break `systemctl` in practice.
+	if got := filepath.Base(unitPath); got != unitName {
+		t.Fatalf("unitPath = %q, want it named %s", unitPath, unitName)
+	}
+	if unitName != "roar-prowl.service" {
+		t.Fatalf("unitName = %q, want \"roar-prowl.service\"", unitName)
 	}
 }

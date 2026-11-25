@@ -18,11 +18,14 @@ func TestListenReclaimsAStaleSocket(t *testing.T) {
 	path := testEndpoint(t)
 
 	// A real Unix socket that no process serves: the state a killed daemon
-	// leaves. Closing the listener does not remove the path.
-	stale, err := net.Listen("unix", path)
+	// leaves. Go's own listener removes the path when it closes, so the
+	// unlink-on-close behaviour is switched off here: the debris this test needs
+	// is exactly what a process that never ran its teardown leaves behind.
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		t.Fatalf("creating a stale socket: %v", err)
 	}
+	stale.SetUnlinkOnClose(false)
 	if err := stale.Close(); err != nil {
 		t.Fatalf("closing the stale listener: %v", err)
 	}

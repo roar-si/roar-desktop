@@ -89,7 +89,15 @@ func (c *Client) Hello(ctx context.Context, token, clientVersion string) (ipc.He
 // Call sends one request and decodes its result into out. A daemon refusal is
 // returned as *wire.Error so a caller can act on the typed code rather than
 // parse the message.
+//
+// A context that is already done stops the call before it is sent. Sending it
+// anyway would execute a request the caller has abandoned, and because the
+// daemon answers a local call in microseconds the reply could win the race
+// against ctx.Done and report a success nobody asked for.
 func (c *Client) Call(ctx context.Context, method string, params any, out any) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("control: %s was not sent: %w", method, err)
+	}
 	if err := c.beginCall(); err != nil {
 		return err
 	}

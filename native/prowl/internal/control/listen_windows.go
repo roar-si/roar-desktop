@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/Microsoft/go-winio"
@@ -60,11 +61,23 @@ func Listen(endpoint Endpoint) (Listener, error) {
 type pipeListener struct {
 	inner net.Listener
 	path  string
+
+	// Close runs its work once, so the Listener contract holds here too: the
+	// server and the daemon's teardown both close, and a repeated close must
+	// report the first result rather than an error about a closed handle.
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (l *pipeListener) Accept() (net.Conn, error) { return l.inner.Accept() }
-func (l *pipeListener) Close() error              { return l.inner.Close() }
 func (l *pipeListener) Addr() string              { return l.path }
+
+// Close stops listening. It is idempotent and safe to call from several
+// goroutines.
+func (l *pipeListener) Close() error {
+	l.closeOnce.Do(func() { l.closeErr = l.inner.Close() })
+	return l.closeErr
+}
 
 // Peer reads the client's process id from the pipe and resolves its image and
 // account. Both steps are best-effort: a process that exited between accept and

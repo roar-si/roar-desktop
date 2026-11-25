@@ -28,8 +28,12 @@ func TestConfigDefaultsAreAValidTunnel(t *testing.T) {
 // what the device can deliver, and an MTU below the IPv4 minimum is a mistake
 // rather than a choice.
 func TestConfigRefusesAnImpossibleMTU(t *testing.T) {
+	// withDefaults is applied first, exactly as Open applies it, so what is
+	// validated is the configuration the caller would actually get. A zero name
+	// becomes the platform's default, which is valid everywhere; a hard-coded
+	// name would be a platform's rule tested on another platform.
 	for _, mtu := range []int{MinMTU - 1, 0 - 1, MaxMTU + 1, -1} {
-		config := Config{Name: "test", MTU: mtu}
+		config := Config{MTU: mtu}.withDefaults()
 		err := config.validate()
 		if err == nil {
 			t.Fatalf("MTU %d was accepted", mtu)
@@ -39,11 +43,9 @@ func TestConfigRefusesAnImpossibleMTU(t *testing.T) {
 		}
 	}
 	for _, mtu := range []int{MinMTU, DefaultMTU, MaxMTU} {
-		config := Config{Name: "test", MTU: mtu}
-		// The name rule is the platform's, so a name that platform rejects is
-		// not this test's concern.
-		if err := config.validate(); err != nil && !errors.Is(err, ErrConfig) {
-			t.Fatalf("MTU %d: %v", mtu, err)
+		config := Config{MTU: mtu}.withDefaults()
+		if err := config.validate(); err != nil {
+			t.Fatalf("MTU %d was refused: %v", mtu, err)
 		}
 	}
 }
@@ -56,7 +58,7 @@ func TestOpenRefusesAConfigurationBeforeCreatingAnything(t *testing.T) {
 		created = true
 		return &fakeDevice{}, nil
 	}
-	tunnel, err := open(Config{Name: "test", MTU: 1}, create)
+	tunnel, err := open(Config{MTU: 1}, create)
 	if err == nil {
 		t.Fatalf("an impossible MTU was accepted: %+v", tunnel)
 	}
@@ -73,7 +75,9 @@ func TestOpenRefusesAConfigurationBeforeCreatingAnything(t *testing.T) {
 func TestOpenAdoptsTheNameTheDeviceReports(t *testing.T) {
 	// macOS assigns the unit itself, so the name in Config is a request. The
 	// tunnel must report the name that exists, because the route set uses it.
-	config := Config{Name: "requested", MTU: 1400}
+	// The zero name asks for the platform's default, which every platform
+	// accepts; what matters is that the device's answer wins.
+	config := Config{MTU: 1400}
 	tunnel, err := open(config, func(Config) (device, error) {
 		return &fakeDevice{name: "assigned"}, nil
 	})
@@ -108,7 +112,7 @@ func TestOpenClosesADeviceItCannotAdopt(t *testing.T) {
 			// test can prove Open closed it.
 			var dev *fakeDevice
 			inner := create
-			tunnel, err := open(Config{Name: "test"}, func(config Config) (device, error) {
+			tunnel, err := open(Config{}, func(config Config) (device, error) {
 				created, err := inner(config)
 				if fake, ok := created.(*fakeDevice); ok {
 					dev = fake
@@ -131,7 +135,7 @@ func TestOpenClosesADeviceItCannotAdopt(t *testing.T) {
 // the same thing.
 func TestCloseIsIdempotentAndReportsOneResult(t *testing.T) {
 	dev := &fakeDevice{name: "dev"}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -159,7 +163,7 @@ func TestCloseIsIdempotentAndReportsOneResult(t *testing.T) {
 // package; refusing it here names the defect at its source.
 func TestReadRejectsBuffersThatCannotHoldAPacket(t *testing.T) {
 	dev := &fakeDevice{name: "dev"}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -169,9 +173,9 @@ func TestReadRejectsBuffersThatCannotHoldAPacket(t *testing.T) {
 		bufs  [][]byte
 		sizes []int
 	}{
-		"no buffers":             {nil, nil},
-		"fewer sizes than bufs":  {[][]byte{make([]byte, Headroom+1)}, nil},
-		"a buffer with no room":  {[][]byte{make([]byte, Headroom)}, []int{0}},
+		"no buffers":              {nil, nil},
+		"fewer sizes than bufs":   {[][]byte{make([]byte, Headroom+1)}, nil},
+		"a buffer with no room":   {[][]byte{make([]byte, Headroom)}, []int{0}},
 		"a buffer under headroom": {[][]byte{make([]byte, Headroom-1)}, []int{0}},
 	}
 	for name, c := range cases {
@@ -194,7 +198,7 @@ func TestReadRejectsBuffersThatCannotHoldAPacket(t *testing.T) {
 func TestReadLeavesTheHeadroomUnused(t *testing.T) {
 	packet := ipv4Packet()
 	dev := &fakeDevice{name: "dev", toRead: [][]byte{packet}}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -233,7 +237,7 @@ func TestReadRefusesAResultThatIsNotAnIPPacket(t *testing.T) {
 	for name, packet := range cases {
 		t.Run(name, func(t *testing.T) {
 			dev := &fakeDevice{name: "dev", toRead: [][]byte{packet}}
-			tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+			tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
@@ -250,7 +254,7 @@ func TestReadRefusesAResultThatIsNotAnIPPacket(t *testing.T) {
 // its buffer holds is a malformed result rather than a slice past the end.
 func TestReadReportsAnOversizedPacket(t *testing.T) {
 	dev := &fakeDevice{name: "dev", toRead: [][]byte{ipv4Packet()}, sizeOverride: MaxPacketSize}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -266,7 +270,7 @@ func TestReadReportsAnOversizedPacket(t *testing.T) {
 // translate it whether or not it observed the flag itself.
 func TestReadIsErrClosedAfterClose(t *testing.T) {
 	dev := &fakeDevice{name: "dev", readErr: os.ErrClosed}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -283,7 +287,7 @@ func TestReadIsErrClosedAfterClose(t *testing.T) {
 
 func TestWriteRejectsAPacketWithoutHeadroom(t *testing.T) {
 	dev := &fakeDevice{name: "dev"}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -304,7 +308,7 @@ func TestWriteRejectsAPacketWithoutHeadroom(t *testing.T) {
 
 func TestWriteRelaysTheBatchVerbatim(t *testing.T) {
 	dev := &fakeDevice{name: "dev"}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -334,7 +338,7 @@ func TestWriteRelaysTheBatchVerbatim(t *testing.T) {
 // bare packet must arrive with its headroom, not fail the contract.
 func TestWritePacketAddsTheHeadroom(t *testing.T) {
 	dev := &fakeDevice{name: "dev"}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -354,7 +358,7 @@ func TestWritePacketAddsTheHeadroom(t *testing.T) {
 
 func TestWriteReportsAClosedDevice(t *testing.T) {
 	dev := &fakeDevice{name: "dev", writeErr: os.ErrClosed}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -369,7 +373,7 @@ func TestWriteReportsAClosedDevice(t *testing.T) {
 func TestMTUIsReadFromTheDevice(t *testing.T) {
 	// EventMTUUpdate may have changed it since Open, so MTU reads through.
 	dev := &fakeDevice{name: "dev", mtu: 9000}
-	tunnel, err := open(Config{Name: "test", MTU: 1400}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{MTU: 1400}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -385,7 +389,7 @@ func TestMTUIsReadFromTheDevice(t *testing.T) {
 
 func TestLUIDIsZeroUnlessThePlatformHasOne(t *testing.T) {
 	dev := &fakeDevice{name: "dev"}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -397,7 +401,7 @@ func TestLUIDIsZeroUnlessThePlatformHasOne(t *testing.T) {
 
 func TestEventsIsTheDevicesOwnChannel(t *testing.T) {
 	dev := &fakeDevice{name: "dev"}
-	tunnel, err := open(Config{Name: "test"}, func(Config) (device, error) { return dev, nil })
+	tunnel, err := open(Config{}, func(Config) (device, error) { return dev, nil })
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -413,15 +417,15 @@ func TestEventsIsTheDevicesOwnChannel(t *testing.T) {
 // operating system. It records what it was asked to do so a test can prove the
 // tunnel refused something before touching it.
 type fakeDevice struct {
-	name     string
-	nameErr  error
-	mtu      int
-	mtuErr   error
-	toRead   [][]byte
+	name         string
+	nameErr      error
+	mtu          int
+	mtuErr       error
+	toRead       [][]byte
 	sizeOverride int
-	readErr  error
-	writeErr error
-	events   chan Event
+	readErr      error
+	writeErr     error
+	events       chan Event
 
 	mu         sync.Mutex
 	readCount  int
@@ -551,4 +555,3 @@ func equal(a, b []byte) bool {
 	}
 	return true
 }
-

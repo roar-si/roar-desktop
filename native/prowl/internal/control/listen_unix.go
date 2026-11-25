@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 )
 
@@ -120,19 +121,31 @@ type unixListener struct {
 	path   string
 	policy PeerPolicy
 	claim  *os.File
+
+	// Close runs its work once. The listener is closed from two places by
+	// design: Server.Serve closes it to interrupt a blocked Accept when the
+	// context ends, and the daemon's own teardown closes it again. Without this
+	// guard those two calls would remove the path twice and race on claim.
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (l *unixListener) Accept() (net.Conn, error) { return l.inner.Accept() }
 func (l *unixListener) Addr() string              { return l.path }
 
+// Close releases the socket, its path and the endpoint lock. It is idempotent
+// and safe to call from several goroutines; every caller observes the result of
+// the single close.
 func (l *unixListener) Close() error {
-	err := l.inner.Close()
-	os.Remove(l.path)
-	if l.claim != nil {
-		release(l.claim)
-		l.claim = nil
-	}
-	return err
+	l.closeOnce.Do(func() {
+		l.closeErr = l.inner.Close()
+		os.Remove(l.path)
+		if l.claim != nil {
+			release(l.claim)
+			l.claim = nil
+		}
+	})
+	return l.closeErr
 }
 
 // Peer reads the connecting process's credentials and enforces the policy.

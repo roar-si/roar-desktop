@@ -10,9 +10,15 @@ import (
 	"strings"
 )
 
+// unitName is systemd's name for the helper. It is lower-case and hyphenated
+// because that is the form systemd unit names take. It is deliberately not
+// serviceName: that constant is the Windows service manager's name (RoarProwl),
+// and no Linux component ever refers to the unit by it.
+const unitName = "roar-prowl.service"
+
 // unitPath is where systemd finds the helper's unit. It is a path under /etc
 // rather than /usr/lib because the installer, not a package manager, owns it.
-const unitPath = "/etc/systemd/system/roar-prowl.service"
+const unitPath = "/etc/systemd/system/" + unitName
 
 // defaultStateDir is the daemon's state on Linux.
 func defaultStateDir() string { return "/var/lib/roar-prowl" }
@@ -139,17 +145,17 @@ func installService(install Install, start bool, stdout io.Writer) error {
 	if _, err := runCommand("systemctl", "daemon-reload"); err != nil {
 		return fmt.Errorf("reloading systemd: %w", err)
 	}
-	if _, err := runCommand("systemctl", "enable", "roar-prowl.service"); err != nil {
-		return fmt.Errorf("enabling roar-prowl.service: %w", err)
+	if _, err := runCommand("systemctl", "enable", unitName); err != nil {
+		return fmt.Errorf("enabling %s: %w", unitName, err)
 	}
 	if !start {
-		fmt.Fprintln(stdout, "Enabled roar-prowl.service. It will start at the next boot.")
+		fmt.Fprintf(stdout, "Enabled %s. It will start at the next boot.\n", unitName)
 		return nil
 	}
-	if _, err := runCommand("systemctl", "restart", "roar-prowl.service"); err != nil {
-		return fmt.Errorf("starting roar-prowl.service: %w", err)
+	if _, err := runCommand("systemctl", "restart", unitName); err != nil {
+		return fmt.Errorf("starting %s: %w", unitName, err)
 	}
-	fmt.Fprintln(stdout, "Started roar-prowl.service. It runs at every boot and stays idle until the app connects.")
+	fmt.Fprintf(stdout, "Started %s. It runs at every boot and stays idle until the app connects.\n", unitName)
 	return nil
 }
 
@@ -163,8 +169,8 @@ func uninstallService(install Install, purge bool, stdout io.Writer) error {
 	// A unit that is not installed is not an error: uninstall is the command a
 	// person runs when they are not sure what state the machine is in.
 	if _, err := os.Stat(unitPath); err == nil {
-		_, _ = runCommand("systemctl", "stop", "roar-prowl.service")
-		_, _ = runCommand("systemctl", "disable", "roar-prowl.service")
+		_, _ = runCommand("systemctl", "stop", unitName)
+		_, _ = runCommand("systemctl", "disable", unitName)
 		if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removing %s: %w", unitPath, err)
 		}
