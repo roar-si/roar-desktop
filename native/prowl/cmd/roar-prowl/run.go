@@ -1,0 +1,315 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync/atomic"
+
+	"roar.app/prowl/internal/control"
+	"roar.app/prowl/internal/engine"
+	"roar.app/prowl/internal/ipc"
+)
+
+// runConfig is everything `run` resolved from flags and the host.
+type runConfig struct {
+	StateDir     string
+	Endpoint     string
+	TokenPath    string
+	CaptureDir   string
+	PeerUIDs     []uint32
+	PeerGIDs     []uint32
+	PeerAccounts []string
+	LogLevel     string
+	LogFormat    string
+}
+
+// endpoint is the control endpoint this configuration describes.
+func (c runConfig) endpoint() control.Endpoint {
+	return control.Endpoint{
+		Path: c.Endpoint,
+		Peers: control.PeerPolicy{
+			AllowedUIDs:     append([]uint32(nil), c.PeerUIDs...),
+			AllowedGIDs:     append([]uint32(nil), c.PeerGIDs...),
+			AllowedAccounts: append([]string(nil), c.PeerAccounts...),
+		},
+	}
+}
+
+// install builds the install value the socket's ownership is derived from.
+func (c runConfig) install() Install {
+	return Install{
+		StateDir:     c.StateDir,
+		CaptureDir:   c.CaptureDir,
+		Endpoint:     c.Endpoint,
+		TokenPath:    c.TokenPath,
+		PeerUIDs:     c.PeerUIDs,
+		PeerGroups:   c.PeerGIDs,
+		PeerAccounts: c.PeerAccounts,
+	}
+}
+
+// runFlagSet builds `run`'s flag set. It is separate from runServe so the
+// installer's generated command line can be parsed and checked against the
+// flags the daemon really has, rather than against a copy of them.
+func runFlagSet(config *runConfig, peerUIDs *uint32List, peerGIDs *uint32List, peerAccounts *stringList) *flag.FlagSet {
+	set := flag.NewFlagSet(cmdRun, flag.ContinueOnError)
+	set.StringVar(&config.StateDir, "state-dir", "", "the state directory holding the token and captures (default: the platform's)")
+	set.StringVar(&config.Endpoint, "endpoint", "", "the control endpoint (default: the platform's)")
+	set.StringVar(&config.TokenPath, "token-file", "", "the install token (default: <state-dir>/token)")
+	set.StringVar(&config.CaptureDir, "capture-dir", "", "where captures are written (default: <state-dir>/captures)")
+	set.Var(peerUIDs, "peer-uid", "a Unix uid the endpoint admits (repeatable)")
+	set.Var(peerGIDs, "peer-gid", "a Unix gid the endpoint admits (repeatable)")
+	set.Var(peerAccounts, "peer-account", "a Windows account the endpoint admits (repeatable)")
+	set.StringVar(&config.LogLevel, "log-level", "info", "debug, info, warn or error")
+	set.StringVar(&config.LogFormat, "log-format", "text", "text or json")
+	return set
+}
+
+// runServe parses run's flags and serves until the process is told to stop.
+func runServe(args []string, stdout, stderr io.Writer) int {
+	var config runConfig
+	var peerUIDs, peerGIDs uint32List
+	var peerAccounts stringList
+	set := runFlagSet(&config, &peerUIDs, &peerGIDs, &peerAccounts)
+	if err := parseFlags(set, args, stderr); err != nil {
+		if errors.Is(err, errHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+	config.PeerUIDs = peerUIDs
+	config.PeerGIDs = peerGIDs
+	config.PeerAccounts = peerAccounts
+	if config.StateDir == "" {
+		config.StateDir = defaultStateDir()
+	}
+	if config.Endpoint == "" {
+		config.Endpoint = control.DefaultEndpoint()
+	}
+	if config.TokenPath == "" {
+		config.TokenPath = control.TokenPath(config.StateDir)
+	}
+	if config.CaptureDir == "" {
+		config.CaptureDir = filepath.Join(config.StateDir, "captures")
+	}
+	if err := config.validate(); err != nil {
+		fmt.Fprintf(stderr, "roar-prowl run: %v\n", err)
+		return exitUsage
+	}
+	logger, err := newLogger(stderr, config.LogLevel, config.LogFormat)
+	if err != nil {
+		fmt.Fprintf(stderr, "roar-prowl run: %v\n", err)
+		return exitUsage
+	}
+
+	// A service manager owns the lifecycle when there is one: it delivers the
+	// stop request and expects the process to report its state back.
+	if handled, code := runAsService(config, logger); handled {
+		return code
+	}
+	return serveInForeground(config, logger)
+}
+
+// validate refuses a configuration the daemon cannot serve from.
+func (c runConfig) validate() error {
+	if c.Endpoint == "" {
+		return errors.New("the control endpoint is empty")
+	}
+	if runtime.GOOS != "windows" && !filepath.IsAbs(c.Endpoint) {
+		return fmt.Errorf("the control endpoint %q is not an absolute path", c.Endpoint)
+	}
+	if len(c.PeerUIDs) == 0 && len(c.PeerGIDs) == 0 && len(c.PeerAccounts) == 0 {
+		return errors.New("no account is allowed to use the control channel: pass --peer-uid, --peer-gid or --peer-account (install writes these into the service)")
+	}
+	if err := os.MkdirAll(c.StateDir, 0o750); err != nil {
+		return fmt.Errorf("creating %s: %w", c.StateDir, err)
+	}
+	return nil
+}
+
+// serveInForeground runs the daemon on the console and stops on SIGINT/SIGTERM.
+func serveInForeground(config runConfig, logger *slog.Logger) int {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := notifySignals(cancel, logger)
+	defer stop()
+
+	if err := serve(ctx, config, logger, nil); err != nil {
+		logger.Error("prowl: stopped", "error", err)
+		return exitFailure
+	}
+	return exitOK
+}
+
+// serve runs the control channel and the engine until ctx is cancelled. Every
+// part is constructed here rather than in the command functions so the
+// end-to-end test drives the same code the service does.
+func serve(ctx context.Context, config runConfig, logger *slog.Logger, ready func()) error {
+	token, err := control.LoadToken(config.TokenPath)
+	if err != nil {
+		return fmt.Errorf("%w\nThe daemon is installed but its token cannot be read, so it refuses to accept connections rather than accept everyone. Re-run `roar-prowl install` to rewrite it.", err)
+	}
+	tokens := control.NewTokenSet(token)
+
+	// One daemon per endpoint. The probe below is the early, friendly refusal: it
+	// catches an already-running daemon before the engine is constructed. It is not
+	// what makes a second daemon impossible — control.Listen holds the endpoint's
+	// exclusive claim (a file lock on Unix, the first pipe instance on Windows) and
+	// refuses with ErrInstanceHeld, which is what closes the race between this
+	// probe and the bind.
+	if live, probeErr := endpointIsLive(ctx, config.Endpoint); probeErr != nil {
+		return probeErr
+	} else if live {
+		return fmt.Errorf("another %s is already serving %s", serviceName, config.Endpoint)
+	}
+
+	available := thisBuild()
+	liveness := control.NewLiveness(control.DefaultHeartbeatLost, control.DefaultDegradedGrace)
+	sink := &eventSink{}
+	hostname, _ := os.Hostname()
+	executable, _ := os.Executable()
+	engineConfig := engine.Config{
+		Version:      version,
+		Platform:     runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		Host:         hostname,
+		Executable:   executable,
+		Elevated:     isElevated(),
+		User:         currentAccount(),
+		Capabilities: available.capabilities,
+		StartedAt:    startTime,
+		Logger:       logger,
+		CaptureDir:   config.CaptureDir,
+	}
+	eng := engine.New(engineConfig, available.components, liveness, sink)
+	server, err := control.NewServer(tokens, eng.Methods(tokens), logger)
+	if err != nil {
+		return err
+	}
+	// The engine watches the channel; the server records heartbeats. They must
+	// see one monitor or the watchdog would never notice a silent app.
+	server.SetLiveness(liveness)
+	if lost := sink.attach(server); lost != 0 {
+		logger.Error("prowl: events were emitted before the control channel existed", "dropped", lost)
+	}
+
+	listener, err := control.Listen(config.endpoint())
+	if err != nil {
+		if errors.Is(err, control.ErrInstanceHeld) {
+			return fmt.Errorf("another %s is already serving %s", serviceName, config.Endpoint)
+		}
+		return err
+	}
+	defer listener.Close()
+	if err := claimSocket(config); err != nil {
+		return err
+	}
+	logger.Info("prowl: control channel open",
+		"endpoint", listener.Addr(), "version", version,
+		"elevated", engineConfig.Elevated, "capabilities", len(available.capabilities))
+
+	runCtx, stopEngine := context.WithCancel(ctx)
+	defer stopEngine()
+	go eng.Run(runCtx)
+
+	if ready != nil {
+		ready()
+	}
+	serveErr := server.Serve(ctx, listener)
+
+	// Restore the machine before exiting. The context that stopped Serve is
+	// already cancelled, so the teardown gets one of its own: a shutdown is
+	// exactly when a half-removed route set must not be left behind.
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
+	defer cancel()
+	if _, stopErr := eng.Stop(stopCtx); stopErr != nil {
+		logger.Error("prowl: restoring the network during shutdown", "error", stopErr.Message)
+		if serveErr == nil {
+			return fmt.Errorf("restoring the network during shutdown: %s", stopErr.Message)
+		}
+	}
+	logger.Info("prowl: stopped")
+	return serveErr
+}
+
+// endpointIsLive reports whether something is answering on the endpoint. It
+// distinguishes "nothing is listening" — the state a fresh start expects — from
+// a failure to ask, which a caller must not mistake for an empty endpoint.
+func endpointIsLive(ctx context.Context, endpoint string) (bool, error) {
+	client, err := control.Dial(ctx, endpoint)
+	if err != nil {
+		if errors.Is(err, control.ErrNoListener) {
+			return false, nil
+		}
+		return false, fmt.Errorf("checking whether %s is already served: %w", endpoint, err)
+	}
+	client.Close()
+	return true, nil
+}
+
+// claimSocket hands a Unix control socket to root and the install group, which
+// is what lets the app connect without being root. A foreground run by the
+// invoking account owns its own socket already and has no privilege to change
+// it, so there is nothing to do and nothing to report.
+func claimSocket(config runConfig) error {
+	if !isElevated() {
+		return nil
+	}
+	return chownSocket(config.Endpoint, config.install())
+}
+
+// daemonBuild is what this binary can actually do. The interception backend —
+// the TUN device, the netstack and the flow pipeline — is a later increment, so
+// this build offers the authenticated control channel and nothing above it. The
+// capability list is derived from the same decision as the component set, which
+// is what stops the handshake promising something the method table cannot
+// answer: with no backend, `system.start` refuses with E_UNAVAILABLE and doctor
+// reports the boundary instead of the daemon pretending to intercept.
+type daemonBuild struct {
+	components   engine.Components
+	capabilities []string
+}
+
+// thisBuild is the single place that decides the daemon's reach. Adding a
+// subsystem means adding it here and in the capability list together.
+func thisBuild() daemonBuild {
+	return daemonBuild{}
+}
+
+// eventSink forwards engine events to the control server once it exists. The
+// engine must be constructed before the server (the server's method table is
+// the engine's) and the server must exist before anything can be published, so
+// the emitter is an indirection rather than a constructor argument.
+type eventSink struct {
+	server atomic.Pointer[control.Server]
+	// early counts events published before the server existed. Nothing should
+	// emit during construction, so a non-zero count is a defect the daemon
+	// reports rather than a loss it hides.
+	early atomic.Int64
+}
+
+// Emit publishes an event, or counts it if the channel is not open yet.
+func (s *eventSink) Emit(event ipc.Event) {
+	if server := s.server.Load(); server != nil {
+		server.Emit(event)
+		return
+	}
+	s.early.Add(1)
+}
+
+// attach makes the server the event destination and reports how many events
+// arrived before it could.
+func (s *eventSink) attach(server *control.Server) int64 {
+	s.server.Store(server)
+	return s.early.Load()
+}
+
+// eventSink is the engine's emitter.
+var _ engine.Emitter = (*eventSink)(nil)

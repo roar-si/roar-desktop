@@ -1,10 +1,12 @@
 # Status: Roar native network environment
 
-As of 2026-11-24, on branch `main`, working tree on top of commit `3885fa7`.
+As of 2026-11-25, on branch `prowl-ci-linux-validation` (three commits on top of
+`3885fa7`; the Task 2 work described here is uncommitted at the time of
+writing).
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
-still stands between this work and a release. Section 8 preserves the
+still stands between this work and a release. Section 6 preserves the
 outstanding work in the order it has to be done, so nothing is lost if work
 resumes from a cold start.
 
@@ -12,6 +14,10 @@ Companion documents:
 
 - `docs/routing-linux.md` — the Linux routing design, and the `Table.Tunnel`
   defect with its fix.
+- `docs/validation.md` — what has actually been executed in CI, on which
+  runner, with which commands and results, and what CI cannot run and why.
+- `docs/third-party.md` — the decided policy for `wintun.dll`, WinDivert, and
+  the signing identities, with the licensing basis and the enforcement points.
 - The product plan, "Roar Native Network Environment — Implementation Plan"
   (`C:\Users\Polaris\.claude\plans\pasted-content-id-5e45-take-full-foamy-biscuit.md`),
   which defines the eight phases referenced throughout.
@@ -20,23 +26,25 @@ Companion documents:
 
 ## 1. Where the work stands
 
-The plan has eight phases. Phase 0 is complete. Phase 1 is partly complete: the
+The plan has eight phases. Phase 0 is complete. Phase 1 is well underway: the
 Go daemon's foundation (authenticated control channel, lifecycle engine, IPC
 contract, routing policy and its three platform implementations) exists and is
-tested, but the runtime data plane that the foundation is meant to carry — a
-TUN device, the gVisor stack, the relay, process attribution, live capture —
-does not exist yet, and there is no `main` to build a daemon binary from. Phases
-2 through 7 are not started. No TypeScript module connects to the daemon yet.
+tested, and — as of this session — so do `cmd/roar-prowl` and `internal/tun`, the
+privileged entry point and the tunnel device it drives. What is still missing from
+Phase 1 is the data plane those carry: `internal/netstack`, `internal/flow`,
+`internal/procattr` and the `Backend` implementation that ties them together.
+Phases 2 through 7 are not started. No TypeScript module connects to the daemon
+yet.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
-| 1 | Native Go foundation | **Partial** (§4) |
+| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl` and `internal/tun` are done (§4); netstack, flow, procattr and the `Backend` remain (§6) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | Not started |
 | 3 | QUIC/HTTP-3, DNS, UDP | Not started |
 | 4 | Live capture and visibility | Not started |
 | 5 | Security enforcement in the engine | Not started |
-| 6 | Packaging, signing, CI, updater | Not started |
+| 6 | Packaging, signing, CI, updater | **Partial** — daemon CI matrix (§5), third-party acquisition and the signing gate (§8) |
 | 7 | Migration, cleanup, final verification | Not started |
 
 ---
@@ -48,28 +56,46 @@ and `go.sum`, source in-repo, no committed binaries.
 
 ```
 native/prowl/
-  docs/routing-linux.md
+  docs/routing-linux.md   the Linux route design and the Table.Tunnel defect
+  docs/validation.md      what CI executed, on which runner, with what result
+  docs/third-party.md     decided policy: wintun.dll, WinDivert, signing identities
+  cmd/roar-prowl/      the daemon entry point: run | install | uninstall |
+                       doctor | version, service/launchd/systemd units, token
+                       provisioning and endpoint placement per platform
   internal/control/    authenticated JSON-RPC endpoint, token, liveness,
                        events, per-platform peer credentials, rate limiting
   internal/engine/     lifecycle state machine, watchdog, methods, diagnostics
   internal/ipc/        wire payloads and validation (mirrored by src/shared/prowl.ts)
   internal/wire/       JSON-RPC 2.0 framing and errors
   internal/routes/     route policy, and system_{windows,darwin,linux}.go
+  internal/tun/        the tunnel device: one whole-IP-packet interface over
+                       Wintun (Windows), utun (macOS) and /dev/net/tun (Linux)
 ```
 
-Dependencies already declared in `go.mod` for later phases: `gvisor.dev/gvisor`
-(netstack), `quic-go` (QUIC/HTTP-3), `gopacket` (capture), `wintun` /
-`wireguard` (Windows TUN), `go-winio` (named pipes). They are `// indirect` and
-unused so far; nothing imports them outside their own phase.
+Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
+validation matrix, §5), `scripts/prepare-prowl-deps.mjs` (pinned acquisition of
+the Windows third-party binaries, §8), `scripts/require-signing.mjs` (the
+release signing gate, §8), and the `build.win.extraResources` wiring in
+`package.json`.
 
-**Absent from the module** (all required before the daemon can run): `cmd/roar-prowl`
-(the `run | install | uninstall | doctor | version` entry point),
-`internal/tun`, `internal/netstack`, `internal/flow`, `internal/httpstack`,
-`internal/quic`, `internal/dns`, `internal/capture`, `internal/procattr`,
-`internal/rules`, `internal/security`, `internal/certs`, `internal/netmon`, and
-the `Backend` implementation that ties them together. `internal/engine` defines
-the `Backend` interface and drives it, but no implementation of it exists in the
-module, so `engine.New` cannot currently be given a working `Components`.
+Dependencies declared in `go.mod`: `golang.zx2c4.com/wireguard` (the TUN
+abstraction) and `golang.org/x/sys` are direct, since `internal/tun` and
+`internal/routes` import them; `go-winio` and `x/net` are direct through
+`internal/control`. `gvisor.dev/gvisor` and `wintun` are indirect — the latter
+because the wireguard tun module loads it on Windows, the former because only
+that module's own tests import it. `quic-go`, `gopacket` and `x/crypto` are not
+in the graph at all until their phases add an import; `go mod tidy` removed the
+unused declarations rather than leaving them to rot.
+
+**Absent from the module** (required before the daemon can relay anything):
+`internal/netstack`, `internal/flow`, `internal/httpstack`, `internal/quic`,
+`internal/dns`, `internal/capture`, `internal/procattr`, `internal/rules`,
+`internal/security`, `internal/certs`, `internal/netmon`, and the `Backend`
+implementation that ties them together. `internal/engine` defines the `Backend`
+interface and drives it, but no implementation exists in the module, so
+`run` starts a daemon whose `system.start` correctly answers `E_UNAVAILABLE`
+rather than pretending to intercept — a state the CLI's `doctor` names
+explicitly and the `cmd/roar-prowl` tests assert.
 
 ---
 
@@ -237,40 +263,152 @@ live on every platform. The defect, its impact and the fix are written up in
     life, idempotent re-add and double delete, and that the machine's own route
     is untouched.
 
+### 4.6 `internal/tun` tests
+
+- `tun_test.go` (platform-independent, injects a fake `device`, so it runs on
+  every target and needs no privilege): configuration defaults and MTU range,
+  a refused configuration creating nothing, adopting the device's reported name,
+  closing a device that cannot be adopted (five failure modes), close
+  idempotency and the closed state, read buffer validation, headroom placement,
+  a non-IP read result refused, an oversized read refused, `ErrClosed` after
+  close, write buffer validation (including a bare packet), verbatim batch relay
+  at `Headroom`, `WritePacket`, a closed device on write, MTU read-through
+  (the device's 9000 over the configured 1400), `LUID` zero unless the platform
+  has one, and `Events` handing through the device's own channel.
+- `device_unix_test.go` (`linux || darwin`): the shared privileged helpers.
+- `device_linux_test.go`: the name rules (`IFNAMSIZ-1` accepted, `IFNAMSIZ`
+  refused, whitespace refused, all as `ErrConfig`), the default name fitting the
+  kernel's limit, and `TestLinuxDeviceAgainstTheKernel` (guarded by
+  `ROAR_E2E_ALLOW_PRIVILEGED`) creating a real device, asserting name/MTU/link-up,
+  a second name refused, one frame moving the interface's `rx_packets` counter,
+  `Close` unblocking a waiting `Read`, and `Close` destroying the interface.
+- `device_darwin_test.go`: the utun name rules, and
+  `TestDarwinDeviceAgainstTheKernel` (same guard) creating a real utun.
+- `device_windows_test.go`: the adapter name rules and the fail-closed path when
+  `wintun.dll` is absent — which ran for real on this machine, where it is absent.
+
 ---
 
-## 5. Validation performed
+## 4A. `cmd/roar-prowl` and `internal/tun` — implemented
 
-| Check | Command | Result |
+### 4A.1 `cmd/roar-prowl` — the privileged entry point
+
+`run | install | uninstall | doctor | version`, with the parsing in `run.go`
+(split into `runFlagSet` so tests drive the real parser), per-platform service
+management (`service_windows.go`, `service_linux.go`, `service_darwin.go`), and
+single-instance locking (`instance_*.go`) so a second daemon on the same state
+directory is refused rather than fighting the first. The token is provisioned on
+`install` and loaded on `run`; `doctor` reports what is missing instead of
+starting a backend that cannot work.
+
+31 tests (`run_test.go`, `install_test.go`, `service_*_test.go`) drive the real
+listener and token end to end: the handshake, an unauthenticated request refused,
+a wrong token producing `E_PIPE_AUTH`, `system.start` refused with `E_UNAVAILABLE`
+while no `Backend` exists, `doctor` naming the missing backend, a second daemon
+refused, and a prompt stop. The service definitions are asserted by content
+(systemd `CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN`, `Restart=on-failure`,
+`ProtectSystem=strict`; launchd `RunAtLoad`, `SuccessfulExit false`; the Windows
+service's LocalSystem identity and command line).
+
+### 4A.2 `internal/tun` — one tunnel interface, three platforms
+
+The device comes from `golang.zx2c4.com/wireguard/tun`; this package owns the
+decisions the rest of the daemon depends on:
+
+- **Whole IP packets only.** The virtio_net_hdr (Linux) and the address-family
+  header (macOS) are absorbed here. A buffer whose payload does not begin with an
+  IPv4 or IPv6 version nibble is refused (`ErrMalformed` from a read,
+  `ErrConfig` from a write), not forwarded as though it were a packet.
+- **One headroom constant, `Headroom = 16`, everywhere.** It is above both
+  platform requirements (Linux 10, macOS 4, Windows 0), so one buffer layout is
+  correct on all three and a caller cannot write code that works on one platform
+  and panics on another. The requirement is checked here before the device is
+  touched — the library would otherwise panic on `bufs[0][offset-4:]`.
+- **A blocking `Read` that `Close` unblocks** with `ErrClosed`, whatever the
+  platform's descriptor says, because this package is the only thing that closes
+  the device.
+- **Typed refusals, no stand-ins.** `ErrConfig`, `ErrPrivilege`, `ErrUnavailable`,
+  `ErrMalformed`, `ErrClosed`. A device that could not be created is reported; it
+  is never replaced by a fake one.
+
+Platform behaviour decided here and verified against the library source:
+
+- **Linux** (`device_linux.go`): `/dev/net/tun` is stat'ed first so a kernel
+  built without `CONFIG_TUN` is `ErrUnavailable` with that cause rather than an
+  anonymous open error; `IFF_UP` is set with `SIOCSIFFLAGS` (the whole flag word
+  is written back so other flags survive). No address and no route are assigned:
+  the daemon steers traffic in with the `/1` splits and the protocol stack owns
+  the addresses.
+- **macOS** (`device_darwin.go`): only `utun`/`utunN` is creatable, so
+  `validateName` refuses anything else before a socket is opened; `IFF_UP` is set
+  through a hand-spelled `struct ifreq`, because `x/sys/unix` exposes only the
+  MTU ifreq for darwin and the standard `syscall` package is what carries
+  `SYS_IOCTL`.
+- **Windows** (`device_windows.go`): Wintun creates the adapter up, so there is
+  nothing to bring up; what is checked is that `wintun.dll` can be loaded at all.
+  The probe uses the same `LOAD_LIBRARY_SEARCH_APPLICATION_DIR|SYSTEM32` flags the
+  library uses, so a missing DLL is `ErrUnavailable` naming `wintun.dll` and
+  `roar-prowl.exe` rather than an opaque load error.
+
+Package-level tests (`tun_test.go`, platform-independent, injecting a fake
+device) cover the configuration rules, buffer contracts, headroom placement,
+version checks, close semantics and event pass-through. Platform tests add the
+name rules, and the privileged device tests (Linux in CI, macOS on a machine
+where the environment allows it) create a real device and assert the kernel's own
+view of it.
+
+---
+
+The Linux implementation has now executed on a real kernel. The full record —
+runner identity, kernel version, every command, every result, and the list of
+checks CI cannot run with the reason for each — is in `docs/validation.md`.
+Summary:
+
+| Check | Where | Result |
 |---|---|---|
-| Go build, Linux amd64 | `GOOS=linux GOARCH=amd64 go build ./...` | pass |
-| Go build, Linux arm64 | `GOOS=linux GOARCH=arm64 go build ./...` | pass |
-| Go build, macOS amd64/arm64, Windows amd64 | `GOOS=… GOARCH=… go build ./...` | pass |
-| Go vet, all five targets | `go vet ./...` per target | pass |
-| Go tests (Windows host) | `go test -count=1 ./...` | pass (4 packages) |
-| Linux test compile | `GOOS=linux GOARCH=amd64 go test -c ./internal/routes/` | pass |
-| Linux arm64 / macOS arm64 test compile | `go test -c` | pass |
-| TypeScript typecheck | `tsc --noEmit -p tsconfig.node.json` and `-p tsconfig.web.json` | pass |
-| TypeScript unit suite | `npx vitest run` | 917 pass, 2 fail (both pre-existing, §7) |
+| Go build, vet, `go test -race ./...` on Linux amd64 | GitHub Actions `linux` job, Ubuntu 26.04.1, kernel 7.0.0-1020-azure | pass |
+| Privileged kernel integration (`Read`/`Add`/`Delete`/`Apply`/`Revert` against the real routing table, as root) | GitHub Actions `kernel` job | `--- PASS: TestLinuxSystemAgainstTheKernel`; asserted no `lookup 29295` rule and no intercept-table route left behind |
+| 18 unprivileged Linux netlink tests, and an assertion that at least 18 ran | GitHub Actions `linux` job | pass |
+| Cross build + vet + test-binary compile: linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | GitHub Actions `cross` jobs | pass |
+| Native build, vet, `go test` on macOS and Windows | GitHub Actions `native` jobs | pass |
+| TypeScript typecheck (unchanged by this work) | this machine | pass |
+| TypeScript unit suite (unchanged by this work) | this machine | 917 pass, 2 fail (both pre-existing, §7) |
+| Dependency pinning: missing file, one-byte alteration, corrupt cache, 404 | this machine, `scripts/prepare-prowl-deps.mjs` | all fail closed; a corrupt cache is re-fetched and re-verified |
+| Signing gate: every branch for win/mac/linux | this machine, `scripts/require-signing.mjs` | release without identity fails; development build marked unsigned; partial notarization refused |
 
-`go test -race` was not run: this Windows toolchain has cgo disabled
-(`-race requires cgo`). Race coverage of the daemon runs in CI on all three
-platforms.
+`go test -race` cannot run on this Windows host (no cgo); that coverage comes
+from the Linux CI job, which runs the whole module under the detector. The
+Windows run of this session was `go build ./...`, `go vet ./...` and
+`go test -race -count=1 -timeout 10m ./...`, all green, with the `internal/tun`
+and `cmd/roar-prowl` suites included; the four other targets were cross-vetted
+and their test binaries compiled. The tunnel kernel test is now part of the
+`kernel` CI job (see `docs/validation.md` §3 for what it asserts, and for the
+fact that the macOS utun test skips in CI because that runner does not run tests
+as root).
 
 ### Validation gaps (explicit)
 
-1. **No privileged Linux run.** This machine has neither Docker nor WSL
-   (`wsl.exe -l -q` reports nothing; no `docker`). The Linux implementation and
-   its 19 tests are compile-checked for amd64 and arm64 but have never executed
-   against a kernel. `TestLinuxSystemAgainstTheKernel` has never run.
-2. **No macOS run.** Darwin builds and vets clean; nothing was executed there.
-3. **No daemon binary.** With no `cmd/` and no `Backend`, `system.start` cannot
-   be exercised end to end; the engine is tested only through a fake backend.
-4. **No integration/e2e/security/packaged runs.** None of the plan's
-   `test:integration`, `test:network`, `test:transparent`, `test:http3`,
-   `test:live-capture`, `test:control-channel`, `test:security`,
-   `test:packaged` scripts exist yet except the pre-existing `test:network`.
-5. **The two failing unit tests** are environmental and pre-existing (§7).
+Items 1 and 2 of the previous version of this list are closed by
+`docs/validation.md` for Linux; macOS and Windows routing still have no
+privileged test, and that is recorded there rather than left implicit.
+
+1. **Privileged macOS and Windows route changes** — no integration test calls
+   `Add`/`Apply` on those platforms yet. Writing it is platform work, not
+   validation.
+2. **Executing linux/arm64 and darwin/amd64 test binaries** — no runner of
+   those architectures; compile-checked only.
+3. **The macOS utun device** — `internal/tun`'s darwin test exists and is
+   compile-checked, but creating a utun needs root and the macOS CI job does not
+   run tests as root, so it skips there. The Linux `/dev/net/tun` device is
+   covered by the `kernel` job.
+4. **No runnable data plane.** `cmd/roar-prowl` now builds, but with no `Backend`
+   `system.start` still answers `E_UNAVAILABLE`; the engine is tested through a
+   fake backend and the tunnel through a fake and a real device, but nothing
+   relays a packet yet.
+5. **No integration/e2e/security/packaged runs.** The plan's `test:integration`,
+   `test:transparent`, `test:http3`, `test:live-capture`, `test:control-channel`,
+   `test:security` and `test:packaged` scripts do not exist.
+6. **The two failing unit tests** are environmental and pre-existing (§7).
 
 ---
 
@@ -279,14 +417,15 @@ platforms.
 Ordered so each item is independently testable and the security posture never
 regresses.
 
-1. **`cmd/roar-prowl`** — `run | install | uninstall | doctor | version`,
-   service/launchd/systemd integration, token provisioning, endpoint placement,
-   signal handling, logging.
-2. **`internal/tun`** — `PacketSource`/`PacketSink` with Wintun (Windows), utun
-   (macOS), `/dev/net/tun` (Linux). The `wintun.dll` distribution/licensing
-   question is an open release gate (§7) and blocks the Windows path.
+1. ~~**`cmd/roar-prowl`**~~ — **done** (§4A.1).
+2. ~~**`internal/tun`**~~ — **done** (§4A.2). The Wintun acquisition and
+   licensing question was decided before this item (§8 item 1,
+   `docs/third-party.md` §1); `npm run prowl:deps` stages the DLL next to the
+   daemon, and the Windows test asserts the fail-closed path when it is absent.
 3. **`internal/netstack`** — gVisor stack, promiscuous/spoofing, TCP and UDP
-   forwarders, original-destination from `ForwarderRequest.ID()`.
+   forwarders, original-destination from `ForwarderRequest.ID()`. This is also
+   where the tunnel's addresses and the reply direction of the device are
+   exercised, because they are the stack's to assign.
 4. **`internal/flow`** — lifecycle, correlation, backpressure, bounded queues,
    drop counters; upstream sockets bound to the pre-existing default-route
    interface.
@@ -326,12 +465,32 @@ regresses.
 
 **Broken or incomplete in this work**
 
-- No `cmd/` and no `Backend`: the daemon cannot be built into a runnable binary
-  and `system.start` has no implementation behind it.
+- No `Backend`: `cmd/roar-prowl` builds and runs, but `system.start` has no data
+  plane behind it and correctly answers `E_UNAVAILABLE`. Nothing relays a packet
+  yet.
 - No TypeScript engine client: `src/shared/prowl.ts` is a contract with no peer
   on the TypeScript side.
-- Windows peer executable path is recorded but not enforced (§4.1).
-- Linux and macOS routing have never executed (§5).
+- Windows peer executable path is recorded but not enforced
+  (`docs/third-party.md` §3 decides the *signing* identities; the daemon's
+  acceptance policy for a signed peer is still open, §8 item 4 — deliberately
+  out of scope until a signed binary exists).
+- macOS and Windows routing have never executed under privilege; Linux has
+  (`docs/validation.md`). The macOS utun test exists but skips in CI because the
+  macOS runner does not run tests as root.
+
+**Known limitations of `internal/tun`** (design decisions, not defects)
+
+- The tunnel is deliberately not addressed and not routed here. The protocol
+  stack assigns addresses and the route manager installs the `/1` splits; a
+  package that wrote an address onto the machine's interface would make the
+  kernel answer for prefixes the daemon is meant to relay.
+- `Write` reports only whether the batch could be handed to the device. Linux
+  returns a byte total, Windows returns a packet count while silently dropping on
+  a full ring, and no platform reports a trustworthy per-packet count, so a
+  fabricated count is not offered. This is the link layer's best-effort
+  contract, documented on the method.
+- `BatchSize` and `File` are not exposed: nothing consumes them yet, and an
+  unused accessor is a promise the package would have to keep.
 
 **Pre-existing failures, not caused by this work**
 
@@ -362,36 +521,67 @@ regresses.
 
 ---
 
-## 8. Release gates (unresolved, not decided here)
+## 8. Release gates
 
-These are conflicts that need a decision above this work. Each blocks release;
-none blocks local development.
+This section previously listed five unresolved conflicts. Two have been decided
+and are no longer gates, and the other three are executed policy with a named
+remaining input. Nothing here is undecided.
 
-1. **`wintun.dll` distribution and licensing** — vendored, downloaded at build
-   time, or replaced. No binary is committed to the repository, including this
-   one. Blocks the Windows TUN path (remaining work item 2).
-2. **WinDivert licensing (LGPL)** — the Windows device-packet source in Phase 4.
-3. **Signing identities** — Windows OV/EV certificate, Apple Developer ID
-   Application and Installer certificates, and the Linux GPG key. Unsigned
-   builds are internal-only.
-4. **Code-signature enforcement for the control channel** — the policy for
-   accepting a peer by signature, not just by path and token (§4.1).
-5. **CI fail-closed policy for third-party sources** — CI must fail if the
-   chosen source for any of the above is unavailable.
+1. **`wintun.dll` distribution and licensing — DECIDED.** Fetch at packaging
+   time, pinned by size and SHA-256, never committed, never re-signed; shipped
+   under the vendor's Prebuilt Binaries License, using only the `wintun.h`
+   Permitted API (verified against the binding's 14 `GetProcAddress` names).
+   Record: `docs/third-party.md` §1. Mechanism:
+   `scripts/prepare-prowl-deps.mjs`, `npm run prowl:deps`.
+2. **WinDivert licensing — DECIDED.** LGPL-3.0 branch taken; unmodified
+   binaries, runtime loaded by name from the install directory, license text and
+   the corresponding-source tarball shipped and offered. The vendor driver's
+   signing certificate expired in 2023 and its local chain does not validate;
+   that is handled by making device capture optional and its load failure
+   explicit, not by shipping a different driver. Record: `docs/third-party.md`
+   §2, including the mitigation.
+3. **Signing identities — DECIDED, policy executed.** One Authenticode identity
+   for the installer, app and `roar-prowl.exe`; macOS Developer ID Application +
+   Installer with notarization and stapling; Linux GPG for the AppImage. The
+   policy is enforced by `scripts/require-signing.mjs`, wired into the `dist`
+   scripts: a `ROAR_RELEASE=1` build without the identity fails; a development
+   build is allowed unsigned and says so. The only external input is the
+   certificate material itself, supplied to CI as secrets. Record:
+   `docs/third-party.md` §3.
+4. **Code-signature enforcement for the control channel — OPEN, and stays open
+   here.** This is the daemon verifying that its peer executable is signed by
+   our identity. It has nothing to check until a signed `roar-prowl.exe` exists
+   in a release (§6 item 13), and changing the peer-acceptance policy is
+   security-critical beyond this instruction's scope. What §4.1 records —
+   path recorded, not enforced — remains accurate.
+5. **CI fail-closed policy for third-party sources — DECIDED and implemented.**
+   Every archive and extracted file is pinned to a size and SHA-256; an
+   unavailable pinned artifact or any mismatch fails the build, with no
+   substitution of a different release and no mirror fallback. Verified on this
+   machine: a 404 fails the run, a corrupted cache is re-fetched and re-verified
+   against the pin, a one-byte alteration of a staged DLL is caught by
+   `--check`. The vendored source offer is pinned the same way.
 
-Nothing in this document should be read as having decided any of these.
+What remains genuinely outside this work: the certificate material for item 3
+must be procured, and the Wintun archive is fetched from `wintun.net`, its only
+supported channel, so that host being down fails the Windows release build
+rather than producing a different artifact.
 
 ---
 
 ## 9. Preserved state
 
-- Branch `main`, working tree on top of `3885fa7`; nothing committed this
-  session. Changed and new files are exactly those listed by
-  `git status` (18 modified, 8 untracked entries, `native/` covering the Go
-  module).
-- `native/` is untracked as a whole and must be committed as source only — no
-  binaries.
-- The plan file and `docs/routing-linux.md` are the design authorities.
-- Outstanding work is §6, open issues §7, gates §8.
-- The next task, when work resumes, is item 1 of §6 (`cmd/roar-prowl`) followed
-  by item 2 (`internal/tun`), unless instructed otherwise.
+- Branch `prowl-ci-linux-validation`, three commits on top of `3885fa7`
+  (daemon source and workflow; the netlink kind-offset test fix; the skip
+  assertion fix). Run `45527224127` is green. The `cmd/roar-prowl`,
+  `internal/tun`, third-party and validation work described here is committed
+  separately on top of those.
+- No binary is tracked — `resources/prowl/` is ignored, and `wintun.dll` is
+  fetched at packaging time and never committed.
+- The unrelated Phase-0 TypeScript changes in `src/` and `tests/` remain in the
+  working tree, untouched by this work.
+- The plan file and `docs/routing-linux.md` are the design authorities;
+  `docs/third-party.md` is the authority for the third-party decisions.
+- Outstanding work is §6, open issues §7, release-gate state §8.
+- The next task, when work resumes, is item 3 of §6 (`internal/netstack`),
+  unless instructed otherwise.

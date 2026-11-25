@@ -23,9 +23,11 @@
     "search:check": "node scripts/prepare-search.mjs --check",
     "embeddings:prepare": "node scripts/prepare-embeddings.mjs",
     "embeddings:check": "node scripts/prepare-embeddings.mjs --check",
-    "dist": "npm run search:prepare && npm run embeddings:prepare && electron-vite build && electron-builder --win",
-    "dist:mac": "npm run search:prepare && npm run embeddings:prepare && electron-vite build && electron-builder --mac",
-    "dist:linux": "npm run search:prepare && npm run embeddings:prepare && electron-vite build && electron-builder --linux",
+    "prowl:deps": "node scripts/prepare-prowl-deps.mjs",
+    "prowl:deps:check": "node scripts/prepare-prowl-deps.mjs --check",
+    "dist": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:deps && node scripts/require-signing.mjs win && electron-vite build && electron-builder --win",
+    "dist:mac": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs mac && electron-vite build && electron-builder --mac",
+    "dist:linux": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs linux && electron-vite build && electron-builder --linux",
     "icon": "electron build/make-icon.cjs"
   },
   "build": {
@@ -75,6 +77,19 @@
         }
       ],
       "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "resources/prowl/win",
+          "to": "prowl",
+          "filter": [
+            "wintun.dll",
+            "WinDivert.dll",
+            "WinDivert64.sys",
+            "*.txt",
+            "*.h"
+          ]
+        }
+      ],
       "files": [
         "!node_modules/onnxruntime-node/bin/napi-v*/{darwin,linux}/**"
       ]

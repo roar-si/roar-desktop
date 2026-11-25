@@ -28,6 +28,10 @@ const securityMaxSidSize = 68
 // operating system's half of the authentication: only SYSTEM, Administrators,
 // and the accounts the installer named may open it, so an unrelated process
 // cannot reach the endpoint even before it fails the token check.
+//
+// A named pipe is its own exclusivity claim: creating the first instance fails
+// while another server owns the name, so a second daemon is refused rather than
+// allowed to shadow the first.
 func Listen(endpoint Endpoint) (Listener, error) {
 	if err := endpoint.validate(); err != nil {
 		return nil, err
@@ -43,6 +47,9 @@ func Listen(endpoint Endpoint) (Listener, error) {
 		OutputBufferSize:   64 << 10,
 	})
 	if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return nil, fmt.Errorf("%w: %s", ErrInstanceHeld, endpoint.Path)
+		}
 		return nil, fmt.Errorf("control: opening %s: %w", endpoint.Path, err)
 	}
 	return &pipeListener{inner: inner, path: endpoint.Path}, nil

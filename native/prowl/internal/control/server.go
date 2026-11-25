@@ -55,7 +55,7 @@ type Server struct {
 	methods  map[string]Method
 	order    []string
 	events   *EventBuffer
-	liveness *Liveness
+	liveness atomic.Pointer[Liveness]
 	logger   *slog.Logger
 
 	mu    sync.Mutex
@@ -104,14 +104,14 @@ func NewServer(tokens *TokenSet, methods []Method, logger *slog.Logger) (*Server
 		return nil, fmt.Errorf("control: the method table does not include %s, so no peer could ever authenticate", MethodHello)
 	}
 	server := &Server{
-		tokens:   tokens,
-		methods:  table,
-		order:    order,
-		events:   NewEventBuffer(),
-		liveness: NewLiveness(DefaultHeartbeatLost, DefaultDegradedGrace),
-		logger:   logger,
-		conns:    make(map[*serverConn]struct{}),
+		tokens:  tokens,
+		methods: table,
+		order:   order,
+		events:  NewEventBuffer(),
+		logger:  logger,
+		conns:   make(map[*serverConn]struct{}),
 	}
+	server.liveness.Store(NewLiveness(DefaultHeartbeatLost, DefaultDegradedGrace))
 	server.methods[MethodEventsSince] = Method{Name: MethodEventsSince, Handle: server.handleEventsSince}
 	return server, nil
 }
@@ -141,7 +141,20 @@ func (s *Server) OnAuthenticated(fn func(peer Peer)) { s.onAuthenticated = fn }
 func (s *Server) OnConnectionClosed(fn func()) { s.onConnectionClosed = fn }
 
 // Liveness exposes the heartbeat monitor so the engine can act on it.
-func (s *Server) Liveness() *Liveness { return s.liveness }
+func (s *Server) Liveness() *Liveness { return s.liveness.Load() }
+
+// SetLiveness replaces the heartbeat monitor. The daemon calls it once, before
+// Serve, so that the engine's watchdog and the server's heartbeat bookkeeping
+// share one monitor: the engine needs a liveness at construction time, which is
+// before the server exists, and two monitors would let the watchdog and the
+// heartbeat disagree about whether the control plane is silent. A nil argument
+// keeps the monitor NewServer installed.
+func (s *Server) SetLiveness(liveness *Liveness) {
+	if liveness == nil {
+		return
+	}
+	s.liveness.Store(liveness)
+}
 
 // EventBuffer exposes the buffer for replay.
 func (s *Server) EventBuffer() *EventBuffer { return s.events }
@@ -516,7 +529,9 @@ func (c *serverConn) run(method Method, params json.RawMessage) (any, *wire.Erro
 	select {
 	case result := <-outcome:
 		if method.Heartbeat {
-			c.owner.liveness.Touch()
+			if liveness := c.owner.Liveness(); liveness != nil {
+				liveness.Touch()
+			}
 		}
 		return result.value, result.err
 	case <-ctx.Done():

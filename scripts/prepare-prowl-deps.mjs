@@ -1,0 +1,332 @@
+#!/usr/bin/env node
+/**
+ * Stages the third-party Windows binaries the daemon loads at runtime.
+ *
+ *   npm run prowl:deps            # download (or reuse) the pinned binaries
+ *   npm run prowl:deps -- --check # validate a staged set only
+ *   npm run prowl:deps -- --force # download again even when it is valid
+ *
+ * Why this exists instead of committing the files: the repository holds source
+ * only, and both of these vendors distribute signed binaries that must not be
+ * re-signed or rebuilt. The decision record (`native/prowl/docs/third-party.md`)
+ * explains the licensing basis; this script is its enforcement. Every archive
+ * is pinned to a version, a size and a SHA-256, every extracted file is pinned
+ * again, and any mismatch exits non-zero. It never falls back to a newer
+ * release: if the vendor's pinned artifact is unavailable, the build fails.
+ *
+ * Prerequisite for Wintun: the Go binding loads `wintun.dll` from the
+ * directory of the executable that uses it, so the staged DLL is copied next to
+ * `roar-prowl.exe` by the installer, not loaded from `resources/`.
+ *
+ * Dependency-free (Node 22+), like `prepare-embeddings.mjs`.
+ */
+
+import { createHash } from 'node:crypto'
+import { createReadStream, createWriteStream } from 'node:fs'
+import { mkdir, readFile, rename, rm, stat, writeFile, copyFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { fileURLToPath } from 'node:url'
+import { inflateRawSync } from 'node:zlib'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const RESOURCES = resolve(HERE, '..', 'resources', 'prowl')
+const CACHE = join(RESOURCES, '.cache')
+const STAGE = join(RESOURCES, 'win')
+
+/**
+ * Wintun. Source is GPL-2.0, but the signed prebuilt DLLs are distributed
+ * under the "Wintun Prebuilt Binaries License", which permits shipping an
+ * unmodified DLL alongside software that uses only the `wintun.h` API. The
+ * daemon uses `golang.zx2c4.com/wintun`, which resolves the exports the header
+ * declares and nothing else. See third-party.md §1.
+ */
+const WINTUN = {
+  name: 'wintun',
+  version: '0.14.1',
+  // The page at wintun.net publishes this hash for the archive.
+  url: 'https://www.wintun.net/builds/wintun-0.14.1.zip',
+  archive: { size: 750_540, sha256: '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51' },
+  files: [
+    // The DLL the daemon and the installer's service use. AMD64 only: the
+    // Windows target is x64.
+    { from: 'wintun/bin/amd64/wintun.dll', to: 'wintun.dll', size: 427_552, sha256: 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce' },
+    // The header the Permitted API is defined by; kept as the licence's
+    // definition of what "the API" means, and for the C-level contract.
+    { from: 'wintun/include/wintun.h', to: 'wintun.h', size: 10_362, sha256: '510a5984fbf73efd21a61ada60edfe05e1a38a77c8c47f6d62e0ab1cdbdd460f' },
+    // The vendor licence text, shipped verbatim.
+    { from: 'wintun/LICENSE.txt', to: 'WINTUN-LICENSE.txt', size: 5_431, sha256: '183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2' }
+  ]
+}
+
+/**
+ * WinDivert. LGPL-3.0 (or GPL-2.0, at the distributor's choice; this project
+ * takes LGPL-3.0). The driver is loaded by the DLL, both unmodified, neither
+ * linked into our executable. See third-party.md §2.
+ */
+const WINDIVERT = {
+  name: 'windivert',
+  version: '2.2.2-A',
+  url: 'https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip',
+  archive: { size: 405_137, sha256: '63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15' },
+  files: [
+    { from: 'WinDivert-2.2.2-A/x64/WinDivert.dll', to: 'WinDivert.dll', size: 47_616, sha256: 'c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2' },
+    { from: 'WinDivert-2.2.2-A/x64/WinDivert64.sys', to: 'WinDivert64.sys', size: 94_144, sha256: '8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2' },
+    { from: 'WinDivert-2.2.2-A/include/windivert.h', to: 'windivert.h', size: 20_041, sha256: '5017a1768c1592fd664c0c2d3d2d30f81fad4ab98d322b1914c6f0a33fcacdf9' },
+    { from: 'WinDivert-2.2.2-A/LICENSE', to: 'WINDIVERT-LICENSE.txt', size: 61_349, sha256: '14a0cb5214d536e4fdae6aa3f5696f981eeda106cd026e9794bba489ee79d628' }
+  ],
+  // LGPLv3 requires a corresponding-source offer. The tarball is downloaded
+  // into the cache (never staged into the installer payload) so the offer can
+  // name an artifact this build has itself verified.
+  sources: [
+    {
+      url: 'https://github.com/basil00/WinDivert/archive/refs/tags/v2.2.2.tar.gz',
+      cache: 'windivert-2.2.2.tar.gz',
+      size: 164_606,
+      sha256: '300c1b14e08652e0f8647bf06e9b212f924af76cb2459bd0f88da481c9b08336'
+    }
+  ]
+}
+
+const PACKAGES = [WINTUN, WINDIVERT]
+const MANIFEST = join(RESOURCES, 'manifest.json')
+
+const args = new Set(process.argv.slice(2))
+const FORCE = args.has('--force')
+const CHECK_ONLY = args.has('--check')
+if (args.has('--help') || args.has('-h')) {
+  console.log('Usage: node scripts/prepare-prowl-deps.mjs [--check] [--force]')
+  process.exit(0)
+}
+for (const arg of args) {
+  if (!['--check', '--force', '--help', '-h'].includes(arg)) {
+    console.error(`[prowl-deps] Unknown argument: ${arg}`)
+    process.exit(1)
+  }
+}
+
+function log(message) {
+  console.log(`[prowl-deps] ${message}`)
+}
+
+function fail(message) {
+  console.error(`[prowl-deps] ${message}`)
+  process.exit(1)
+}
+
+function formatBytes(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${(bytes / 1024).toFixed(0)} kB`
+}
+
+async function sha256File(path) {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(path)) hash.update(chunk)
+  return hash.digest('hex')
+}
+
+/** Whether `path` holds exactly the expected bytes. */
+async function matches(path, expected) {
+  try {
+    const info = await stat(path)
+    return info.size === expected.size && (await sha256File(path)) === expected.sha256
+  } catch {
+    return false
+  }
+}
+
+async function download(url, destination, expected) {
+  if (await matches(destination, expected)) {
+    log(`Using cached ${destination.split(/[\\/]/).pop()} (${formatBytes(expected.size)})`)
+    return
+  }
+  await mkdir(dirname(destination), { recursive: true })
+  log(`Downloading ${url}`)
+  const response = await fetch(url, {
+    redirect: 'follow',
+    headers: { 'User-Agent': 'Roar-build/1.0' },
+    signal: AbortSignal.timeout(10 * 60_000)
+  })
+  if (!response.ok) {
+    fail(`Download failed: ${response.status} ${response.statusText} for ${url}. The pinned artifact must remain available; this build does not substitute a different release.`)
+  }
+  if (!response.body) fail(`Download returned no body for ${url}`)
+  const partial = `${destination}.part`
+  const hash = createHash('sha256')
+  let size = 0
+  await pipeline(
+    Readable.fromWeb(response.body),
+    async function* (source) {
+      for await (const chunk of source) {
+        hash.update(chunk)
+        size += chunk.length
+        yield chunk
+      }
+    },
+    createWriteStream(partial)
+  )
+  const digest = hash.digest('hex')
+  if (size !== expected.size) fail(`Size mismatch for ${url}: expected ${expected.size}, got ${size}`)
+  if (digest !== expected.sha256) fail(`Checksum mismatch for ${url}: expected ${expected.sha256}, got ${digest}`)
+  await rename(partial, destination)
+  log(`Downloaded ${formatBytes(size)} (sha256 ${digest.slice(0, 16)}…)`)
+}
+
+/**
+ * Reads one entry out of a ZIP archive. The archives here are small and use
+ * stored or deflated entries; a full ZIP implementation is unnecessary, and
+ * pulling in a dependency for it would be worse than the twenty lines below.
+ */
+function readZipEntry(archive, entryName) {
+  // Locate the End of Central Directory record.
+  let eocd = -1
+  for (let index = archive.length - 22; index >= Math.max(0, archive.length - 65_557); index--) {
+    if (archive.readUInt32LE(index) === 0x06054b50) {
+      eocd = index
+      break
+    }
+  }
+  if (eocd < 0) throw new Error('the archive has no end-of-central-directory record')
+  const entries = archive.readUInt16LE(eocd + 10)
+  let offset = archive.readUInt32LE(eocd + 16)
+  for (let index = 0; index < entries; index++) {
+    if (archive.readUInt32LE(offset) !== 0x02014b50) throw new Error('a central-directory entry is malformed')
+    const method = archive.readUInt16LE(offset + 10)
+    const compressedSize = archive.readUInt32LE(offset + 20)
+    const uncompressedSize = archive.readUInt32LE(offset + 24)
+    const nameLength = archive.readUInt16LE(offset + 28)
+    const extraLength = archive.readUInt16LE(offset + 30)
+    const commentLength = archive.readUInt16LE(offset + 32)
+    const localOffset = archive.readUInt32LE(offset + 42)
+    const name = archive.toString('utf8', offset + 46, offset + 46 + nameLength)
+    if (name === entryName) {
+      // The local header's name and extra lengths can differ from the central
+      // directory's, so the data offset must be computed from the local header.
+      if (archive.readUInt32LE(localOffset) !== 0x04034b50) throw new Error(`the local header for ${entryName} is malformed`)
+      const localNameLength = archive.readUInt16LE(localOffset + 26)
+      const localExtraLength = archive.readUInt16LE(localOffset + 28)
+      const start = localOffset + 30 + localNameLength + localExtraLength
+      const data = archive.subarray(start, start + compressedSize)
+      if (method === 0) return data
+      if (method === 8) {
+        const inflated = inflateRawSync(data)
+        if (inflated.length !== uncompressedSize) throw new Error(`${entryName} inflated to ${inflated.length} bytes, expected ${uncompressedSize}`)
+        return inflated
+      }
+      throw new Error(`${entryName} uses compression method ${method}, which is not supported`)
+    }
+    offset += 46 + nameLength + extraLength + commentLength
+  }
+  throw new Error(`the archive does not contain ${entryName}`)
+}
+
+/** Every staged file with its expected size and checksum. */
+function stagedFiles() {
+  return PACKAGES.flatMap((pkg) => pkg.files.map((file) => ({ ...file, target: join(STAGE, file.to) })))
+}
+
+/** Every verified source archive in the cache, with the name it is cached under. */
+function sourceFiles() {
+  return PACKAGES.flatMap((pkg) => (pkg.sources ?? []).map((source) => ({ ...source, path: join(CACHE, source.cache) })))
+}
+
+async function check() {
+  let manifest
+  try {
+    manifest = JSON.parse(await readFile(MANIFEST, 'utf8'))
+  } catch {
+    return { ok: false, reason: 'manifest.json is missing or unreadable' }
+  }
+  for (const pkg of PACKAGES) {
+    const recorded = manifest.packages?.[pkg.name]
+    if (recorded?.version !== pkg.version) {
+      return { ok: false, reason: `the manifest records ${pkg.name}@${recorded?.version ?? 'nothing'}, expected ${pkg.version}` }
+    }
+    if (recorded?.archiveSha256 !== pkg.archive.sha256) {
+      return { ok: false, reason: `the manifest's pinned archive for ${pkg.name}@${pkg.version} is not ${pkg.archive.sha256}` }
+    }
+  }
+  for (const file of stagedFiles()) {
+    if (!(await matches(file.target, file))) return { ok: false, reason: `${file.to} is missing or does not match its checksum` }
+  }
+  for (const source of sourceFiles()) {
+    if (!(await matches(source.path, source))) return { ok: false, reason: `${source.cache} is missing or does not match its checksum` }
+  }
+  return { ok: true }
+}
+
+async function main() {
+  const status = await check()
+  if (CHECK_ONLY) {
+    if (!status.ok) fail(`The Windows dependencies are not staged correctly: ${status.reason}. Run npm run prowl:deps.`)
+    log(`The Windows dependencies are staged and verified in ${STAGE}.`)
+    return
+  }
+  if (status.ok && !FORCE) {
+    log(`The Windows dependencies are up to date (${PACKAGES.map((pkg) => `${pkg.name}@${pkg.version}`).join(', ')}).`)
+    return
+  }
+  if (!status.ok) log(`Staging the dependencies: ${status.reason}.`)
+
+  for (const pkg of PACKAGES) {
+    const archivePath = join(CACHE, `${pkg.name}-${pkg.version}.zip`)
+    await download(pkg.url, archivePath, pkg.archive)
+    const archive = await readFile(archivePath)
+    const digest = createHash('sha256').update(archive).digest('hex')
+    if (digest !== pkg.archive.sha256) fail(`The cached archive for ${pkg.name} changed on disk`)
+    // Extract into a staging directory, then swap it in, so a failed run never
+    // leaves a half-written set behind.
+    const staging = join(RESOURCES, `.staging-${pkg.name}`)
+    await rm(staging, { recursive: true, force: true })
+    await mkdir(staging, { recursive: true })
+    for (const file of pkg.files) {
+      const data = readZipEntry(archive, file.from)
+      const hash = createHash('sha256').update(data).digest('hex')
+      if (data.length !== file.size) fail(`${pkg.name}: ${file.from} is ${data.length} bytes, expected ${file.size}`)
+      if (hash !== file.sha256) fail(`${pkg.name}: ${file.from} has sha256 ${hash}, expected ${file.sha256}`)
+      await writeFile(join(staging, file.to), data)
+    }
+    await mkdir(STAGE, { recursive: true })
+    for (const file of pkg.files) await copyFile(join(staging, file.to), join(STAGE, file.to))
+    await rm(staging, { recursive: true, force: true })
+    log(`Staged ${pkg.name}@${pkg.version} (${pkg.files.length} files)`)
+
+    // The LGPL corresponding-source offer names a tarball this build has
+    // verified; it is cached, not added to the installer payload.
+    for (const source of pkg.sources ?? []) {
+      await download(source.url, join(CACHE, source.cache), source)
+      log(`Cached the corresponding source ${source.cache} (${formatBytes(source.size)})`)
+    }
+  }
+
+  await writeFile(
+    MANIFEST,
+    `${JSON.stringify(
+      {
+        note: 'Generated by scripts/prepare-prowl-deps.mjs. Third-party binaries are staged here, never committed. See native/prowl/docs/third-party.md.',
+        packages: Object.fromEntries(
+          PACKAGES.map((pkg) => [
+            pkg.name,
+            {
+              version: pkg.version,
+              url: pkg.url,
+              archiveSize: pkg.archive.size,
+              archiveSha256: pkg.archive.sha256,
+              files: pkg.files.map((file) => ({ name: file.to, size: file.size, sha256: file.sha256 })),
+              sources: (pkg.sources ?? []).map((source) => ({ url: source.url, cachedAs: source.cache, size: source.size, sha256: source.sha256 }))
+            }
+          ])
+        )
+      },
+      null,
+      2
+    )}\n`
+  )
+
+  const verified = await check()
+  if (!verified.ok) fail(`The dependencies did not verify after staging: ${verified.reason}`)
+  const total = stagedFiles().reduce((sum, file) => sum + file.size, 0)
+  log(`Staged ${formatBytes(total)} of third-party binaries in ${STAGE}`)
+}
+
+await main()

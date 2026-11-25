@@ -66,12 +66,11 @@ jobs:
       - name: Test with the race detector
         run: go test -race -count=1 -timeout 10m ./...
 
-      # The netlink encoding tests are linux-only, so a mistake in them cannot
-      # fail on a developer's Windows or macOS machine. Assert that they ran
-      # and that none of them silently skipped. The kernel test is excluded:
-      # this job is unprivileged, so its skip is the expected outcome and the
-      # kernel job is what proves it runs.
-      - name: Assert the Linux netlink tests ran
+      # The Linux-only tests cannot fail on a developer's Windows or macOS
+      # machine, so assert that they ran and that none of them silently skipped.
+      # The privileged tests are excluded: this job is unprivileged, so their
+      # skip is the expected outcome and the kernel job is what proves they run.
+      - name: Assert the Linux netlink and tunnel tests ran
         run: |
           set -o pipefail
           go test -count=1 -v -run '^TestLinux' ./internal/routes/ | tee "$RUNNER_TEMP/netlink.log"
@@ -87,6 +86,23 @@ jobs:
             exit 1
           fi
           echo "$ran Linux netlink tests passed"
+
+          # The tunnel package's unprivileged tests (name rules, the missing
+          # multiplexer, and the buffer contract) run in every Linux job; only
+          # the privileged device test may skip here.
+          go test -count=1 -v ./internal/tun/ | tee "$RUNNER_TEMP/tun.log"
+          tunnel_skips=$(grep -- '--- SKIP' "$RUNNER_TEMP/tun.log" | grep -v 'TestLinuxDeviceAgainstTheKernel' || true)
+          if [ -n "$tunnel_skips" ]; then
+            echo "::error::a tunnel test skipped unexpectedly:"
+            echo "$tunnel_skips"
+            exit 1
+          fi
+          if ! grep -q -- '--- SKIP: TestLinuxDeviceAgainstTheKernel' "$RUNNER_TEMP/tun.log"; then
+            echo "::error::the privileged tunnel test did not skip in the unprivileged job, so this job created a device it should not have"
+            exit 1
+          fi
+          tunnel_ran=$(grep -c -- '--- PASS' "$RUNNER_TEMP/tun.log" || true)
+          echo "$tunnel_ran tunnel tests passed; the privileged device test skipped as expected"
 
   kernel:
     name: linux/amd64 kernel integration (root)
@@ -118,6 +134,9 @@ jobs:
       - name: Build the routes test binary
         run: go test -c -o "$RUNNER_TEMP/routes.test" ./internal/routes/
 
+      - name: Build the tunnel test binary
+        run: go test -c -o "$RUNNER_TEMP/tun.test" ./internal/tun/
+
       - name: Run the kernel integration test as root
         env:
           ROAR_E2E_ALLOW_PRIVILEGED: '1'
@@ -131,33 +150,75 @@ jobs:
             -test.v \
             -test.timeout 5m | tee "$RUNNER_TEMP/kernel.log"
 
-      - name: Upload the kernel test log
+      # The tunnel test creates a real /dev/net/tun device, brings it up, drives
+      # a UDP datagram through the kernel's receive path, and closes it. It needs
+      # the same capability and prints the device names it used, which the
+      # leftover assertion below checks for.
+      - name: Run the tunnel integration test as root
+        env:
+          ROAR_E2E_ALLOW_PRIVILEGED: '1'
+        run: |
+          set -o pipefail
+          sudo env "ROAR_E2E_ALLOW_PRIVILEGED=$ROAR_E2E_ALLOW_PRIVILEGED" \
+            "$RUNNER_TEMP/tun.test" \
+            -test.run '^TestLinuxDeviceAgainstTheKernel$' \
+            -test.v \
+            -test.timeout 2m | tee "$RUNNER_TEMP/tun-kernel.log"
+
+      - name: Upload the kernel test logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kernel-test-log
-          path: ${{ runner.temp }}/kernel.log
+          path: |
+            ${{ runner.temp }}/kernel.log
+            ${{ runner.temp }}/tun-kernel.log
           if-no-files-found: warn
 
       - name: Assert the kernel test ran and passed
         if: always()
         run: |
-          log="$RUNNER_TEMP/kernel.log"
-          if [ ! -s "$log" ]; then
-            echo '::error::the kernel integration test produced no output'
-            exit 1
-          fi
-          if grep -q -- '--- SKIP: TestLinuxSystemAgainstTheKernel' "$log"; then
-            echo '::error::the kernel integration test skipped, so this runner validated nothing; see the log above for the reason'
-            exit 1
-          fi
-          if ! grep -q -- '--- PASS: TestLinuxSystemAgainstTheKernel' "$log"; then
-            echo '::error::the kernel integration test did not report a pass'
-            exit 1
-          fi
-          echo 'the kernel integration test ran against the real routing table and passed'
+          status=0
+          for test in TestLinuxSystemAgainstTheKernel; do
+            log="$RUNNER_TEMP/kernel.log"
+            if [ ! -s "$log" ]; then
+              echo "::error::the kernel integration test produced no output"
+              status=1
+              continue
+            fi
+            if grep -q -- "--- SKIP: $test" "$log"; then
+              echo "::error::$test skipped, so this runner validated nothing; see the log above for the reason"
+              status=1
+              continue
+            fi
+            if ! grep -q -- "--- PASS: $test" "$log"; then
+              echo "::error::$test did not report a pass"
+              status=1
+              continue
+            fi
+            echo "$test ran against the real kernel and passed"
+          done
+          exit $status
 
-      - name: Assert the run left no route or rule behind
+      - name: Assert the tunnel test ran and passed
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/tun-kernel.log"
+          if [ ! -s "$log" ]; then
+            echo '::error::the tunnel integration test produced no output'
+            exit 1
+          fi
+          if grep -q -- '--- SKIP: TestLinuxDeviceAgainstTheKernel' "$log"; then
+            echo '::error::the tunnel integration test skipped, so this runner validated nothing; see the log above for the reason'
+            exit 1
+          fi
+          if ! grep -q -- '--- PASS: TestLinuxDeviceAgainstTheKernel' "$log"; then
+            echo '::error::the tunnel integration test did not report a pass'
+            exit 1
+          fi
+          echo 'the tunnel integration test created a real device, moved a packet through the kernel and passed'
+
+      - name: Assert the run left no route, rule or interface behind
         run: |
           status=0
           echo '--- ip -4 route show table 29295'
@@ -172,6 +233,19 @@ jobs:
             echo '::error::the private table still holds routes after Revert'
             status=1
           fi
+          # The tunnel test's names are derived from its own PID, so a leftover
+          # is any roar- interface the kernel still lists. Close destroys the
+          # interface, and one that survives would blackhole traffic named for
+          # it.
+          echo '--- leftover tunnel interfaces'
+          leftovers=$(ip -o link show | awk -F': ' '$2 ~ /^roar-/ {print $2}')
+          if [ -n "$leftovers" ]; then
+            echo "::error::a tunnel interface outlived Close:"
+            echo "$leftovers"
+            status=1
+          fi
+          echo '--- ip link'
+          ip -o link show
           exit $status
 
   cross:

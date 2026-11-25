@@ -1,0 +1,363 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"roar.app/prowl/internal/control"
+	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/wire"
+)
+
+// serveFixture is a daemon started the same way the service starts it: the real
+// serve function, the real control listener, and a real token file. Nothing here
+// stands in for the daemon's own code, so the test proves the wiring rather than
+// a mock of it.
+type serveFixture struct {
+	config  runConfig
+	token   string
+	cancel  context.CancelFunc
+	done    chan error
+	serving chan struct{}
+}
+
+const (
+	// serveReadyTimeout is how long serve may take to open its endpoint. It is a
+	// wall-clock bound, not a sleep in the happy path: ready is signalled the
+	// moment the listener exists.
+	serveReadyTimeout = 10 * time.Second
+	// serveStopTimeout bounds the shutdown the test asserts is prompt.
+	serveStopTimeout = 10 * time.Second
+	// callTimeout bounds one control call.
+	callTimeout = 5 * time.Second
+)
+
+// startServe builds a configuration the daemon can actually serve from and runs
+// it. The caller owns stopping it through close.
+func startServe(t *testing.T) *serveFixture {
+	t.Helper()
+	stateDir := t.TempDir()
+	endpoint := testEndpoint(t)
+
+	config := runConfig{
+		StateDir:   stateDir,
+		Endpoint:   endpoint,
+		TokenPath:  control.TokenPath(stateDir),
+		CaptureDir: filepath.Join(stateDir, "captures"),
+		LogLevel:   "error",
+		LogFormat:  "text",
+	}
+	applyTestPeer(t, &config)
+	if err := config.validate(); err != nil {
+		t.Fatalf("preparing the daemon's configuration: %v", err)
+	}
+	token := writeTestToken(t, config.TokenPath)
+
+	logger, err := newLogger(io.Discard, config.LogLevel, config.LogFormat)
+	if err != nil {
+		t.Fatalf("building the daemon's logger: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	fixture := &serveFixture{
+		config:  config,
+		token:   token,
+		cancel:  cancel,
+		done:    make(chan error, 1),
+		serving: make(chan struct{}),
+	}
+	ready := func() { close(fixture.serving) }
+	go func() { fixture.done <- serve(ctx, config, logger, ready) }()
+
+	select {
+	case <-fixture.serving:
+	case err := <-fixture.done:
+		cancel()
+		if err == nil {
+			t.Fatal("serve returned before opening its endpoint and reported no error")
+		}
+		t.Fatalf("serve did not start: %v", err)
+	case <-time.After(serveReadyTimeout):
+		cancel()
+		t.Fatal("serve did not open its endpoint in time")
+	}
+	t.Cleanup(fixture.close)
+	return fixture
+}
+
+// close stops the daemon and asserts it stopped cleanly and promptly.
+func (f *serveFixture) close() {
+	f.cancel()
+	select {
+	case err := <-f.done:
+		if err != nil {
+			// The test's cleanup cannot fail the test through t.Fatalf from a
+			// different goroutine, so a shutdown error is reported by panicking
+			// in this goroutine, which is the one testing ran cleanups on.
+			panic("serve returned an error during a clean shutdown: " + err.Error())
+		}
+	case <-time.After(serveStopTimeout):
+		panic("serve did not stop after its context was cancelled")
+	}
+}
+
+// dial opens and authenticates a control connection, the way the app's engine
+// client does.
+func (f *serveFixture) dial(t *testing.T) *control.Client {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	client, err := control.Dial(ctx, f.config.Endpoint)
+	if err != nil {
+		t.Fatalf("dialling the daemon: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	if _, err := client.Hello(ctx, f.token, "test"); err != nil {
+		t.Fatalf("authenticating with the daemon: %v", err)
+	}
+	return client
+}
+
+// call performs one authenticated call and decodes its result.
+func call[T any](t *testing.T, client *control.Client, method string, params any) T {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	var out T
+	if err := client.Call(ctx, method, params, &out); err != nil {
+		t.Fatalf("%s: %v", method, err)
+	}
+	return out
+}
+
+// TestServeAnswersTheHandshake is the contract the app's engine client depends
+// on: the daemon names its protocol, platform and build, and reports the
+// capability list the method table was built from.
+func TestServeAnswersTheHandshake(t *testing.T) {
+	fixture := startServe(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	client, err := control.Dial(ctx, fixture.config.Endpoint)
+	if err != nil {
+		t.Fatalf("dialling the daemon: %v", err)
+	}
+	defer client.Close()
+
+	hello, err := client.Hello(ctx, fixture.token, "test")
+	if err != nil {
+		t.Fatalf("authenticating: %v", err)
+	}
+	if hello.Protocol != wire.ProtocolVersion {
+		t.Fatalf("protocol = %d, want %d", hello.Protocol, wire.ProtocolVersion)
+	}
+	if hello.Version != version {
+		t.Fatalf("version = %q, want %q", hello.Version, version)
+	}
+	// This build has no interception backend, so the handshake must not promise
+	// one. An empty list is the honest answer and the reason system.start is
+	// expected to refuse below.
+	if len(hello.Capabilities) != 0 {
+		t.Fatalf("capabilities = %v, want none in a build with no backend", hello.Capabilities)
+	}
+	if hello.Platform == "" || hello.Arch == "" {
+		t.Fatalf("handshake did not describe this platform: %+v", hello)
+	}
+	if hello.StartedAt <= 0 {
+		t.Fatalf("handshake reported no start time: %+v", hello)
+	}
+}
+
+// TestServeRefusesAnUnauthenticatedCall pins the ordering the server enforces:
+// the handshake is the only method reachable before authentication.
+func TestServeRefusesAnUnauthenticatedCall(t *testing.T) {
+	fixture := startServe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	client, err := control.Dial(ctx, fixture.config.Endpoint)
+	if err != nil {
+		t.Fatalf("dialling the daemon: %v", err)
+	}
+	defer client.Close()
+
+	err = client.Call(ctx, "system.status", nil, nil)
+	var refusal *wire.Error
+	if !errors.As(err, &refusal) {
+		t.Fatalf("unauthenticated call error = %v, want a daemon refusal", err)
+	}
+	if refusal.Code != wire.CodeApplication {
+		t.Fatalf("refusal code = %d, want %d (an application refusal)", refusal.Code, wire.CodeApplication)
+	}
+}
+
+// TestServeRejectsAWrongToken pins that a wrong token is refused before any
+// other method works, so the token is authentication rather than decoration.
+func TestServeRejectsAWrongToken(t *testing.T) {
+	fixture := startServe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	client, err := control.Dial(ctx, fixture.config.Endpoint)
+	if err != nil {
+		t.Fatalf("dialling the daemon: %v", err)
+	}
+	defer client.Close()
+
+	_, err = client.Hello(ctx, strings.Repeat("A", len(fixture.token)), "test")
+	var refusal *wire.Error
+	if !errors.As(err, &refusal) {
+		t.Fatalf("wrong-token handshake error = %v, want a daemon refusal", err)
+	}
+	if refusal.Data == nil || refusal.Data.Code != wire.ErrPipeAuth {
+		t.Fatalf("refusal = %+v, want %s", refusal, wire.ErrPipeAuth)
+	}
+	if err := client.Call(ctx, "system.status", nil, nil); err == nil {
+		t.Fatal("a connection that failed the handshake could call system.status")
+	}
+}
+
+// TestServeReportsIdleAndRefusesToStart is the boundary this increment builds:
+// the channel is complete and honest, and the part that would intercept is
+// absent rather than half-present. Start must refuse with the typed code the
+// control plane turns into a diagnostic, not with a generic failure.
+func TestServeReportsIdleAndRefusesToStart(t *testing.T) {
+	fixture := startServe(t)
+	client := fixture.dial(t)
+
+	status := call[ipc.StatusResult](t, client, "system.status", nil)
+	if status.State != ipc.StateIdle {
+		t.Fatalf("state = %q, want %q", status.State, ipc.StateIdle)
+	}
+	if status.Interface != nil {
+		t.Fatalf("an idle daemon reported an interface: %q", *status.Interface)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	var started ipc.StatusResult
+	err := client.Call(ctx, "system.start", ipc.StartParams{Transparent: true}, &started)
+	var refusal *wire.Error
+	if !errors.As(err, &refusal) {
+		t.Fatalf("system.start error = %v, want a daemon refusal", err)
+	}
+	if refusal.Data == nil || refusal.Data.Code != wire.ErrUnavailable {
+		t.Fatalf("system.start refusal = %+v, want %s", refusal, wire.ErrUnavailable)
+	}
+
+	// A refused start must leave the daemon idle, not half-started.
+	after := call[ipc.StatusResult](t, client, "system.status", nil)
+	if after.State != ipc.StateIdle {
+		t.Fatalf("state after a refused start = %q, want %q", after.State, ipc.StateIdle)
+	}
+}
+
+// TestServeDoctorNamesTheMissingBackend is how the daemon reports its own
+// boundary: doctor fails, and the failing check is the backend rather than
+// something the person cannot act on.
+func TestServeDoctorNamesTheMissingBackend(t *testing.T) {
+	fixture := startServe(t)
+	client := fixture.dial(t)
+
+	report := call[ipc.DoctorResult](t, client, "system.doctor", nil)
+	if report.OK {
+		t.Fatal("doctor reported ok in a build with no interception backend")
+	}
+	backend := checkByID(report.Checks, "backend")
+	if backend == nil {
+		t.Fatalf("doctor has no backend check: %+v", report.Checks)
+	}
+	if backend.Status != checkFailed {
+		t.Fatalf("backend check = %+v, want %s", backend, checkFailed)
+	}
+	if backend.Fix == "" {
+		t.Fatalf("backend check states a failure with no fix: %+v", backend)
+	}
+	if checkByID(report.Checks, "state") == nil {
+		t.Fatalf("doctor did not report the daemon's state: %+v", report.Checks)
+	}
+}
+
+// TestServeRefusesASecondDaemon proves the single-instance guarantee through the
+// function the service actually runs: two daemons cannot both serve one
+// endpoint, so the second reports that rather than sharing it.
+func TestServeRefusesASecondDaemon(t *testing.T) {
+	fixture := startServe(t)
+
+	logger, err := newLogger(io.Discard, "error", "text")
+	if err != nil {
+		t.Fatalf("building a logger: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), serveReadyTimeout)
+	defer cancel()
+	err = serve(ctx, fixture.config, logger, nil)
+	if err == nil {
+		t.Fatal("a second daemon served an endpoint a live daemon already serves")
+	}
+	if !strings.Contains(err.Error(), "already serving") {
+		t.Fatalf("second daemon error = %v, want an already-serving refusal", err)
+	}
+}
+
+// TestServeStopsPromptlyWhenCancelled pins the shutdown the service manager
+// relies on: the first stop request ends Serve, and the teardown restores the
+// machine before the process exits.
+func TestServeStopsPromptlyWhenCancelled(t *testing.T) {
+	stateDir := t.TempDir()
+	config := runConfig{
+		StateDir:   stateDir,
+		Endpoint:   testEndpoint(t),
+		TokenPath:  control.TokenPath(stateDir),
+		CaptureDir: filepath.Join(stateDir, "captures"),
+		LogLevel:   "error",
+		LogFormat:  "text",
+	}
+	applyTestPeer(t, &config)
+	if err := config.validate(); err != nil {
+		t.Fatalf("preparing the daemon's configuration: %v", err)
+	}
+	writeTestToken(t, config.TokenPath)
+
+	logger, err := newLogger(io.Discard, "error", "text")
+	if err != nil {
+		t.Fatalf("building a logger: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var once sync.Once
+	serving := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, config, logger, func() { once.Do(func() { close(serving) }) })
+	}()
+
+	select {
+	case <-serving:
+	case <-time.After(serveReadyTimeout):
+		cancel()
+		t.Fatal("serve did not open its endpoint in time")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned %v after a clean stop, want nil", err)
+		}
+	case <-time.After(serveStopTimeout):
+		t.Fatal("serve did not stop after its context was cancelled")
+	}
+	// The endpoint is released, so a restart in place succeeds. This is the
+	// service manager's restart path.
+	if live, probeErr := endpointIsLive(context.Background(), config.Endpoint); probeErr != nil {
+		t.Fatalf("probing the endpoint after shutdown: %v", probeErr)
+	} else if live {
+		t.Fatal("the endpoint still answers after the daemon stopped")
+	}
+}
+
+// Both the CLI's JSON report and the daemon's RPC result are checked with
+// checkByID, which takes the check slice, so the two paths cannot drift in how
+// they are asserted on.

@@ -12,10 +12,82 @@ import (
 	"syscall"
 )
 
+// instanceLockPath is the file whose exclusive lock says which process owns the
+// endpoint. It sits beside the socket rather than being the socket itself: the
+// kernel drops an advisory lock when the process dies, which is exactly how a
+// crashed daemon stops owning the endpoint, and it does that without the socket
+// having to exist for the question to be answerable.
+func instanceLockPath(socketPath string) string {
+	return socketPath + ".lock"
+}
+
+// claimEndpoint takes the endpoint's exclusive lock and returns the open file
+// that holds it. The lock is released by closing the file, so the caller keeps
+// it for exactly as long as it serves.
+//
+// The sequence is lock-then-inspect-then-remove-then-bind. Locking first is what
+// makes it safe: two daemons racing to start serialize here, and the loser
+// fails with ErrInstanceHeld instead of unlinking the winner's socket. Holding
+// the lock also means the probe in the caller is only an early, friendly
+// refusal — the correctness comes from the lock, not the probe.
+func claimEndpoint(socketPath string) (*os.File, error) {
+	lockPath := instanceLockPath(socketPath)
+	file, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("control: opening %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrInstanceHeld
+		}
+		return nil, fmt.Errorf("control: locking %s: %w", lockPath, err)
+	}
+	// A stale socket is what a killed daemon leaves; its lock was released by the
+	// kernel when it died, so reaching this point with the lock held means no live
+	// process can be using the path.
+	if err := removeStaleSocket(socketPath); err != nil {
+		release(file)
+		return nil, err
+	}
+	return file, nil
+}
+
+// removeStaleSocket deletes a socket left by a dead daemon. A path that is not a
+// socket is left alone: removing it would delete something the daemon does not
+// own, and binding will report the conflict instead.
+func removeStaleSocket(socketPath string) error {
+	info, err := os.Lstat(socketPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("control: inspecting %s: %w", socketPath, err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return nil
+	}
+	if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("control: removing the stale socket %s: %w", socketPath, err)
+	}
+	return nil
+}
+
+// release drops the endpoint lock.
+func release(file *os.File) {
+	// Closing the descriptor releases the lock; the explicit unlock only makes the
+	// order obvious and covers a caller that keeps the descriptor open.
+	_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	file.Close()
+}
+
 // Listen opens the daemon's Unix socket. Its mode and group are the operating
 // system's half of the authentication: root owns the socket and only the
 // install group may connect, so an unrelated account cannot reach the endpoint
 // even before it fails the token check.
+//
+// Listen fails with ErrInstanceHeld when another daemon owns the endpoint. The
+// lock it takes lives until the returned listener is closed.
 func Listen(endpoint Endpoint) (Listener, error) {
 	if err := endpoint.validate(); err != nil {
 		return nil, err
@@ -23,30 +95,31 @@ func Listen(endpoint Endpoint) (Listener, error) {
 	if err := os.MkdirAll(filepath.Dir(endpoint.Path), 0o755); err != nil {
 		return nil, fmt.Errorf("control: creating %s: %w", filepath.Dir(endpoint.Path), err)
 	}
-	// A stale socket from a killed daemon would make Listen fail; removing it
-	// here is safe because the daemon holds the only claim to this path.
-	if info, err := os.Lstat(endpoint.Path); err == nil && info.Mode()&os.ModeSocket != 0 {
-		if err := os.Remove(endpoint.Path); err != nil {
-			return nil, fmt.Errorf("control: removing the stale socket %s: %w", endpoint.Path, err)
-		}
+	claim, err := claimEndpoint(endpoint.Path)
+	if err != nil {
+		return nil, err
 	}
 	inner, err := net.Listen("unix", endpoint.Path)
 	if err != nil {
+		release(claim)
 		return nil, fmt.Errorf("control: opening %s: %w", endpoint.Path, err)
 	}
 	if err := os.Chmod(endpoint.Path, os.FileMode(endpoint.socketMode())); err != nil {
 		inner.Close()
 		os.Remove(endpoint.Path)
+		release(claim)
 		return nil, fmt.Errorf("control: setting the socket mode on %s: %w", endpoint.Path, err)
 	}
-	return &unixListener{inner: inner, path: endpoint.Path, policy: endpoint.Peers}, nil
+	return &unixListener{inner: inner, path: endpoint.Path, policy: endpoint.Peers, claim: claim}, nil
 }
 
-// unixListener wraps a Unix socket listener and reads peer credentials.
+// unixListener wraps a Unix socket listener, holds the endpoint lock and reads
+// peer credentials.
 type unixListener struct {
 	inner  net.Listener
 	path   string
 	policy PeerPolicy
+	claim  *os.File
 }
 
 func (l *unixListener) Accept() (net.Conn, error) { return l.inner.Accept() }
@@ -55,6 +128,10 @@ func (l *unixListener) Addr() string              { return l.path }
 func (l *unixListener) Close() error {
 	err := l.inner.Close()
 	os.Remove(l.path)
+	if l.claim != nil {
+		release(l.claim)
+		l.claim = nil
+	}
 	return err
 }
 
@@ -126,5 +203,3 @@ func DefaultEndpoint() string {
 func TokenPath(stateDir string) string {
 	return filepath.Join(stateDir, "token")
 }
-
-var _ = syscall.Getpid

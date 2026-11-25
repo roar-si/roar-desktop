@@ -20,3 +20,8 @@ resources/searxng/LICENSE
 # Embedding model bundle (built by `npm run embeddings:prepare`)
 resources/embeddings/*
 !resources/embeddings/NOTICE.md
+
+# Third-party Windows binaries for the daemon (built by `npm run prowl:deps`).
+# Never committed: these are the vendors' signed builds, pinned by hash in
+# scripts/prepare-prowl-deps.mjs and described in native/prowl/docs/third-party.md.
+resources/prowl/
