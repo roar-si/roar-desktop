@@ -237,3 +237,30 @@ Section 2's list of what CI cannot run still stands as written; this run closed
 none of its rows. What it changed is the tense of two of them — the Linux TUN
 device and the `internal/tun` suite are now executed by the workflow rather than
 planned to be.
+
+---
+
+## 6. Linux, macOS and Windows, GitHub Actions, 2026-11-25 — the same tree under the race detector everywhere
+
+**Why.** Section 4's `native` jobs ran `go test` without `-race`, on the belief
+recorded in §2 that the Windows runner image has no C toolchain. Run
+`45547534750`'s own log contradicted that (`CC=gcc`, `CGO_ENABLED=1` on the
+Windows image; the Xcode toolchain on macOS), so the workflow was changed to run
+the detector on both native jobs as well as on Linux. This entry is the result.
+
+**Runner.** GitHub Actions run
+[`45548183595`](https://github.com/roar-si/roar-desktop/actions/runs/45548183595),
+branch `prowl-ci-linux-validation`, commit `a2a6260`, same images and versions as
+§4 (Ubuntu 26.04.1, kernel `7.0.0-1020-azure`, `go1.27.4`).
+
+| Job | Changed command | Result |
+|---|---|---|
+| `linux/amd64 build, vet, race tests` | unchanged | **pass** |
+| `linux/amd64 kernel integration (root)` | unchanged | **pass** — both kernel tests passed again |
+| `cross` (four targets) | unchanged | **pass** |
+| `macos-latest build, vet, tests` | `go test -race -count=1 -timeout 10m ./...` | **pass** — every package under the detector on darwin/arm64 |
+| `windows-latest build, vet, tests` | `go test -race -count=1 -timeout 10m ./...` | **pass** — every package under the detector on windows/amd64 |
+
+The race detector now covers the platform files where they execute on all three
+operating systems, not only the Linux job. Two rows of §2 and one of §4 are
+superseded by this result: `-race` on macOS and Windows is no longer a gap.

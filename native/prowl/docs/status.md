@@ -372,7 +372,7 @@ result, and the list of checks CI cannot run with the reason for each — is in
 | Privileged tunnel integration (`/dev/net/tun`, `TUNSETIFF`, MTU read-back, `IFF_UP`, `rx_packets`, `Close` unblocking a read, interface destroyed) | GitHub Actions `kernel` job | `--- PASS: TestLinuxDeviceAgainstTheKernel (0.13s)`; no `roar-` interface left behind |
 | 18 unprivileged Linux netlink tests and 32 unprivileged tunnel tests, each with a no-skip assertion | GitHub Actions `linux` job | pass; the privileged device test skipped there as required |
 | Cross build + vet + test-binary compile: linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | GitHub Actions `cross` jobs | pass |
-| Native build, vet, `go test` on macOS and Windows | GitHub Actions `native` jobs | pass — including `internal/tun` and `cmd/roar-prowl` on darwin |
+| Native build, vet, `go test -race` on macOS and Windows | GitHub Actions `native` jobs | pass — every package under the detector on darwin/arm64 and windows/amd64 |
 | TypeScript typecheck (unchanged by this work) | this machine | pass |
 | TypeScript unit suite (unchanged by this work) | this machine | 917 pass, 2 fail (both pre-existing, §7) |
 | Dependency pinning: missing file, one-byte alteration, corrupt cache, 404 | this machine, `scripts/prepare-prowl-deps.mjs` | all fail closed; a corrupt cache is re-fetched and re-verified |
@@ -384,12 +384,12 @@ closers of the control listener, and a cancelled `Client.Call` that was still
 sent. Both are fixed, with tests that pin them; the three remaining failures were
 tests whose assumptions were Windows-shaped (unlink-on-close, the systemd unit
 name, a hard-coded interface name). The detector also runs on this Windows host
-(cgo is enabled and `gcc` is present) and on both native CI runner images, which
-is why the `native` jobs now use `go test -race`; the Linux CI job additionally
-runs the whole module under it. The tunnel kernel test is part of the `kernel`
-CI job; the macOS utun test still skips there because that runner does not run
-tests as root, which `docs/validation.md` §4 records rather than implying
-coverage it does not have.
+(cgo is enabled and `gcc` is present) and, from run `45548183595`, on both native
+CI runner images, so the platform-specific files are checked by it where they
+execute rather than only on Linux (`docs/validation.md` §6). The tunnel kernel
+test is part of the `kernel` CI job; the macOS utun test still skips there
+because that runner does not run tests as root, which `docs/validation.md` §4
+records rather than implying coverage it does not have.
 
 ### Validation gaps (explicit)
 
