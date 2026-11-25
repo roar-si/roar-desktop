@@ -1,0 +1,600 @@
+// Package ipc defines the payloads Roar's control plane and the prowl daemon
+// exchange. Each type here has a counterpart in src/shared/prowl.ts, and the
+// two are kept in step deliberately: the daemon validates every parameter
+// against these shapes, and the control plane validates every result against
+// the TypeScript schemas, so a field that exists on one side and not the other
+// is a defect rather than a capability.
+//
+// Field names are the wire names. That is why several of them are not Go-style:
+// renaming one would break the contract for an older peer without a protocol
+// version bump, which is exactly the version skew the handshake exists to catch.
+package ipc
+
+import "encoding/json"
+
+/* ───────────── Enumerations ───────────── */
+
+// Capability names an interception power the daemon actually has. A capability
+// that is absent is a boundary the UI reports, never one it hides.
+const (
+	CapTun       = "tun"
+	CapRoutes    = "routes"
+	CapNetstack  = "netstack"
+	CapTLS       = "tls"
+	CapHTTP1     = "http1"
+	CapHTTP2     = "http2"
+	CapHTTP3     = "http3"
+	CapDNS       = "dns"
+	CapUDP       = "udp"
+	CapCapture   = "capture"
+	CapProcesses = "processes"
+	CapNetmon    = "netmon"
+	CapProxy     = "proxy"
+	CapTrust     = "trust"
+)
+
+// EngineState is the daemon's own lifecycle position.
+const (
+	StateIdle     = "idle"
+	StateStarting = "starting"
+	StateRunning  = "running"
+	StateDegraded = "degraded"
+	StateStopping = "stopping"
+	StateFailed   = "failed"
+)
+
+// FlowSource is how traffic reached the daemon.
+const (
+	SourceTransparent = "transparent"
+	SourceProxy       = "proxy"
+	SourceDevice      = "device"
+)
+
+// Inspection is how much of a flow the daemon can actually see.
+const (
+	InspectionDecrypted    = "decrypted"
+	InspectionMetadataOnly = "metadata-only"
+	InspectionPassthrough  = "passthrough"
+)
+
+// Protocol names what the flow turned out to be.
+const (
+	ProtoHTTP1     = "http/1.1"
+	ProtoHTTP2     = "http/2"
+	ProtoHTTP3     = "http/3"
+	ProtoWebSocket = "websocket"
+	ProtoSSE       = "sse"
+	ProtoTCP       = "tcp"
+	ProtoUDP       = "udp"
+	ProtoDNS       = "dns"
+	ProtoICMP      = "icmp"
+)
+
+// Transport is the layer-4 carrier.
+const (
+	TransportTCP  = "tcp"
+	TransportUDP  = "udp"
+	TransportQUIC = "quic"
+	TransportICMP = "icmp"
+)
+
+// ProcessSource names how a process was attributed, or that it was not.
+const (
+	ProcessIPHelper     = "ip-helper"
+	ProcessETW          = "etw"
+	ProcessLibproc      = "libproc"
+	ProcessProcfs       = "procfs"
+	ProcessEBPF         = "ebpf"
+	ProcessUnattributed = "unresolved"
+)
+
+// ProcessStatus says whether attribution completed before the daemon had to
+// report the flow. A flow is reported either way; an unresolved one is retried
+// once before it closes rather than disappearing.
+const (
+	StatusResolved   = "resolved"
+	StatusUnresolved = "unresolved"
+)
+
+// DiagnosticLevel is how loudly a diagnostic reads in the UI.
+const (
+	LevelInfo    = "info"
+	LevelWarning = "warning"
+	LevelError   = "error"
+)
+
+/* ───────────── Handshake ───────────── */
+
+// HelloParams is the first request an authenticated peer sends.
+type HelloParams struct {
+	Protocol      int    `json:"protocol"`
+	ClientVersion string `json:"clientVersion"`
+	Token         string `json:"token"`
+}
+
+// Privilege describes the account the daemon runs as.
+type Privilege struct {
+	Elevated bool   `json:"elevated"`
+	User     string `json:"user"`
+}
+
+// HelloResult tells the control plane what it is talking to before it asks for
+// anything. A protocol mismatch is answered as an error, so a result is always
+// a peer this build can work with.
+type HelloResult struct {
+	Protocol     int       `json:"protocol"`
+	Version      string    `json:"version"`
+	Platform     string    `json:"platform"`
+	Arch         string    `json:"arch"`
+	Host         string    `json:"host"`
+	Capabilities []string  `json:"capabilities"`
+	Privilege    Privilege `json:"privilege"`
+	Executable   string    `json:"executable"`
+	StartedAt    int64     `json:"startedAt"`
+}
+
+/* ───────────── Status ───────────── */
+
+// Route is one route the daemon installed through the TUN.
+type Route struct {
+	Network string `json:"network"`
+	Via     string `json:"via"`
+	Metric  *int   `json:"metric,omitempty"`
+}
+
+// ByteCounts is the TUN's traffic since the daemon started.
+type ByteCounts struct {
+	In  int64 `json:"in"`
+	Out int64 `json:"out"`
+}
+
+// DropCounts says where packets were discarded under load. A nonzero count is a
+// performance boundary the UI shows rather than a silent loss.
+type DropCounts struct {
+	Tun   int64 `json:"tun"`
+	Queue int64 `json:"queue"`
+}
+
+// CAInfo is the authority the daemon currently holds a fingerprint for.
+type CAInfo struct {
+	Fingerprint string `json:"fingerprint"`
+	ExpiresAt   int64  `json:"expiresAt"`
+}
+
+// Heartbeat is how long the control plane has been silent, and whether the
+// daemon has already decided the channel is lost.
+type Heartbeat struct {
+	LastAt *int64 `json:"lastAt"`
+	Lost   bool   `json:"lost"`
+}
+
+// StatusResult is the whole of what the daemon is doing right now.
+type StatusResult struct {
+	State           string     `json:"state"`
+	Interface       *string    `json:"interface,omitempty"`
+	Addresses       []string   `json:"addresses"`
+	Routes          []Route    `json:"routes"`
+	BypassInterface *string    `json:"bypassInterface,omitempty"`
+	Resolvers       []string   `json:"resolvers"`
+	Flows           int64      `json:"flows"`
+	Bytes           ByteCounts `json:"bytes"`
+	Drops           DropCounts `json:"drops"`
+	CA              *CAInfo    `json:"ca,omitempty"`
+	Diagnostics     []string   `json:"diagnostics"`
+	Heartbeat       Heartbeat  `json:"heartbeat"`
+}
+
+/* ───────────── Certificate leaves ───────────── */
+
+// LeafRequest asks the control plane's authority for one host's leaf.
+type LeafRequest struct {
+	Host    string   `json:"host"`
+	Address string   `json:"address,omitempty"`
+	ALPN    []string `json:"alpn,omitempty"`
+}
+
+// LeafResult is a signed leaf plus the key it was signed with. One stable key
+// is shared by every Roar leaf so a single SPKI pin covers all of them.
+type LeafResult struct {
+	Certificate string `json:"certificate"`
+	Key         string `json:"key"`
+	SPKI        string `json:"spki"`
+	ExpiresAt   int64  `json:"expiresAt"`
+	Serial      string `json:"serial"`
+}
+
+/* ───────────── Rules ───────────── */
+
+// HeaderMatch narrows a rule to one header.
+type HeaderMatch struct {
+	Name  string `json:"name"`
+	Value string `json:"value,omitempty"`
+}
+
+// RuleMatch is the compiled predicate a rule runs.
+type RuleMatch struct {
+	Methods      []string     `json:"methods"`
+	URL          string       `json:"url,omitempty"`
+	Hosts        []string     `json:"hosts"`
+	Header       *HeaderMatch `json:"header,omitempty"`
+	Status       []int        `json:"status"`
+	BodyContains string       `json:"bodyContains,omitempty"`
+	Protocols    []string     `json:"protocols"`
+}
+
+// RuleAction is one compiled step a rule takes.
+type RuleAction struct {
+	Type     string            `json:"type"`
+	Name     string            `json:"name,omitempty"`
+	Value    string            `json:"value,omitempty"`
+	URL      string            `json:"url,omitempty"`
+	To       string            `json:"to,omitempty"`
+	Status   *int              `json:"status,omitempty"`
+	Headers  map[string]string `json:"headers,omitempty"`
+	Body     string            `json:"body,omitempty"`
+	MimeType string            `json:"mimeType,omitempty"`
+	MS       *int              `json:"ms,omitempty"`
+	Reason   string            `json:"reason,omitempty"`
+}
+
+// Rule is one rule in the snapshot the daemon runs.
+type Rule struct {
+	ID      string       `json:"id"`
+	Name    string       `json:"name"`
+	Order   int          `json:"order"`
+	Stage   string       `json:"stage"`
+	Match   RuleMatch    `json:"match"`
+	Actions []RuleAction `json:"actions"`
+	Stop    bool         `json:"stop"`
+}
+
+// RulesUpdateParams replaces the daemon's whole rule set atomically. A version
+// older than the one already installed is refused so a reconnecting control
+// plane cannot roll the engine back.
+type RulesUpdateParams struct {
+	Version int    `json:"version"`
+	Rules   []Rule `json:"rules"`
+}
+
+// RulesUpdateResult reports what the daemon installed.
+type RulesUpdateResult struct {
+	Version  int `json:"version"`
+	Accepted int `json:"accepted"`
+}
+
+/* ───────────── Flows ───────────── */
+
+// Endpoint is one side of a flow's 5-tuple.
+type Endpoint struct {
+	Address string `json:"address"`
+	Port    int    `json:"port"`
+}
+
+// ProcessInfo is a flow's owning process. Status is separate from Source so an
+// unresolved flow still says which mechanism was tried.
+type ProcessInfo struct {
+	PID    int    `json:"pid"`
+	Name   string `json:"name"`
+	Path   string `json:"path,omitempty"`
+	User   string `json:"user,omitempty"`
+	Source string `json:"source"`
+	Status string `json:"status"`
+}
+
+// QUICInfo carries the connection facts a QUIC flow exposes without decryption.
+type QUICInfo struct {
+	Version        string `json:"version"`
+	DCID           string `json:"dcid"`
+	SCID           string `json:"scid"`
+	ALPN           string `json:"alpn"`
+	ZeroRTT        bool   `json:"zeroRtt"`
+	Migrated       bool   `json:"migrated"`
+	MigrationCount int    `json:"migrationCount"`
+	ConnectionID   string `json:"connectionId"`
+}
+
+// DNSInfo carries a DNS exchange's question and answer summary.
+type DNSInfo struct {
+	QName      string   `json:"qname"`
+	QType      string   `json:"qtype"`
+	RCode      string   `json:"rcode"`
+	Answers    []string `json:"answers"`
+	DoH        bool     `json:"doh"`
+	ECHPresent bool     `json:"echPresent"`
+}
+
+// FlowStart is a flow as the daemon first reports it. The control plane assigns
+// the final id, keeps the history and masks values; the daemon names the flow
+// so later updates and breakpoints address the same one.
+type FlowStart struct {
+	ID         string       `json:"id"`
+	Source     string       `json:"source"`
+	Protocol   string       `json:"protocol"`
+	Transport  string       `json:"transport"`
+	Scheme     string       `json:"scheme"`
+	Method     string       `json:"method"`
+	URL        string       `json:"url"`
+	Host       string       `json:"host"`
+	Port       int          `json:"port"`
+	Client     Endpoint     `json:"client"`
+	Server     Endpoint     `json:"server"`
+	StartedAt  int64        `json:"startedAt"`
+	Inspection string       `json:"inspection"`
+	Process    *ProcessInfo `json:"process,omitempty"`
+	QUIC       *QUICInfo    `json:"quic,omitempty"`
+	DNS        *DNSInfo     `json:"dns,omitempty"`
+}
+
+// Header is one header field, in order and with duplicates preserved.
+type Header struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// TLSInfo is what the daemon learned from the handshake it terminated and the
+// one it opened upstream.
+type TLSInfo struct {
+	Version           *string `json:"version,omitempty"`
+	Cipher            *string `json:"cipher,omitempty"`
+	ALPN              *string `json:"alpn,omitempty"`
+	UpstreamProtocol  *string `json:"upstreamProtocol,omitempty"`
+	UpstreamReused    bool    `json:"upstreamReused"`
+	UpstreamSubject   *string `json:"upstreamSubject,omitempty"`
+	VerificationError *string `json:"verificationError,omitempty"`
+}
+
+// RuleTraceEntry is one rule's verdict, kept so the UI can explain a flow
+// rather than only show its result.
+type RuleTraceEntry struct {
+	RuleID  string   `json:"ruleId"`
+	Name    string   `json:"name"`
+	Matched bool     `json:"matched"`
+	Reasons []string `json:"reasons"`
+	Actions []string `json:"actions"`
+}
+
+// BodyChunk is a bounded copy of a request or response body. Bodies never
+// travel by reference: the daemon has no path parameter to name one.
+type BodyChunk struct {
+	Data      string `json:"data"`
+	Encoding  string `json:"encoding"`
+	Size      int64  `json:"size"`
+	Truncated bool   `json:"truncated"`
+}
+
+// Bodies is the pair kept for one flow.
+type Bodies struct {
+	Request  *BodyChunk `json:"request,omitempty"`
+	Response *BodyChunk `json:"response,omitempty"`
+}
+
+// FlowFinish is the rest of a flow.
+type FlowFinish struct {
+	ID                string           `json:"id"`
+	EndedAt           int64            `json:"endedAt"`
+	Status            *int             `json:"status,omitempty"`
+	StatusText        *string          `json:"statusText,omitempty"`
+	RequestHeaders    []Header         `json:"requestHeaders"`
+	ResponseHeaders   []Header         `json:"responseHeaders"`
+	RequestBytes      int64            `json:"requestBytes"`
+	ResponseBytes     int64            `json:"responseBytes"`
+	MimeType          *string          `json:"mimeType,omitempty"`
+	TLS               *TLSInfo         `json:"tls,omitempty"`
+	Server            *Endpoint        `json:"server,omitempty"`
+	UpstreamLocalPort *int             `json:"upstreamLocalPort,omitempty"`
+	Rules             []string         `json:"rules"`
+	RuleTrace         []RuleTraceEntry `json:"ruleTrace"`
+	Error             *string          `json:"error,omitempty"`
+	Mocked            bool             `json:"mocked"`
+	WebSocket         bool             `json:"websocket"`
+	SSE               bool             `json:"sse"`
+	Rewritten         bool             `json:"rewritten"`
+	Bodies            Bodies           `json:"bodies"`
+}
+
+/* ───────────── Events ───────────── */
+
+// Event is the discriminated union the daemon pushes. Only the fields relevant
+// to Type are set; the control plane validates them against prowlEventSchema.
+type Event struct {
+	Type    string        `json:"type"`
+	Seq     int64         `json:"seq"`
+	Flow    *FlowStart    `json:"flow,omitempty"`
+	Finish  *FlowFinish   `json:"-"`
+	ID      string        `json:"id,omitempty"`
+	Process *ProcessInfo  `json:"process,omitempty"`
+	Status  *StatusResult `json:"status,omitempty"`
+	Level   string        `json:"level,omitempty"`
+	Message string        `json:"message,omitempty"`
+	Reason  string        `json:"reason,omitempty"`
+	Stage   string        `json:"stage,omitempty"`
+	State   string        `json:"state,omitempty"`
+	Path    *string       `json:"path,omitempty"`
+}
+
+// MarshalJSON folds the finish payload into the wire's single `flow` field for
+// flow-finished events, so one struct serves both event shapes without the
+// control plane seeing a field its schema does not declare.
+func (e Event) MarshalJSON() ([]byte, error) {
+	type alias struct {
+		Type    string        `json:"type"`
+		Seq     int64         `json:"seq"`
+		Flow    any           `json:"flow,omitempty"`
+		ID      string        `json:"id,omitempty"`
+		Process *ProcessInfo  `json:"process,omitempty"`
+		Status  *StatusResult `json:"status,omitempty"`
+		Level   string        `json:"level,omitempty"`
+		Message string        `json:"message,omitempty"`
+		Reason  string        `json:"reason,omitempty"`
+		Stage   string        `json:"stage,omitempty"`
+		State   string        `json:"state,omitempty"`
+		Path    *string       `json:"path,omitempty"`
+	}
+	out := alias{
+		Type:    e.Type,
+		Seq:     e.Seq,
+		ID:      e.ID,
+		Process: e.Process,
+		Status:  e.Status,
+		Level:   e.Level,
+		Message: e.Message,
+		Reason:  e.Reason,
+		Stage:   e.Stage,
+		State:   e.State,
+		Path:    e.Path,
+	}
+	if e.Type == EventFlowFinished && e.Finish != nil {
+		out.Flow = e.Finish
+	} else if e.Flow != nil {
+		out.Flow = e.Flow
+	}
+	return json.Marshal(out)
+}
+
+// Event type names, matching the TypeScript discriminated union's `type`.
+const (
+	EventFlowStarted    = "flow-started"
+	EventFlowFinished   = "flow-finished"
+	EventFlowUpdated    = "flow-updated"
+	EventState          = "state"
+	EventDiagnostic     = "diagnostic"
+	EventRoutesChanged  = "routes-changed"
+	EventNetworkChanged = "network-changed"
+	EventBreakpoint     = "breakpoint"
+	EventCapture        = "capture"
+)
+
+/* ───────────── Event replay ───────────── */
+
+// EventsSinceParams asks for everything after the last sequence number the
+// control plane saw. Zero means everything still buffered.
+type EventsSinceParams struct {
+	Seq int64 `json:"seq"`
+}
+
+// EventsSinceResult is a replay. Truncated means the requested sequence had
+// already fallen out of the buffer, so the control plane must treat the gap as
+// incomplete rather than pretending it saw everything.
+type EventsSinceResult struct {
+	Events    []json.RawMessage `json:"events"`
+	Oldest    int64             `json:"oldest"`
+	Latest    int64             `json:"latest"`
+	Truncated bool              `json:"truncated"`
+}
+
+/* ───────────── Start / trust / breakpoints ───────────── */
+
+// StartParams turns on interception. Every field has a meaning the person chose
+// in Settings; none of them is inferred here.
+type StartParams struct {
+	Transparent bool    `json:"transparent"`
+	Capture     bool    `json:"capture"`
+	CaptureLan  bool    `json:"captureLan"`
+	CaptureDir  *string `json:"captureDir,omitempty"`
+	QUIC        bool    `json:"quic"`
+	DNS         bool    `json:"dns"`
+	BodyLimit   int     `json:"bodyLimit"`
+}
+
+// TrustParams installs or removes the authority in the OS trust store. The
+// daemon never generates a CA; it only places the one it is given.
+type TrustParams struct {
+	Certificate string `json:"certificate"`
+	Remove      bool   `json:"remove"`
+}
+
+// TrustResult reports where the authority ended up.
+type TrustResult struct {
+	Installed   bool   `json:"installed"`
+	Store       string `json:"store"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+// BreakpointResumeParams releases a held exchange with whatever the person or
+// the agent decided.
+type BreakpointResumeParams struct {
+	ID      string          `json:"id"`
+	Stage   string          `json:"stage"`
+	Headers []Header        `json:"headers,omitempty"`
+	Body    *string         `json:"body,omitempty"`
+	Mock    *BreakpointMock `json:"mock,omitempty"`
+	Abort   bool            `json:"abort"`
+}
+
+// BreakpointMock answers a held exchange instead of forwarding it.
+type BreakpointMock struct {
+	Status  int               `json:"status"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    *string           `json:"body,omitempty"`
+}
+
+// BreakpointInfo is a flow currently held at a breakpoint.
+type BreakpointInfo struct {
+	ID    string `json:"id"`
+	Stage string `json:"stage"`
+	Since int64  `json:"since"`
+}
+
+// BreakpointsResult lists what is held.
+type BreakpointsResult struct {
+	Breakpoints []BreakpointInfo `json:"breakpoints"`
+}
+
+/* ───────────── Capture ───────────── */
+
+// CaptureInfo describes one capture file the daemon wrote.
+type CaptureInfo struct {
+	ID        string `json:"id"`
+	Path      string `json:"path"`
+	StartedAt int64  `json:"startedAt"`
+	EndedAt   *int64 `json:"endedAt,omitempty"`
+	Bytes     int64  `json:"bytes"`
+	Packets   int64  `json:"packets"`
+	Drops     int64  `json:"drops"`
+	Active    bool   `json:"active"`
+}
+
+// CapturesResult lists captures, newest first.
+type CapturesResult struct {
+	Captures []CaptureInfo `json:"captures"`
+}
+
+/* ───────────── Processes ───────────── */
+
+// ProcessEntry is one process the daemon can attribute traffic to.
+type ProcessEntry struct {
+	PID    int    `json:"pid"`
+	Name   string `json:"name"`
+	Path   string `json:"path,omitempty"`
+	User   string `json:"user,omitempty"`
+	Source string `json:"source"`
+}
+
+// ProcessesResult lists processes the daemon currently knows about.
+type ProcessesResult struct {
+	Processes []ProcessEntry `json:"processes"`
+}
+
+/* ───────────── Doctor ───────────── */
+
+// DoctorCheck is one self-check the daemon ran, and what it found.
+type DoctorCheck struct {
+	ID      string `json:"id"`
+	Status  string `json:"status"` // ok | warning | failed
+	Message string `json:"message"`
+	Fix     string `json:"fix,omitempty"`
+}
+
+// DoctorResult is the daemon's own health report, with a fix for anything
+// broken so a person can act on it rather than only learn about it.
+type DoctorResult struct {
+	OK     bool          `json:"ok"`
+	Checks []DoctorCheck `json:"checks"`
+}
+
+// Doctor check statuses.
+const (
+	CheckOK      = "ok"
+	CheckWarning = "warning"
+	CheckFailed  = "failed"
+)

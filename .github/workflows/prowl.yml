@@ -1,0 +1,225 @@
+name: prowl
+
+# Validation for the privileged daemon in native/prowl. It builds and tests the
+# Go module on a real Linux runner, runs the kernel integration test in
+# internal/routes as root (a cross build is not runtime validation), compiles
+# every package and its test binaries for the other supported targets, and runs
+# the platform readers on macOS and Windows.
+#
+# The TypeScript side of the product is not covered here; this workflow is
+# scoped to the daemon.
+
+on:
+  push:
+    branches-ignore:
+      - main
+    paths:
+      - native/prowl/**
+      - .github/workflows/prowl.yml
+  pull_request:
+    paths:
+      - native/prowl/**
+      - .github/workflows/prowl.yml
+  workflow_dispatch:
+
+# A toolchain other than the one go.mod requires must fail the build rather
+# than silently downloading a different Go release.
+env:
+  GOTOOLCHAIN: local
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: native/prowl
+
+jobs:
+  linux:
+    name: linux/amd64 build, vet, race tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Record the runner
+        run: |
+          uname -a
+          cat /etc/os-release
+          go version
+          go env GOOS GOARCH CGO_ENABLED
+
+      - name: Verify the module graph
+        run: go mod verify
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with the race detector
+        run: go test -race -count=1 -timeout 10m ./...
+
+  kernel:
+    name: linux/amd64 kernel integration (root)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Record the runner, kernel and starting routing state
+        run: |
+          uname -a
+          cat /etc/os-release
+          go version
+          id
+          echo '--- ip -4 route'
+          ip -4 route show
+          echo '--- ip -6 route'
+          ip -6 route show || true
+          echo '--- ip rule'
+          ip rule show
+          echo '--- ip -6 rule'
+          ip -6 rule show || true
+
+      - name: Build the routes test binary
+        run: go test -c -o "$RUNNER_TEMP/routes.test" ./internal/routes/
+
+      - name: Run the kernel integration test as root
+        env:
+          ROAR_E2E_ALLOW_PRIVILEGED: '1'
+        run: |
+          set -o pipefail
+          # sudo does not pass the environment through by default, and the test
+          # refuses to touch the routing table without this flag.
+          sudo env "ROAR_E2E_ALLOW_PRIVILEGED=$ROAR_E2E_ALLOW_PRIVILEGED" \
+            "$RUNNER_TEMP/routes.test" \
+            -test.run '^TestLinuxSystemAgainstTheKernel$' \
+            -test.v \
+            -test.timeout 5m | tee "$RUNNER_TEMP/kernel.log"
+
+      - name: Upload the kernel test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-test-log
+          path: ${{ runner.temp }}/kernel.log
+          if-no-files-found: warn
+
+      - name: Assert the kernel test ran and passed
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/kernel.log"
+          if [ ! -s "$log" ]; then
+            echo '::error::the kernel integration test produced no output'
+            exit 1
+          fi
+          if grep -q -- '--- SKIP: TestLinuxSystemAgainstTheKernel' "$log"; then
+            echo '::error::the kernel integration test skipped, so this runner validated nothing; see the log above for the reason'
+            exit 1
+          fi
+          if ! grep -q -- '--- PASS: TestLinuxSystemAgainstTheKernel' "$log"; then
+            echo '::error::the kernel integration test did not report a pass'
+            exit 1
+          fi
+          echo 'the kernel integration test ran against the real routing table and passed'
+
+      - name: Assert the run left no route or rule behind
+        run: |
+          status=0
+          echo '--- ip -4 route show table 29295'
+          ip -4 route show table 29295 || true
+          echo '--- ip -4 rule show'
+          ip -4 rule show
+          if ip -4 rule show | grep -q 'lookup 29295'; then
+            echo '::error::the interception rule outlived Revert'
+            status=1
+          fi
+          if [ -n "$(ip -4 route show table 29295 || true)" ]; then
+            echo '::error::the private table still holds routes after Revert'
+            status=1
+          fi
+          exit $status
+
+  cross:
+    name: cross build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # Compiling the test binaries proves the platform-specific test files
+      # type-check for a target this job cannot execute.
+      - name: Compile the test binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/tests"
+          go test -c -o "$RUNNER_TEMP/tests/" ./...
+          ls -l "$RUNNER_TEMP/tests"
+
+  native:
+    name: ${{ matrix.os }} build, vet, tests
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Record the runner
+        shell: bash
+        run: |
+          go version
+          go env GOOS GOARCH
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 -timeout 10m ./...
