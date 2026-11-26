@@ -1,7 +1,7 @@
 # Status: Roar native network environment
 
-As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 3
-work (`internal/netstack`) committed on top of the Phase 1 foundation.
+As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 4
+work (`internal/flow`) committed on top of the Phase 1 foundation.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -28,18 +28,18 @@ Companion documents:
 The plan has eight phases. Phase 0 is complete. Phase 1 is well underway: the
 Go daemon's foundation (authenticated control channel, lifecycle engine, IPC
 contract, routing policy and its three platform implementations), the privileged
-entry point and tunnel device (`cmd/roar-prowl`, `internal/tun`), and — as of
-this session — the data plane's protocol stack (`internal/netstack`), which
-turns the tunnel's packets into intercepted TCP connections and UDP sessions.
-What is still missing from Phase 1 is the flow layer that consumes the
-netstack's output (`internal/flow`, `internal/procattr`) and the `Backend`
-implementation that ties them together. Phases 2 through 7 are not started. No
-TypeScript module connects to the daemon yet.
+entry point and tunnel device (`cmd/roar-prowl`, `internal/tun`), the data
+plane's protocol stack (`internal/netstack`), and — as of this session — the
+flow layer that consumes the netstack's output (`internal/flow`), which tracks
+every relayed flow, bounds the relays, and dials upstream sockets out of the
+tunnel's own path. What is still missing from Phase 1 is the `Backend`
+implementation that ties the layers together and `internal/procattr`. Phases 2
+through 7 are not started. No TypeScript module connects to the daemon yet.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
-| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun` and `internal/netstack` are done (§4); flow, procattr and the `Backend` remain (§6) |
+| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack` and `internal/flow` are done (§4); the `Backend` and procattr remain (§6) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | Not started |
 | 3 | QUIC/HTTP-3, DNS, UDP | Not started |
 | 4 | Live capture and visibility | Not started |
@@ -51,9 +51,10 @@ TypeScript module connects to the daemon yet.
 
 ## 2. What `native/prowl` contains
 
-78 Go files (~10,600 lines, of which `internal/netstack` is 792 source + 994
-test lines), module `roar.app/prowl` (Go 1.27.4), own `go.mod` and `go.sum`,
-source in-repo, no committed binaries.
+96 Go files (64 source at ~11,100 lines, 32 test files at ~7,650 lines, of
+which `internal/flow` is 1,014 source + 1,351 test lines), module
+`roar.app/prowl` (Go 1.27.4), own `go.mod` and `go.sum`, source in-repo, no
+committed binaries.
 
 ```
 native/prowl/
@@ -75,6 +76,11 @@ native/prowl/
                        promiscuous mode and spoofing, TCP and UDP forwarders,
                        original-destination extraction, the tunnel's addresses
                        and the device's reply direction
+  internal/flow/       the relay layer: bounded flow table keyed by 5-tuples,
+                       the TCP relay with half-close and idle timeout, bounded
+                       datagram queues with drop counters, the 5 s/64 KiB peek,
+                       and upstream sockets bound to the machine's own
+                       default-route interface
 ```
 
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
@@ -85,23 +91,24 @@ release signing gate, §8), and the `build.win.extraResources` wiring in
 
 Dependencies declared in `go.mod`: `golang.zx2c4.com/wireguard` (the TUN
 abstraction), `golang.org/x/sys` and `gvisor.dev/gvisor` are direct, since
-`internal/tun`, `internal/routes` and `internal/netstack` import them;
-`go-winio` and `x/net` are direct through `internal/control`. `wintun` remains
-indirect — the wireguard tun module loads it on Windows. **The gVisor pin is the
-`go` branch**, not `master`: gVisor's master tree uses the Bazel layout, and a
-test file there (`pkg/tcpip/stack/bridge_test.go`, `package bridge_test` inside
-the `stack` directory) makes every Go 1.27 module consumer fail to load the
-package with `found packages stack and bridge` — a long-standing, known problem
-upstream. The `go` branch is the gVisor-maintained Go-module layout and carries
-the same code with a small dependency footprint. `quic-go`, `gopacket` and
-`x/crypto` are not in the graph at all until their phases add an import.
+`internal/tun`, `internal/routes`, `internal/netstack` and `internal/flow`
+import them; `go-winio` and `x/net` are direct through `internal/control`.
+`wintun` remains indirect — the wireguard tun module loads it on Windows. **The
+gVisor pin is the `go` branch**, not `master`: gVisor's master tree uses the
+Bazel layout, and a test file there (`pkg/tcpip/stack/bridge_test.go`,
+`package bridge_test` inside the `stack` directory) makes every Go 1.27 module
+consumer fail to load the package with `found packages stack and bridge` — a
+long-standing, known problem upstream. The `go` branch is the gVisor-maintained
+Go-module layout and carries the same code with a small dependency footprint.
+`quic-go`, `gopacket` and `x/crypto` are not in the graph at all until their
+phases add an import.
 
 **Absent from the module** (required before the daemon can relay anything):
-`internal/flow`, `internal/httpstack`, `internal/quic`, `internal/dns`,
-`internal/capture`, `internal/procattr`, `internal/rules`, `internal/security`,
-`internal/certs`, `internal/netmon`, and the `Backend` implementation that ties
-them together. `internal/engine` defines the `Backend` interface and drives it,
-but no implementation exists in the module, so `run` starts a daemon whose
+`internal/httpstack`, `internal/quic`, `internal/dns`, `internal/capture`,
+`internal/procattr`, `internal/rules`, `internal/security`, `internal/certs`,
+`internal/netmon`, and the `Backend` implementation that ties them together.
+`internal/engine` defines the `Backend` interface and drives it, but no
+implementation exists in the module, so `run` starts a daemon whose
 `system.start` correctly answers `E_UNAVAILABLE` rather than pretending to
 intercept — a state the CLI's `doctor` names explicitly and the `cmd/roar-prowl`
 tests assert.
@@ -464,6 +471,106 @@ under `-race` in seconds.
 
 ---
 
+## 4C. `internal/flow` — the relay layer, implemented
+
+The stack hands over accepted TCP connections and per-5-tuple UDP sessions;
+`internal/flow` is what the backend uses to turn those into relays through real
+upstream sockets, and it owns the five things the plan assigns to the flow
+layer.
+
+- **Lifecycle and correlation.** Every flow is registered in a bounded table
+  under its 5-tuple (`flow.Key`: protocol plus client and server
+  `netip.AddrPort`), named with a stable id (`tcp-17`, `udp-3`) the control
+  plane can address, and finished exactly once — cleanly, on failure, or in a
+  wholesale teardown. Each handle carries its own context derived from the
+  manager's, so a dial in progress dies with the flow, and `Track` registers
+  every socket that must die with it, which is what makes a teardown prompt
+  rather than idle-timeout-shaped.
+- **Bounds.** The table holds at most `MaxFlows` (default 65,536) live flows; a
+  flow that cannot be registered is refused with `ErrTooManyFlows` and the
+  refusal is counted — never silently queued.
+- **Backpressure.** The TCP relay (`flow.Relay`) is a straight byte pump with a
+  32 KiB read-ahead buffer: a slow reader blocks its writer, the kernel's
+  window closes, and nothing buffers unboundedly in the daemon.
+- **Bounded queues with drop counters.** The datagram relay
+  (`Manager.RelayDatagrams`) runs each direction through a fixed-capacity queue
+  (default 256 datagrams) over pooled 64 KiB buffers, sized so a maximum UDP
+  payload is never truncated. A full queue drops the datagram and counts the
+  drop on the manager rather than blocking the reader — and therefore never
+  blocks the path that feeds the tunnel's read loop. The drop counter is the
+  one place the status reports queue losses; the kernel drops silently at a
+  full receive buffer, which is exactly why this queue counts instead of
+  pretending the path is lossless.
+- **The TCP relay's semantics** are the plan's raw-TCP rules: a FIN half-closes
+  the other direction's write side (CloseWrite), so request-then-wait protocols
+  work as they do without the daemon; a failure closes both sides and is
+  reported; an idle timeout (default 5 minutes) applies per read, so it bounds
+  silence rather than transfer time; and there is no silent close — the outcome
+  records both byte counts and the first failure, which becomes the flow's
+  finish event.
+- **The peek** (`flow.Peek`) buffers the client's first bytes for protocol
+  identification with the plan's 5 s timeout and 64 KiB cap, reading exactly
+  what the limit still allows so no byte is read and discarded. Nothing within
+  the timeout is the server-first case; a client hangup is an answer, not an
+  error; the deadline Peek arms is cleared on return, so the relay that follows
+  sets its own.
+- **Upstream sockets are bound out of the tunnel's path.** `flow.Dialer` dials
+  TCP and connected UDP with the socket pinned to the machine's pre-existing
+  default-route interface: `IP_UNICAST_IF` (index in network byte order) and
+  `IPV6_UNICAST_IF` on Windows, `IP_BOUND_IF`/`IPV6_BOUND_IF` on macOS,
+  `SO_BINDTODEVICE` on Linux. That is what keeps the daemon from intercepting
+  itself and what keeps a full-tunnel VPN carrying upstream traffic. The
+  interface's index is resolved once at start (`flow.ResolveInterface`), so a
+  dial carries no name lookup.
+
+### 4C.1 Flow tests
+
+39 run on a given platform (43 defined; the per-platform binder tests add two
+each on Windows, macOS and Linux):
+
+- `flow_test.go` — the manager: registration, the 5-tuple key, distinct ids,
+  live/started/finished counters, the newest-wins rule when one tuple
+  re-registers, the `MaxFlows` bound with a counted refusal and re-entry after
+  a finish, `Close` ending every flow and refusing new ones, `Track` closing
+  immediately after a flow ended, and a config that fills defaults, honours
+  explicit values, and refuses negative bounds.
+- `pipe_test.go` — real loopback TCP, not `net.Pipe`, because half-close and
+  the kernel's buffers are part of what is asserted: a two-way round trip with
+  exact byte counts, the half-close preserved (the upstream sees the forwarded
+  FIN right after the request's bytes and can still answer), the idle timeout
+  ending a silent relay and closing both sockets, steady traffic never tripping
+  a per-read deadline, an upstream RST ending the relay promptly with an error
+  and a closed client socket, two mebibytes through a deliberately slow reader
+  arriving complete (backpressure exercised, not asserted), a cancelled context
+  ending a parked relay as `ErrClosed`, and binary content byte-identical.
+- `queue_test.go` — in-order delivery under capacity, overflow dropped and
+  counted on the shared manager counter, close draining before reporting
+  closed, double close, and a push after close counted as a drop rather than
+  panicking.
+- `peek_test.go` — a silent client answered empty exactly at the timeout, a
+  stalled client answered with its partial bytes, the limit stopping the peek
+  without losing the bytes past it, a client hangup treated as an answer, an
+  expired deadline not leaking into the next reader, and impossible
+  configurations refused.
+- `dialer_test.go` — TCP and UDP dials reaching loopback listeners, a dial to
+  documentation space failing fast under its timeout, a port-zero destination
+  refused as `ErrConfig`, and interface resolution. The datagram relay: a
+  two-way exchange with counts, the idle timeout, load against an unread
+  upstream producing counted drops (and never overcounting), a maximum-sized
+  datagram arriving whole, a torn-down manager ending a parked relay as
+  `ErrClosed`, and no idle timeout when configured to zero.
+- `binder_windows_test.go` / `binder_darwin_test.go` /
+  `binder_linux_test.go` — a dial bound to the machine's loopback interface
+  reaching a loopback listener (unprivileged on Windows and macOS, guarded by
+  `ROAR_E2E_ALLOW_PRIVILEGED` on Linux, where `SO_BINDTODEVICE` needs
+  `CAP_NET_RAW`), and a nonexistent interface failing the dial rather than
+  being silently ignored.
+
+Every test is platform-independent except the per-platform binder files, and
+the whole suite runs under `-race` in seconds.
+
+---
+
 The Linux implementation has now executed on a real kernel, and the tunnel, the
 Unix control listener and the daemon have executed on real Linux and macOS
 runners. The full record — runner identity, kernel version, every command, every
@@ -493,11 +600,22 @@ go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
 | The two-stack forwarder suite verbosely (`-run "TCP\|UDP\|Stats"`) | this machine | 9/9 pass in ~20 ms — original destination (v4 and v6), round trip with half-close, reject-as-refusal, concurrent flows, UDP destination and spoofed source, tuple reuse, both-direction stats |
 | Cross build + vet + netstack test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass |
 
-The netstack tests have not yet run on a Linux or macOS runner; the `linux`,
-`native` and `cross` CI jobs will pick them up on the next push of this branch,
-and nothing in the suite is platform-shaped (no cgo, no privilege, no filesystem
-or network dependence beyond the in-memory bridge), so §4 records that gap
-rather than implying coverage it does not have.
+For the flow work specifically, executed on this machine (Windows 11,
+go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
+
+| Check | Where | Result |
+|---|---|---|
+| `go build ./...`, `go vet ./...`, `go mod verify` | this machine | pass |
+| `go test -race -count=1 -timeout 10m ./...` — every package, flow's 39 tests included | this machine | pass |
+| The flow suite verbosely | this machine | 39/39 pass — lifecycle and bounds, half-close and idle timeout over real TCP, counted drops under load, the 5 s/64 KiB mechanics, loopback-bound dials on the host interface |
+| Cross build + vet + flow test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass |
+
+The flow tests have not yet run on a Linux or macOS runner; the `linux`,
+`native` and `cross` CI jobs will pick them up on the next push of this branch.
+Of the suite, only the per-platform binder tests are platform-shaped (two per
+platform; the Linux loopback-bind test is privileged-guarded like the module's
+other kernel tests), and §4 records that gap rather than implying coverage it
+does not have.
 
 The first execution of this tree on Linux and macOS (run `45545415122`) failed,
 and the failures were worth having: a data race between the two by-design
@@ -556,9 +674,9 @@ regresses.
    direction owned by its link endpoint. The gVisor pin moved from a `master`
    snapshot to the `go` branch, which is gVisor's Go-module layout — the
    master tree fails to load on Go 1.27 for every module consumer (§2).
-4. **`internal/flow`** — lifecycle, correlation, backpressure, bounded queues,
-   drop counters; upstream sockets bound to the pre-existing default-route
-   interface.
+4. ~~**`internal/flow`**~~ — **done** (§4C). Lifecycle, correlation,
+   backpressure, bounded queues and drop counters, and upstream sockets bound
+   to the pre-existing default-route interface.
 5. **The `Backend` implementation** — wires 2–4 and `routes.Manager` into
    `engine.Backend`, with dial-before-handshake TCP semantics, the 5 s/64 KiB
    peek, server-first passthrough, and fail-open teardown.
@@ -608,9 +726,9 @@ regresses.
 - macOS and Windows routing have never executed under privilege; Linux has
   (`docs/validation.md`). The macOS utun test exists but skips in CI because the
   macOS runner does not run tests as root.
-- The netstack tests have run only on this Windows machine; the Linux and macOS
-  CI jobs will execute them on the next push (recorded in the validation table
-  in §4 rather than left implicit).
+- The netstack and flow tests have run only on this Windows machine; the Linux
+  and macOS CI jobs will execute them on the next push (recorded in the
+  validation tables in §4 rather than left implicit).
 
 **Known limitations of `internal/tun`** (design decisions, not defects)
 
@@ -646,6 +764,23 @@ regresses.
   from the `go` branch), not a tagged release — gVisor publishes no tags. The
   branch is maintained for Go-module consumers; a periodic re-pin is part of
   dependency maintenance.
+
+**Known limitations of `internal/flow`** (design decisions, not defects)
+
+- The relay layer classifies nothing. `Peek` buffers the first bytes and hands
+  them back; what TLS ClientHello or HTTP request detection makes of them is
+  the protocol stack's business (Phase 2), and until then every flow is a blind
+  splice recorded as `passthrough`.
+- The bypass interface is resolved once at backend start, not watched. A
+  network change re-binds future flows through `internal/netmon` (§6 item 6);
+  the dialer itself does no route lookups after construction.
+- Queue drops are the bounded queues' own counter. The kernel drops silently at
+  a full receive buffer and gVisor drops silently at a full endpoint buffer, so
+  the counters describe the relay's losses, not every loss on the path — the
+  honest boundary, stated rather than smoothed over.
+- The dialer dials addresses, not names: the tunnel delivers packets to the
+  destination the client already resolved, so there is no DNS step to time out
+  or to rebind.
 
 **Pre-existing failures, not caused by this work**
 
@@ -733,10 +868,10 @@ rather than producing a different artifact.
 ## 9. Preserved state
 
 - Branch `worktree-native-network-env` carries the Phase 1 foundation
-  (`cmd/roar-prowl`, `internal/tun`, third-party and validation work) and now
-  the `internal/netstack` work (§4B) as its newest commit; before this branch,
-  `prowl-ci-linux-validation` held three commits on top of `3885fa7`, with run
-  `45527224127` green.
+  (`cmd/roar-prowl`, `internal/tun`, third-party and validation work), the
+  `internal/netstack` work (§4B), and now the `internal/flow` work (§4C) as its
+  newest commit; before this branch, `prowl-ci-linux-validation` held three
+  commits on top of `3885fa7`, with run `45527224127` green.
 - The gVisor pin is `v0.0.0-20261126180955-5c59f4b3e772` — a snapshot of
   gVisor's `go` branch, the layout maintained for Go-module consumers. The
   previously pinned `master` snapshot cannot be loaded by Go 1.27 at all
@@ -750,5 +885,5 @@ rather than producing a different artifact.
 - The plan file and `docs/routing-linux.md` are the design authorities;
   `docs/third-party.md` is the authority for the third-party decisions.
 - Outstanding work is §6, open issues §7, release-gate state §8.
-- The next task, when work resumes, is item 4 of §6 (`internal/flow`),
-  unless instructed otherwise.
+- The next task, when work resumes, is item 5 of §6 (the `Backend`
+  implementation), unless instructed otherwise.
