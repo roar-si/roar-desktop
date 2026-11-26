@@ -12,9 +12,11 @@ import (
 	"runtime"
 	"sync/atomic"
 
+	"roar.app/prowl/internal/backend"
 	"roar.app/prowl/internal/control"
 	"roar.app/prowl/internal/engine"
 	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/tun"
 )
 
 // runConfig is everything `run` resolved from flags and the host.
@@ -148,10 +150,19 @@ func serveInForeground(config runConfig, logger *slog.Logger) int {
 	return exitOK
 }
 
-// serve runs the control channel and the engine until ctx is cancelled. Every
-// part is constructed here rather than in the command functions so the
-// end-to-end test drives the same code the service does.
+// serve runs the control channel and the engine until ctx is cancelled, with
+// the build this binary can do. The event sink exists before the build, so the
+// backend's flow events and the engine's state events share one destination.
 func serve(ctx context.Context, config runConfig, logger *slog.Logger, ready func()) error {
+	sink := &eventSink{}
+	return serveWithBuild(ctx, config, logger, ready, sink, thisBuild(sink))
+}
+
+// serveWithBuild runs the daemon over an explicit build. The seam exists so
+// the tests can drive the same code the service runs with a build whose
+// backend is absent, rather than opening real privileged devices on a test
+// machine.
+func serveWithBuild(ctx context.Context, config runConfig, logger *slog.Logger, ready func(), sink *eventSink, build daemonBuild) error {
 	token, err := control.LoadToken(config.TokenPath)
 	if err != nil {
 		return fmt.Errorf("%w\nThe daemon is installed but its token cannot be read, so it refuses to accept connections rather than accept everyone. Re-run `roar-prowl install` to rewrite it.", err)
@@ -170,9 +181,8 @@ func serve(ctx context.Context, config runConfig, logger *slog.Logger, ready fun
 		return fmt.Errorf("another %s is already serving %s", serviceName, config.Endpoint)
 	}
 
-	available := thisBuild()
+	available := build
 	liveness := control.NewLiveness(control.DefaultHeartbeatLost, control.DefaultDegradedGrace)
-	sink := &eventSink{}
 	hostname, _ := os.Hostname()
 	executable, _ := os.Executable()
 	engineConfig := engine.Config{
@@ -265,13 +275,10 @@ func claimSocket(config runConfig) error {
 	return chownSocket(config.Endpoint, config.install())
 }
 
-// daemonBuild is what this binary can actually do. The interception backend —
-// the TUN device, the netstack and the flow pipeline — is a later increment, so
-// this build offers the authenticated control channel and nothing above it. The
-// capability list is derived from the same decision as the component set, which
-// is what stops the handshake promising something the method table cannot
-// answer: with no backend, `system.start` refuses with E_UNAVAILABLE and doctor
-// reports the boundary instead of the daemon pretending to intercept.
+// daemonBuild is what this binary can actually do: the interception backend
+// and the capability list the handshake reports, derived from the same
+// decision so the handshake never promises something the method table cannot
+// answer.
 type daemonBuild struct {
 	components   engine.Components
 	capabilities []string
@@ -279,8 +286,26 @@ type daemonBuild struct {
 
 // thisBuild is the single place that decides the daemon's reach. Adding a
 // subsystem means adding it here and in the capability list together.
-func thisBuild() daemonBuild {
-	return daemonBuild{}
+//
+// The backend wires the tunnel, the route manager, the protocol stack and the
+// flow layer together; its construction is cheap and side-effect free — the
+// privileged work happens in Start, which the engine drives on system.start.
+// Its flow events go out through the same sink the engine's state events use.
+func thisBuild(emit backend.Emitter) daemonBuild {
+	return daemonBuild{
+		components: engine.Components{
+			Backend: backend.New(backend.Config{
+				Tunnel:  tun.Config{},
+				Emitter: emit,
+			}),
+		},
+		capabilities: []string{
+			ipc.CapTun,
+			ipc.CapRoutes,
+			ipc.CapNetstack,
+			ipc.CapUDP,
+		},
+	}
 }
 
 // eventSink forwards engine events to the control server once it exists. The

@@ -1,0 +1,630 @@
+// Package backend implements the engine's Backend: the component that turns
+// interception on and off and, between the two, turns the tunnel's flows into
+// relays.
+//
+// It wires four layers together, each of which owns its own decisions: the
+// tunnel device (internal/tun) provides whole IP packets; the route manager
+// (internal/routes) steers the machine's traffic into it and restores the
+// machine afterwards; the protocol stack (internal/netstack) turns packets
+// into accepted connections and datagram sessions, handing the backend the
+// original destination of each; and the flow layer (internal/flow) tracks the
+// resulting relays, bounds them, and dials the upstream sockets. What is left
+// for this package is the order of operations, the failure paths, and the
+// connection semantics the plan assigns to the backend:
+//
+//   - Dial before handshake. A TCP connection is dialed upstream first, and
+//     the client's handshake completes only after the dial succeeded. An
+//     unreachable destination therefore reaches the application as a real
+//     connection failure — a reset — and never as a connection that opens and
+//     dies. The dial is bounded by the flow layer's timeout.
+//
+//   - The peek. After the upstream connection exists, the client's first bytes
+//     are buffered for protocol identification with the plan's 5 s timeout and
+//     64 KiB cap. A client that says nothing is server-first (SSH, SMTP,
+//     MySQL): the flow passes through, and the upstream direction relays
+//     immediately after the timeout so a banner is never blocked. Bytes that
+//     arrived are relayed first, so nothing the client said is lost to the
+//     peek.
+//
+//   - Passthrough while there is no protocol stack above. Phase 1 has no TLS
+//     and no HTTP handling: every flow is a blind splice recorded as
+//     `passthrough`, and the peeked bytes are handed to the upstream socket
+//     untouched. The peek is the seam the later phases plug their stack into.
+//
+//   - Fail-open teardown. Every step of Start that can fail after an earlier
+//     step succeeded undoes the earlier step before reporting the failure; and
+//     Stop is idempotent, so the engine's watchdog can order a teardown after
+//     a control-plane loss and a user can order one at the same moment
+//     without harm.
+package backend
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+
+	"roar.app/prowl/internal/engine"
+	"roar.app/prowl/internal/flow"
+	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/netstack"
+	"roar.app/prowl/internal/routes"
+	"roar.app/prowl/internal/tun"
+	"roar.app/prowl/internal/wire"
+)
+
+// Emitter pushes events to the control plane. It is satisfied by the engine's
+// emitter and by the control server; a nil emitter means the backend runs
+// without reporting flows, which is a caller's choice, not a failure.
+type Emitter interface {
+	Emit(event ipc.Event)
+}
+
+// UpstreamDialer opens the daemon's upstream sockets. *flow.Dialer is the
+// production implementation; the seam exists because the binding to the
+// bypass interface is a decision taken from the routing table at start, and
+// because tests stand in a dialer of their own.
+type UpstreamDialer interface {
+	Dial(ctx context.Context, destination netip.AddrPort) (net.Conn, error)
+	DialDatagram(ctx context.Context, destination netip.AddrPort) (net.Conn, error)
+}
+
+// Config is what the backend needs to run. The zero Tunnel configuration is a
+// valid tunnel on every platform; the zero Flow configuration takes the flow
+// layer's defaults.
+type Config struct {
+	// Logger receives the backend's own decisions. Nil means the default.
+	Logger *slog.Logger
+	// Tunnel is the tunnel configuration: name and MTU.
+	Tunnel tun.Config
+	// Flow bounds and times the relays. Zero means the defaults.
+	Flow flow.Config
+	// OpenTunnel creates the device. Nil uses tun.Open, which needs the
+	// platform's privilege.
+	OpenTunnel func(tun.Config) (netstack.Device, error)
+	// Routes is the platform routing table. Nil uses routes.NewSystem().
+	Routes routes.System
+	// Dialer opens the upstream sockets. Nil builds one from the machine's
+	// pre-existing default-route interface, which is the production behavior.
+	Dialer UpstreamDialer
+	// Emitter receives flow events.
+	Emitter Emitter
+}
+
+// Backend is the daemon's data plane. It is constructed once and driven by the
+// engine: Start, then a lifetime of flows, then Stop.
+type Backend struct {
+	config  Config
+	logger  *slog.Logger
+	emitter Emitter
+
+	// opMu serialises Start and Stop, which the engine also serialises; the
+	// extra lock keeps the backend honest on its own.
+	opMu sync.Mutex
+
+	mu sync.RWMutex
+	// live is everything Start put in place and Stop takes down. A nil stack
+	// means the data plane is not running.
+	live liveState
+
+	degraded bool
+}
+
+// liveState is the running data plane. It is replaced wholesale by Start and
+// cleared by Stop, always under Backend.mu.
+type liveState struct {
+	stack        *netstack.Stack
+	flows        *flow.Manager
+	routeManager *routes.Manager
+	dialer       UpstreamDialer
+
+	interfaceName string
+	addresses     []string
+	bypass        string
+	routeSet      []ipc.Route
+}
+
+// New builds a backend. Nothing is opened here: Start does the privileged
+// work, so a constructed backend is cheap and side-effect free.
+func New(config Config) *Backend {
+	logger := config.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Backend{config: config, logger: logger, emitter: config.Emitter}
+}
+
+// Start turns interception on.
+//
+// The order is the plan's: the tunnel first (nothing else can work without
+// it), then the route set (installed through the tunnel's name), then the
+// protocol stack over the tunnel with this backend's handlers. Any failure
+// undoes everything before it, so a Start either completes or leaves the
+// machine exactly as it found it.
+func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.BackendStatus, error) {
+	b.opMu.Lock()
+	defer b.opMu.Unlock()
+
+	b.mu.RLock()
+	running := b.live.stack != nil
+	b.mu.RUnlock()
+	if running {
+		return b.Snapshot(), engine.Refuse(wire.ErrAlreadyRunning, "Interception is already on.")
+	}
+	if !params.Transparent {
+		return b.Snapshot(), engine.Refuse(wire.ErrInvalidArgument,
+			"This build intercepts through the tunnel, and transparent mode was not requested.")
+	}
+
+	openTunnel := b.config.OpenTunnel
+	if openTunnel == nil {
+		openTunnel = func(config tun.Config) (netstack.Device, error) { return tun.Open(config) }
+	}
+	device, err := openTunnel(b.config.Tunnel)
+	if err != nil {
+		return engine.BackendStatus{}, tunnelRefusal(err)
+	}
+
+	system := b.config.Routes
+	if system == nil {
+		system = routes.NewSystem()
+	}
+	// The bypass interface is the machine's own path to the internet, read
+	// before the route set exists: upstream sockets bind to it so the daemon
+	// never relays its own traffic back into the tunnel.
+	table, err := system.Read(ctx)
+	if err != nil {
+		_ = device.Close()
+		return engine.BackendStatus{}, engine.Refuse(wire.ErrRouteConflict, "Reading the routing table: %s", err)
+	}
+	bypass, ok := bypassInterface(table, device.Name())
+	if !ok {
+		_ = device.Close()
+		return engine.BackendStatus{}, engine.Refuse(wire.ErrRouteConflict,
+			"The machine has no default route to bind upstream sockets to, so interception cannot keep its own traffic out of the tunnel.")
+	}
+
+	dialer := b.config.Dialer
+	if dialer == nil {
+		// The production dialer binds to the bypass interface, and binding on
+		// Windows and macOS is by index, resolved once here so a dial carries
+		// no name lookup. An interface that cannot be resolved has vanished
+		// since the table was read; starting would mean dialing into the
+		// tunnel, so the start is refused instead.
+		index, err := flow.ResolveInterface(bypass)
+		if err != nil {
+			_ = device.Close()
+			return engine.BackendStatus{}, engine.Refuse(wire.ErrRouteConflict, "%s", err)
+		}
+		dialer = &flow.Dialer{Interface: bypass, Index: index}
+	}
+
+	manager := routes.NewManager(system)
+	plan, err := manager.Apply(ctx, routes.Options{Tunnel: device.Name(), CaptureLan: params.CaptureLan})
+	if err != nil {
+		_ = device.Close()
+		return engine.BackendStatus{}, engine.Refuse(wire.ErrRouteConflict, "%s", err)
+	}
+
+	flows, err := flow.NewManager(b.config.Flow)
+	if err != nil {
+		_ = device.Close()
+		return engine.BackendStatus{}, engine.Refuse(wire.ErrInvalidArgument, "%s", err)
+	}
+
+	state := liveState{
+		flows:         flows,
+		routeManager:  manager,
+		dialer:        dialer,
+		interfaceName: device.Name(),
+		bypass:        bypass,
+		routeSet:      routeReport(plan),
+	}
+
+	stack, err := netstack.Open(netstack.Config{TCP: b.handleTCP, UDP: b.handleUDP}, device)
+	if err != nil {
+		// The stack owns the device only once Open succeeds; a failed Open
+		// leaves it open for this cleanup.
+		flows.Close()
+		if restoreErr := manager.Restore(ctx); restoreErr != nil {
+			b.logger.Error("backend: restoring the routes after a failed start", "error", restoreErr)
+		}
+		_ = device.Close()
+		return engine.BackendStatus{}, engine.Refuse(wire.ErrTun, "Starting the protocol stack: %s", err)
+	}
+	state.stack = stack
+	state.addresses = stack.Addresses()
+
+	b.mu.Lock()
+	b.live = state
+	b.mu.Unlock()
+
+	b.logger.Info("backend: interception started",
+		"interface", state.interfaceName,
+		"bypass", state.bypass,
+		"routes", len(state.routeSet),
+		"captureLan", params.CaptureLan)
+	return b.Snapshot(), nil
+}
+
+// Stop turns interception off and restores the machine. It is idempotent, so a
+// fail-open teardown can run after a partial start and a user's stop can race
+// the watchdog's without harm.
+//
+// The order is the reverse of Start, and the reason for it: the stack closes
+// first, which ends every accepted flow and unblocks the read loop; the flow
+// manager closes second, which cancels every dial in progress and closes every
+// socket a relay holds; the routes go last, so the machine is never routed
+// into a tunnel that is already gone.
+func (b *Backend) Stop(ctx context.Context) error {
+	b.opMu.Lock()
+	defer b.opMu.Unlock()
+
+	b.mu.Lock()
+	state := b.live
+	b.live = liveState{}
+	b.mu.Unlock()
+
+	if state.stack == nil && state.flows == nil && state.routeManager == nil {
+		return nil
+	}
+
+	var failures []error
+	if state.stack != nil {
+		if err := state.stack.Close(); err != nil {
+			failures = append(failures, fmt.Errorf("closing the protocol stack: %w", err))
+		}
+	}
+	if state.flows != nil {
+		state.flows.Close()
+	}
+	if state.routeManager != nil {
+		if err := state.routeManager.Restore(ctx); err != nil {
+			failures = append(failures, fmt.Errorf("restoring the routing table: %w", err))
+		}
+	}
+	if len(failures) > 0 {
+		return errors.Join(failures...)
+	}
+	b.logger.Info("backend: interception stopped")
+	return nil
+}
+
+// Snapshot reports what the backend has in place right now, without changing
+// anything. It is what the engine's status endpoint reports.
+func (b *Backend) Snapshot() engine.BackendStatus {
+	b.mu.RLock()
+	state := b.live
+	b.mu.RUnlock()
+
+	status := engine.BackendStatus{}
+	if state.stack == nil {
+		return status
+	}
+	status.Interface = state.interfaceName
+	status.Addresses = state.addresses
+	status.Routes = state.routeSet
+	status.BypassInterface = state.bypass
+
+	stats := state.stack.Stats()
+	status.Bytes = ipc.ByteCounts{In: stats.BytesIn, Out: stats.BytesOut}
+	status.Drops = ipc.DropCounts{
+		Tun:   stats.Dropped,
+		Queue: state.flows.Refused() + state.flows.Dropped(),
+	}
+	status.Flows = state.flows.Live()
+	return status
+}
+
+// SetDegraded records that the control plane has gone quiet.
+//
+// In this phase it changes nothing about the data plane, deliberately: every
+// flow is a blind splice that depends on no certificate and no rule, so there
+// is nothing to restrict and nothing to fall back to. The flag is kept for the
+// phases that terminate TLS — that is where degraded must mean "only flows
+// whose leaves are cached continue".
+func (b *Backend) SetDegraded(degraded bool) {
+	b.mu.Lock()
+	b.degraded = degraded
+	b.mu.Unlock()
+}
+
+// Degraded reports whether the control plane is currently considered silent.
+func (b *Backend) Degraded() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.degraded
+}
+
+// flowRecord is what one flow's finish event will report. The handler
+// goroutine fills it as the flow proceeds; the deferred emit reads it once the
+// flow has ended, on every return path.
+type flowRecord struct {
+	err          error
+	sent         int64
+	received     int64
+	upstreamPort *int
+}
+
+// handleTCP runs one intercepted connection attempt: dial upstream first,
+// complete the client's handshake second, peek third, relay last.
+func (b *Backend) handleTCP(request *netstack.TCPRequest) {
+	b.mu.RLock()
+	flows, dialer, config := b.live.flows, b.live.dialer, b.config.Flow
+	b.mu.RUnlock()
+
+	handle, err := flows.Start(flow.Key{
+		Protocol: ipc.ProtoTCP,
+		Client:   request.Source,
+		Server:   request.Destination,
+	})
+	if err != nil {
+		// The table is full or the teardown has begun. The client is reset —
+		// the truth: the daemon declined it — and the refusal is already
+		// counted by the manager.
+		request.Reject()
+		return
+	}
+	record := &flowRecord{}
+	b.emitStart(handle, ipc.ProtoTCP, ipc.TransportTCP, request.Destination)
+	defer func() {
+		// The flow leaves the table before its finish event is published, so
+		// a status read after the event sees the slot free.
+		flows.Finish(handle)
+		b.emitFinish(handle, record)
+	}()
+
+	// Dial before handshake: the upstream dial carries the client's SYN
+	// retransmissions on its back. A dial that fails resets the client, so an
+	// unreachable destination is a real connection failure for the
+	// application, while one that succeeds is followed immediately by the
+	// client's handshake — no window in which the client believes in a
+	// connection the daemon cannot carry.
+	upstream, err := dialer.Dial(handle.Context(), request.Destination)
+	if err != nil {
+		record.err = err
+		request.Reject()
+		b.logger.Info("backend: the upstream dial failed",
+			"flow", handle.ID, "destination", request.Destination, "error", err)
+		return
+	}
+	handle.Track(upstream)
+
+	client, err := request.Accept()
+	if err != nil {
+		// The client is gone before its handshake completed; the upstream
+		// socket is tracked and closes with the flow.
+		record.err = err
+		b.logger.Info("backend: the client's handshake failed", "flow", handle.ID, "error", err)
+		return
+	}
+	handle.Track(client)
+
+	// The peek: buffer just enough to identify a protocol, for just long
+	// enough. Nothing arrived is the server-first case — the flow passes
+	// through and the upstream direction is not held hostage to a client that
+	// is correctly waiting for a banner. In this phase the bytes are handed
+	// to the upstream untouched: there is no protocol stack above the peek.
+	first, err := flow.Peek(client, config.PeekLimit, config.PeekTimeout)
+	if err != nil {
+		record.err = err
+		b.logger.Info("backend: the peek failed", "flow", handle.ID, "error", err)
+		return
+	}
+	if len(first) > 0 {
+		if _, err := upstream.Write(first); err != nil {
+			record.err = err
+			b.logger.Info("backend: relaying the peeked bytes failed", "flow", handle.ID, "error", err)
+			return
+		}
+		// The peek relayed these bytes itself; they belong to the flow's
+		// request count exactly as much as the relay's own copies do.
+		record.sent += int64(len(first))
+	}
+
+	outcome := flow.Relay(handle.Context(), client, upstream, config.IdleTimeout)
+	record.end(outcome, upstreamLocalPort(upstream))
+}
+
+// handleUDP runs one datagram session: an upstream socket per 5-tuple, both
+// directions through bounded queues, an idle timeout to reclaim the tuple.
+func (b *Backend) handleUDP(session *netstack.UDPSession) {
+	b.mu.RLock()
+	flows, dialer, config := b.live.flows, b.live.dialer, b.config.Flow
+	b.mu.RUnlock()
+
+	handle, err := flows.Start(flow.Key{
+		Protocol: ipc.ProtoUDP,
+		Client:   session.Source,
+		Server:   session.Destination,
+	})
+	if err != nil {
+		// The table is bound or closing. The session is closed, and the
+		// refusal is counted by the manager.
+		session.Conn.Close()
+		return
+	}
+	record := &flowRecord{}
+	b.emitStart(handle, ipc.ProtoUDP, ipc.TransportUDP, session.Destination)
+	defer func() {
+		flows.Finish(handle)
+		b.emitFinish(handle, record)
+	}()
+
+	upstream, err := dialer.DialDatagram(handle.Context(), session.Destination)
+	if err != nil {
+		record.err = err
+		b.logger.Info("backend: the upstream datagram socket failed",
+			"flow", handle.ID, "destination", session.Destination, "error", err)
+		return
+	}
+	handle.Track(upstream)
+	handle.Track(session.Conn)
+
+	outcome := flows.RelayDatagrams(handle.Context(), session.Conn, upstream, config.UDPIdleTimeout)
+	record.end(outcome, upstreamLocalPort(upstream))
+}
+
+// end records the relay's result, on top of whatever earlier steps already
+// relayed — the peek's bytes are part of the request's count. The relay's own
+// error is the flow's cause of death unless an earlier step already recorded
+// one — a failed dial outranks whatever the teardown of its sockets then
+// produced.
+func (r *flowRecord) end(outcome flow.Outcome, upstreamPort *int) {
+	r.sent += outcome.Sent
+	r.received += outcome.Received
+	r.upstreamPort = upstreamPort
+	if r.err == nil {
+		r.err = outcome.Err
+	}
+}
+
+// emitStart publishes a flow-started event. The scheme stays empty: in this
+// phase no application protocol has been identified, and an event that
+// pretends otherwise would be a small lie the UI would have to unwind later.
+func (b *Backend) emitStart(handle *flow.Handle, protocol, transport string, destination netip.AddrPort) {
+	if b.emitter == nil {
+		return
+	}
+	b.emitter.Emit(ipc.Event{
+		Type: ipc.EventFlowStarted,
+		Flow: &ipc.FlowStart{
+			ID:        handle.ID,
+			Source:    ipc.SourceTransparent,
+			Protocol:  protocol,
+			Transport: transport,
+			Host:      destination.Addr().String(),
+			Port:      int(destination.Port()),
+			Client: ipc.Endpoint{
+				Address: handle.Key.Client.Addr().String(),
+				Port:    int(handle.Key.Client.Port()),
+			},
+			Server: ipc.Endpoint{
+				Address: destination.Addr().String(),
+				Port:    int(destination.Port()),
+			},
+			StartedAt:  handle.StartedAt().UnixMilli(),
+			Inspection: ipc.InspectionPassthrough,
+		},
+	})
+}
+
+// emitFinish publishes the flow-finished event. There is no silent close: a
+// flow that ended on a dial failure, a reset or an idle timeout says so.
+func (b *Backend) emitFinish(handle *flow.Handle, record *flowRecord) {
+	if b.emitter == nil {
+		return
+	}
+	finish := ipc.FlowFinish{
+		ID:            handle.ID,
+		EndedAt:       time.Now().UnixMilli(),
+		RequestBytes:  record.sent,
+		ResponseBytes: record.received,
+		Rules:         []string{},
+		RuleTrace:     []ipc.RuleTraceEntry{},
+	}
+	if record.upstreamPort != nil {
+		finish.UpstreamLocalPort = record.upstreamPort
+	}
+	if record.err != nil {
+		message := record.err.Error()
+		finish.Error = &message
+	}
+	b.emitter.Emit(ipc.Event{Type: ipc.EventFlowFinished, Finish: &finish})
+}
+
+// bypassInterface is the machine's own path to the internet: the lowest-metric
+// machine default route's interface, IPv4 preferred over IPv6, never the
+// tunnel's own. A machine with no default route has no bypass, and
+// interception refuses to start rather than dial into its own tunnel.
+func bypassInterface(table routes.Table, tunnelName string) (string, bool) {
+	type best struct {
+		name   string
+		metric int
+	}
+	found := map[bool]best{}
+	for _, entry := range table.Defaults {
+		if !entry.Destination.IsValid() || entry.Destination.Bits() != 0 {
+			continue
+		}
+		if tunnelName != "" && entry.Interface == tunnelName {
+			continue
+		}
+		if entry.Interface == "" {
+			continue
+		}
+		family := entry.Destination.Addr().Is6()
+		current, ok := found[family]
+		if !ok || entry.Metric < current.metric {
+			found[family] = best{name: entry.Interface, metric: entry.Metric}
+		}
+	}
+	if bypass, ok := found[false]; ok {
+		return bypass.name, true
+	}
+	if bypass, ok := found[true]; ok {
+		return bypass.name, true
+	}
+	return "", false
+}
+
+// routeReport renders the plan's tunnel routes the way the status reports
+// them: the splits plus every takeover the plan is holding, since both are
+// routes that steer traffic into the tunnel.
+func routeReport(plan routes.RouteSet) []ipc.Route {
+	out := make([]ipc.Route, 0, len(plan.Add)+len(plan.Takeovers))
+	add := func(entry routes.Entry) {
+		route := ipc.Route{Network: entry.Destination.String()}
+		if !entry.OnLink() {
+			route.Via = entry.Gateway.String()
+		}
+		if entry.Metric != 0 {
+			metric := entry.Metric
+			route.Metric = &metric
+		}
+		out = append(out, route)
+	}
+	for _, entry := range plan.Add {
+		add(entry)
+	}
+	for _, change := range plan.Takeovers {
+		add(change.After)
+	}
+	return out
+}
+
+// tunnelRefusal maps the tunnel package's typed refusals onto the daemon's
+// typed errors, because the control plane answers E_NO_PRIVILEGE with "run the
+// service" and E_TUN with "check the driver", and those are different fixes.
+func tunnelRefusal(err error) error {
+	switch {
+	case errors.Is(err, tun.ErrPrivilege):
+		return engine.Refuse(wire.ErrNoPrivilege, "%s", err)
+	case errors.Is(err, tun.ErrConfig):
+		return engine.Refuse(wire.ErrInvalidArgument, "%s", err)
+	case errors.Is(err, tun.ErrUnavailable):
+		return engine.Refuse(wire.ErrTun, "%s", err)
+	default:
+		return engine.Refuse(wire.ErrTun, "Opening the tunnel: %s", err)
+	}
+}
+
+// upstreamLocalPort is the port the upstream socket dialed from, which packet
+// captures correlate against. A socket whose address is not an IP one reports
+// nothing rather than a made-up port.
+func upstreamLocalPort(conn net.Conn) *int {
+	switch addr := conn.LocalAddr().(type) {
+	case *net.TCPAddr:
+		port := addr.Port
+		return &port
+	case *net.UDPAddr:
+		port := addr.Port
+		return &port
+	default:
+		return nil
+	}
+}

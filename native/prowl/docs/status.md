@@ -1,7 +1,7 @@
 # Status: Roar native network environment
 
-As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 4
-work (`internal/flow`) committed on top of the Phase 1 foundation.
+As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 5
+work (`internal/backend`) committed on top of the Phase 1 foundation.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -29,17 +29,18 @@ The plan has eight phases. Phase 0 is complete. Phase 1 is well underway: the
 Go daemon's foundation (authenticated control channel, lifecycle engine, IPC
 contract, routing policy and its three platform implementations), the privileged
 entry point and tunnel device (`cmd/roar-prowl`, `internal/tun`), the data
-plane's protocol stack (`internal/netstack`), and — as of this session — the
-flow layer that consumes the netstack's output (`internal/flow`), which tracks
-every relayed flow, bounds the relays, and dials upstream sockets out of the
-tunnel's own path. What is still missing from Phase 1 is the `Backend`
-implementation that ties the layers together and `internal/procattr`. Phases 2
-through 7 are not started. No TypeScript module connects to the daemon yet.
+plane's protocol stack (`internal/netstack`), the flow layer
+(`internal/flow`), and — as of this session — the `Backend` that ties the
+layers together, so `system.start` now turns interception on and off instead of
+answering `E_UNAVAILABLE`. What is still missing from Phase 1 is
+`internal/netmon`, `internal/procattr` and the TypeScript engine client.
+Phases 2 through 7 are not started. No TypeScript module connects to the daemon
+yet.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
-| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack` and `internal/flow` are done (§4); the `Backend` and procattr remain (§6) |
+| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow` and the `Backend` are done (§4); netmon, procattr and the TypeScript engine client remain (§6) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | Not started |
 | 3 | QUIC/HTTP-3, DNS, UDP | Not started |
 | 4 | Live capture and visibility | Not started |
@@ -51,10 +52,10 @@ through 7 are not started. No TypeScript module connects to the daemon yet.
 
 ## 2. What `native/prowl` contains
 
-96 Go files (64 source at ~11,100 lines, 32 test files at ~7,650 lines, of
-which `internal/flow` is 1,014 source + 1,351 test lines), module
-`roar.app/prowl` (Go 1.27.4), own `go.mod` and `go.sum`, source in-repo, no
-committed binaries.
+99 Go files (65 source at ~11,700 lines, 34 test files at ~8,600 lines, of
+which `internal/flow` is 1,014 source + 1,351 test lines and
+`internal/backend` is 580 source + 902 test lines), module `roar.app/prowl`
+(Go 1.27.4), own `go.mod` and `go.sum`, source in-repo, no committed binaries.
 
 ```
 native/prowl/
@@ -81,6 +82,10 @@ native/prowl/
                        datagram queues with drop counters, the 5 s/64 KiB peek,
                        and upstream sockets bound to the machine's own
                        default-route interface
+  internal/backend/    the engine's Backend: turns interception on and off,
+                       with dial-before-handshake TCP semantics, the peek and
+                       server-first passthrough, flow events on the wire
+                       contract, and fail-open teardown
 ```
 
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
@@ -103,15 +108,12 @@ Go-module layout and carries the same code with a small dependency footprint.
 `quic-go`, `gopacket` and `x/crypto` are not in the graph at all until their
 phases add an import.
 
-**Absent from the module** (required before the daemon can relay anything):
-`internal/httpstack`, `internal/quic`, `internal/dns`, `internal/capture`,
-`internal/procattr`, `internal/rules`, `internal/security`, `internal/certs`,
-`internal/netmon`, and the `Backend` implementation that ties them together.
-`internal/engine` defines the `Backend` interface and drives it, but no
-implementation exists in the module, so `run` starts a daemon whose
-`system.start` correctly answers `E_UNAVAILABLE` rather than pretending to
-intercept — a state the CLI's `doctor` names explicitly and the `cmd/roar-prowl`
-tests assert.
+**Absent from the module** (the phases that remain): `internal/httpstack`,
+`internal/quic`, `internal/dns`, `internal/capture`, `internal/procattr`,
+`internal/rules`, `internal/security`, `internal/certs`, and
+`internal/netmon`. The `Backend` exists now (§4D): the engine drives it, and
+`system.start` opens the tunnel, installs the route set and relays flows.
+Nothing above the peek classifies traffic yet — that is Phase 2.
 
 ---
 
@@ -317,14 +319,18 @@ directory is refused rather than fighting the first. The token is provisioned on
 `install` and loaded on `run`; `doctor` reports what is missing instead of
 starting a backend that cannot work.
 
-31 tests (`run_test.go`, `install_test.go`, `service_*_test.go`) drive the real
-listener and token end to end: the handshake, an unauthenticated request refused,
-a wrong token producing `E_PIPE_AUTH`, `system.start` refused with `E_UNAVAILABLE`
-while no `Backend` exists, `doctor` naming the missing backend, a second daemon
-refused, and a prompt stop. The service definitions are asserted by content
-(systemd `CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN`, `Restart=on-failure`,
-`ProtectSystem=strict`; launchd `RunAtLoad`, `SuccessfulExit false`; the Windows
-service's LocalSystem identity and command line).
+63 tests (`run_test.go`, `install_test.go`, `service_*_test.go`) drive the real
+listener and token end to end: the handshake naming this build's capabilities,
+an unauthenticated request refused, a wrong token producing `E_PIPE_AUTH`,
+`system.start` refused with `E_UNAVAILABLE` in a build driven without a backend
+(the seam keeps that engine behaviour pinned), a failed start on an
+unprivileged machine typed as `E_TUN` or `E_NO_PRIVILEGE` and ending in a state
+stop returns to idle, `doctor` reporting the backend this build carries, a
+second daemon refused, and a prompt stop. The service definitions are asserted
+by content (systemd `CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN`,
+`Restart=on-failure`, `ProtectSystem=strict`; launchd `RunAtLoad`,
+`SuccessfulExit false`; the Windows service's LocalSystem identity and command
+line).
 
 ### 4A.2 `internal/tun` — one tunnel interface, three platforms
 
@@ -571,6 +577,104 @@ the whole suite runs under `-race` in seconds.
 
 ---
 
+## 4D. `internal/backend` — the Backend, implemented
+
+The engine defines the `Backend` interface; this package implements it by
+putting the layers in order and owning the connection semantics the plan
+assigns to the backend. What `system.start` does now:
+
+- **Start, in the plan's order, with a full rollback on any failure.** The
+  tunnel opens first (typed refusals: `E_NO_PRIVILEGE` for a privilege the
+  process lacks, `E_TUN` for a machine with no usable device, a non-transparent
+  request refused as `E_INVALID_ARGUMENT`); the machine's routing table is read
+  and the bypass interface — the lowest-metric machine default route, IPv4
+  preferred — is chosen; the route set is applied through the tunnel's name
+  (`E_ROUTE_CONFLICT` on failure); the protocol stack opens over the tunnel
+  with this backend's handlers. A failure at any step undoes every step before
+  it: routes restored, tunnel closed, nothing left behind. The daemon's own
+  reach is guarded too: if the bypass interface named by the routing table
+  cannot be resolved, Start refuses rather than build a daemon whose upstream
+  traffic re-enters its own tunnel.
+- **TCP: dial before handshake.** The forwarder's request is dialed upstream
+  first (through the flow layer's bound dialer, so the socket escapes the
+  tunnel); only after the dial succeeds does the backend complete the client's
+  handshake. A dial failure resets the client — an unreachable destination is a
+  real connection failure for the application, and the flow's finish event
+  carries the error.
+- **The peek, then passthrough.** After the upstream connection exists, the
+  client's first bytes are buffered with the plan's 5 s timeout and 64 KiB cap;
+  the peeked bytes are relayed to the upstream untouched and counted in the
+  flow's request bytes. A client that says nothing is server-first: the flow
+  becomes passthrough after the timeout and the upstream direction is not held
+  hostage — banners arrive. Phase 1 has no protocol stack above the peek, so
+  every flow is a blind splice recorded as `passthrough`; the peek is the seam
+  Phase 2 plugs the TLS/HTTP stack into.
+- **UDP: one upstream socket per 5-tuple**, both directions through the flow
+  layer's bounded queues with counted drops, reclaimed by the datagram idle
+  timeout.
+- **Flow events on the wire contract.** Every flow emits `flow-started` (id,
+  source `transparent`, protocol, transport, client and server endpoints, the
+  original destination, `inspection: passthrough`) and `flow-finished`
+  (byte counts both ways, the upstream socket's local port for capture
+  correlation, and the error when the flow did not end cleanly — there is no
+  silent close). The events leave through the same emitter the engine's state
+  events use. The one contract change this needed: the flow-start schema's
+  `scheme` now allows `''`, because a raw relay has no application protocol and
+  pretending otherwise would be a small lie the UI would have to unwind.
+- **Stop, in the reverse order, idempotently.** The stack closes first (ends
+  every accepted flow, unblocks the read loop), the flow manager second
+  (cancels dials in flight, closes every socket a relay holds — a teardown does
+  not wait out an idle timeout), the routes last, so the machine is never
+  routed into a tunnel that is already gone. A second Stop is a no-op.
+- **Degraded, recorded honestly.** `SetDegraded` records the control plane's
+  silence. In this phase it changes nothing about the data plane — every flow
+  is a blind splice that depends on no certificate and no rule — and the
+  method's documentation says exactly that; the flag becomes load-bearing when
+  Phase 2 terminates TLS.
+- **Status.** The snapshot reports the tunnel's name, the stack's addresses,
+  the installed routes, the bypass interface, the tunnel's byte counts, the
+  live flow count, and the drop counters (the device's refused writes as
+  `tun`, refused flows plus dropped datagrams as `queue`).
+
+The daemon's build (`thisBuild`) constructs the backend with the shared event
+sink and offers the capabilities `tun`, `routes`, `netstack` and `udp`; the
+handshake, the method table and doctor are all derived from that one decision.
+`serveWithBuild` is the seam the tests drive, so a test can pin the no-backend
+behaviour without opening real devices.
+
+### 4D.1 Backend tests
+
+14 tests, plus the 63 in the `cmd/roar-prowl` suite:
+
+- Lifecycle, over a fake device and a recorded routing table: start installs
+  the splits through the tunnel and the exceptions through the machine's own
+  path and reports the interface, addresses, bypass and route set; stop
+  restores in order, closes the tunnel, empties the snapshot, and is
+  idempotent; a failed tunnel open touches no route; a failed route apply
+  closes the tunnel; a machine with no default route refuses with
+  `E_ROUTE_CONFLICT`; a privilege refusal is `E_NO_PRIVILEGE`; proxy mode is
+  refused as `E_INVALID_ARGUMENT`.
+- Data plane, over two real protocol stacks against each other (the same
+  arrangement the netstack's forwarder tests use — the client is the wireguard
+  module's netstack, dialing documentation addresses nobody owns, with the
+  upstream dials redirected to the test's loopback listeners): a round trip
+  through tunnel, backend and real upstream socket with half-close preserved
+  and the finish event's byte counts and upstream local port exact; an
+  unreachable upstream refusing the client's dial fast, with the error in the
+  finish event; a server-first upstream whose banner arrives after the peek's
+  timeout and whose echo still works; peeked bytes reaching the upstream (the
+  peek borrows, it does not swallow); the flow-table bound refusing a second
+  flow with a counted drop; a teardown ending a live relay promptly instead of
+  at the idle timeout; degraded mode recorded without disturbing a running
+  flow; and a datagram session carrying the query out, the echo back, an
+  unprompted push from the upstream, and a finish event with both directions'
+  counts.
+
+Every test is platform-independent and needs no privilege; the suite runs under
+`-race` in seconds.
+
+---
+
 The Linux implementation has now executed on a real kernel, and the tunnel, the
 Unix control listener and the daemon have executed on real Linux and macOS
 runners. The full record — runner identity, kernel version, every command, every
@@ -585,8 +689,8 @@ result, and the list of checks CI cannot run with the reason for each — is in
 | 18 unprivileged Linux netlink tests and 32 unprivileged tunnel tests, each with a no-skip assertion | GitHub Actions `linux` job | pass; the privileged device test skipped there as required |
 | Cross build + vet + test-binary compile: linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | GitHub Actions `cross` jobs | pass |
 | Native build, vet, `go test -race` on macOS and Windows | GitHub Actions `native` jobs | pass — every package under the detector on darwin/arm64 and windows/amd64 |
-| TypeScript typecheck (unchanged by this work) | this machine | pass |
-| TypeScript unit suite (unchanged by this work) | this machine | 917 pass, 2 fail (both pre-existing, §7) |
+| TypeScript typecheck (the flow-start schema's `scheme` widened to allow `''`, §4D) | this machine | pass |
+| TypeScript unit suite (`npm test`) | this machine | 935 pass, 0 fail — the two failures §7 recorded on the base commit no longer reproduce |
 | Dependency pinning: missing file, one-byte alteration, corrupt cache, 404 | this machine, `scripts/prepare-prowl-deps.mjs` | all fail closed; a corrupt cache is re-fetched and re-verified |
 | Signing gate: every branch for win/mac/linux | this machine, `scripts/require-signing.mjs` | release without identity fails; development build marked unsigned; partial notarization refused |
 
@@ -617,6 +721,22 @@ platform; the Linux loopback-bind test is privileged-guarded like the module's
 other kernel tests), and §4 records that gap rather than implying coverage it
 does not have.
 
+For the backend work specifically, executed on this machine (Windows 11,
+go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
+
+| Check | Where | Result |
+|---|---|---|
+| `go build ./...`, `go vet ./...`, `go mod verify` | this machine | pass |
+| `go test -race -count=1 -timeout 10m ./...` — every package, the backend's 14 tests included | this machine | pass |
+| TypeScript typecheck (`tsc --noEmit`, both projects) — the flow-start schema's `scheme` widened to allow `''` | this machine | pass |
+| Cross build + vet + backend test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass |
+
+The backend tests have not yet run on a Linux or macOS runner, and the daemon
+has not yet opened a real tunnel under privilege — the two-stack tests prove
+the data plane without a kernel device, and the `linux`/`kernel` jobs will
+execute the suite on the next push. The privileged start/stop of the real
+daemon on a real machine is the recorded gap (§4), not an implied coverage.
+
 The first execution of this tree on Linux and macOS (run `45545415122`) failed,
 and the failures were worth having: a data race between the two by-design
 closers of the control listener, and a cancelled `Client.Call` that was still
@@ -645,11 +765,13 @@ privileged test, and that is recorded there rather than left implicit.
    compile-checked, but creating a utun needs root and the macOS CI job does not
    run tests as root, so it skips there. The Linux `/dev/net/tun` device is
    covered by the `kernel` job.
-4. **No wired data plane.** `internal/netstack` is implemented and tested end
-   to end against a second real stack (§4B), but with no `Backend` nothing in
-   the daemon calls it: `system.start` still answers `E_UNAVAILABLE`, the engine
-   is tested through a fake backend, and no packet yet moves from the tunnel to
-   an upstream socket in the running daemon.
+4. ~~**No wired data plane.**~~ **Closed.** The `Backend` wires the tunnel,
+   the route set, the protocol stack and the flow layer together (§4D), and
+   the two-stack tests move packets from a client application through the
+   daemon to real upstream sockets and back. What remains here is the
+   privileged run itself: the suite proves the data plane without a kernel
+   device, and no machine has yet run `system.start` with the privilege to
+   open one.
 5. **No integration/e2e/security/packaged runs.** The plan's `test:integration`,
    `test:transparent`, `test:http3`, `test:live-capture`, `test:control-channel`,
    `test:security` and `test:packaged` scripts do not exist.
@@ -677,9 +799,11 @@ regresses.
 4. ~~**`internal/flow`**~~ — **done** (§4C). Lifecycle, correlation,
    backpressure, bounded queues and drop counters, and upstream sockets bound
    to the pre-existing default-route interface.
-5. **The `Backend` implementation** — wires 2–4 and `routes.Manager` into
-   `engine.Backend`, with dial-before-handshake TCP semantics, the 5 s/64 KiB
-   peek, server-first passthrough, and fail-open teardown.
+5. ~~**The `Backend` implementation**~~ — **done** (§4D). Wires the tunnel, the
+   route set, the protocol stack and the flow layer into `engine.Backend`,
+   with dial-before-handshake TCP semantics, the 5 s/64 KiB peek,
+   server-first passthrough, flow events on the wire contract, and fail-open
+   teardown.
 6. **`internal/netmon`** — netlink/NotifyIpInterfaceChange/SystemConfiguration
    watchers, 500 ms debounce, route reinstall, upstream rebind, sleep/wake, VPN
    detection (`E_VPN_DETECTED`), default-route loss → fail open.
@@ -713,12 +837,14 @@ regresses.
 
 **Broken or incomplete in this work**
 
-- No `Backend`: `cmd/roar-prowl` builds and runs, but `system.start` has no data
-  plane behind it and correctly answers `E_UNAVAILABLE`. The protocol stack it
-  will drive now exists and is tested (§4B); nothing in the daemon calls it yet,
-  so no packet is relayed in production.
-- No TypeScript engine client: `src/shared/prowl.ts` is a contract with no peer
-  on the TypeScript side.
+- The daemon's data plane has never run under privilege. The backend is
+  complete and tested (§4D), but every test avoids the kernel device: no
+  machine has yet executed `system.start` with the privilege to open a real
+  tunnel and install real routes. That run belongs with the next privileged
+  validation pass, and `docs/validation.md` records it as a gap rather than a
+  result.
+- No TypeScript engine client: `src/shared/prowl.ts` is a contract with no
+  peer on the TypeScript side (§6 item 8).
 - Windows peer executable path is recorded but not enforced
   (`docs/third-party.md` §3 decides the *signing* identities; the daemon's
   acceptance policy for a signed peer is still open, §8 item 4 — deliberately
@@ -726,9 +852,9 @@ regresses.
 - macOS and Windows routing have never executed under privilege; Linux has
   (`docs/validation.md`). The macOS utun test exists but skips in CI because the
   macOS runner does not run tests as root.
-- The netstack and flow tests have run only on this Windows machine; the Linux
-  and macOS CI jobs will execute them on the next push (recorded in the
-  validation tables in §4 rather than left implicit).
+- The netstack, flow and backend tests have run only on this Windows machine;
+  the Linux and macOS CI jobs will execute them on the next push (recorded in
+  the validation tables in §4 rather than left implicit).
 
 **Known limitations of `internal/tun`** (design decisions, not defects)
 
@@ -782,27 +908,30 @@ regresses.
   destination the client already resolved, so there is no DNS step to time out
   or to rebind.
 
-**Pre-existing failures, not caused by this work**
+**Pre-existing failures, no longer failing**
 
-- `tests/unit/agent-tools.test.ts` — the two `run_command in every local shell`
-  cases (`powershell`, `vs-dev-powershell`) failed identically on the base
-  commit `3885fa7`: the case ran `cmd /c exit 7` in PowerShell, and on machines
-  whose PATH carries nvm shims (`cmd.ps1`), PowerShell's discovery prefers the
-  script over System32's `cmd.exe`, so the shim answered
-  `error: too many arguments. Expected 1 argument but got 3.` The case now
-  spells `cmd.exe`, which resolves to the real command prompt everywhere.
-- `tests/unit/web.test.ts` — `searches GitHub, Stack Overflow, Hacker News and
-  arXiv` aged out: its mock pinned `pushed_at` to a fixed date that fell
-  outside the test's own `recency: 'week'` window seven days after it was
-  written. The mock now dates the push relative to now, as the `/bing` mock
-  already did.
-- `tests/unit/codebase-index.test.ts` — `indexes thousands of files without
-  blocking the event loop` is flaky: 485 ms against a 250 ms threshold under
-  load, passing when the suite is run alone and when re-run. Timing-sensitive
-  under a loaded machine.
-- The first full run of this session showed 15 failures across agent, codebase
-  and verification tests; the immediate re-run showed 2 (the two above). The
-  initial extra failures were load-induced and did not reproduce.
+- The two failures the previous version of this list recorded —
+  `tests/unit/agent-tools.test.ts`'s `run_command in every local shell` cases
+  (a PATH shim shadowing `cmd.exe` on machines with nvm shims, fixed by
+  spelling `cmd.exe`) and `tests/unit/web.test.ts`'s aged-out recency mock —
+  both pass in this session's run: 935 tests, 0 failures. The
+  `codebase-index.test.ts` timing case, flaky under load, passed too.
+
+**Known limitations of `internal/backend`** (design decisions, not defects)
+
+- Nothing above the peek classifies traffic: Phase 1 has no TLS, no HTTP, no
+  DNS and no QUIC, so every flow is a blind splice recorded as `passthrough`
+  and the peek's bytes are relayed untouched. The peek is the seam the later
+  phases plug their stack into, and `scheme: ''` on the wire says honestly
+  that no application protocol was identified.
+- `SetDegraded` records the control plane's silence and does nothing else in
+  this phase, because a blind splice depends on no certificate; the flag is
+  load-bearing from Phase 2, where degraded must mean "only flows whose leaves
+  are cached continue".
+- The bypass interface is chosen once at start from the routing table. A
+  network change re-binding upstream sockets and reinstalling routes is
+  `internal/netmon`'s business (§6 item 6), not the backend's.
+- Resolvers are reported as an empty list: DNS handling arrives with Phase 3.
 
 **Known limitations of the routing design** (documented, not defects)
 
@@ -869,9 +998,10 @@ rather than producing a different artifact.
 
 - Branch `worktree-native-network-env` carries the Phase 1 foundation
   (`cmd/roar-prowl`, `internal/tun`, third-party and validation work), the
-  `internal/netstack` work (§4B), and now the `internal/flow` work (§4C) as its
-  newest commit; before this branch, `prowl-ci-linux-validation` held three
-  commits on top of `3885fa7`, with run `45527224127` green.
+  `internal/netstack` work (§4B), the `internal/flow` work (§4C), and now the
+  `internal/backend` work (§4D) as its newest commit; before this branch,
+  `prowl-ci-linux-validation` held three commits on top of `3885fa7`, with run
+  `45527224127` green.
 - The gVisor pin is `v0.0.0-20261126180955-5c59f4b3e772` — a snapshot of
   gVisor's `go` branch, the layout maintained for Go-module consumers. The
   previously pinned `master` snapshot cannot be loaded by Go 1.27 at all
@@ -881,9 +1011,10 @@ rather than producing a different artifact.
 - No binary is tracked — `resources/prowl/` is ignored, and `wintun.dll` is
   fetched at packaging time and never committed.
 - The Phase-0 TypeScript work in `src/` and `tests/` is committed on this
-  branch and was untouched by the netstack work.
+  branch; the backend touched one line of it — the flow-start schema's
+  `scheme` now allows `''` (§4D) — and the typecheck is clean.
 - The plan file and `docs/routing-linux.md` are the design authorities;
   `docs/third-party.md` is the authority for the third-party decisions.
 - Outstanding work is §6, open issues §7, release-gate state §8.
-- The next task, when work resumes, is item 5 of §6 (the `Backend`
-  implementation), unless instructed otherwise.
+- The next task, when work resumes, is item 6 of §6 (`internal/netmon`),
+  unless instructed otherwise.

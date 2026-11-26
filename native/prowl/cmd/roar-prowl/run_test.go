@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,8 +40,16 @@ const (
 )
 
 // startServe builds a configuration the daemon can actually serve from and runs
-// it. The caller owns stopping it through close.
+// it with this build. The caller owns stopping it through close.
 func startServe(t *testing.T) *serveFixture {
+	t.Helper()
+	sink := &eventSink{}
+	return startServeWithBuild(t, sink, thisBuild(sink))
+}
+
+// startServeWithBuild runs the daemon over an explicit build, so a test can
+// pin the no-backend behaviour without opening real devices on the machine.
+func startServeWithBuild(t *testing.T, sink *eventSink, build daemonBuild) *serveFixture {
 	t.Helper()
 	stateDir := t.TempDir()
 	endpoint := testEndpoint(t)
@@ -73,7 +82,7 @@ func startServe(t *testing.T) *serveFixture {
 		serving: make(chan struct{}),
 	}
 	ready := func() { close(fixture.serving) }
-	go func() { fixture.done <- serve(ctx, config, logger, ready) }()
+	go func() { fixture.done <- serveWithBuild(ctx, config, logger, ready, sink, build) }()
 
 	select {
 	case <-fixture.serving:
@@ -160,11 +169,12 @@ func TestServeAnswersTheHandshake(t *testing.T) {
 	if hello.Version != version {
 		t.Fatalf("version = %q, want %q", hello.Version, version)
 	}
-	// This build has no interception backend, so the handshake must not promise
-	// one. An empty list is the honest answer and the reason system.start is
-	// expected to refuse below.
-	if len(hello.Capabilities) != 0 {
-		t.Fatalf("capabilities = %v, want none in a build with no backend", hello.Capabilities)
+	// This build carries an interception backend, and the handshake names
+	// exactly the capabilities it was built with — the list the method table
+	// was built from, and the list the UI reports as coverage.
+	want := []string{ipc.CapTun, ipc.CapRoutes, ipc.CapNetstack, ipc.CapUDP}
+	if !slices.Equal(hello.Capabilities, want) {
+		t.Fatalf("capabilities = %v, want %v", hello.Capabilities, want)
 	}
 	if hello.Platform == "" || hello.Arch == "" {
 		t.Fatalf("handshake did not describe this platform: %+v", hello)
@@ -221,12 +231,12 @@ func TestServeRejectsAWrongToken(t *testing.T) {
 	}
 }
 
-// TestServeReportsIdleAndRefusesToStart is the boundary this increment builds:
-// the channel is complete and honest, and the part that would intercept is
-// absent rather than half-present. Start must refuse with the typed code the
-// control plane turns into a diagnostic, not with a generic failure.
-func TestServeReportsIdleAndRefusesToStart(t *testing.T) {
-	fixture := startServe(t)
+// TestServeReportsIdleAndRefusesToStartWithoutABackend pins the engine's
+// behaviour when a build has no backend at all: system.start refuses with the
+// typed code the control plane turns into a diagnostic, and the daemon stays
+// idle rather than half-started.
+func TestServeReportsIdleAndRefusesToStartWithoutABackend(t *testing.T) {
+	fixture := startServeWithBuild(t, &eventSink{}, daemonBuild{})
 	client := fixture.dial(t)
 
 	status := call[ipc.StatusResult](t, client, "system.status", nil)
@@ -256,29 +266,65 @@ func TestServeReportsIdleAndRefusesToStart(t *testing.T) {
 	}
 }
 
-// TestServeDoctorNamesTheMissingBackend is how the daemon reports its own
-// boundary: doctor fails, and the failing check is the backend rather than
-// something the person cannot act on.
-func TestServeDoctorNamesTheMissingBackend(t *testing.T) {
+// TestServeDoctorDescribesTheBackend is how the daemon reports what it can do:
+// the backend this build carries is reported as present, alongside the state
+// check. The privilege check is the machine's business and is not asserted
+// here.
+func TestServeDoctorDescribesTheBackend(t *testing.T) {
 	fixture := startServe(t)
 	client := fixture.dial(t)
 
 	report := call[ipc.DoctorResult](t, client, "system.doctor", nil)
-	if report.OK {
-		t.Fatal("doctor reported ok in a build with no interception backend")
-	}
 	backend := checkByID(report.Checks, "backend")
 	if backend == nil {
 		t.Fatalf("doctor has no backend check: %+v", report.Checks)
 	}
-	if backend.Status != checkFailed {
-		t.Fatalf("backend check = %+v, want %s", backend, checkFailed)
-	}
-	if backend.Fix == "" {
-		t.Fatalf("backend check states a failure with no fix: %+v", backend)
+	if backend.Status != ipc.CheckOK {
+		t.Fatalf("backend check = %+v, want %s: this build carries one", backend, ipc.CheckOK)
 	}
 	if checkByID(report.Checks, "state") == nil {
 		t.Fatalf("doctor did not report the daemon's state: %+v", report.Checks)
+	}
+}
+
+// TestServeStartFailureIsTypedAndLeavesIdleState drives the real build's start
+// through a machine that cannot grant the privilege: the refusal is typed —
+// the daemon names what to fix — and the engine ends in a state a later start
+// or stop can act on, not half-started.
+func TestServeStartFailureIsTypedAndLeavesIdleState(t *testing.T) {
+	if isElevated() {
+		t.Skip("this machine can really open a tunnel, so there is no refusal to observe here")
+	}
+	fixture := startServe(t)
+	client := fixture.dial(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	var started ipc.StatusResult
+	err := client.Call(ctx, "system.start", ipc.StartParams{Transparent: true}, &started)
+	var refusal *wire.Error
+	if !errors.As(err, &refusal) {
+		t.Fatalf("system.start error = %v, want a daemon refusal", err)
+	}
+	switch refusal.Data.Code {
+	case wire.ErrTun, wire.ErrNoPrivilege:
+		// The tunnel cannot be opened on this machine: no device, or no
+		// privilege to create one. Both are named refusals.
+	default:
+		t.Fatalf("system.start refusal = %+v, want %s or %s",
+			refusal, wire.ErrTun, wire.ErrNoPrivilege)
+	}
+
+	if after := call[ipc.StatusResult](t, client, "system.status", nil); after.State != ipc.StateFailed {
+		t.Fatalf("state after a failed start = %q, want %q", after.State, ipc.StateFailed)
+	}
+
+	// A stop after the failed start returns the daemon to idle: the failure
+	// is an answer, not a wedge. The call helper fails the test if the stop
+	// itself is refused.
+	call[ipc.StatusResult](t, client, "system.stop", nil)
+	if final := call[ipc.StatusResult](t, client, "system.status", nil); final.State != ipc.StateIdle {
+		t.Fatalf("state after the stop = %q, want %q", final.State, ipc.StateIdle)
 	}
 }
 

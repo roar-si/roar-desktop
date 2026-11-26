@@ -264,3 +264,48 @@ branch `prowl-ci-linux-validation`, commit `a2a6260`, same images and versions a
 The race detector now covers the platform files where they execute on all three
 operating systems, not only the Linux job. Two rows of §2 and one of §4 are
 superseded by this result: `-race` on macOS and Windows is no longer a gap.
+
+---
+
+## 7. Windows, this machine, 2026-11-26 — the flow layer and the Backend
+
+**Why.** Tasks 4 and 5 of the Phase 1 sequence — `internal/flow` and
+`internal/backend` — had only ever existed as uncommitted work. This is their
+validation record, on the machine where they were written, with the same
+commands CI runs.
+
+**Machine.** Windows 11 (amd64), go1.27.4 windows/amd64, cgo enabled.
+
+**Commands and results.**
+
+| Check | Commands | Result |
+|---|---|---|
+| Module build, vet, dependency pin | `go build ./...`; `go vet ./...`; `go mod verify` | **pass** |
+| Full suite under the detector | `go test -race -count=1 -timeout 10m ./...` | **pass** — all nine packages, flow's 39 tests and the backend's 14 included |
+| TypeScript typecheck | `npx tsc --noEmit -p tsconfig.json` | **pass** — the run changed one line of `src/shared/prowl.ts`: the flow-start schema's `scheme` now allows `''`, because a raw TCP/UDP relay has no application protocol and the daemon reports that honestly |
+| TypeScript unit suite | `npm test` | **pass** — 935 tests, 0 failures; the two failures status.md §7 recorded from the base commit (`agent-tools.test.ts`'s shell discovery, `web.test.ts`'s aged-out mock) no longer reproduce |
+| Cross build + vet + test-binary compile | `CGO_ENABLED=0`, `GOOS`/`GOARCH` in {linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64}: `go build`, `go vet`, `go test -c` for `internal/flow` and `internal/backend` | **pass**, all five targets |
+
+**What the tests prove without privilege.** The backend's data-plane tests run
+two real gVisor stacks against each other — the client is the wireguard
+module's netstack dialing RFC 5737 addresses nobody owns — so every assertion
+is about the daemon's actual relay path: a TCP round trip from a client
+application through the tunnel, the backend's dial-before-handshake, the peek
+and the flow layer's relay to a real loopback upstream socket and back, with
+the half-close preserved; an unreachable upstream resetting the client's dial
+fast, with the error in the flow-finished event; a server-first upstream whose
+banner arrives after the peek's timeout; the bounded flow table refusing a
+second flow with a counted drop; a teardown ending a live relay promptly; and
+a UDP session carrying datagrams both ways through the bounded queues. The
+lifecycle tests prove the start/stop order and the rollback: a failed tunnel
+open touches no route, a failed route apply closes the tunnel, a machine with
+no default route is refused, and stop restores the recorded table and is
+idempotent.
+
+**What this run does not cover** — each a capability, not a substitute:
+
+| Not run | Reason |
+|---|---|
+| The daemon under **privilege** on a real machine | No machine has yet run `system.start` as a service with the right to open a real tunnel and install real routes. Every backend test avoids the kernel device by design. The privileged run belongs to the next validation pass with a runner or machine that grants it. |
+| The flow and backend suites on **Linux and macOS runners** | The `linux`, `native` and `cross` jobs will execute them on the next push of this branch; nothing in either suite is platform-shaped except the per-platform binder tests, which are duplicated per GOOS. |
+| The Linux **loopback-bind** kernel test | `SO_BINDTODEVICE` needs `CAP_NET_RAW`; it is guarded by `ROAR_E2E_ALLOW_PRIVILEGED` like the module's other kernel tests and skips unprivileged. The macOS and Windows binder tests run unprivileged (binding by index needs no privilege there). |

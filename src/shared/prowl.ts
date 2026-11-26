@@ -278,7 +278,8 @@ export const prowlFlowStartSchema = z.object({
   source: prowlFlowSourceSchema,
   protocol: z.enum(['http/1.1', 'http/2', 'http/3', 'websocket', 'sse', 'tcp', 'udp', 'dns', 'icmp']),
   transport: z.enum(['tcp', 'udp', 'quic', 'icmp']),
-  scheme: z.enum(['http', 'https']),
+  /** The request's scheme, or '' while no application protocol is identified — a raw TCP or UDP relay has none. */
+  scheme: z.enum(['http', 'https', '']),
   method: z.string().max(20),
   url: z.string().max(8_192),
   host: z.string().max(300),
