@@ -500,11 +500,17 @@ regresses.
 **Pre-existing failures, not caused by this work**
 
 - `tests/unit/agent-tools.test.ts` — the two `run_command in every local shell`
-  cases (`powershell`, `vs-dev-powershell`) fail identically on the base commit
-  `3885fa7`. Reproduce: at the base commit the same two fail; the assertion is
-  `expect(failed.output).toContain('exit code 7')` and the shell answers
-  `error: too many arguments. Expected 1 argument but got 3.` The test's
-  PowerShell invocation does not match this machine's PowerShell. Environmental.
+  cases (`powershell`, `vs-dev-powershell`) failed identically on the base
+  commit `3885fa7`: the case ran `cmd /c exit 7` in PowerShell, and on machines
+  whose PATH carries nvm shims (`cmd.ps1`), PowerShell's discovery prefers the
+  script over System32's `cmd.exe`, so the shim answered
+  `error: too many arguments. Expected 1 argument but got 3.` The case now
+  spells `cmd.exe`, which resolves to the real command prompt everywhere.
+- `tests/unit/web.test.ts` — `searches GitHub, Stack Overflow, Hacker News and
+  arXiv` aged out: its mock pinned `pushed_at` to a fixed date that fell
+  outside the test's own `recency: 'week'` window seven days after it was
+  written. The mock now dates the push relative to now, as the `/bing` mock
+  already did.
 - `tests/unit/codebase-index.test.ts` — `indexes thousands of files without
   blocking the event loop` is flaky: 485 ms against a 250 ms threshold under
   load, passing when the suite is run alone and when re-run. Timing-sensitive

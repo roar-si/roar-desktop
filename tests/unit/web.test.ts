@@ -164,7 +164,9 @@ function handle(req: IncomingMessage, res: ServerResponse, body: string): void {
     return send(res, 200, 'application/json', JSON.stringify({ query: { searchinfo: { suggestion: 'tokyo' }, search: [{ title: 'Tokio (software)', snippet: 'A <span class="searchmatch">Rust</span> library', timestamp: '2026-01-01T00:00:00Z', wordcount: 1372 }] } }))
   }
   if (path === '/github') {
-    return send(res, 200, 'application/json', JSON.stringify({ total_count: 1, items: [{ full_name: 'tokio-rs/tokio', html_url: 'https://github.com/tokio-rs/tokio', description: 'Runtime', stargazers_count: 30000, language: 'Rust', pushed_at: '2026-11-18T00:00:00Z' }] }))
+    // Recency filters compare against now, so the push date is relative to it
+    // and the result survives the 'week' window however long this file lives.
+    return send(res, 200, 'application/json', JSON.stringify({ total_count: 1, items: [{ full_name: 'tokio-rs/tokio', html_url: 'https://github.com/tokio-rs/tokio', description: 'Runtime', stargazers_count: 30000, language: 'Rust', pushed_at: new Date(Date.now() - 86_400_000).toISOString() }] }))
   }
   if (path === '/se') {
     return send(res, 200, 'application/json', JSON.stringify({ quota_remaining: 5, items: [{ title: 'How to use &quot;spawn&quot;?', link: 'https://stackoverflow.com/q/1', body: '<p>Question <b>body</b></p>', score: 7, answer_count: 2, is_answered: true, tags: ['rust', 'tokio'], creation_date: 1_700_000_000 }] }))

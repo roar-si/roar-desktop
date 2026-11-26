@@ -150,7 +150,11 @@ interface ShellCase {
 const CASES: Partial<Record<ShellId, ShellCase>> = {
   powershell: {
     unicode: "Write-Output 'héllo ✓ 日本'",
-    exit: 'cmd /c exit 7',
+    // An explicit extension: PowerShell prefers PATH scripts over applications,
+    // so a bare `cmd` can resolve to a shim (such as an nvm one) before
+    // System32's cmd.exe. cmd.exe tests the native exit code, which the
+    // wrapper propagates through LASTEXITCODE.
+    exit: 'cmd.exe /c exit 7',
     multiLine: "$items = 1..3\nforeach ($item in $items) {\n  Write-Output \"item $item\"\n}",
     stderr: '[Console]::Error.WriteLine("to stderr")',
     cwd: '(Get-Location).Path'
