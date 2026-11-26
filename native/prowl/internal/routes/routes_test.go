@@ -689,7 +689,7 @@ func staleTunnelTable() Table {
 func TestMachineRouteIgnoresTheDaemonsOwnRoutes(t *testing.T) {
 	table := staleTunnelTable()
 	stale := Entry{Destination: mustPrefix("0.0.0.0/0"), Interface: "RoarTun", Metric: 1}
-	if table.machineRoute(stale) {
+	if table.MachineRoute(stale) {
 		t.Fatal("a route through the tunnel is being treated as the machine's own")
 	}
 	if _, ok := existingRoute(mustPrefix("192.168.1.0/24"), table); !ok {

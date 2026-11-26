@@ -257,11 +257,12 @@ func Plan(table Table, options Options) (RouteSet, error) {
 	return plan, nil
 }
 
-// machineRoute reports whether a route is the machine's own, rather than one the
-// daemon installed earlier. A route through the tunnel interface is the daemon's
-// own on every platform; on a platform that keeps its routes in a separate table
-// the same is true of anything that table holds, whatever interface it names.
-func (t Table) machineRoute(entry Entry) bool {
+// MachineRoute reports whether a route is the machine's own, rather than one
+// the daemon installed earlier. The planner uses it to pick the machine's
+// defaults and exceptions; internal/netmon uses it for the same reason when
+// it classifies the machine after a network change, which is why it is
+// exported: one rule, two consumers.
+func (t Table) MachineRoute(entry Entry) bool {
 	if t.Tunnel != "" && entry.Interface == t.Tunnel {
 		return false
 	}
@@ -283,7 +284,7 @@ func existingRoute(prefix netip.Prefix, table Table) (Entry, bool) {
 		if !existing.Destination.IsValid() || existing.Destination.Masked() != prefix.Masked() {
 			continue
 		}
-		if !table.machineRoute(existing) {
+		if !table.MachineRoute(existing) {
 			continue
 		}
 		if !found || existing.Metric < best.Metric {
@@ -315,7 +316,7 @@ func primaryDefaults(table Table) []Entry {
 		if !entry.Destination.IsValid() || entry.Destination.Bits() != 0 {
 			continue
 		}
-		if !table.machineRoute(entry) {
+		if !table.MachineRoute(entry) {
 			continue
 		}
 		ipv6 := entry.Destination.Addr().Is6()
@@ -342,7 +343,7 @@ func coveredDirectly(prefix netip.Prefix, table Table) bool {
 		if !existing.Destination.IsValid() || existing.Destination.Bits() < 1 {
 			continue
 		}
-		if !table.machineRoute(existing) {
+		if !table.MachineRoute(existing) {
 			continue
 		}
 		if existing.Destination.Bits() <= prefix.Bits() && existing.Destination.Contains(prefix.Addr()) {

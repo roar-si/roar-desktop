@@ -51,6 +51,7 @@ import (
 	"roar.app/prowl/internal/engine"
 	"roar.app/prowl/internal/flow"
 	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/netmon"
 	"roar.app/prowl/internal/netstack"
 	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/tun"
@@ -91,6 +92,10 @@ type Config struct {
 	// Dialer opens the upstream sockets. Nil builds one from the machine's
 	// pre-existing default-route interface, which is the production behavior.
 	Dialer UpstreamDialer
+	// ResolveInterface is the platform's interface-index lookup, used when a
+	// reinstall rebuilds the upstream dialer. Nil uses flow.ResolveInterface,
+	// the production behavior.
+	ResolveInterface func(name string) (int, error)
 	// Emitter receives flow events.
 	Emitter Emitter
 }
@@ -126,7 +131,16 @@ type liveState struct {
 	addresses     []string
 	bypass        string
 	routeSet      []ipc.Route
+	// captureLan is the start choice the route reinstall replays: a network
+	// change rebuilds the plan, and it must rebuild it the way the person
+	// asked for, not the plan's default.
+	captureLan bool
 }
+
+// ErrNoBypass reports that the machine no longer has a default route to bind
+// upstream sockets to. A reinstall that finds this state must fail open, and
+// the monitor's reactor is what turns the error into that teardown.
+var ErrNoBypass = errors.New("backend: the machine has no default route to bind upstream sockets to")
 
 // New builds a backend. Nothing is opened here: Start does the privileged
 // work, so a constructed backend is cheap and side-effect free.
@@ -181,7 +195,7 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 		_ = device.Close()
 		return engine.BackendStatus{}, engine.Refuse(wire.ErrRouteConflict, "Reading the routing table: %s", err)
 	}
-	bypass, ok := bypassInterface(table, device.Name())
+	bypass, ok := netmon.BypassInterface(table, device.Name())
 	if !ok {
 		_ = device.Close()
 		return engine.BackendStatus{}, engine.Refuse(wire.ErrRouteConflict,
@@ -223,6 +237,7 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 		interfaceName: device.Name(),
 		bypass:        bypass,
 		routeSet:      routeReport(plan),
+		captureLan:    params.CaptureLan,
 	}
 
 	stack, err := netstack.Open(netstack.Config{TCP: b.handleTCP, UDP: b.handleUDP}, device)
@@ -291,6 +306,120 @@ func (b *Backend) Stop(ctx context.Context) error {
 		return errors.Join(failures...)
 	}
 	b.logger.Info("backend: interception stopped")
+	return nil
+}
+
+// TunnelName names the interface the data plane runs through, or empty when
+// interception is off. The network monitor watches on its behalf.
+func (b *Backend) TunnelName() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.live.interfaceName
+}
+
+// Bypass names the interface the upstream sockets are bound to, or empty when
+// interception is off. The monitor compares it with a fresh classification to
+// decide whether the machine's path moved.
+func (b *Backend) Bypass() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.live.bypass
+}
+
+// Reinstall rebuilds the route set and the upstream binding against the
+// machine's current topology. The network monitor calls it after a change it
+// has classified — a moved bypass interface, or the tunnel's routes wiped by
+// an interface flap. It is a no-op while interception is off.
+//
+// Any failure is returned for the monitor to fail open on: a route set that
+// is half old and half new is exactly the state that blackholes a machine,
+// so a reinstall that cannot complete must tear everything down instead.
+func (b *Backend) Reinstall(ctx context.Context) error {
+	b.opMu.Lock()
+	defer b.opMu.Unlock()
+	b.mu.RLock()
+	state := b.live
+	b.mu.RUnlock()
+	if state.stack == nil {
+		return nil
+	}
+	return b.reinstall(ctx, state)
+}
+
+// Resume reinstates what sleep removed: the same rebuild a reinstall does,
+// named separately because the monitor's wake path is a different decision —
+// the machine's topology may have moved while it was asleep.
+func (b *Backend) Resume(ctx context.Context) error {
+	return b.Reinstall(ctx)
+}
+
+// Suspend removes the route set before the machine sleeps, so the kernel
+// cannot wake holding routes to an interface the power state took away. The
+// tunnel and the stack stay up; Resume puts the routes back.
+func (b *Backend) Suspend(ctx context.Context) error {
+	b.opMu.Lock()
+	defer b.opMu.Unlock()
+	b.mu.RLock()
+	state := b.live
+	b.mu.RUnlock()
+	if state.routeManager == nil {
+		return nil
+	}
+	if err := state.routeManager.Restore(ctx); err != nil {
+		return fmt.Errorf("backend: removing the routes for sleep: %w", err)
+	}
+	b.logger.Info("backend: the route set is down for sleep")
+	return nil
+}
+
+// reinstall does the work Reinstall and Resume share, against the live state
+// they read under the operation lock.
+func (b *Backend) reinstall(ctx context.Context, state liveState) error {
+	system := b.config.Routes
+	if system == nil {
+		system = routes.NewSystem()
+	}
+	table, err := system.Read(ctx)
+	if err != nil {
+		return fmt.Errorf("backend: reading the routing table for a reinstall: %w", err)
+	}
+	bypass, ok := netmon.BypassInterface(table, state.interfaceName)
+	if !ok {
+		return ErrNoBypass
+	}
+	// Binding on Windows and macOS is by index, resolved here so a dial
+	// carries no name lookup. An interface that cannot be resolved has
+	// vanished since the table was read — the same no-bypass situation.
+	resolve := b.config.ResolveInterface
+	if resolve == nil {
+		resolve = flow.ResolveInterface
+	}
+	index, err := resolve(bypass)
+	if err != nil {
+		return ErrNoBypass
+	}
+	dialer := &flow.Dialer{Interface: bypass, Index: index}
+
+	// The old route set comes out before the new one goes in; the manager
+	// then builds a fresh plan against the table just read. A restore that
+	// fails leaves the machine half-covered, which the caller fails open on.
+	if err := state.routeManager.Restore(ctx); err != nil {
+		return fmt.Errorf("backend: removing the old route set: %w", err)
+	}
+	plan, err := state.routeManager.Apply(ctx, routes.Options{Tunnel: state.interfaceName, CaptureLan: state.captureLan})
+	if err != nil {
+		return fmt.Errorf("backend: installing the route set again: %w", err)
+	}
+
+	b.mu.Lock()
+	live := b.live
+	live.dialer = dialer
+	live.bypass = bypass
+	live.routeSet = routeReport(plan)
+	b.live = live
+	b.mu.Unlock()
+	b.logger.Info("backend: interception reinstalled",
+		"bypass", bypass, "routes", len(live.routeSet))
 	return nil
 }
 
@@ -535,41 +664,6 @@ func (b *Backend) emitFinish(handle *flow.Handle, record *flowRecord) {
 		finish.Error = &message
 	}
 	b.emitter.Emit(ipc.Event{Type: ipc.EventFlowFinished, Finish: &finish})
-}
-
-// bypassInterface is the machine's own path to the internet: the lowest-metric
-// machine default route's interface, IPv4 preferred over IPv6, never the
-// tunnel's own. A machine with no default route has no bypass, and
-// interception refuses to start rather than dial into its own tunnel.
-func bypassInterface(table routes.Table, tunnelName string) (string, bool) {
-	type best struct {
-		name   string
-		metric int
-	}
-	found := map[bool]best{}
-	for _, entry := range table.Defaults {
-		if !entry.Destination.IsValid() || entry.Destination.Bits() != 0 {
-			continue
-		}
-		if tunnelName != "" && entry.Interface == tunnelName {
-			continue
-		}
-		if entry.Interface == "" {
-			continue
-		}
-		family := entry.Destination.Addr().Is6()
-		current, ok := found[family]
-		if !ok || entry.Metric < current.metric {
-			found[family] = best{name: entry.Interface, metric: entry.Metric}
-		}
-	}
-	if bypass, ok := found[false]; ok {
-		return bypass.name, true
-	}
-	if bypass, ok := found[true]; ok {
-		return bypass.name, true
-	}
-	return "", false
 }
 
 // routeReport renders the plan's tunnel routes the way the status reports

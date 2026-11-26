@@ -1,7 +1,7 @@
 # Status: Roar native network environment
 
-As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 5
-work (`internal/backend`) committed on top of the Phase 1 foundation.
+As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 6
+work (`internal/netmon`) committed on top of the Phase 1 foundation.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -30,17 +30,19 @@ Go daemon's foundation (authenticated control channel, lifecycle engine, IPC
 contract, routing policy and its three platform implementations), the privileged
 entry point and tunnel device (`cmd/roar-prowl`, `internal/tun`), the data
 plane's protocol stack (`internal/netstack`), the flow layer
-(`internal/flow`), and — as of this session — the `Backend` that ties the
-layers together, so `system.start` now turns interception on and off instead of
-answering `E_UNAVAILABLE`. What is still missing from Phase 1 is
-`internal/netmon`, `internal/procattr` and the TypeScript engine client.
+(`internal/flow`), the `Backend` that ties the layers together, and — as of
+this session — the network monitor (`internal/netmon`), so a network change
+now re-installs the route set, a lost default route fails open, sleep tears
+the routes down and wake puts them back, and a full-tunnel VPN refuses a start
+with `E_VPN_DETECTED`. What is still missing from Phase 1 is
+`internal/procattr` and the TypeScript engine client.
 Phases 2 through 7 are not started. No TypeScript module connects to the daemon
 yet.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
-| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow` and the `Backend` are done (§4); netmon, procattr and the TypeScript engine client remain (§6) |
+| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend` and `internal/netmon` are done (§4); procattr and the TypeScript engine client remain (§6) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | Not started |
 | 3 | QUIC/HTTP-3, DNS, UDP | Not started |
 | 4 | Live capture and visibility | Not started |
@@ -52,9 +54,10 @@ yet.
 
 ## 2. What `native/prowl` contains
 
-99 Go files (65 source at ~11,700 lines, 34 test files at ~8,600 lines, of
-which `internal/flow` is 1,014 source + 1,351 test lines and
-`internal/backend` is 580 source + 902 test lines), module `roar.app/prowl`
+113 Go files (73 source at ~13,300 lines, 40 test files at ~9,900 lines, of
+which `internal/flow` is 1,014 source + 1,351 test lines,
+`internal/backend` is 580 source + 902 test lines and `internal/netmon` is
+~1,040 source + ~1,110 test lines), module `roar.app/prowl`
 (Go 1.27.4), own `go.mod` and `go.sum`, source in-repo, no committed binaries.
 
 ```
@@ -86,6 +89,12 @@ native/prowl/
                        with dial-before-handshake TCP semantics, the peek and
                        server-first passthrough, flow events on the wire
                        contract, and fail-open teardown
+  internal/netmon/     the network monitor: netlink, IP Helper and routing
+                       socket watchers, the 500 ms debounce and its
+                       classification against a fresh route table, VPN
+                       detection, the route reinstall and upstream rebind,
+                       sleep/wake handling, and the fail-open on a lost
+                       default route
 ```
 
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
@@ -110,10 +119,11 @@ phases add an import.
 
 **Absent from the module** (the phases that remain): `internal/httpstack`,
 `internal/quic`, `internal/dns`, `internal/capture`, `internal/procattr`,
-`internal/rules`, `internal/security`, `internal/certs`, and
-`internal/netmon`. The `Backend` exists now (§4D): the engine drives it, and
-`system.start` opens the tunnel, installs the route set and relays flows.
-Nothing above the peek classifies traffic yet — that is Phase 2.
+`internal/rules`, `internal/security`, and `internal/certs`. The `Backend`
+exists now (§4D): the engine drives it, and `system.start` opens the tunnel,
+installs the route set and relays flows, while `internal/netmon` (§4E) keeps
+that setup aligned with the machine. Nothing above the peek classifies traffic
+yet — that is Phase 2.
 
 ---
 
@@ -675,6 +685,146 @@ Every test is platform-independent and needs no privilege; the suite runs under
 
 ---
 
+## 4E. `internal/netmon` — the network monitor, implemented
+
+Interception holds a claim on the machine's routing table, and the machine does
+not stand still: adapters arrive and leave, DHCP hands out a different path,
+cables move, the machine sleeps, and a VPN can claim the traffic the route set
+also wants. `internal/netmon` is the component that watches for all of it and
+keeps the running data plane aligned with the machine it runs on.
+
+- **The watchers are the platforms' own.** Linux listens on a netlink route
+  socket bound to `RTMGRP_LINK|ADDR|ROUTE` for both families (the daemon's own
+  policy table `0x726f` is filtered out at parse time — its churn is the
+  daemon's doing). Windows registers `NotifyIpInterfaceChange` and
+  `NotifyRouteChange2` (bound directly from `iphlpapi.dll`, like the routes
+  package's mutators) and receives suspend/resume through a message-only
+  window's `WM_POWERBROADCAST`. macOS consumes the kernel's routing socket —
+  see the deviation note below — and detects sleep by the wall-clock jump a
+  suspension causes. Every platform source is a thin translator from kernel
+  events to the package's own `Event` stream; a source that cannot deliver
+  fast enough drops events and counts the drop rather than blocking a kernel
+  notification thread.
+- **The 500 ms debounce coalesces a burst into one decision.** A network
+  switch arrives as a dozen kernel events; the monitor opens a window with the
+  first and closes it once, joining the events' reasons, so the machine is
+  never reinstalled a dozen times — and a churny network cannot postpone a
+  needed reinstall forever, because later events do not extend the window.
+- **Every decision is made from a fresh read of the routing table**, the same
+  `routes.System.Read` the planner uses, never from the event's wording. The
+  classification decides between: nothing (the common case — the daemon's own
+  installs also show up in the kernel's notifications, and a self-inflicted
+  event costs one table read); a reinstall (the bypass interface moved, or the
+  tunnel's `/1` splits were wiped by an interface flap); a fail-open (the
+  machine lost its default route); and a VPN report. An unreadable table is an
+  unknown machine — the monitor does nothing destructive and waits for the
+  next event.
+- **Route reinstall and upstream rebind are the backend's to do** (`Reinstall`,
+  `Suspend`, `Resume`, plus the `TunnelName`/`Bypass` accessors the monitor
+  compares against). A reinstall reads the fresh table, resolves the bypass
+  with the one rule the backend's start also uses (`netmon.BypassInterface`,
+  moved out of the backend so the two layers cannot disagree), rebuilds the
+  upstream dialer bound to it, restores the old route set and applies a fresh
+  plan replaying the start's `captureLan` choice. Any reinstall failure is a
+  fail-open: half of an old route set plus half of a new one is exactly the
+  state that blackholes a machine, so the reactor tears everything down
+  instead.
+- **Sleep tears the route set down; wake puts it back.** The suspend path
+  removes the routes immediately (a kernel holding routes to an interface the
+  power state took away is how a laptop wakes unroutable), keeps the tunnel
+  and stack up, and the wake path reinstalls against whatever topology the
+  machine woke onto. Sleep and wake act at once, not debounced; the monitor
+  suppresses re-classification while suspended so the teardown's own churn
+  cannot trigger a reinstall.
+- **VPN detection is a routing-table question.** `DetectVPN` looks for
+  machine routes — never the daemon's own — through interfaces whose names
+  match the virtual adapters real VPN clients create (a conservative prefix
+  and product list: `utun`, `tun`, `tap`, `wg`, `ppp`, `ipsec`, `wintun`,
+  `tailscale`, `zerotier`, `openvpn`, …). A split tunnel (specific prefixes)
+  is reported and left alone — its longer routes win over the daemon's `/1`
+  splits by construction. A full tunnel (a default route or the same `/1`
+  splits through the VPN's adapter) is reported, and the engine's start path
+  refuses it with `E_VPN_DETECTED` before any privileged step: the engine's
+  new optional `NetworkWatcher` component carries the monitor's
+  `CheckStart` veto, and a vetoed start stays idle with a diagnostic rather
+  than failing.
+- **Fail-open on default-route loss.** With no machine default route the
+  daemon cannot keep its own traffic out of its own tunnel, so the monitor's
+  reactor tears interception down (through the engine's `Stop`, which records
+  the fail-open) and emits the diagnostic. The daemon stays idle afterwards;
+  re-enabling is the app's decision, not a silent restart.
+- **The reactor contract is what makes all of it testable.** The monitor's
+  decisions run against three injected fakes — a source the test feeds, a
+  scripted routing table, a recording reactor — on every platform, and the
+  production reactor (`cmd/roar-prowl`) is a thin adapter that drives the
+  backend and the engine and emits `network-changed`, `routes-changed` and
+  diagnostic events on the wire contract.
+
+**The macOS deviation, stated plainly.** The plan names SystemConfiguration.
+Reading SystemConfiguration needs cgo, and this module's cross-build policy
+(`CGO_ENABLED=0` for every non-native target, enforced by the `cross` jobs)
+keeps cgo out of packages that must build everywhere — a cgo file here would
+fail the darwin cross builds outright. The macOS source therefore consumes the
+kernel's routing socket (`AF_ROUTE`) directly, which is the same event stream
+SystemConfiguration wraps, and detects sleep via the wall-clock jump a
+suspension causes (the monotonic clock does not advance during sleep, which is
+why the comparison is on wall seconds). Interface, address and route coverage
+is unchanged; the difference is recorded here rather than smoothed over, and
+the `Source` interface is where a cgo SystemConfiguration implementation would
+slot in if a native-only build ever justifies one.
+
+### 4E.1 Netmon tests
+
+- `netmon_test.go` — 10 platform-independent tests over the fakes: a burst
+  coalescing into exactly one reinstall whose reason names the new bypass;
+  an idle monitor that classifies but never acts; the fail-open on a lost
+  default route (with no reinstall attempted); the reinstall when the
+  tunnel's routes are wiped underneath a running daemon; the first
+  classification adopting the machine's path without acting on it; the
+  suspend/resume cycle (events during sleep are the machine's own; the wake
+  hands the whole reaction to the reactor once; the next real change
+  classifies); the VPN report firing once on appearance and never again for
+  the same VPN; tolerance of an unreadable table and recovery on the next;
+  clean shutdown on context cancellation; and `Detection` reporting the last
+  classification. The fake `routes.System` refuses every mutation, pinning
+  that the monitor never writes routes itself.
+- `vpn_test.go` — 12 tests for the detection: full-tunnel signatures (the `/1`
+  splits through a `utun`, a default route through one), the split-tunnel
+  case, the machine's own default never being a VPN, the daemon's tunnel and
+  private-table routes excluded, reserved prefixes ignored, the common adapter
+  names recognized and the physical ones not, determinism, full-tunnel
+  outranking split, the error type's unwrap to `ErrVPN`, the bounded route
+  summary, and the shared `BypassInterface` rule (IPv4 preferred, lowest
+  metric, the tunnel's own default never the bypass, IPv6-only machines).
+- `source_linux_test.go` — the netlink message decoding driven by hand-built
+  kernel messages (interface events with `IFLA_IFNAME`, address events with
+  the interface index, the daemon's own `0x726f` table filtered from route
+  events, main-table route events kept, garbage refused); the socket's open,
+  close, double-close and drain; and
+  `TestLinuxSourceAgainstTheKernel` (guarded by `ROAR_E2E_ALLOW_PRIVILEGED`)
+  creating a real dummy interface over netlink and asserting the arrival and
+  removal events arrive.
+- `source_windows_test.go` — the `WM_POWERBROADCAST` mapping pinned as a pure
+  function (suspend, both resume forms, unknown broadcasts, other messages),
+  and the real registration: `NotifyIpInterfaceChange`/`NotifyRouteChange2`
+  registered and cancelled cleanly, twice over.
+- `source_darwin_test.go` — the wall-clock watchdog detecting a 30 s jump and
+  two ordinary ticks reporting nothing; the routing-socket message decoding
+  against hand-built `rt_msghdr`/`ifa_msghdr` messages; and the socket's open
+  and close.
+
+The monitor's decisions are covered on every platform; what cannot be tested
+unprivileged is the platforms' own event delivery, and §7 records that gap.
+The engine gained two tests (the watcher's `E_VPN_DETECTED` veto leaving the
+backend untouched and the engine idle with a diagnostic; and the no-watcher
+start), the backend gained six (reinstall moving the upstream binding and
+rebuilding the route set; the no-bypass reinstall reporting `ErrNoBypass` with
+nothing touched; reinstall/suspend/resume being no-ops while off; the
+suspend/resume cycle over recorded routes; the wake failing open without a
+default route), and the handshake's capability list gained `netmon`.
+
+---
+
 The Linux implementation has now executed on a real kernel, and the tunnel, the
 Unix control listener and the daemon have executed on real Linux and macOS
 runners. The full record — runner identity, kernel version, every command, every
@@ -731,11 +881,25 @@ go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
 | TypeScript typecheck (`tsc --noEmit`, both projects) — the flow-start schema's `scheme` widened to allow `''` | this machine | pass |
 | Cross build + vet + backend test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass |
 
-The backend tests have not yet run on a Linux or macOS runner, and the daemon
-has not yet opened a real tunnel under privilege — the two-stack tests prove
-the data plane without a kernel device, and the `linux`/`kernel` jobs will
-execute the suite on the next push. The privileged start/stop of the real
-daemon on a real machine is the recorded gap (§4), not an implied coverage.
+For the netmon work specifically, executed on this machine (Windows 11,
+go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
+
+| Check | Where | Result |
+|---|---|---|
+| `go build ./...`, `go vet ./...`, `go mod verify` | this machine | pass |
+| `go test -race -count=1 -timeout 10m ./...` — every package, netmon's 12 monitor/detection tests plus the Windows source tests included | this machine | pass |
+| The real Windows registration: `NotifyIpInterfaceChange` + `NotifyRouteChange2` registered, cancelled, re-registered, and the power-window message mapping | this machine | pass |
+| Cross build + vet + netmon test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass — the darwin cross builds also prove the macOS source is cgo-free, which is what makes them compile at all (§4E) |
+
+The backend and netmon tests have not yet run on a Linux or macOS runner, and
+the daemon has not yet opened a real tunnel under privilege — the two-stack
+tests prove the data plane without a kernel device, and the
+`linux`/`kernel` jobs will execute the suite on the next push. The netmon
+tests' Linux kernel case (`TestLinuxSourceAgainstTheKernel`, a dummy interface
+created and removed over netlink) is part of the privileged suite the `kernel`
+job can run once its test binary is added to that job's matrix; the privileged
+start/stop of the real daemon on a real machine is the recorded gap (§4), not
+an implied coverage.
 
 The first execution of this tree on Linux and macOS (run `45545415122`) failed,
 and the failures were worth having: a data race between the two by-design
@@ -804,9 +968,12 @@ regresses.
    with dial-before-handshake TCP semantics, the 5 s/64 KiB peek,
    server-first passthrough, flow events on the wire contract, and fail-open
    teardown.
-6. **`internal/netmon`** — netlink/NotifyIpInterfaceChange/SystemConfiguration
-   watchers, 500 ms debounce, route reinstall, upstream rebind, sleep/wake, VPN
-   detection (`E_VPN_DETECTED`), default-route loss → fail open.
+6. ~~**`internal/netmon`**~~ — **done** (§4E). Netlink/`NotifyIpInterfaceChange`
+   /routing-socket watchers, the 500 ms debounce, route reinstall, upstream
+   rebind, sleep/wake handling, VPN detection with the engine's `E_VPN_DETECTED`
+   start veto, and fail-open on default-route loss. The macOS watcher consumes
+   the kernel's routing socket rather than SystemConfiguration — cgo is the one
+   thing the cross-build policy cannot carry, and §4E records the deviation.
 7. **`internal/procattr`** — Windows IP Helper/ETW, macOS libproc, Linux
    `/proc` + eBPF, 250 ms bounded lookup over 500 ms snapshots.
 8. **TypeScript engine client** — `src/main/network/engine/{client,rpc,events,lifecycle}.ts`,
@@ -852,9 +1019,12 @@ regresses.
 - macOS and Windows routing have never executed under privilege; Linux has
   (`docs/validation.md`). The macOS utun test exists but skips in CI because the
   macOS runner does not run tests as root.
-- The netstack, flow and backend tests have run only on this Windows machine;
-  the Linux and macOS CI jobs will execute them on the next push (recorded in
-  the validation tables in §4 rather than left implicit).
+- The netstack, flow, backend and netmon tests have run only on this Windows
+  machine; the Linux and macOS CI jobs will execute them on the next push
+  (recorded in the validation tables in §4 rather than left implicit). The
+  netmon sources' own event delivery has never been exercised against real
+  kernel events outside the privileged Linux dummy-interface test (§4E.1,
+  §7's netmon limitations).
 
 **Known limitations of `internal/tun`** (design decisions, not defects)
 
@@ -897,9 +1067,9 @@ regresses.
   them back; what TLS ClientHello or HTTP request detection makes of them is
   the protocol stack's business (Phase 2), and until then every flow is a blind
   splice recorded as `passthrough`.
-- The bypass interface is resolved once at backend start, not watched. A
-  network change re-binds future flows through `internal/netmon` (§6 item 6);
-  the dialer itself does no route lookups after construction.
+- The bypass interface was resolved once at backend start; since `internal/netmon`
+  (§4E) it is re-resolved and the dialer rebuilt on every classified change,
+  while the flows already running keep the sockets they hold.
 - Queue drops are the bounded queues' own counter. The kernel drops silently at
   a full receive buffer and gVisor drops silently at a full endpoint buffer, so
   the counters describe the relay's losses, not every loss on the path — the
@@ -917,6 +1087,32 @@ regresses.
   both pass in this session's run: 935 tests, 0 failures. The
   `codebase-index.test.ts` timing case, flaky under load, passed too.
 
+**Known limitations of `internal/netmon`** (design decisions, not defects)
+
+- The macOS watcher consumes the kernel's routing socket rather than
+  SystemConfiguration, and detects sleep by wall-clock jump; §4E states the
+  reason and the boundary. A manual wall-clock step larger than ten seconds
+  reads as a wake — its reaction, a topology re-check, is harmless.
+- The platform sources' own event delivery has never been exercised against
+  real kernel events: the Windows notifications cannot be triggered without
+  admin rights, and no unprivileged Linux or macOS test can make an interface
+  or route change. The Windows registration itself, the message parsing, and
+  every monitor decision are tested; the Linux kernel test
+  (`TestLinuxSourceAgainstTheKernel`) creates a real dummy interface and runs
+  wherever `ROAR_E2E_ALLOW_PRIVILEGED` allows.
+- VPN detection is name-based, by design: the routing table carries no
+  interface types. The list is conservative, so an unknown VPN adapter is
+  reported as no VPN rather than guessed at; a VPN the list does not know
+  still coexists through the route planner's ordinary rules.
+- A reinstall failure fails open rather than retrying. The monitor keeps
+  watching, and the app's own re-enable is how interception comes back; a
+  retry loop over a broken machine would be a second thing to debug, not a
+  recovery.
+- The daemon does not re-enable interception after fail-open. The plan's
+  "resume reinstalls if capture was active" covers sleep/wake (which `Resume`
+  does); a default-route loss is a fail-open, and the app decides what to do
+  with an idle daemon.
+
 **Known limitations of `internal/backend`** (design decisions, not defects)
 
 - Nothing above the peek classifies traffic: Phase 1 has no TLS, no HTTP, no
@@ -928,9 +1124,11 @@ regresses.
   this phase, because a blind splice depends on no certificate; the flag is
   load-bearing from Phase 2, where degraded must mean "only flows whose leaves
   are cached continue".
-- The bypass interface is chosen once at start from the routing table. A
-  network change re-binding upstream sockets and reinstalling routes is
-  `internal/netmon`'s business (§6 item 6), not the backend's.
+- The bypass interface was chosen once at start from the routing table; since
+  `internal/netmon` (§4E) a classified network change re-chooses it and
+  rebinds the upstream dialer. What a change does *not* do is migrate a
+  flow's existing socket: the 5-tuple was bound at dial time, and the socket
+  dies with its flow like any other.
 - Resolvers are reported as an empty list: DNS handling arrives with Phase 3.
 
 **Known limitations of the routing design** (documented, not defects)
@@ -998,8 +1196,9 @@ rather than producing a different artifact.
 
 - Branch `worktree-native-network-env` carries the Phase 1 foundation
   (`cmd/roar-prowl`, `internal/tun`, third-party and validation work), the
-  `internal/netstack` work (§4B), the `internal/flow` work (§4C), and now the
-  `internal/backend` work (§4D) as its newest commit; before this branch,
+  `internal/netstack` work (§4B), the `internal/flow` work (§4C), the
+  `internal/backend` work (§4D), and now the `internal/netmon` work (§4E) as
+  its newest commit; before this branch,
   `prowl-ci-linux-validation` held three commits on top of `3885fa7`, with run
   `45527224127` green.
 - The gVisor pin is `v0.0.0-20261126180955-5c59f4b3e772` — a snapshot of
@@ -1016,5 +1215,5 @@ rather than producing a different artifact.
 - The plan file and `docs/routing-linux.md` are the design authorities;
   `docs/third-party.md` is the authority for the third-party decisions.
 - Outstanding work is §6, open issues §7, release-gate state §8.
-- The next task, when work resumes, is item 6 of §6 (`internal/netmon`),
+- The next task, when work resumes, is item 7 of §6 (`internal/procattr`),
   unless instructed otherwise.

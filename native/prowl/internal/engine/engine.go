@@ -92,6 +92,14 @@ type ProcessLister interface {
 	List(ctx context.Context) (ipc.ProcessesResult, error)
 }
 
+// NetworkWatcher refuses a start the machine's current network state cannot
+// serve. The network monitor implements it: a full-tunnel VPN present at
+// start is a conflict the daemon reports as E_VPN_DETECTED rather than one it
+// silently overrides. Absent, starts are never refused for network reasons.
+type NetworkWatcher interface {
+	CheckStart(ctx context.Context) *wire.Error
+}
+
 // Components are the subsystems a given build actually has. A nil component is
 // not a stub: its methods are absent from the table and its capability is
 // absent from the handshake, so the UI reports a boundary rather than a broken
@@ -103,6 +111,7 @@ type Components struct {
 	Breakpoints BreakpointSink
 	Captures    CaptureSink
 	Processes   ProcessLister
+	Netmon      NetworkWatcher
 }
 
 // Config is what the engine needs to describe itself.
@@ -260,6 +269,18 @@ func (e *Engine) Start(ctx context.Context, params ipc.StartParams) (ipc.StatusR
 		params.BodyLimit = 2 << 20
 	}
 
+	// The network watcher is the machine's own veto: a full-tunnel VPN the
+	// monitor has already seen is a conflict reported as E_VPN_DETECTED
+	// before any privileged step is taken. The engine stays idle — a refused
+	// start is not a failed one — and the diagnostic says why.
+	if e.components.Netmon != nil {
+		if refusal := e.components.Netmon.CheckStart(ctx); refusal != nil {
+			e.diag.set("start", refusal.Message)
+			e.logger.Warn("engine: refusing to start interception", "reason", refusal.Message)
+			return e.Status(), refusal
+		}
+	}
+
 	e.diag.clear()
 	e.setState(ipc.StateStarting)
 
@@ -411,6 +432,11 @@ func (e *Engine) Doctor(ctx context.Context) (ipc.DoctorResult, *wire.Error) {
 		add("processes", ipc.CheckWarning, "This build cannot attribute flows to processes.", "Update Roar.")
 	} else {
 		add("processes", ipc.CheckOK, "Flows are attributed to processes.", "")
+	}
+	if e.components.Netmon == nil {
+		add("netmon", ipc.CheckWarning, "This build cannot watch for network changes.", "Update Roar.")
+	} else {
+		add("netmon", ipc.CheckOK, "The daemon watches for network changes and keeps interception aligned with them.", "")
 	}
 	add("state", ipc.CheckOK, fmt.Sprintf("The daemon is %s.", e.State()), "")
 	ok := true

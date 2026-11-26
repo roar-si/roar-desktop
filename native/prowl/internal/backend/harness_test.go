@@ -250,6 +250,14 @@ func (f *fakeRoutes) snapshot() (added, deleted []routes.Entry) {
 	return append([]routes.Entry(nil), f.added...), append([]routes.Entry(nil), f.deleted...)
 }
 
+// setTable replaces the table a Read reports, which is how a test moves the
+// machine's path underneath a running backend.
+func (f *fakeRoutes) setTable(table routes.Table) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.table = table
+}
+
 // recordingEmitter keeps every event the backend publishes, in order.
 type recordingEmitter struct {
 	mu     sync.Mutex

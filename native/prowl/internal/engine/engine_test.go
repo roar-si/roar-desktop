@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -281,6 +282,40 @@ func TestStartAppliesTheBodyLimitWhenDNSIsOn(t *testing.T) {
 	}
 }
 
+func TestStartRefusesWhenTheNetworkWatcherVetoes(t *testing.T) {
+	backend := &fakeBackend{}
+	watcher := &fakeWatcher{refusal: wire.Errorf(wire.ErrVpnDetected,
+		"A full-tunnel VPN is active on utun5 and would claim the traffic interception relays.")}
+	engine, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: backend, Netmon: watcher})
+	_, rpcErr := engine.Start(context.Background(), ipc.StartParams{Transparent: true})
+	if rpcErr == nil || rpcErr.Data == nil || rpcErr.Data.Code != wire.ErrVpnDetected {
+		t.Fatalf("rpcErr = %v, want %s", rpcErr, wire.ErrVpnDetected)
+	}
+	// The engine never touched the backend, and a refused start is not a
+	// failed one: the machine is untouched, so the state is idle.
+	if starts, _ := backend.counts(); starts != 0 {
+		t.Fatalf("the backend was started %d times despite the veto", starts)
+	}
+	if engine.State() != ipc.StateIdle {
+		t.Fatalf("a vetoed start left the engine %q, want idle", engine.State())
+	}
+	// The diagnostic says why, so the UI can show the refusal's reason.
+	for _, diagnostic := range engine.Status().Diagnostics {
+		if strings.Contains(diagnostic, "full-tunnel VPN") {
+			return
+		}
+	}
+	t.Fatal("the veto left no diagnostic")
+}
+
+func TestStartAsksTheNetworkWatcherOnlyWhenItExists(t *testing.T) {
+	backend := &fakeBackend{}
+	engine, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: backend})
+	if _, rpcErr := engine.Start(context.Background(), ipc.StartParams{Transparent: true}); rpcErr != nil {
+		t.Fatalf("start without a watcher: %v", rpcErr)
+	}
+}
+
 func TestStopIsIdempotent(t *testing.T) {
 	backend := &fakeBackend{}
 	engine, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: backend})
@@ -540,6 +575,13 @@ func (b *recordingBackend) Snapshot() BackendStatus    { return BackendStatus{} 
 func (b *recordingBackend) SetDegraded(bool)           {}
 
 type fakeTrust struct{}
+
+// fakeWatcher is a NetworkWatcher with a canned refusal.
+type fakeWatcher struct {
+	refusal *wire.Error
+}
+
+func (w *fakeWatcher) CheckStart(context.Context) *wire.Error { return w.refusal }
 
 func (fakeTrust) Install(context.Context, string) (ipc.TrustResult, error) {
 	return ipc.TrustResult{Installed: true, Store: "test", Fingerprint: "00"}, nil

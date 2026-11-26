@@ -16,6 +16,8 @@ import (
 	"roar.app/prowl/internal/control"
 	"roar.app/prowl/internal/engine"
 	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/netmon"
+	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/tun"
 )
 
@@ -198,7 +200,30 @@ func serveWithBuild(ctx context.Context, config runConfig, logger *slog.Logger, 
 		Logger:       logger,
 		CaptureDir:   config.CaptureDir,
 	}
-	eng := engine.New(engineConfig, available.components, liveness, sink)
+
+	// The network monitor watches the machine for the changes interception
+	// must follow. It exists in every build — a build without a backend still
+	// classifies and reports, and its reactions are no-ops — and its reactor
+	// reaches the engine only through a closure, because the engine does not
+	// exist until just below and the engine's component list needs the
+	// reactor's start-time veto first.
+	var eng *engine.Engine
+	reactor := &netmonReactor{backend: available.backend, sink: sink, logger: logger}
+	reactor.engine = func() *engine.Engine { return eng }
+	monitor := netmon.New(netmon.Config{
+		System: routes.NewSystem(),
+		Tunnel: func() string {
+			if available.backend != nil {
+				return available.backend.TunnelName()
+			}
+			return ""
+		},
+		Reactor: reactor,
+		Logger:  logger,
+	})
+	reactor.detection = monitor.Detection
+	available.components.Netmon = reactor
+	eng = engine.New(engineConfig, available.components, liveness, sink)
 	server, err := control.NewServer(tokens, eng.Methods(tokens), logger)
 	if err != nil {
 		return err
@@ -228,6 +253,7 @@ func serveWithBuild(ctx context.Context, config runConfig, logger *slog.Logger, 
 	runCtx, stopEngine := context.WithCancel(ctx)
 	defer stopEngine()
 	go eng.Run(runCtx)
+	go monitor.Run(runCtx)
 
 	if ready != nil {
 		ready()
@@ -282,6 +308,9 @@ func claimSocket(config runConfig) error {
 type daemonBuild struct {
 	components   engine.Components
 	capabilities []string
+	// backend is the concrete data plane, for the network monitor's reactor.
+	// Nil in the test builds that carry no backend.
+	backend *backend.Backend
 }
 
 // thisBuild is the single place that decides the daemon's reach. Adding a
@@ -291,20 +320,26 @@ type daemonBuild struct {
 // flow layer together; its construction is cheap and side-effect free — the
 // privileged work happens in Start, which the engine drives on system.start.
 // Its flow events go out through the same sink the engine's state events use.
+// The network monitor is constructed where the engine is, because it needs
+// the engine for its fail-open teardown; the capability here says this build
+// watches.
 func thisBuild(emit backend.Emitter) daemonBuild {
+	backendInstance := backend.New(backend.Config{
+		Tunnel:  tun.Config{},
+		Emitter: emit,
+	})
 	return daemonBuild{
 		components: engine.Components{
-			Backend: backend.New(backend.Config{
-				Tunnel:  tun.Config{},
-				Emitter: emit,
-			}),
+			Backend: backendInstance,
 		},
 		capabilities: []string{
 			ipc.CapTun,
 			ipc.CapRoutes,
 			ipc.CapNetstack,
 			ipc.CapUDP,
+			ipc.CapNetmon,
 		},
+		backend: backendInstance,
 	}
 }
 
