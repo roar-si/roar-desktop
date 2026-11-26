@@ -256,6 +256,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # These two are executed natively by the `execute` job below; here they
+          # are only compiled, so a target with a runner still fails fast on a
+          # build error before that job starts.
           - goos: linux
             goarch: arm64
           - goos: darwin
@@ -282,12 +285,93 @@ jobs:
         run: go vet ./...
 
       # Compiling the test binaries proves the platform-specific test files
-      # type-check for a target this job cannot execute.
+      # type-check for a target that has no runner of its own (arm64 here).
       - name: Compile the test binaries
         run: |
           mkdir -p "$RUNNER_TEMP/tests"
           go test -c -o "$RUNNER_TEMP/tests/" ./...
           ls -l "$RUNNER_TEMP/tests"
+
+  # Compiling a test binary is not running it. These jobs execute the suite on
+  # the two architectures §5 recorded as compile-only — linux/arm64 and
+  # darwin/amd64 — under the race detector.
+  #
+  # darwin/amd64 runs on the Intel macOS runner (`macos-13` is x86_64). linux/arm64
+  # runs inside an arm64 container under QEMU emulation, so the test binaries
+  # execute against an arm64 kernel and libc rather than being only compiled; the
+  # native `ubuntu-24.04-arm` label is public-repository-only, and QEMU keeps the
+  # job working regardless of the repository's visibility.
+  execute:
+    name: run tests on ${{ matrix.label }}
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux/arm64
+            runs_on: ubuntu-latest
+            goos: linux
+            goarch: arm64
+          - label: darwin/amd64
+            runs_on: macos-13
+            goos: darwin
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Record the runner
+        run: |
+          uname -a
+          go version
+
+      # linux/arm64 executes the suite inside an arm64 container. QEMU registers
+      # the binfmt handler that lets the amd64 host run the arm64 binaries, so the
+      # tests run against an arm64 kernel ABI and libc — not a cross-compile that
+      # is only checked for errors.
+      - name: Register the arm64 emulator
+        if: matrix.goos == 'linux'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Execute linux/arm64 under QEMU
+        if: matrix.goos == 'linux'
+        run: |
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD/native/prowl:/src" -w /src \
+            golang:1.27-bookworm \
+            bash -c '
+              set -e
+              go version
+              actual="$(go env GOOS)/$(go env GOARCH)"
+              echo "executing on $actual"
+              if [ "$actual" != "linux/arm64" ]; then
+                echo "::error::the container is $actual, not linux/arm64"; exit 1
+              fi
+              go build ./...
+              go vet ./...
+              go test -race -count=1 -timeout 10m ./...
+            '
+
+      # darwin/amd64: the Intel runner executes the suite directly.
+      - name: Execute darwin/amd64 natively
+        if: matrix.goos == 'darwin'
+        run: |
+          set -e
+          actual="$(go env GOOS)/$(go env GOARCH)"
+          echo "executing on $actual"
+          if [ "$actual" != "darwin/amd64" ]; then
+            echo "::error::this runner is $actual, not darwin/amd64"; exit 1
+          fi
+          go build ./...
+          go vet ./...
+          go test -race -count=1 -timeout 10m ./...
 
   native:
     name: ${{ matrix.os }} build, vet, tests
@@ -323,3 +407,184 @@ jobs:
       # rather than only on Linux.
       - name: Test
         run: go test -race -count=1 -timeout 10m ./...
+
+      # The signature tests run the platform's own verification (WinVerifyTrust
+      # on Windows, codesign on macOS) against a signed system binary. They are
+      # part of `go test ./...`, but they are named here so a runner image that
+      # loses its signed binaries is visible rather than a silent skip.
+      - name: Assert the peer-signature verification ran
+        shell: bash
+        run: |
+          set -o pipefail
+          case "${{ runner.os }}" in
+            Windows) pattern='Signature|TestWindows' ;;
+            macOS)   pattern='Signature|TestDarwinVerifies|TestDarwinRefuses' ;;
+            *)       pattern='Signature' ;;
+          esac
+          go test -count=1 -v -run "$pattern" ./internal/control/ | tee "$RUNNER_TEMP/signature.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/signature.log"; then
+            echo "::error::the signature verification skipped, so this runner validated nothing:"
+            grep -- '--- SKIP' "$RUNNER_TEMP/signature.log"
+            exit 1
+          fi
+
+  # The macOS utun path only exists on a running kernel and only a root process
+  # may create a utun. The `native` macOS job runs unprivileged, so the test
+  # skips there; this job runs it as root and fails if it skipped or failed.
+  darwin-kernel:
+    name: macos/arm64 utun and routing kernel integration (root)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Record the runner
+        run: |
+          uname -a
+          go version
+          go env GOOS GOARCH
+          echo '--- netstat -rn (starting state)'
+          netstat -rn | head -40 || true
+
+      - name: Build the tun and routes test binaries
+        run: |
+          go test -c -o "$RUNNER_TEMP/tun.test" ./internal/tun/
+          go test -c -o "$RUNNER_TEMP/routes.test" ./internal/routes/
+
+      # sudo does not pass the environment through by default, and the tests
+      # refuse to create a device or touch the routing table without this flag.
+      - name: Run the utun device test as root
+        env:
+          ROAR_E2E_ALLOW_PRIVILEGED: '1'
+        run: |
+          set -o pipefail
+          sudo env "ROAR_E2E_ALLOW_PRIVILEGED=$ROAR_E2E_ALLOW_PRIVILEGED" \
+            "$RUNNER_TEMP/tun.test" \
+            -test.run '^TestDarwinDeviceAgainstTheKernel$' \
+            -test.v \
+            -test.timeout 5m | tee "$RUNNER_TEMP/utun.log"
+
+      - name: Run the macOS routing tests as root
+        env:
+          ROAR_E2E_ALLOW_PRIVILEGED: '1'
+        run: |
+          set -o pipefail
+          sudo env "ROAR_E2E_ALLOW_PRIVILEGED=$ROAR_E2E_ALLOW_PRIVILEGED" \
+            "$RUNNER_TEMP/routes.test" \
+            -test.run '^TestDarwin.*AgainstTheKernel$' \
+            -test.v \
+            -test.timeout 5m | tee "$RUNNER_TEMP/routes.log"
+
+      - name: Upload the kernel test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-kernel-logs
+          path: |
+            ${{ runner.temp }}/utun.log
+            ${{ runner.temp }}/routes.log
+          if-no-files-found: warn
+
+      - name: Assert both kernel tests ran and passed
+        if: always()
+        run: |
+          status=0
+          check() {
+            log="$1"; test="$2"
+            if [ ! -s "$log" ]; then
+              echo "::error::$test produced no output"
+              status=1; return
+            fi
+            if grep -q -- "--- SKIP: $test" "$log"; then
+              echo "::error::$test skipped, so this runner validated nothing; see the log above"
+              status=1; return
+            fi
+            if ! grep -q -- "--- PASS: $test" "$log"; then
+              echo "::error::$test did not report a pass"
+              status=1; return
+            fi
+            echo "$test ran as root and passed"
+          }
+          check "$RUNNER_TEMP/utun.log" TestDarwinDeviceAgainstTheKernel
+          check "$RUNNER_TEMP/routes.log" TestDarwinSystemAgainstTheKernel
+          check "$RUNNER_TEMP/routes.log" TestDarwinTakeoverAgainstTheKernel
+          exit $status
+
+      - name: Assert the run left no route behind
+        run: |
+          status=0
+          if netstat -rn | grep -q '198\.51\.100'; then
+            echo '::error::a TEST-NET-2 route outlived the test:'
+            netstat -rn | grep '198\.51\.100'
+            status=1
+          fi
+          exit $status
+
+  # The Windows routing-table mutators need an elevated process. The `native`
+  # Windows job runs unprivileged, so the privileged routing tests skip there;
+  # this job elevates the test binary and fails if they skipped.
+  windows-kernel:
+    name: windows/amd64 routing kernel integration (administrator)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Record the runner and starting routing state
+        run: |
+          go version
+          go env GOOS GOARCH
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($id)
+          $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Output "elevated=$elevated account=$($id.Name)"
+          if (-not $elevated) { Write-Output '::error::this runner is not elevated, so IpForwardEntry2 would be refused and the privileged tests would skip'; exit 1 }
+          route print
+
+      - name: Build the routes test binary
+        run: go test -c -o "$env:RUNNER_TEMP\routes.test.exe" ./internal/routes/
+
+      # GitHub's windows-latest runner runs this step elevated already, so the
+      # test binary is invoked directly. The environment flag is what the test
+      # refuses to run without; the elevation is what lets IpForwardEntry2 work.
+      - name: Run the privileged Windows routing tests
+        env:
+          ROAR_E2E_ALLOW_PRIVILEGED: '1'
+        run: |
+          & "$env:RUNNER_TEMP\routes.test.exe" -test.run '^TestWindows(System|Takeover|Delete)' -test.v -test.timeout 5m 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\windows-routes.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Assert the privileged routing tests ran and passed
+        if: always()
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'windows-routes.log'
+          if (-not (Test-Path $log) -or (Get-Item $log).Length -eq 0) {
+            Write-Output "::error::the routing test produced no output"; exit 1
+          }
+          $text = Get-Content $log -Raw
+          $status = 0
+          foreach ($name in @('TestWindowsSystemAgainstTheKernel','TestWindowsTakeoverAgainstTheKernel','TestWindowsDeleteOfAnUnknownRouteSucceeds')) {
+            if ($text -match "--- SKIP: $name") { Write-Output "::error::$name skipped on an elevated runner"; $status = 1 }
+            elseif ($text -notmatch "--- PASS: $name") { Write-Output "::error::$name did not report a pass"; $status = 1 }
+            else { Write-Output "$name ran against the real table and passed" }
+          }
+          exit $status
+
+      - name: Assert the run left no route behind
+        if: always()
+        run: |
+          $leftovers = route print | Select-String '198\.51\.100'
+          if ($leftovers) { Write-Output "::error::a TEST-NET-2 route outlived the test:"; $leftovers; exit 1 }

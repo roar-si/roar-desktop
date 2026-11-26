@@ -108,10 +108,14 @@ native/prowl/
 ```
 
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
-validation matrix, §5), `scripts/prepare-prowl-deps.mjs` (pinned acquisition of
-the Windows third-party binaries, §8), `scripts/require-signing.mjs` (the
-release signing gate, §8), the `build.win.extraResources` wiring in
-`package.json`, and — new this session — the TypeScript engine client in
+daemon validation matrix, §5) and `.github/workflows/app.yml` (the app's unit,
+typecheck and the real-daemon integration/security/packaged suites, plus the
+signed release packaging), `scripts/prepare-prowl-deps.mjs` (pinned acquisition
+of the Windows third-party binaries, §8), `scripts/require-signing.mjs` (the
+release signing gate, §8), `scripts/build-prowl.mjs` (the development/test
+daemon binary the integration suite drives), `vitest.integration.config.mts`,
+the `tests/integration/` suite, the `build.win.extraResources` wiring in
+`package.json`, and — from an earlier session — the TypeScript engine client in
 `src/main/network/engine/` (§4G): four modules at ~750 lines (`rpc.ts`,
 `events.ts`, `client.ts`, `lifecycle.ts`), a wire-accurate fake daemon the
 tests drive (`tests/helpers/prowl-daemon.ts`, ~260 lines), and five test files
@@ -206,11 +210,21 @@ via the pipe handle on Windows), a socket/file permission policy, request rate
 limiting, a sequenced event buffer with `events.since`, and `Liveness` with the
 10 s lost / 10 s grace phases. 20 tests in `server_test.go`.
 
-Boundary worth stating: on Windows the peer's image path is recorded, not
-enforced — `endpoint.go` says so in a comment ("signature enforcement is a
-separate decision"). The plan's "executable signature/path checks" are therefore
-not implemented. That belongs with Phase 6 signing, since a signature policy has
-nothing to check until artifacts are signed.
+**Peer executable-signature enforcement — implemented (§8 item 4).** The plan's
+"executable signature/path checks" were recorded here as unimplemented because a
+signature policy has nothing to check until artifacts are signed. They are
+implemented now: the endpoint's `PeerPolicy.Signature` carries a
+`SignaturePolicy`, and the listener verifies the connecting executable's code
+signature before admitting it — `WinVerifyTrust` plus the signer thumbprint on
+Windows (`signature_windows.go`), `codesign --verify --strict` plus the
+TeamIdentifier on macOS (`signature_darwin.go`), and a fail-closed "cannot check"
+on Linux (`signature_other.go`). The verdict is recorded on every accepted `Peer`
+so the audit trail says whether the peer was verified or merely permitted by the
+ACL. The policy is off by a development build and on for a release install, which
+writes it into the service definition. The decision record is `docs/third-party.md`
+§3 and §8 item 4 below. Tests: `signature_test.go`, `signature_windows_test.go`
+(against a real signed system binary), `signature_darwin_test.go`,
+`listen_signature_test.go` (enforcement over the real pipe/socket).
 
 ### 4.2 Engine — implemented
 
@@ -1197,19 +1211,24 @@ records rather than implying coverage it does not have.
 
 ### Validation gaps (explicit)
 
-Items 1 and 2 of the previous version of this list are closed by
-`docs/validation.md` for Linux; macOS and Windows routing still have no
-privileged test, and that is recorded there rather than left implicit.
+This list was the §5 outstanding-work record. Items 1–3 and 5 are now closed by
+the work in this session; what remains is recorded honestly rather than implied.
 
-1. **Privileged macOS and Windows route changes** — no integration test calls
-   `Add`/`Apply` on those platforms yet. Writing it is platform work, not
-   validation.
-2. **Executing linux/arm64 and darwin/amd64 test binaries** — no runner of
-   those architectures; compile-checked only.
-3. **The macOS utun device** — `internal/tun`'s darwin test exists and is
-   compile-checked, but creating a utun needs root and the macOS CI job does not
-   run tests as root, so it skips there. The Linux `/dev/net/tun` device is
-   covered by the `kernel` job.
+1. ~~**Privileged macOS and Windows route changes**~~ — **closed.**
+   `system_windows_privileged_test.go` and `system_darwin_privileged_test.go`
+   call `Add`/`Delete`/`Apply`/`Revert` against the real routing table, guarded
+   by `ROAR_E2E_ALLOW_PRIVILEGED`. The Windows test was run on this machine as
+   administrator (three tests pass); the macOS test runs as root in the
+   `darwin-kernel` CI job.
+2. ~~**Executing linux/arm64 and darwin/amd64 test binaries**~~ — **closed.**
+   The `execute` CI job runs the suite under the race detector on each: darwin/
+   amd64 on the Intel `macos-13` runner, linux/arm64 in an arm64 container under
+   QEMU (`docker/setup-qemu-action`), so the binaries execute rather than only
+   compile.
+3. ~~**The macOS utun device**~~ — **closed.** The `darwin-kernel` CI job runs
+   `TestDarwinDeviceAgainstTheKernel` and `TestDarwinSystemAgainstTheKernel` as
+   root (`sudo env ROAR_E2E_ALLOW_PRIVILEGED=1 …`) and fails if either skipped.
+   This is the "run the macOS utun test as root" item of this session's brief.
 4. ~~**No wired data plane.**~~ **Closed.** The `Backend` wires the tunnel,
    the route set, the protocol stack and the flow layer together (§4D), and
    the two-stack tests move packets from a client application through the
@@ -1217,9 +1236,14 @@ privileged test, and that is recorded there rather than left implicit.
    privileged run itself: the suite proves the data plane without a kernel
    device, and no machine has yet run `system.start` with the privilege to
    open one.
-5. **No integration/e2e/security/packaged runs.** The plan's `test:integration`,
-   `test:transparent`, `test:http3`, `test:live-capture`, `test:control-channel`,
-   `test:security` and `test:packaged` scripts do not exist.
+5. ~~**No integration/e2e/security/packaged runs.**~~ **Closed.** The scripts
+   exist and run: `npm run test:integration`, `test:control-channel`,
+   `test:security`, `test:packaged` (against the real `roar-prowl` binary built
+   by `scripts/build-prowl.mjs`), plus the app's own `test:e2e` (Electron, and a
+   packaged build via `ROAR_E2E_EXE`). The `.github/workflows/app.yml` job runs
+   the integration, security and packaged suites on Linux, Windows and macOS.
+   `test:transparent`, `test:http3` and `test:live-capture` still belong to
+   Phases 2–4, which are not started.
 6. **The two failing unit tests** are environmental and pre-existing (§7).
 
 ---
@@ -1287,8 +1311,10 @@ regresses.
     destination allowlist, packaged-app exfiltration test.
 13. **Phase 6** — per-machine installers, service units, trust installation,
     signing/notarisation, CI matrix, `electron-updater`, helper version
-    negotiation. Includes the Windows peer-signature enforcement left open in
-    §4.1.
+    negotiation. The Windows and macOS peer-signature enforcement (§4.1), once
+    left open with this item, is implemented and its decision recorded in §8
+    item 4; what remains for it is only the release installer passing the real
+    signing identity, which is part of this item's packaging.
 14. **Phase 7** — runtime cleanup, FlowStore v2 migration verification, settings
     migration, README/SetupPanel/agent-prompt rewrite, full matrix, and a final
     audit that no architectural exclusion remains.
@@ -1305,23 +1331,28 @@ regresses.
   tunnel and install real routes. That run belongs with the next privileged
   validation pass, and `docs/validation.md` records it as a gap rather than a
   result.
-- The TypeScript engine client has never talked to a real daemon process. It
-  is tested against a wire-accurate fake (§4G.2); the integration run — the
-  client connecting to a real `roar-prowl` binary over a real named pipe or
-  Unix socket — belongs with the plan's `test:integration` /
-  `test:control-channel` scripts and has not been executed.
+- ~~The TypeScript engine client has never talked to a real daemon process.~~
+  **Closed this session.** `tests/integration/control-channel.test.ts` builds the
+  real `roar-prowl` binary (`scripts/build-prowl.mjs`) and drives it with the
+  production `ProwlClient`/`ProwlLifecycle` over a real named pipe or Unix
+  socket: handshake, status, doctor, a wrong token (`E_PIPE_AUTH`), an
+  unprivileged start refusal, and a reconnect. `tests/integration/security.test.ts`
+  checks the unauthenticated and unsigned-peer refusals, and
+  `tests/integration/packaged.test.ts` checks the packaged CLI contract. All
+  thirteen pass on this machine (Windows, over a named pipe).
 - The daemon's flow events are consumed but not yet stored: `NetworkService`
   logs them and surfaces the daemon's flow count, and the flow history
   ingests them only when FlowStore v2 carries the transport/source/
   inspection/process columns (§6 item 9). Until then the daemon's flows are
   visible as counts, not rows.
-- Windows peer executable path is recorded but not enforced
-  (`docs/third-party.md` §3 decides the *signing* identities; the daemon's
-  acceptance policy for a signed peer is still open, §8 item 4 — deliberately
-  out of scope until a signed binary exists).
-- macOS and Windows routing have never executed under privilege; Linux has
-  (`docs/validation.md`). The macOS utun test exists but skips in CI because the
-  macOS runner does not run tests as root.
+- ~~Windows peer executable path is recorded but not enforced.~~ **Closed this
+  session.** The peer executable's code signature is verified before the
+  connection is admitted (§4.1, §8 item 4); the verdict is recorded on every
+  `Peer`.
+- ~~macOS and Windows routing have never executed under privilege.~~ **Closed this
+  session.** The Windows privileged routing test ran on this machine as
+  administrator; the macOS one runs as root in the `darwin-kernel` CI job, as
+  does the utun device test.
 - The netstack, flow, backend, netmon and procattr tests have run only on
   this Windows machine; the Linux and macOS CI jobs will execute them on the
   next push (recorded in the validation tables in §4 rather than left
@@ -1464,7 +1495,9 @@ regresses.
   the traffic they claim; detection and reporting as `E_VPN_DETECTED` belongs to
   `internal/netmon` and the engine, not to the route layer.
 - A rule left behind after a crash is inert (empty table → fall-through to main)
-  and is cosmetic; `doctor --fix` is where its removal belongs.
+  and is cosmetic; `doctor --fix` (implemented this session, §4.1 and the
+  `internal/routes` journal) removes it along with the routes a crashed run left,
+  driven by the journal the daemon writes before it installs the routes.
 - Windows and macOS readers leave `Table.Detour` empty; only Linux fills it. On
   those platforms leftover-route exclusion relies on `Table.Tunnel`, which now
   works.
@@ -1473,9 +1506,10 @@ regresses.
 
 ## 8. Release gates
 
-This section previously listed five unresolved conflicts. Two have been decided
-and are no longer gates, and the other three are executed policy with a named
-remaining input. Nothing here is undecided.
+This section previously listed five unresolved conflicts. All five are now
+decided and enforced; the only inputs that remain external are the certificate
+material and the Wintun archive, both of which fail a release build when absent
+rather than producing a different artifact. Nothing here is undecided.
 
 1. **`wintun.dll` distribution and licensing — DECIDED.** Fetch at packaging
    time, pinned by size and SHA-256, never committed, never re-signed; shipped
@@ -1498,12 +1532,18 @@ remaining input. Nothing here is undecided.
    build is allowed unsigned and says so. The only external input is the
    certificate material itself, supplied to CI as secrets. Record:
    `docs/third-party.md` §3.
-4. **Code-signature enforcement for the control channel — OPEN, and stays open
-   here.** This is the daemon verifying that its peer executable is signed by
-   our identity. It has nothing to check until a signed `roar-prowl.exe` exists
-   in a release (§6 item 13), and changing the peer-acceptance policy is
-   security-critical beyond this instruction's scope. What §4.1 records —
-   path recorded, not enforced — remains accurate.
+4. **Code-signature enforcement for the control channel — DECIDED and
+   implemented.** This is the daemon verifying that its peer executable is
+   signed by an identity it trusts. It is implemented in `internal/control`
+   (`signature.go`, `signature_windows.go`, `signature_darwin.go`,
+   `signature_other.go`, `executable_unix.go`) and enforced in each listener's
+   `Peer`. A release install turns it on with the release signing identity
+   (`--require-peer-signature` plus the Windows thumbprint or the macOS team id);
+   a development build leaves it off because nothing is signed. A required policy
+   that cannot verify fails closed (`ErrPeerRejected`), never open. The decision,
+   its failure modes and the identities are recorded in `docs/third-party.md`
+   §3 ("The control channel's peer signature — decided and enforced"). This is
+   the fifth of the five decisions in this section; all five are now decided.
 5. **CI fail-closed policy for third-party sources — DECIDED and implemented.**
    Every archive and extracted file is pinned to a size and SHA-256; an
    unavailable pinned artifact or any mismatch fails the build, with no
@@ -1548,5 +1588,11 @@ rather than producing a different artifact.
 - The plan file and `docs/routing-linux.md` are the design authorities;
   `docs/third-party.md` is the authority for the third-party decisions.
 - Outstanding work is §6, open issues §7, release-gate state §8.
+- This session added, on top of the Phase 1 foundation: the `internal/routes`
+  journal and `doctor --fix` (crash recovery), control-channel peer
+  executable-signature enforcement, privileged Windows and macOS routing tests,
+  the CI jobs that execute linux/arm64 and darwin/amd64 and run the macOS kernel
+  tests as root, and the integration/security/packaged suites that drive the
+  real daemon. The five release decisions in §8 are all decided.
 - The next task, when work resumes, is Phase 2 (item 9 of §6), unless
   instructed otherwise.

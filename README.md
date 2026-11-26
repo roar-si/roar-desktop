@@ -423,6 +423,9 @@ npm run typecheck
 npm test                 # unit tests (adapters run against a local mock of all three APIs)
 npm run test:e2e         # builds, then drives the real app end to end
 npm run test:network     # drives Electron's real network stack and Roar's proxy against real traffic
+npm run test:integration # builds the real prowl daemon and drives it over a real control channel
+npm run test:security    # the daemon refuses unauthenticated and unsigned control-channel peers
+npm run test:packaged    # the packaged daemon CLI: version, doctor --json, doctor --fix
 npm run test:browser     # builds, then drives the integrated browser end to end (also part of test:e2e)
 npm run test:onboarding  # builds, then drives first-launch onboarding end to end (also part of test:e2e)
 npm run test:splash      # builds, then checks the startup splash window and its hand-off to the app (also part of test:e2e)

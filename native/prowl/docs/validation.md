@@ -309,3 +309,57 @@ idempotent.
 | The daemon under **privilege** on a real machine | No machine has yet run `system.start` as a service with the right to open a real tunnel and install real routes. Every backend test avoids the kernel device by design. The privileged run belongs to the next validation pass with a runner or machine that grants it. |
 | The flow and backend suites on **Linux and macOS runners** | The `linux`, `native` and `cross` jobs will execute them on the next push of this branch; nothing in either suite is platform-shaped except the per-platform binder tests, which are duplicated per GOOS. |
 | The Linux **loopback-bind** kernel test | `SO_BINDTODEVICE` needs `CAP_NET_RAW`; it is guarded by `ROAR_E2E_ALLOW_PRIVILEGED` like the module's other kernel tests and skips unprivileged. The macOS and Windows binder tests run unprivileged (binding by index needs no privilege there). |
+
+---
+
+## 8. Windows, this machine, 2026-11-26 — privileged routing, peer signatures, doctor --fix, and the integration levels
+
+**Why.** §2 and §4 recorded four capabilities the earlier runs did not cover:
+privileged Windows and macOS route changes, executing the linux/arm64 and
+darwin/amd64 test binaries, the macOS utun test as root, and the
+integration/e2e/security/packaged levels. This entry is the work that closes
+them, and the results of the parts runnable on this Windows machine.
+
+**Machine.** Windows 11 (amd64), go1.27.4 windows/amd64, node 26.12.1, run in an
+**elevated** shell (`IsInRole(Administrator) = True`).
+
+**What was added.**
+
+| Area | Code | Tests |
+|---|---|---|
+| Privileged Windows routing | — (tests only) | `system_windows_privileged_test.go` — `Add`/`Delete`/`Apply`/`Revert` against the real table |
+| Privileged macOS routing | — (tests only) | `system_darwin_privileged_test.go` — same, run as root in CI |
+| Peer executable signatures | `internal/control/{signature,signature_windows,signature_darwin,signature_other,executable_unix}.go` | `signature_test.go`, `signature_windows_test.go`, `signature_darwin_test.go`, `listen_signature_test.go` |
+| `doctor --fix` stale routes | `internal/routes/journal.go`, `internal/engine/engine.go` `Repair`, `cmd/roar-prowl/doctor.go` | `journal_test.go`, `doctor_fix_test.go`, engine `TestRepair*` |
+| Integration/E2E/Security/Packaged | `tests/integration/{harness,control-channel,security,packaged}.test.ts`, `scripts/build-prowl.mjs`, `vitest.integration.config.mts`, npm scripts | 13 integration tests against the real binary |
+
+**Commands and results on this machine.**
+
+| Check | Command | Result |
+|---|---|---|
+| Full module under the detector | `go test -race -count=1 -timeout 10m ./...` | **pass** — every package, the new journal/signature/repair tests included |
+| Privileged Windows routing as administrator | `ROAR_E2E_ALLOW_PRIVILEGED=1 go test -run 'TestWindows(System\|Takeover\|Delete)' ./internal/routes/` | **pass** — `TestWindowsSystemAgainstTheKernel`, `TestWindowsTakeoverAgainstTheKernel`, `TestWindowsDeleteOfAnUnknownRouteSucceeds` all PASS against the real table, and nothing was left behind (`198.51.100.0/24` reverted) |
+| Real Windows signature verification | `go test -run 'TestWindowsVerifies\|TestWindowsPolicy\|TestWindowsRefuses' ./internal/control/` | **pass** — `kernel32.dll` verified by `WinVerifyTrust` and its signer thumbprint read (`9655A9DAD8E505F21F9B440C0D3DB114D50AA8D3`); an unsigned file and a missing path refused |
+| `doctor --fix` against the real table | `ROAR_E2E_ALLOW_PRIVILEGED=1 go test -run 'TestDoctorFix' ./cmd/roar-prowl/` | **pass** — a crashed run's journal removed its route, a running daemon is skipped, no `--fix` leaves the journal alone |
+| Cross build + vet + test-binary compile | `CGO_ENABLED=0`, five targets | **pass**, all five |
+| TypeScript typecheck, both projects | `tsc --noEmit -p tsconfig.node.json`; `-p tsconfig.web.json` | **pass** |
+| Unit suite | `vitest run` | **pass** — 996 passed, 8 skipped (environment-guarded), 0 failed |
+| Integration, security, packaged against the real daemon | `npm run test:integration` | **pass** — 13 tests: handshake/status/doctor/start-refusal/reconnect, wrong-token and unauthenticated and unsigned-peer refusals, and the packaged CLI contract, over a real Windows named pipe |
+
+**A boundary this run made explicit.** `WinVerifyTrust`'s generic Authenticode
+path checks an *embedded* signature; it does not consult the security catalog
+some Windows system binaries (`cmd.exe`, `notepad.exe`) are signed through. The
+daemon's own release binaries are embedded-signed, which is the case the policy
+is for, so the verification uses the generic path and fails closed for anything
+it cannot check. The test uses an embedded-signed system DLL (`kernel32.dll`)
+for that reason, and the first attempt against `notepad.exe` (catalog-signed)
+failed the assertion — which is the check doing its job, not a defect.
+
+**What this run still does not cover** — a capability, not a substitute:
+
+| Not run here | Where it runs |
+|---|---|
+| The macOS utun and routing tests as root | the `darwin-kernel` CI job, `sudo env ROAR_E2E_ALLOW_PRIVILEGED=1 …`, asserted not to skip |
+| linux/arm64 and darwin/amd64 execution | the `execute` CI job (arm64 container under QEMU; the Intel `macos-13` runner) |
+| The integration suites on Linux and macOS | the `app.yml` `integration` job, on all three OSes |
+| A real `system.start` with the privilege to open a tunnel | still a gap: the daemon's data plane has not run under privilege on any machine (§7) |

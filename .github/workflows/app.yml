@@ -1,0 +1,251 @@
+name: app
+
+# The TypeScript half of the product, including the levels §5 of
+# native/prowl/docs/status.md records: unit, typecheck, and the integration,
+# security and packaged-daemon suites that drive the real Go daemon over a real
+# control channel. The prowl.yml workflow covers the daemon alone; this one
+# covers the app and the two together.
+#
+# The release job builds installers with the signing identities from
+# `native/prowl/docs/third-party.md` §3 and fails closed when they are absent
+# from a release build.
+
+on:
+  push:
+    branches-ignore:
+      - main
+    paths:
+      - src/**
+      - tests/**
+      - scripts/**
+      - native/prowl/**
+      - package.json
+      - package-lock.json
+      - '*.json'
+      - '*.mts'
+      - .github/workflows/app.yml
+  pull_request:
+    paths:
+      - src/**
+      - tests/**
+      - scripts/**
+      - native/prowl/**
+      - package.json
+      - package-lock.json
+      - '*.json'
+      - '*.mts'
+      - .github/workflows/app.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  unit:
+    name: unit, typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck both projects
+        run: npm run typecheck
+
+      - name: Unit suite
+        run: npm test
+
+  integration:
+    name: integration, security, packaged daemon (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12'
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Install
+        run: npm ci
+
+      # The integration suite builds the daemon with `go build` and drives the
+      # real binary over a real named pipe or Unix socket. On Windows the control
+      # channel is exercised over a named pipe; on macOS and Linux over a socket.
+      - name: Integration, security and packaged daemon suites
+        run: npm run test:integration
+
+      - name: Report what each suite covered
+        if: always()
+        shell: bash
+        run: |
+          echo 'The suites above are:'
+          echo '  control-channel.test.ts — the engine client against the real daemon'
+          echo '  security.test.ts        — unauthenticated and unsigned peers refused by the real daemon'
+          echo '  packaged.test.ts        — the daemon CLI contract (version, doctor --json, doctor --fix)'
+
+  # Release packaging with the signing identities. It runs only when the signing
+  # secrets are configured; without them, a release build fails closed inside
+  # `scripts/require-signing.mjs` rather than producing an unsigned artifact.
+  release-signing:
+    name: release packaging (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Only a manual dispatch actually packages; a normal push verifies nothing
+    # here because no release artifact is being produced.
+    if: github.event_name == 'workflow_dispatch'
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            script: dist
+            signing_secret: WINDOWS_CSC_LINK
+            password_secret: WINDOWS_CSC_KEY_PASSWORD
+            artifact_glob: dist/*.exe
+          - os: macos-latest
+            platform: mac
+            script: dist:mac
+            signing_secret: MACOS_CSC_LINK
+            password_secret: MACOS_CSC_KEY_PASSWORD
+            artifact_glob: dist/*.dmg
+          - os: ubuntu-latest
+            platform: linux
+            script: dist:linux
+            signing_secret: GPG_PRIVATE_KEY
+            artifact_glob: dist/*.AppImage
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12'
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Install
+        run: npm ci
+
+      # The signing certificates the release needs, as repository secrets. Each
+      # value is a base64-encoded certificate or key, the form electron-builder
+      # and `scripts/require-signing.mjs` expect through CSC_LINK.
+      - name: Decode the code-signing certificate
+        if: matrix.platform != 'linux'
+        shell: bash
+        env:
+          CSC_LINK_B64: ${{ secrets[matrix.signing_secret] }}
+          CSC_KEY_PASSWORD: ${{ secrets[matrix.password_secret] }}
+        run: |
+          if [ -z "$CSC_LINK_B64" ]; then
+            echo "::error::the release signing secret ${{ matrix.signing_secret }} is not configured; a release build must be signed (docs/third-party.md §3)"
+            exit 1
+          fi
+          echo "$CSC_LINK_B64" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          echo "CSC_LINK=$RUNNER_TEMP/signing.p12" >> "$GITHUB_ENV"
+          echo "CSC_KEY_PASSWORD=$CSC_KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Decode the Linux GPG key
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+        run: |
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::error::GPG_PRIVATE_KEY is not configured; a Linux release must be signed (docs/third-party.md §3)"
+            exit 1
+          fi
+          echo "$GPG_PRIVATE_KEY" | base64 --decode | gpg --batch --import
+          echo "ROAR_GPG_KEY_ID=$GPG_KEY_ID" >> "$GITHUB_ENV"
+
+      - name: macOS notarization credentials
+        if: matrix.platform == 'mac'
+        shell: bash
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -z "$APPLE_API_KEY" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER" ]; then
+            echo "::error::the macOS notarization credentials are not configured; a macOS release must be notarized (docs/third-party.md §3)"
+            exit 1
+          fi
+          printf '%s' "$APPLE_API_KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+          echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID" >> "$GITHUB_ENV"
+          echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
+
+      # Wintun is fetched from wintun.net, its only supported channel. The
+      # acquisition is pinned and fail-closed: an unreachable host or a hash
+      # mismatch fails the Windows release build rather than substituting a
+      # different artifact (docs/third-party.md §1, status.md §8 items 1 and 5).
+      - name: Fetch the pinned third-party binaries
+        run: npm run prowl:deps
+
+      - name: Verify the staged Windows binaries
+        if: matrix.platform == 'win'
+        run: npm run prowl:deps:check
+
+      - name: Build the daemon for packaging
+        run: npm run prowl:build
+
+      - name: Package (release, signed)
+        env:
+          ROAR_RELEASE: '1'
+          # The peer-signature policy the installer writes into the service: the
+          # identity that signed this build, so the shipped daemon verifies its
+          # control-plane peer (docs/third-party.md §3).
+          ROAR_PEER_SIGNER_THUMBPRINT: ${{ secrets.WINDOWS_SIGNER_THUMBPRINT }}
+          ROAR_PEER_SIGNER_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
+        run: npm run ${{ matrix.script }}
+
+      - name: Verify the produced signature
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist -Recurse -Filter '*.exe' | Select-Object -First 1
+          $signature = Get-AuthenticodeSignature $exe.FullName
+          if ($signature.Status -ne 'Valid') {
+            Write-Output "::error::$($exe.Name) is not validly signed (status $($signature.Status))"
+            exit 1
+          }
+          Write-Output "$($exe.Name) signed by $($signature.SignerCertificate.Subject)"
+
+      - name: Verify the produced signature
+        if: matrix.platform == 'mac'
+        run: |
+          codesign --verify --deep --strict --verbose=2 dist/mac/*.app
+          spctl --assess --type execute --verbose=2 dist/mac/*.app
+          xcrun stapler validate dist/mac/*.app
+
+      - name: Upload the artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: ${{ matrix.artifact_glob }}
+          if-no-files-found: warn

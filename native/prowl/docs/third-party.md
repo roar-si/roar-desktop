@@ -261,6 +261,52 @@ signer instead of a list.
 | `*.AppImage` | project GPG key | detached GPG signature alongside the artifact, public key published |
 | deb/rpm, when Phase 6 adds them | repository key | package signing at packaging time |
 
+### The control channel's peer signature — decided and enforced
+
+The daemon's control channel is now verified on the executable's own code
+signature, not only on the endpoint's ACL and the install token. This is the
+"executable signature/path check" §4.1 of `docs/status.md` recorded as
+unimplemented; it is implemented and a release requirement.
+
+| Platform | Mechanism | The identity a policy names |
+|---|---|---|
+| Windows | `WinVerifyTrust` (generic Authenticode) plus the signer's certificate thumbprint read from the file's own embedded PKCS#7 | the organisation Authenticode certificate's thumbprint, the **same** identity that signs `roar-prowl.exe`, `Roar.exe` and the installer (§3) |
+| macOS | `codesign --verify --strict` plus the TeamIdentifier from `codesign -d --verbose=4` | the Developer ID team identifier that signs `Roar.app` and the daemon inside it (§3) |
+| Linux | none — packages are signed, not executables | the policy is off; a required policy refuses every peer rather than admitting one it cannot check |
+
+Why verify the executable and not just the account: the endpoint's ACL names an
+account, and the token names a secret, but neither says the *program* holding
+the token is ours. A different binary run by the same admitted account — a
+script a user is tricked into running, a market-installed helper that inherited
+the group — would otherwise pass both layers. The signature is what makes the
+peer "one of our signed binaries" rather than "any program the account runs".
+
+The mechanism is the platform's own verification on purpose: it honours the
+trust settings, revocation policy and chain rules the operating system already
+uses to decide whether to run the file, so a private check cannot disagree with
+the OS about what is signed. The one thing it does not do is trust a signature
+merely because the chain validates — the policy names the signer, so a valid
+signature by another vendor is refused.
+
+Decisions:
+
+- **Fail closed.** A required policy that cannot verify (the platform cannot
+  check, the executable cannot be read, or the signer is not the one named)
+  refuses the connection with `ErrPeerRejected`. It never falls back to
+  admitting a peer it could not check.
+- **Off by default, on for a release.** A development build is unsigned and has
+  no identity to compare against, so the policy is off unless
+  `--require-peer-signature` is passed. The release installer passes it with the
+  release signing identity, so a shipped daemon verifies every connecting
+  process. Enforcement lives in `internal/control` (`signature*.go`), is written
+  into the service definition by `install` (`--require-peer-signature`,
+  `--peer-signer-thumbprint`, `--peer-signer-team-id`), and is recorded on every
+  accepted `Peer` so the audit trail says whether the peer was verified or merely
+  permitted by the ACL.
+- **Documented, not implicit.** This section and `docs/status.md` §8 item 4
+  record the decision, so the release gate is a decision with an owner rather
+  than an open question.
+
 ### The policy, which is the actual decision
 
 - **Release builds fail closed.** A build with `ROAR_RELEASE=1` and no signing
@@ -309,6 +355,16 @@ Vendor Authenticode signers, verified in the packaging step:
 | `WinDivert.dll` | `NotSigned` — expected, and acceptable: our signed process loads it |
 | `WinDivert64.sys` | `Valid`, timestamped; see §2 for the signer-chain warning |
 
+Peer-signature enforcement (which the release installer enables):
+
+```
+roar-prowl install --peer-account <sid> --require-peer-signature \
+  --peer-signer-thumbprint <windows-signer-thumbprint>          # Windows
+roar-prowl install --peer-uid <uid> --require-peer-signature \
+  --peer-signer-team-id <apple-team-id>                          # macOS
+roar-prowl doctor --fix                                          # remove a crashed run's routes
+```
+
 Commands:
 
 ```
@@ -330,4 +386,7 @@ npm run prowl:deps -- --force   # re-fetch and re-verify
   capture optional and its failure explicit, not by shipping a different
   driver.
 - Signing certificates are external procurement. The policy above means their
-  absence produces a *failed* release build rather than an unsigned one.
+  absence produces a *failed* release build rather than an unsigned one. The
+  Windows thumbprint and macOS team id that the peer-signature policy names
+  come from the same certificates, so the installer's release step reads them
+  from the signing identity rather than hand-copying them.
