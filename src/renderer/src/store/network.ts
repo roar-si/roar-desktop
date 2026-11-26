@@ -8,6 +8,8 @@ import type {
   NetworkFlowSummary,
   NetworkPacketSummary,
   NetworkRuleState,
+  NetworkSendApprovalDecision,
+  NetworkSendApprovalRequest,
   NetworkSession,
   NetworkStatus
 } from '@shared/network'
@@ -93,6 +95,8 @@ interface NetworkStore {
   rules: NetworkRuleState | null
   breakpoints: NetworkBreakpoint[]
   packets: NetworkPacketSummary[]
+  /** Sends waiting for the person's decision. The first one is shown. */
+  approvals: NetworkSendApprovalRequest[]
   filters: NetworkFilters
   selectedFlow: string | null
   detail: NetworkFlowDetail | null
@@ -114,6 +118,7 @@ interface NetworkStore {
   clearFlows(sessionId?: string): Promise<void>
   startSession(name?: string): Promise<void>
   deleteSession(id: string): Promise<void>
+  resolveSendApproval(id: string, decision: NetworkSendApprovalDecision): Promise<{ accepted: boolean; message?: string }>
 }
 
 /** Keeps the panel current from the main process's events, whether or not it is on screen. */
@@ -127,6 +132,7 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
   rules: null,
   breakpoints: [],
   packets: [],
+  approvals: [],
   filters: DEFAULT_FILTERS,
   selectedFlow: null,
   detail: null,
@@ -190,6 +196,14 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
         case 'breakpoint-gone':
           set((current) => ({ breakpoints: current.breakpoints.filter((held) => held.id !== event.id) }))
           return
+        case 'send-approval':
+          set((current) => ({
+            approvals: [...current.approvals.filter((entry) => entry.id !== event.approval.id), event.approval].sort((a, b) => a.createdAt - b.createdAt)
+          }))
+          return
+        case 'send-approval-gone':
+          set((current) => ({ approvals: current.approvals.filter((entry) => entry.id !== event.id) }))
+          return
         case 'diagnostic':
           set((current) => ({ diagnostics: [event.diagnostic, ...current.diagnostics.filter((entry) => entry.id !== event.diagnostic.id)].slice(0, MAX_DIAGNOSTICS) }))
           return
@@ -217,6 +231,11 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
       .diagnostics()
       .then((diagnostics) => set({ diagnostics: diagnostics.slice(0, MAX_DIAGNOSTICS) }))
       .catch((error) => logError('network.diagnostics', error))
+    // A question asked before this window loaded is still waiting for an answer.
+    void api.network
+      .sendApprovals()
+      .then((approvals) => set({ approvals }))
+      .catch((error) => logError('network.sendApprovals', error))
   },
 
   async refreshStatus() {
@@ -337,6 +356,14 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
     } catch (error) {
       useApp.getState().toast('error', errorMessage(error))
     }
+  },
+
+  async resolveSendApproval(id, decision) {
+    const result = await api.network.resolveSendApproval(id, decision)
+    // The service announces `send-approval-gone`; removing it here too makes
+    // the dialog close without waiting for the event to make the round trip.
+    if (result.accepted) set((current) => ({ approvals: current.approvals.filter((entry) => entry.id !== id) }))
+    return result
   }
 }))
 

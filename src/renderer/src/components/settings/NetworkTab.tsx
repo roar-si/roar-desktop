@@ -22,6 +22,8 @@ export function NetworkTab() {
   const [historyMb, setHistoryMb] = useState(String(net.historyMb))
   const [keepSessions, setKeepSessions] = useState(String(net.keepSessions))
   const [headers, setHeaders] = useState(net.redactHeaders)
+  const [allowlist, setAllowlist] = useState(net.sendPolicy.allowlist.join(', '))
+  const [approvalSeconds, setApprovalSeconds] = useState(String(net.sendPolicy.approvalTimeoutSeconds))
   const [certBusy, setCertBusy] = useState<'install' | 'uninstall' | 'reset' | null>(null)
 
   useEffect(() => {
@@ -35,7 +37,9 @@ export function NetworkTab() {
     setHistoryMb(String(net.historyMb))
     setKeepSessions(String(net.keepSessions))
     setHeaders(net.redactHeaders)
-  }, [net.port, net.bodyLimit, net.historyFlows, net.historyMb, net.keepSessions, net.redactHeaders])
+    setAllowlist(net.sendPolicy.allowlist.join(', '))
+    setApprovalSeconds(String(net.sendPolicy.approvalTimeoutSeconds))
+  }, [net.port, net.bodyLimit, net.historyFlows, net.historyMb, net.keepSessions, net.redactHeaders, net.sendPolicy])
 
   const save = async (patch: Partial<NetworkSettings>): Promise<void> => {
     try {
@@ -342,6 +346,91 @@ export function NetworkTab() {
           Masking happens in the main process, before anything reaches the window or the agent. Rule traces, breakpoints and HAR exports use the same
           masked values. The proxy itself still forwards the original request.
         </SettingsNote>
+      </SettingsGroup>
+
+      <SettingsGroup label="Sending requests">
+        <SettingsNote title="What the agent may send without asking">
+          A replayed request keeps its captured credentials only for the origin they came from. Anywhere else, and every address that is not on the public
+          internet, waits for your approval in a dialog. These settings decide which destinations need no approval and how long that dialog waits.
+        </SettingsNote>
+        <SettingsRow
+          title="Allow private addresses"
+          description="Let the agent reach 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.1 and similar local addresses without asking. A local server you run for testing needs this."
+        >
+          <Toggle
+            checked={net.sendPolicy.allowPrivate}
+            onChange={(next) => void save({ sendPolicy: { ...net.sendPolicy, allowPrivate: next } })}
+            label="Allow private addresses"
+          />
+        </SettingsRow>
+        <SettingsRow
+          title="Allow link-local addresses"
+          description="Let the agent reach 169.254.0.0/16 and fe80::/10, which devices on the same segment and some cloud metadata services use. This is high-risk."
+        >
+          <Toggle
+            checked={net.sendPolicy.allowLinkLocal}
+            onChange={(next) => void save({ sendPolicy: { ...net.sendPolicy, allowLinkLocal: next } })}
+            label="Allow link-local addresses"
+          />
+        </SettingsRow>
+        <SettingsRow
+          title="Allow cloud metadata endpoints"
+          description="Let the agent reach 169.254.169.254 and its peers, which expose instance identity and credentials on a cloud host. This is high-risk."
+        >
+          <Toggle
+            checked={net.sendPolicy.allowMetadata}
+            onChange={(next) => void save({ sendPolicy: { ...net.sendPolicy, allowMetadata: next } })}
+            label="Allow cloud metadata endpoints"
+          />
+        </SettingsRow>
+        <SettingsField
+          title="Always allowed hosts"
+          description="Host names or IP addresses, separated by commas or new lines, that the agent may reach without an approval. An exact name matches that host and its subdomains. A name that resolves to a link-local or cloud metadata address still asks, because those destinations need the acknowledgement."
+        >
+          <TextInput
+            value={allowlist}
+            aria-label="Always allowed hosts"
+            onChange={(event) => setAllowlist(event.target.value)}
+            onBlur={() => {
+              const next = [
+                ...new Set(
+                  allowlist
+                    .split(/[\n,]+/)
+                    .map((entry) => entry.trim().toLowerCase())
+                    .filter((entry) => entry.length > 0)
+                )
+              ].slice(0, 200)
+              setAllowlist(next.join(', '))
+              if (next.join(', ') !== net.sendPolicy.allowlist.join(', ')) void save({ sendPolicy: { ...net.sendPolicy, allowlist: next } })
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+            className="font-mono text-secondary"
+          />
+        </SettingsField>
+        <SettingsRow title="Approval wait" description="Seconds an unanswered send waits before it is refused. Thirty seconds to ten minutes.">
+          <TextInput
+            value={approvalSeconds}
+            inputMode="numeric"
+            aria-label="Approval wait in seconds"
+            className="h-7 w-20 text-right font-mono"
+            onChange={(event) => setApprovalSeconds(event.target.value)}
+            onBlur={() =>
+              commitNumber(
+                approvalSeconds,
+                10,
+                600,
+                net.sendPolicy.approvalTimeoutSeconds,
+                (value) => setApprovalSeconds(String(value)),
+                (value) => void save({ sendPolicy: { ...net.sendPolicy, approvalTimeoutSeconds: value } })
+              )
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
       </SettingsGroup>
     </SettingsPage>
   )

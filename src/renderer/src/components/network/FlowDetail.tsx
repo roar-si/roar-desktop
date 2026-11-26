@@ -496,6 +496,43 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
           </Section>
         ) : null}
 
+        {detail.security ? (
+          <Section title="Security">
+            <Info label="Origin">
+              {detail.security.originChanged ? (
+                <span className="text-danger">
+                  {detail.security.baselineOrigin} → {detail.security.finalOrigin}
+                </span>
+              ) : (
+                detail.security.finalOrigin
+              )}
+            </Info>
+            <Info label="Destination">
+              <span className={detail.security.destinationClass === 'public' ? undefined : 'text-danger'}>{detail.security.destinationClass}</span>
+              {detail.security.pinnedAddress ? ` · ${detail.security.pinnedAddress}` : ''}
+            </Info>
+            <Info label="Credentials">
+              {detail.security.credentialHeaders.length === 0 ? 'none' : detail.security.credentialHeaders.join(', ')}
+              {detail.security.credentialPolicy ? ` · ${detail.security.credentialPolicy}` : ''}
+            </Info>
+            <Info label="Source">{detail.security.credentialSource === 'none' ? 'no credentials' : detail.security.credentialSource}</Info>
+            <Info label="Approval">
+              {detail.security.approval === 'approved'
+                ? 'approved by you'
+                : detail.security.approval === 'not-required'
+                  ? 'not required'
+                  : detail.security.approval === 'denied'
+                    ? 'denied'
+                    : 'expired'}
+            </Info>
+            {detail.security.redirectChain.length > 1 ? (
+              <Info label="Redirects" mono>
+                {detail.security.redirectChain.join(' → ')}
+              </Info>
+            ) : null}
+          </Section>
+        ) : null}
+
         {detail.ruleTrace.length > 0 ? (
           <Section title="Rule trace">
             <ul className="flex flex-col gap-1.5 px-2.5">

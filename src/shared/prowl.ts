@@ -1,0 +1,495 @@
+import { z } from 'zod'
+
+/**
+ * The contract between Roar's control plane and the prowl daemon: a privileged
+ * Go process that owns transparent interception, the protocol stack and live
+ * capture. TypeScript keeps the certificate authority, the history, the
+ * masking and the approvals; the daemon never sees a path, a shell command or
+ * an unvalidated address.
+ *
+ * Every message is JSON-RPC 2.0 with a 4-byte big-endian length prefix, at most
+ * 8 MiB per frame; bodies travel in 256 KiB chunks. The daemon validates every
+ * request against these schemas' Go counterparts and answers a refusal with a
+ * typed error code the control plane reports as-is.
+ *
+ * Nothing here mentions a pipe path or a socket path by contract: the daemon
+ * owns its endpoint, and the control plane asks the platform module for it so a
+ * relocated install still connects.
+ */
+
+/* ───────────── Protocol ───────────── */
+
+/** Bumped when a message's meaning changes in a way an older peer would misread. */
+export const PROWL_PROTOCOL_VERSION = 1
+
+/** One message's maximum size, matching the daemon's frame limit. */
+export const PROWL_MAX_FRAME = 8 * 1024 * 1024
+
+/** The largest body slice the daemon sends in one message. */
+export const PROWL_BODY_CHUNK = 256 * 1024
+
+/**
+ * The attack surface, named. `system.hello` reports which of these the running
+ * daemon actually has, so the UI shows what is real rather than what is
+ * planned: a capability that is absent is a boundary the person is told about.
+ */
+export const prowlCapabilitySchema = z.enum([
+  /** Reads packets from a TUN device on this platform. */
+  'tun',
+  /** Can install and restore routes. */
+  'routes',
+  /** Splits traffic by original destination through gVisor. */
+  'netstack',
+  /** Can terminate TLS with a leaf from the control plane's authority. */
+  'tls',
+  /** HTTP/1.1 downstream and upstream. */
+  'http1',
+  /** HTTP/2 downstream and upstream. */
+  'http2',
+  /** HTTP/3 and QUIC downstream and upstream. */
+  'http3',
+  /** DNS interception on UDP and TCP port 53. */
+  'dns',
+  /** Non-DNS, non-QUIC UDP relay. */
+  'udp',
+  /** Live packet capture to pcapng. */
+  'capture',
+  /** Native process attribution for a flow. */
+  'processes',
+  /** Watches interface, route, VPN and sleep changes. */
+  'netmon',
+  /** Runs an explicit HTTP proxy listener for proxy mode. */
+  'proxy',
+  /** Can add the authority to the system trust store. */
+  'trust'
+])
+export type ProwlCapability = z.infer<typeof prowlCapabilitySchema>
+
+export const prowlPlatformSchema = z.enum(['windows', 'macos', 'linux'])
+export type ProwlPlatform = z.infer<typeof prowlPlatformSchema>
+
+/** The daemon's own state. `degraded` means capture runs without the control plane's CA or rules. */
+export const prowlEngineStateSchema = z.enum(['idle', 'starting', 'running', 'degraded', 'stopping', 'failed'])
+export type ProwlEngineState = z.infer<typeof prowlEngineStateSchema>
+
+/** How traffic reached the daemon. */
+export const prowlFlowSourceSchema = z.enum(['transparent', 'proxy', 'device'])
+export type ProwlFlowSource = z.infer<typeof prowlFlowSourceSchema>
+
+/* ───────────── Errors ───────────── */
+
+/**
+ * The refusals the daemon raises. The control plane maps each to a diagnostic
+ * whose text says what the person can change.
+ */
+export const PROWL_ERROR_CODES = [
+  'E_NO_PRIVILEGE',
+  'E_TUN',
+  'E_ROUTE_CONFLICT',
+  'E_VPN_DETECTED',
+  'E_PIPE_AUTH',
+  'E_PROTOCOL',
+  'E_CA_UNAVAILABLE',
+  'E_CAPTURE',
+  'E_UNAVAILABLE',
+  'E_INVALID_ARGUMENT',
+  'E_STOPPED',
+  'E_ALREADY_RUNNING',
+  'E_NOT_FOUND'
+] as const
+export type ProwlErrorCode = (typeof PROWL_ERROR_CODES)[number]
+
+export const prowlErrorSchema = z.object({
+  code: z.number().int(),
+  message: z.string(),
+  data: z
+    .object({
+      code: z.string(),
+      detail: z.record(z.string(), z.unknown()).optional()
+    })
+    .optional()
+})
+export type ProwlErrorPayload = z.infer<typeof prowlErrorSchema>
+
+/** Thrown when the daemon answers a request with an error. */
+export class ProwlError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+    readonly prowlCode: ProwlErrorCode | string | null,
+    readonly detail: Record<string, unknown>
+  ) {
+    super(message)
+    this.name = 'ProwlError'
+  }
+
+  /** The typed code, when the daemon supplied one. */
+  get type(): ProwlErrorCode | null {
+    return PROWL_ERROR_CODES.includes(this.prowlCode as ProwlErrorCode) ? (this.prowlCode as ProwlErrorCode) : null
+  }
+}
+
+/* ───────────── Handshake ───────────── */
+
+export const prowlHelloResultSchema = z.object({
+  protocol: z.number().int(),
+  /** The daemon's own version, independent of the app's. */
+  version: z.string().max(64),
+  platform: prowlPlatformSchema,
+  arch: z.string().max(32),
+  /** The hostname the daemon runs on, for diagnosing a stale connection. */
+  host: z.string().max(255),
+  capabilities: z.array(prowlCapabilitySchema),
+  /** The OS account the daemon runs as, such as `SYSTEM` or `root`. */
+  privilege: z.object({ elevated: z.boolean(), user: z.string().max(128) }),
+  /** The absolute path of the running executable, so a stale install is visible. */
+  executable: z.string().max(4096),
+  startedAt: z.number().int()
+})
+export type ProwlHelloResult = z.infer<typeof prowlHelloResultSchema>
+
+export const prowlStatusResultSchema = z.object({
+  state: prowlEngineStateSchema,
+  /** The TUN interface, when it exists. */
+  interface: z.string().max(64).nullish(),
+  /** The addresses the TUN carries. */
+  addresses: z.array(z.string().max(64)).max(64).default([]),
+  /** The routes currently installed through the TUN. */
+  routes: z
+    .array(
+      z.object({
+        network: z.string().max(64),
+        via: z.string().max(64),
+        metric: z.number().int().nullish()
+      })
+    )
+    .max(256)
+    .default([]),
+  /** The interface upstream sockets are bound to, so the daemon does not intercept itself. */
+  bypassInterface: z.string().max(64).nullish(),
+  /** Where DNS questions go, as the OS sees it. */
+  resolvers: z.array(z.string().max(128)).max(32).default([]),
+  /** Flows started since the daemon started; not the history length. */
+  flows: z.number().int().min(0),
+  /** Bytes the TUN read and wrote, for a throughput sanity check. */
+  bytes: z.object({ in: z.number().int().min(0), out: z.number().int().min(0) }),
+  /** Packets dropped under load and why. A nonzero count is a performance boundary. */
+  drops: z.object({ tun: z.number().int().min(0), queue: z.number().int().min(0) }),
+  /** The CA the daemon holds, when one was supplied. */
+  ca: z.object({ fingerprint: z.string().max(128), expiresAt: z.number().int() }).nullish(),
+  /** Why the engine is not running at full strength, one message per cause. */
+  diagnostics: z.array(z.string().max(2_000)).max(64).default([]),
+  /** How long the control plane has been silent; the daemon fails open on its own. */
+  heartbeat: z.object({ lastAt: z.number().int().nullish(), lost: z.boolean() })
+})
+export type ProwlStatusResult = z.infer<typeof prowlStatusResultSchema>
+
+/* ───────────── Certificate leaves ───────────── */
+
+/**
+ * A leaf certificate for one host. The daemon caches these and asks the control
+ * plane when it needs one it does not have; a flow that cannot get one is
+ * passthrough, never blocked.
+ */
+export const prowlLeafRequestSchema = z.object({
+  /** The SNI the client asked for, or an empty string when it sent none. */
+  host: z.string().max(255),
+  /** The IP a client connected to, for a leaf with an IP SAN. */
+  address: z.string().max(64).optional(),
+  /** The ALPN protocols the client offered, so the daemon terminates the one it will serve. */
+  alpn: z.array(z.string().max(32)).max(8).optional()
+})
+export type ProwlLeafRequest = z.infer<typeof prowlLeafRequestSchema>
+
+export const prowlLeafResultSchema = z.object({
+  /** PEM certificate chain, leaf first. */
+  certificate: z.string().max(64_000),
+  /** PEM private key; a single stable key is shared by every Roar leaf. */
+  key: z.string().max(8_000),
+  /** base64(SHA-256(SubjectPublicKeyInfo DER)), for Chrome's SPKI switch. */
+  spki: z.string().max(128),
+  expiresAt: z.number().int(),
+  /** The leaf's serial, for diagnostics. */
+  serial: z.string().max(128)
+})
+export type ProwlLeafResult = z.infer<typeof prowlLeafResultSchema>
+
+/* ───────────── Rules ───────────── */
+
+/**
+ * A rule as the daemon applies it. The control plane owns authoring,
+ * versioning and the history; this is the compiled snapshot the daemon runs,
+ * so both sides agree on the engine's input and never on its state.
+ */
+export const prowlRuleSchema = z.object({
+  id: z.string().max(64),
+  name: z.string().max(200),
+  order: z.number().int(),
+  stage: z.enum(['request', 'response']),
+  match: z.object({
+    methods: z.array(z.string().max(20)).max(32).default([]),
+    url: z.string().max(2_000).optional(),
+    hosts: z.array(z.string().max(300)).max(64).default([]),
+    header: z.object({ name: z.string().max(200), value: z.string().max(2_000).optional() }).optional(),
+    status: z.array(z.number().int()).max(64).default([]),
+    bodyContains: z.string().max(2_000).optional(),
+    protocols: z.array(z.string().max(20)).max(16).default([])
+  }),
+  actions: z
+    .array(
+      z.object({
+        type: z.string().max(32),
+        name: z.string().max(200).optional(),
+        value: z.string().max(20_000).optional(),
+        url: z.string().max(8_192).optional(),
+        to: z.string().max(8_192).optional(),
+        status: z.number().int().optional(),
+        headers: z.record(z.string(), z.string()).optional(),
+        body: z.string().max(2_000_000).optional(),
+        mimeType: z.string().max(200).optional(),
+        ms: z.number().int().optional(),
+        reason: z.string().max(2_000).optional()
+      })
+    )
+    .max(32)
+  ,
+  stop: z.boolean().default(false)
+})
+export type ProwlRule = z.infer<typeof prowlRuleSchema>
+
+export const prowlRulesUpdateParamsSchema = z.object({
+  version: z.number().int().min(0),
+  rules: z.array(prowlRuleSchema).max(500)
+})
+export type ProwlRulesUpdateParams = z.infer<typeof prowlRulesUpdateParamsSchema>
+
+/* ───────────── Flow events ───────────── */
+
+const flowId = z.string().min(1).max(64)
+
+/**
+ * A flow as the daemon first reports it. The control plane assigns the final
+ * id, keeps the history and masks values; the daemon names the flow so later
+ * updates and breakpoints address the same one.
+ */
+export const prowlFlowStartSchema = z.object({
+  /** The daemon's id for this flow. */
+  id: flowId,
+  source: prowlFlowSourceSchema,
+  protocol: z.enum(['http/1.1', 'http/2', 'http/3', 'websocket', 'sse', 'tcp', 'udp', 'dns', 'icmp']),
+  transport: z.enum(['tcp', 'udp', 'quic', 'icmp']),
+  scheme: z.enum(['http', 'https']),
+  method: z.string().max(20),
+  url: z.string().max(8_192),
+  host: z.string().max(300),
+  port: z.number().int().min(0).max(65_535),
+  /** The client side of the intercepted connection, as the daemon saw it. */
+  client: z.object({ address: z.string().max(64), port: z.number().int().min(0).max(65_535) }),
+  /** The destination, before a rule or a redirect changed it. */
+  server: z.object({ address: z.string().max(64), port: z.number().int().min(0).max(65_535) }),
+  startedAt: z.number().int(),
+  /** What the daemon can inspect: decrypted, metadata only, or blind. */
+  inspection: z.enum(['decrypted', 'metadata-only', 'passthrough']),
+  /** The process, when attribution finished in time; absent means unresolved. */
+  process: z
+    .object({
+      pid: z.number().int().min(0),
+      name: z.string().max(260),
+      path: z.string().max(4_096).optional(),
+      user: z.string().max(128).optional(),
+      source: z.enum(['ip-helper', 'etw', 'libproc', 'procfs', 'ebpf', 'unresolved']),
+      status: z.enum(['resolved', 'unresolved'])
+    })
+    .optional(),
+  /** QUIC connection facts, for an h3 or QUIC flow. */
+  quic: z
+    .object({
+      version: z.string().max(16),
+      dcid: z.string().max(64),
+      scid: z.string().max(64),
+      alpn: z.string().max(32),
+      zeroRtt: z.boolean(),
+      migrated: z.boolean(),
+      migrationCount: z.number().int().min(0),
+      connectionId: z.string().max(64)
+    })
+    .optional(),
+  /** DNS facts, for a DNS flow. */
+  dns: z
+    .object({
+      qname: z.string().max(255),
+      qtype: z.string().max(16),
+      rcode: z.string().max(32),
+      answers: z.array(z.string().max(300)).max(64),
+      doh: z.boolean(),
+      echPresent: z.boolean()
+    })
+    .optional()
+})
+export type ProwlFlowStart = z.infer<typeof prowlFlowStartSchema>
+
+/**
+ * The rest of a flow: TCP bytes may be replaced, so a bounded copy of the
+ * request and response travel here rather than being read by the daemon from a
+ * file the control plane names.
+ */
+export const prowlFlowFinishSchema = z.object({
+  id: flowId,
+  endedAt: z.number().int(),
+  status: z.number().int().nullish(),
+  statusText: z.string().max(200).nullish(),
+  requestHeaders: z.array(z.object({ name: z.string().max(200), value: z.string().max(20_000) })).max(500).default([]),
+  responseHeaders: z.array(z.object({ name: z.string().max(200), value: z.string().max(20_000) })).max(500).default([]),
+  requestBytes: z.number().int().min(0),
+  responseBytes: z.number().int().min(0),
+  mimeType: z.string().max(200).nullish(),
+  tls: z
+    .object({
+      version: z.string().max(32).nullish(),
+      cipher: z.string().max(128).nullish(),
+      alpn: z.string().max(32).nullish(),
+      upstreamProtocol: z.enum(['http/1.1', 'http/2', 'http/3']).nullish(),
+      upstreamReused: z.boolean(),
+      upstreamSubject: z.string().max(500).nullish(),
+      verificationError: z.string().max(2_000).nullish()
+    })
+    .nullish(),
+  /** Where the upstream socket actually connected. */
+  server: z.object({ address: z.string().max(64), port: z.number().int() }).nullish(),
+  /** The upstream connection's local port, which packet captures correlate with. */
+  upstreamLocalPort: z.number().int().nullish(),
+  /** The rules that matched, in the order they ran. */
+  rules: z.array(z.string().max(200)).max(64).default([]),
+  ruleTrace: z
+    .array(
+      z.object({
+        ruleId: z.string().max(64),
+        name: z.string().max(200),
+        matched: z.boolean(),
+        reasons: z.array(z.string().max(2_000)).max(32),
+        actions: z.array(z.string().max(2_000)).max(32)
+      })
+    )
+    .max(64)
+    .default([]),
+  error: z.string().max(2_000).nullish(),
+  mocked: z.boolean().default(false),
+  websocket: z.boolean().default(false),
+  sse: z.boolean().default(false),
+  rewritten: z.boolean().default(false),
+  /** The request and response bodies, each at most the capture limit. */
+  bodies: z
+    .object({
+      request: z.object({ data: z.string().max(4_000_000), encoding: z.enum(['utf8', 'base64']), size: z.number().int().min(0), truncated: z.boolean() }).nullish(),
+      response: z.object({ data: z.string().max(4_000_000), encoding: z.enum(['utf8', 'base64']), size: z.number().int().min(0), truncated: z.boolean() }).nullish()
+    })
+    .default({})
+})
+export type ProwlFlowFinish = z.infer<typeof prowlFlowFinishSchema>
+
+/* ───────────── Events ───────────── */
+
+/**
+ * Every notification the daemon pushes. Sequence numbers are per daemon run;
+ * on reconnect the control plane asks for the events after the last one it saw,
+ * and a gap is reported as incomplete rather than hidden.
+ */
+export const prowlEventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('flow-started'), seq: z.number().int(), flow: prowlFlowStartSchema }),
+  z.object({ type: z.literal('flow-finished'), seq: z.number().int(), flow: prowlFlowFinishSchema }),
+  z.object({ type: z.literal('flow-updated'), seq: z.number().int(), id: flowId, process: prowlFlowStartSchema.shape.process }),
+  z.object({ type: z.literal('state'), seq: z.number().int(), status: prowlStatusResultSchema }),
+  z.object({ type: z.literal('diagnostic'), seq: z.number().int(), level: z.enum(['info', 'warning', 'error']), message: z.string().max(4_000) }),
+  z.object({ type: z.literal('routes-changed'), seq: z.number().int(), status: prowlStatusResultSchema }),
+  z.object({ type: z.literal('network-changed'), seq: z.number().int(), reason: z.string().max(200) }),
+  z.object({ type: z.literal('breakpoint'), seq: z.number().int(), id: flowId, stage: z.enum(['request', 'response']) }),
+  z.object({ type: z.literal('capture'), seq: z.number().int(), id: z.string().max(64), state: z.enum(['started', 'stopped']), path: z.string().max(4_096).nullish() })
+])
+export type ProwlEvent = z.infer<typeof prowlEventSchema>
+
+/* ───────────── Requests the control plane sends ───────────── */
+
+export const prowlHelloParamsSchema = z.object({
+  /** The control plane's protocol version, so the daemon can refuse a mismatch. */
+  protocol: z.number().int(),
+  /** The app's version, for the diagnostics panel. */
+  clientVersion: z.string().max(64),
+  /** The per-install token the installer wrote; the daemon compares it in constant time. */
+  token: z.string().min(1).max(512)
+})
+export type ProwlHelloParams = z.infer<typeof prowlHelloParamsSchema>
+
+export const prowlStartParamsSchema = z.object({
+  /** Capture through the TUN. Without it the daemon runs proxy mode only. */
+  transparent: z.boolean(),
+  /** Write pcapng as traffic flows. */
+  capture: z.boolean(),
+  /** Capture on-link LAN unicast and DNS, not just internet destinations. */
+  captureLan: z.boolean(),
+  /** Where pcapng files go, inside a directory the installer created for the daemon. */
+  captureDir: z.string().max(4_096).nullish(),
+  /** Intercept QUIC. Off means QUIC flows are metadata only, never blocked. */
+  quic: z.boolean(),
+  /** Intercept DNS on port 53. */
+  dns: z.boolean(),
+  /** The largest body kept per exchange. */
+  bodyLimit: z.number().int().min(1_024).max(16_777_216)
+})
+export type ProwlStartParams = z.infer<typeof prowlStartParamsSchema>
+
+export const prowlTrustParamsSchema = z.object({
+  /** PEM of the authority to add. The daemon never generates one. */
+  certificate: z.string().min(1).max(64_000),
+  /** Remove this authority instead of adding it. */
+  remove: z.boolean().default(false)
+})
+export type ProwlTrustParams = z.infer<typeof prowlTrustParamsSchema>
+
+export const prowlEventsSinceParamsSchema = z.object({
+  /** The last sequence number the control plane saw; 0 means everything buffered. */
+  seq: z.number().int().min(0)
+})
+export type ProwlEventsSinceParams = z.infer<typeof prowlEventsSinceParamsSchema>
+
+export const prowlBreakpointResumeParamsSchema = z.object({
+  id: flowId,
+  stage: z.enum(['request', 'response']),
+  /** The headers and body the request or response should carry from here. */
+  headers: z.array(z.object({ name: z.string().max(200), value: z.string().max(20_000) })).max(500).optional(),
+  body: z.string().max(2_000_000).optional(),
+  /** Answer the held exchange with a rule-like response instead of forwarding. */
+  mock: z
+    .object({ status: z.number().int(), headers: z.record(z.string(), z.string()).optional(), body: z.string().max(2_000_000).optional() })
+    .optional(),
+  /** Drop the connection instead of continuing it. */
+  abort: z.boolean().default(false)
+})
+export type ProwlBreakpointResumeParams = z.infer<typeof prowlBreakpointResumeParamsSchema>
+
+/* ───────────── The method table ───────────── */
+
+/**
+ * Every method the daemon answers. A method not on this list is refused with
+ * `E_INVALID_ARGUMENT` before any handler runs, so the attack surface is this
+ * enumeration and nothing else.
+ */
+export const PROWL_METHODS = [
+  'system.hello',
+  'system.status',
+  'system.start',
+  'system.stop',
+  'system.doctor',
+  'system.heartbeat',
+  'events.since',
+  'ca.leaf',
+  'ca.installTrust',
+  'ca.uninstallTrust',
+  'rules.update',
+  'breakpoints.resume',
+  'breakpoints.clear',
+  'capture.start',
+  'capture.stop',
+  'capture.list',
+  'processes.list'
+] as const
+export type ProwlMethod = (typeof PROWL_METHODS)[number]

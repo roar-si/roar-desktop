@@ -386,7 +386,10 @@ async function bootstrap(): Promise<void> {
     browser: browserManager,
     persistSettings: async (patch) => {
       await store.updateSettings(patch)
-    }
+    },
+    hasUi: () => mainWindow !== null && !mainWindow.isDestroyed(),
+    // The E2E suite cannot click a dialog; this is never on in a packaged build.
+    autoApproveSend: !app.isPackaged && process.env['ROAR_E2E_AUTO_APPROVE_SEND'] === '1'
   })
   network = networkService
 

@@ -17,6 +17,7 @@ import {
   type NetworkBodyResult,
   type NetworkCertificateInfo,
   type NetworkCompareResult,
+  type NetworkCredentialSource,
   type NetworkDiagnostic,
   type NetworkEvent,
   type NetworkFlowDetail,
@@ -32,8 +33,11 @@ import {
   type NetworkRuleState,
   type NetworkRuleTrace,
   type NetworkRuleValidation,
+  type NetworkSendApprovalDecision,
+  type NetworkSendApprovalRequest,
   type NetworkSendRequest,
   type NetworkSendResult,
+  type NetworkSendSecurity,
   type NetworkServerInfo,
   type NetworkSession,
   type NetworkStatus,
@@ -50,6 +54,19 @@ import { normalizeAddress, ProcessResolver } from './processes'
 import { isTlsFailure, NetworkProxy, tlsFailureMessage } from './proxy'
 import { RuleEngine, type MutableRequest, type MutableResponse, type RuleContext } from './ruleEngine'
 import { RuleError, RuleStore, validateDraft } from './rules'
+import {
+  credentialHeaderNames,
+  classifyAddress,
+  evaluateSend,
+  SendPolicyError,
+  type SendPlan,
+  type SendPolicyRequest
+} from './sendPolicy'
+import {
+  SendApprovalController,
+  SendApprovalError,
+  type SendApprovalGrant
+} from './sendApproval'
 import { SystemProxyController } from './systemProxy'
 import { closeUpstreamAgents, executeUpstream, type UpstreamResponse, type UpstreamTls } from './upstream'
 
@@ -103,9 +120,34 @@ export interface NetworkServiceOptions {
   platform?: NodeJS.Platform
   runner?: CommandRunner
   processResolver?: ProcessResolver
+  /** Whether a window can ask the person to approve a risky send. Without one, such a send is denied. */
+  hasUi?: () => boolean
+  /** The E2E seam; `src/main/index.ts` only enables it for an unpackaged build. */
+  autoApproveSend?: boolean
+  /** Injected in tests; the system resolver otherwise. */
+  resolveDestination?: (host: string) => Promise<Array<{ address: string; family: number }>>
 }
 
-export class NetworkServiceError extends Error {}
+/** A failure the agent can act on, not just display. */
+export type NetworkServiceErrorCode =
+  | 'E_SEND_POLICY_REQUIRED'
+  | 'E_SEND_DNS'
+  | 'E_SEND_BLOCKED'
+  | 'E_APPROVAL_DENIED'
+  | 'E_APPROVAL_TIMEOUT'
+  | 'E_APPROVAL_UNAVAILABLE'
+  | 'E_APPROVAL_INVALID'
+
+export class NetworkServiceError extends Error {
+  constructor(
+    message: string,
+    readonly code: NetworkServiceErrorCode | null = null,
+    readonly detail: { credentialHeaders?: string[]; baselineOrigin?: string; finalOrigin?: string; destinationClass?: string } = {}
+  ) {
+    super(message)
+    this.name = 'NetworkServiceError'
+  }
+}
 
 interface BoundedRead {
   data: Buffer
@@ -207,6 +249,45 @@ function tlsInfoOf(tls: UpstreamTls): NetworkTlsInfo {
     upstreamSubject: tls.upstreamSubject,
     verificationError: tls.verificationError
   }
+}
+
+const MAX_REDIRECTS = 10
+
+/** Whether two requests carry the same credential names and values, ignoring every other header. */
+function sameCredentialHeaders(left: NetworkHeader[], right: NetworkHeader[]): boolean {
+  const names = new Set([...credentialHeaderNames(left), ...credentialHeaderNames(right)])
+  for (const name of names) {
+    const leftValues = left.filter((header) => header.name.toLowerCase() === name).map((header) => header.value)
+    const rightValues = right.filter((header) => header.name.toLowerCase() === name).map((header) => header.value)
+    if (leftValues.length !== rightValues.length) return false
+    for (let index = 0; index < leftValues.length; index += 1) {
+      if (leftValues[index] !== rightValues[index]) return false
+    }
+  }
+  return true
+}
+
+/** Whether the request is a redirect a client follows, and with which method and body. */
+function redirectMethod(status: number, method: string): 'keep' | 'get' {
+  if (status === 303) return 'get'
+  if ((status === 301 || status === 302) && method === 'POST') return 'get'
+  return 'keep'
+}
+
+function redirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+}
+
+/**
+ * Where the credential-shaped headers came from. A caller-supplied header is
+ * explicit; anything else was carried over from the captured flow.
+ */
+function credentialSourceOf(headers: NetworkHeader[], explicitNames: Set<string>, url: URL): NetworkCredentialSource {
+  const names = credentialHeaderNames(headers)
+  const urlCredentials = url.username !== '' || url.password !== ''
+  if (names.length === 0 && !urlCredentials) return 'none'
+  if (urlCredentials || names.some((name) => explicitNames.has(name))) return 'explicit'
+  return 'stored'
 }
 
 function networkEquals(left: NetworkSettings, right: NetworkSettings): boolean {
@@ -331,6 +412,7 @@ export class NetworkService {
   private readonly now: () => number
   private readonly breakpointController: BreakpointController
   private readonly engine: RuleEngine
+  private readonly approvals: SendApprovalController
 
   private proxy: NetworkProxy | null = null
   private proxyPort: number | null = null
@@ -377,6 +459,12 @@ export class NetworkService {
       maskUrl: (url) => maskUrl(url),
       maskHeaders: (headers) => this.maskHeaderList(headers),
       redactText: (text) => this.maskText(text),
+      now: this.now
+    })
+    this.approvals = new SendApprovalController({
+      emit: this.emitEvent,
+      hasUi: options.hasUi ?? (() => false),
+      autoApprove: options.autoApproveSend === true,
       now: this.now
     })
     this.applied = options.settings().network
@@ -507,6 +595,9 @@ export class NetworkService {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    // A send waiting for approval is holding a flow open; refuse it first so it
+    // finishes before the store closes.
+    this.approvals.dispose()
     await this.enqueue(async () => {
       try {
         await this.stopNow()
@@ -1035,6 +1126,51 @@ export class NetworkService {
 
   /* ───────────── Sending ───────────── */
 
+  /** The sends a window is waiting on; used when the renderer reloads mid-question. */
+  pendingSendApprovals(): NetworkSendApprovalRequest[] {
+    return this.approvals.list()
+  }
+
+  /** Answers a send's approval question. */
+  resolveSendApproval(id: string, decision: NetworkSendApprovalDecision): { accepted: boolean; message?: string } {
+    return this.approvals.resolve(id, decision)
+  }
+
+  /** Turns a policy refusal into a typed error, recording the destination for the diagnostic log. */
+  private refuseSend(
+    code: 'E_SEND_POLICY_REQUIRED' | 'E_SEND_DNS' | 'E_SEND_BLOCKED' | 'E_APPROVAL_INVALID',
+    message: string,
+    detail: { credentialHeaders?: string[]; baselineOrigin?: string; finalOrigin?: string; destinationClass?: string } = {}
+  ): NetworkServiceError {
+    if (code !== 'E_SEND_DNS') {
+      this.diagnose({
+        kind: 'security',
+        severity: 'warning',
+        message,
+        detail:
+          code === 'E_SEND_POLICY_REQUIRED'
+            ? 'Nothing was sent. Choose a credential policy and ask again.'
+            : code === 'E_APPROVAL_INVALID'
+              ? 'Nothing was sent: the approved plan and the plan to execute differ.'
+              : 'Nothing was sent.'
+      })
+    }
+    return new NetworkServiceError(message, code, detail)
+  }
+
+  /**
+   * Roar must never loop back into its own proxy: that path is unbounded. The
+   * block is unconditional — no setting, allowlist or approval turns it into a
+   * decision — so it applies to the initial destination and to every redirect
+   * hop a server might steer the request onto.
+   */
+  private proxyPortRefusal(plan: SendPlan): NetworkServiceError | null {
+    if (this.proxyPort !== null && portOf(plan.url) === this.proxyPort && plan.addresses.some((address) => classifyAddress(address) === 'loopback')) {
+      return this.refuseSend('E_SEND_BLOCKED', `Sending to Roar's own proxy port (${this.proxyPort}) is not allowed.`)
+    }
+    return null
+  }
+
   async send(request: NetworkSendRequest): Promise<NetworkSendResult> {
     if (this.disposed) throw new NetworkServiceError('The network environment is shutting down.')
     // Capture it now: stopping capture while this send is in flight must not
@@ -1159,6 +1295,7 @@ export class NetworkService {
     let server: NetworkServerInfo | null = null
     let mocked = false
     let rewritten = false
+    let security: NetworkSendSecurity | null = null
 
     const finish = async (error: string | null, extra: Partial<FlowFinish> = {}): Promise<NetworkFlowSummary | null> => {
       const finish: FlowFinish = {
@@ -1177,6 +1314,7 @@ export class NetworkService {
         rewritten,
         upstreamLocalPort,
         server,
+        security,
         ...extra
       }
       try {
@@ -1202,7 +1340,8 @@ export class NetworkService {
         preview: responseBody ? this.previewText(responseBody) : '',
         durationMs: finished?.durationMs ?? Math.max(0, this.now() - startedAt),
         mocked,
-        rules: rulesApplied
+        rules: rulesApplied,
+        security
       }
     }
 
@@ -1288,38 +1427,322 @@ export class NetworkService {
     removeHeader(mutable.headers, 'transfer-encoding')
     requestHeaders = mutable.headers
 
-    let upstream: UpstreamResponse
+    const policySettings = settings.sendPolicy
+    const credentialSource = credentialSourceOf(headers, explicitNames, initialUrl)
+    const policyRequest: SendPolicyRequest = {
+      ...(request.credentialPolicy ? { credentialPolicy: request.credentialPolicy } : {}),
+      ...(request.credentialJustification ? { credentialJustification: request.credentialJustification } : {}),
+      ...(request.replacementHeaders ? { replacementHeaders: request.replacementHeaders } : {})
+    }
+    const ruleChangedUrl = mutable.url.toString() !== initialUrl.toString()
+    const ruleChangedCredentials = !sameCredentialHeaders(mutable.headers, headers)
+    const cause = ruleChangedUrl || ruleChangedCredentials ? 'rule' : 'send'
+
+    let plan: SendPlan
     try {
-      upstream = await executeUpstream({ url: mutable.url, method: mutable.method, headers: mutable.headers, body, timeoutMs }, this.options.log)
+      plan = await evaluateSend({
+        method: mutable.method,
+        url: mutable.url,
+        headers: mutable.headers,
+        baselineUrl: replay?.url ?? null,
+        request: policyRequest,
+        settings: policySettings,
+        credentialSource,
+        cause,
+        ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
+      })
     } catch (error) {
-      const tlsError = isTlsFailure(error)
-      const message = tlsError ? tlsFailureMessage(error) : redactSecrets(errorMessage(error))
-      if (tlsError) {
-        this.diagnose({
-          kind: 'tls-upstream',
-          severity: 'error',
-          host: mutable.url.hostname,
-          message: 'The server certificate could not be verified.',
-          detail: message
-        })
+      if (error instanceof SendPolicyError) {
+        const failure = this.refuseSend(error.code, error.message, error.detail)
+        await finish(failure.message)
+        throw failure
       }
-      await finish(message)
-      throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
+      const message = redactSecrets(errorMessage(error))
+      const failure = this.refuseSend('E_SEND_POLICY_REQUIRED', `The send could not be evaluated: ${message}`)
+      await finish(failure.message)
+      throw failure
+    }
+    // The plan may have omitted or replaced credentials; the stored request and
+    // the flow must show exactly what leaves the process.
+    mutable.url = plan.url
+    mutable.headers = plan.headers
+    requestHeaders = mutable.headers
+
+    // Roar must never loop back into its own proxy: that path is unbounded.
+    const blocked = this.proxyPortRefusal(plan)
+    if (blocked) {
+      await finish(blocked.message)
+      throw blocked
     }
 
-    status = upstream.status
-    statusText = upstream.statusText
-    responseHeaders = upstream.headers.map((header) => ({ ...header }))
-    tls = tlsInfoOf(upstream.tls)
-    upstreamLocalPort = upstream.upstreamLocalPort
-    server = upstream.server
+    let chain: string[] = []
+    let approvedBy: 'approved' | 'not-required' = plan.requiresApproval ? 'approved' : 'not-required'
+    const approvalTimeoutMs = policySettings.approvalTimeoutSeconds * 1_000
+    const requestApproval = async (target: SendPlan, reason: SendPlan['approvalReason'], allowCredentialChoice: boolean): Promise<SendApprovalGrant> => {
+      try {
+        return await this.approvals.request({
+          plan: target,
+          reason: reason ?? 'unsafe-destination',
+          redirectChain: chain.length === 0 ? [target.finalOrigin] : [...chain],
+          timeoutMs: approvalTimeoutMs,
+          allowCredentialChoice
+        })
+      } catch (error) {
+        if (!(error instanceof SendApprovalError)) throw error
+        await finish(error.message)
+        this.diagnose({
+          kind: 'security',
+          severity: error.approval === 'timeout' ? 'warning' : 'error',
+          host: target.url.hostname,
+          message: error.message,
+          detail:
+            error.code === 'E_APPROVAL_DENIED'
+              ? 'The person denied this destination. Do not try to reach it another way.'
+              : error.code === 'E_APPROVAL_TIMEOUT'
+                ? 'Nobody answered. Ask again only when someone is present.'
+                : 'Open a Roar window and ask again, or choose a destination that needs no approval.'
+        })
+        throw new NetworkServiceError(error.message, error.code === 'E_APPROVAL_INVALID' ? 'E_APPROVAL_DENIED' : error.code)
+      }
+    }
 
+    if (plan.requiresApproval) {
+      const grant = await requestApproval(plan, plan.approvalReason, false)
+      try {
+        this.approvals.authorize(grant, plan)
+      } catch (error) {
+        if (error instanceof SendApprovalError) {
+          const failure = this.refuseSend('E_APPROVAL_INVALID', error.message)
+          await finish(failure.message)
+          throw failure
+        }
+        throw error
+      }
+    }
+
+    chain = [plan.finalOrigin]
+    security = {
+      ...plan.security,
+      approval: approvedBy,
+      redirectChain: [plan.finalOrigin],
+      pinnedAddress: null
+    }
+
+    let current: { plan: SendPlan; method: string; url: URL; headers: NetworkHeader[]; body: Buffer | null } = {
+      plan,
+      method: mutable.method,
+      url: plan.url,
+      headers: mutable.headers,
+      body
+    }
+    const sendTimeoutMs = timeoutMs
+    let upstream: UpstreamResponse
+    for (let hop = 0; ; hop += 1) {
+      try {
+        upstream = await executeUpstream(
+          {
+            url: current.url,
+            method: current.method,
+            headers: current.headers,
+            body: current.body,
+            timeoutMs: sendTimeoutMs,
+            pinnedAddresses: current.plan.addresses
+          },
+          this.options.log
+        )
+      } catch (error) {
+        const tlsError = isTlsFailure(error)
+        const message = tlsError ? tlsFailureMessage(error) : redactSecrets(errorMessage(error))
+        if (tlsError) {
+          this.diagnose({
+            kind: 'tls-upstream',
+            severity: 'error',
+            host: current.url.hostname,
+            message: 'The server certificate could not be verified.',
+            detail: message
+          })
+        }
+        await finish(message)
+        throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
+      }
+
+      status = upstream.status
+      statusText = upstream.statusText
+      responseHeaders = upstream.headers.map((header) => ({ ...header }))
+      tls = tlsInfoOf(upstream.tls)
+      upstreamLocalPort = upstream.upstreamLocalPort
+      server = upstream.server
+      // Record the address the socket actually reached, not the one the
+      // resolver answered with earlier.
+      if (security) security = { ...security, pinnedAddress: upstream.server?.address ?? current.plan.pinnedAddress }
+      requestHeaders = current.headers
+
+      const location = headerValue(responseHeaders, 'location')
+      if (request.redirectPolicy !== 'follow' || !redirectStatus(status) || !location) break
+      if (hop >= MAX_REDIRECTS) {
+        upstream.cancel()
+        const message = `The server redirected more than ${MAX_REDIRECTS} times.`
+        await finish(message)
+        throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
+      }
+      let nextUrl: URL
+      try {
+        nextUrl = new URL(location, current.url)
+      } catch {
+        upstream.cancel()
+        const message = `The server redirected to an address that could not be read: ${location}`
+        await finish(message)
+        throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
+      }
+      if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
+        upstream.cancel()
+        const message = `The server redirected to a ${nextUrl.protocol} address, which Roar does not follow.`
+        await finish(message)
+        throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
+      }
+      // The redirect body belongs to the hop that answered it; the next request
+      // does not consume it.
+      upstream.cancel()
+
+      const sameOrigin = nextUrl.origin === current.url.origin
+      const nextMethod = redirectMethod(status, current.method) === 'get' ? 'GET' : current.method
+      const nextHeaders = current.headers.map((header) => ({ ...header }))
+      let nextBody = current.body
+      if (nextMethod === 'GET' && current.method !== 'GET') {
+        nextBody = null
+        removeHeader(nextHeaders, 'content-type')
+        removeHeader(nextHeaders, 'content-encoding')
+        removeHeader(nextHeaders, 'content-length')
+        removeHeader(nextHeaders, 'transfer-encoding')
+      }
+      removeHeader(nextHeaders, 'content-length')
+      removeHeader(nextHeaders, 'transfer-encoding')
+      replaceHostHeader(nextHeaders, nextUrl)
+
+      let hopPolicy: 'preserve' | 'omit' | 'replace' = 'preserve'
+      if (!sameOrigin) {
+        const configured = request.redirectCredentialPolicy ?? 'ask'
+        const carries = credentialHeaderNames(nextHeaders).length > 0 || nextUrl.username !== '' || nextUrl.password !== ''
+        if (configured === 'ask' && carries) {
+          const provisional = await evaluateSend({
+            method: nextMethod,
+            url: nextUrl,
+            headers: nextHeaders,
+            baselineUrl: replay?.url ?? null,
+            approvalBaselineUrl: current.url.toString(),
+            request: { credentialPolicy: 'preserve' },
+            settings: policySettings,
+            credentialSource,
+            cause: 'redirect',
+            ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
+          })
+          const provisionalBlocked = this.proxyPortRefusal(provisional)
+          if (provisionalBlocked) {
+            await finish(provisionalBlocked.message)
+            throw provisionalBlocked
+          }
+          const grant = await requestApproval(provisional, provisional.approvalReason ?? 'redirect', true)
+          hopPolicy = grant.policy ?? 'preserve'
+        } else {
+          hopPolicy = configured === 'ask' ? 'preserve' : configured
+        }
+      }
+
+      let nextPlan: SendPlan
+      // A same-origin hop keeps the addresses this hop is pinned to: the host is
+      // the same, so the only thing resolving it again could do is move the
+      // connection somewhere the person has not seen. A cross-origin hop is a
+      // different host and must be resolved.
+      const reuseAddresses = sameOrigin ? current.plan.addresses : null
+      try {
+        nextPlan = await evaluateSend({
+          method: nextMethod,
+          url: nextUrl,
+          headers: nextHeaders,
+          baselineUrl: replay?.url ?? null,
+          approvalBaselineUrl: current.url.toString(),
+          request: {
+            credentialPolicy: hopPolicy,
+            ...(hopPolicy === 'replace' && request.replacementHeaders ? { replacementHeaders: request.replacementHeaders } : {})
+          },
+          settings: policySettings,
+          credentialSource,
+          cause: 'redirect',
+          ...(reuseAddresses ? { addresses: reuseAddresses } : {}),
+          ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
+        })
+      } catch (error) {
+        if (error instanceof SendPolicyError) {
+          const failure = this.refuseSend(error.code, error.message, error.detail)
+          await finish(failure.message)
+          throw failure
+        }
+        const message = redactSecrets(errorMessage(error))
+        const failure = this.refuseSend('E_SEND_POLICY_REQUIRED', `The redirect could not be evaluated: ${message}`)
+        await finish(failure.message)
+        throw failure
+      }
+      // Every hop is held to the same hard blocks as the initial send: a
+      // redirect must not become the way around them.
+      const blocked = this.proxyPortRefusal(nextPlan)
+      if (blocked) {
+        await finish(blocked.message)
+        throw blocked
+      }
+      chain.push(nextPlan.finalOrigin)
+      if (security) {
+        security = {
+          ...security,
+          finalOrigin: nextPlan.finalOrigin,
+          destinationClass: nextPlan.destinationClass,
+          credentialPolicy: nextPlan.credentialPolicy,
+          credentialHeaders: [...new Set([...security.credentialHeaders, ...nextPlan.credentialHeaders])],
+          redirectChain: [...chain]
+        }
+      }
+      if (nextPlan.requiresApproval) {
+        // Every hop is decided again on its own terms, not only the ones that
+        // leave the origin. A same-origin redirect is still re-resolved by
+        // `evaluateSend` above, so its pinned addresses can move from the set a
+        // person approved at the first hop to an address they never saw — a
+        // redirect is the classic DNS-rebinding pivot. The destination key an
+        // approval covers includes the address set, so a changed plan fails
+        // `authorize` instead of sending; asking here is what lets the person
+        // see the new addresses and approve them deliberately.
+        const grant = await requestApproval(nextPlan, nextPlan.approvalReason, false)
+        try {
+          this.approvals.authorize(grant, nextPlan)
+        } catch (error) {
+          if (error instanceof SendApprovalError) {
+            const failure = this.refuseSend('E_APPROVAL_INVALID', error.message)
+            await finish(failure.message)
+            throw failure
+          }
+          throw error
+        }
+        if (security) security = { ...security, approval: 'approved' }
+      }
+      current = { plan: nextPlan, method: nextMethod, url: nextPlan.url, headers: nextPlan.headers, body: nextBody }
+    }
+
+    if (security) {
+      security = {
+        ...security,
+        originChanged: security.baselineOrigin !== security.finalOrigin,
+        redirectChain: [...chain]
+      }
+    }
+
+    // The flow records the exchange as it was initiated — its method, address and
+    // planned headers — while the status and response belong to the hop that
+    // answered last, as a browser's network panel reports a redirected request.
+    // `security.redirectChain` names every origin the request passed through.
     const read = await readBounded(upstream.stream, limit, timeoutMs)
     if (read.truncated || read.error) upstream.cancel()
     const contentLength = numberHeader(responseHeaders, 'content-length')
     // A HEAD response carries the length of the representation it describes,
     // not of a body, so it must not be reported as a truncated body.
-    const expectsBody = statusHasBody(status) && mutable.method !== 'HEAD'
+    const expectsBody = statusHasBody(status) && current.method !== 'HEAD'
     try {
       responseBody = await prepareBody(read.data, {
         contentType: contentTypeOf(responseHeaders),

@@ -1,6 +1,6 @@
 import { Agent as HttpAgent, request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http'
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
-import type { Socket } from 'node:net'
+import { isIP, type LookupFunction, type Socket } from 'node:net'
 import type { Duplex, Readable } from 'node:stream'
 import type { TLSSocket } from 'node:tls'
 import type { NetworkHeader, NetworkServerInfo } from '@shared/network'
@@ -52,6 +52,11 @@ export interface UpstreamRequestOptions {
   /** Keep Connection and Upgrade for a WebSocket handshake. */
   keepUpgrade?: boolean
   timeoutMs?: number
+  /**
+   * Addresses the policy already validated. The connection resolves to these
+   * and nothing else, so a second DNS answer cannot move it.
+   */
+  pinnedAddresses?: string[]
 }
 
 export interface UpstreamResponse {
@@ -91,7 +96,40 @@ function stripBrackets(host: string): string {
 }
 
 function isIp(host: string): boolean {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')
+  return isIP(stripBrackets(host)) !== 0
+}
+
+/**
+ * A resolver that answers only with the addresses the policy validated, so the
+ * connection cannot land on an address nobody classified. Node consults `all`
+ * when `autoSelectFamily` tries each address, which keeps Happy Eyeballs
+ * working inside the pinned set.
+ */
+function pinnedLookup(addresses: string[]): LookupFunction {
+  const resolved = addresses
+    .map((address) => stripBrackets(address))
+    .map((address) => ({ address, family: isIP(address) }))
+    .filter((entry) => entry.family === 4 || entry.family === 6)
+  return (_hostname, options, callback) => {
+    const reply = callback as unknown as (
+      error: NodeJS.ErrnoException | null,
+      address: string | Array<{ address: string; family: number }>,
+      family?: number
+    ) => void
+    const family = options?.family
+    const wanted = family === 4 || family === 6 ? resolved.filter((entry) => entry.family === family) : resolved
+    if (wanted.length === 0) {
+      const error = new Error(`No pinned address of family ${String(family)} is available.`) as NodeJS.ErrnoException
+      error.code = 'ENOTFOUND'
+      reply(error, [])
+      return
+    }
+    if (options?.all) {
+      reply(null, wanted)
+      return
+    }
+    reply(null, wanted[0]!.address, wanted[0]!.family)
+  }
 }
 
 function portOf(url: URL): number {
@@ -212,11 +250,13 @@ function baseOptions(options: UpstreamRequestOptions): {
   maxHeaderSize: number
   servername?: string
   auth?: string
+  lookup?: LookupFunction
 } {
   const hostname = stripBrackets(options.url.hostname)
   const https = options.url.protocol === 'https:'
   const agents = ensureAgents()
   const { headers } = requestOptions(options)
+  const pinned = options.pinnedAddresses?.length ? options.pinnedAddresses : null
   return {
     protocol: options.url.protocol,
     hostname,
@@ -227,7 +267,8 @@ function baseOptions(options: UpstreamRequestOptions): {
     agent: https ? agents.https : agents.http,
     maxHeaderSize: MAX_HEADER_SIZE,
     ...(https && !isIp(hostname) ? { servername: hostname } : {}),
-    ...(authOf(options.url) ? { auth: authOf(options.url) } : {})
+    ...(authOf(options.url) ? { auth: authOf(options.url) } : {}),
+    ...(pinned ? { lookup: pinnedLookup(pinned) } : {})
   }
 }
 

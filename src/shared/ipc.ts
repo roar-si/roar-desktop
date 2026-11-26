@@ -44,6 +44,8 @@ import type {
   NetworkRuleDraft,
   NetworkRuleState,
   NetworkRuleValidation,
+  NetworkSendApprovalDecision,
+  NetworkSendApprovalRequest,
   NetworkSendRequest,
   NetworkSendResult,
   NetworkSession,
@@ -160,6 +162,8 @@ export const IPC = {
   networkBody: 'network:body',
   networkCompare: 'network:compare',
   networkSend: 'network:send',
+  networkSendApprovals: 'network:send-approvals',
+  networkSendApproval: 'network:send-approval',
   networkClearFlows: 'network:clear-flows',
   networkExportHar: 'network:export-har',
   networkSessions: 'network:sessions',
@@ -477,6 +481,9 @@ export interface RoarApi {
     compare(a: string, b: string): Promise<NetworkCompareResult>
     /** Sends a request through the proxy's upstream machinery, applying the request rules. */
     send(request: NetworkSendRequest): Promise<NetworkSendResult>
+    /** The sends waiting for the person's decision, for a window that loaded after they were asked. */
+    sendApprovals(): Promise<NetworkSendApprovalRequest[]>
+    resolveSendApproval(id: string, decision: NetworkSendApprovalDecision): Promise<{ accepted: boolean; message?: string }>
     /** Deletes the session's flows, or every flow when no session is named. */
     clearFlows(sessionId?: string): Promise<{ removed: number }>
     /** Asks where to save, then writes a HAR of the session (or of every flow). Null when cancelled. */

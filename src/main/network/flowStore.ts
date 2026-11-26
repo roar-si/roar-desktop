@@ -13,6 +13,7 @@ import type {
   NetworkMessage,
   NetworkProcessInfo,
   NetworkRuleTrace,
+  NetworkSendSecurity,
   NetworkServerInfo,
   NetworkSession,
   NetworkTlsInfo
@@ -34,7 +35,7 @@ import { textOf, type CapturedBody } from './body'
  * agent, and uses the raw request for replay.
  */
 
-const SCHEMA_VERSION = '1'
+const SCHEMA_VERSION = '2'
 const DEFAULT_BODY_CHUNK = 64_000
 const MAX_BODY_CHUNK = 1_000_000
 const MAX_MESSAGES = 5000
@@ -106,6 +107,8 @@ export interface FlowFinish {
   /** The address actually connected to, once the upstream socket exists. */
   server?: NetworkServerInfo | null
   process?: NetworkProcessInfo | null
+  /** Where a sent exchange went and what it did with credentials. */
+  security?: NetworkSendSecurity | null
 }
 
 export interface FlowInsertResult {
@@ -207,7 +210,8 @@ CREATE TABLE IF NOT EXISTS flows (
   upstream_local_port INTEGER,
   paused_at TEXT,
   rewritten INTEGER NOT NULL DEFAULT 0,
-  changed INTEGER NOT NULL DEFAULT 0
+  changed INTEGER NOT NULL DEFAULT 0,
+  security TEXT
 );
 CREATE INDEX IF NOT EXISTS flows_seq ON flows(seq);
 CREATE INDEX IF NOT EXISTS flows_session ON flows(session_id, seq);
@@ -220,7 +224,7 @@ CREATE INDEX IF NOT EXISTS flows_upstream ON flows(upstream_local_port, server_p
 
 const SUMMARY_COLUMNS = `id, seq, session_id, started_at, ended_at, duration_ms, protocol, scheme, method, url, host, port,
   status, status_text, request_bytes, response_bytes, mime_type, tab_id, pid, process_name, rules, error,
-  mocked, websocket, sse, replay_of`
+  mocked, websocket, sse, replay_of, security`
 
 const num = (value: unknown): number => (typeof value === 'number' ? value : typeof value === 'bigint' ? Number(value) : 0)
 const text = (value: unknown): string | null => (typeof value === 'string' ? value : null)
@@ -300,13 +304,7 @@ export class FlowStore {
     try {
       this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;')
       this.db.exec(SCHEMA)
-      const version = this.meta('schema')
-      if (version !== null && version !== SCHEMA_VERSION) {
-        throw new FlowStoreVersionError(
-          `The network history uses schema ${version}, and this version of Roar reads schema ${SCHEMA_VERSION}. The file was kept at ${path}.`,
-          version
-        )
-      }
+      this.migrate(path)
       this.setMeta('schema', SCHEMA_VERSION)
       if (this.meta('seq') === null) this.setMeta('seq', '0')
       if (this.meta('dropped') === null) this.setMeta('dropped', '0')
@@ -351,6 +349,48 @@ export class FlowStore {
       const store = new FlowStore(options)
       await store.cleanup()
       return store
+    }
+  }
+
+  /**
+   * Brings an older history forward instead of refusing it. Version 2 adds the
+   * security record for a sent exchange; every existing row reads as a capture
+   * that was not sent by the agent, which is what it was. A version from the
+   * future is still refused: this build cannot know what its columns mean.
+   */
+  private migrate(path: string): void {
+    const version = this.meta('schema')
+    if (version === null || version === SCHEMA_VERSION) {
+      this.ensureColumns()
+      return
+    }
+    const numeric = Number.parseInt(version, 10)
+    if (!Number.isInteger(numeric) || numeric < 1 || numeric > Number.parseInt(SCHEMA_VERSION, 10)) {
+      throw new FlowStoreVersionError(
+        `The network history uses schema ${version}, and this version of Roar reads schema ${SCHEMA_VERSION}. The file was kept at ${path}.`,
+        version
+      )
+    }
+    // Each step adds columns only; no captured exchange is rewritten.
+    this.ensureColumns()
+  }
+
+  /** Adds a column the current schema expects when an older table lacks it. */
+  private ensureColumns(): void {
+    const existing = new Set(
+      (this.db.prepare('PRAGMA table_info(flows)').all() as Array<Record<string, unknown>>).map((column) => String(column['name'] ?? '')).filter(Boolean)
+    )
+    const expected: Array<[string, string]> = [
+      ['pid', 'INTEGER'],
+      ['process_name', 'TEXT'],
+      ['rule_trace', "TEXT NOT NULL DEFAULT '[]'"],
+      ['rewritten', 'INTEGER NOT NULL DEFAULT 0'],
+      ['changed', 'INTEGER NOT NULL DEFAULT 0'],
+      ['security', 'TEXT']
+    ]
+    for (const [name, type] of expected) {
+      if (existing.has(name)) continue
+      this.db.exec(`ALTER TABLE flows ADD COLUMN ${name} ${type}`)
     }
   }
 
@@ -536,7 +576,8 @@ export class FlowStore {
         request_bytes = ?, response_bytes = ?, body_bytes = ?, mime_type = ?, rules = ?, rule_trace = ?,
         error = ?, mocked = ?, websocket = ?, sse = ?, rewritten = ?, paused_at = ?, upstream_local_port = ?,
         server_address = COALESCE(?, server_address), server_port = COALESCE(?, server_port),
-        tls = ?, bodies = ?, messages = ?, pid = COALESCE(?, pid), process_name = COALESCE(?, process_name), changed = ?
+        tls = ?, bodies = ?, messages = ?, pid = COALESCE(?, pid), process_name = COALESCE(?, process_name),
+        security = COALESCE(?, security), changed = ?
        WHERE id = ?`
     ).run(
       endedAt,
@@ -565,6 +606,7 @@ export class FlowStore {
       JSON.stringify(messages),
       finish.process?.pid ?? null,
       finish.process?.name ?? null,
+      finish.security ? JSON.stringify(finish.security) : null,
       rules.length > 0 || finish.mocked || finish.rewritten ? 1 : 0,
       id
     )
@@ -617,6 +659,7 @@ export class FlowStore {
     const status = row['status'] === null ? undefined : num(row['status'])
     const duration = row['duration_ms'] === null ? undefined : num(row['duration_ms'])
     const process = row['pid'] === null ? undefined : { pid: num(row['pid']), name: text(row['process_name']) ?? '' }
+    const security = this.parse<NetworkSendSecurity | null>(row['security'], null, 'send security')
     return {
       id: text(row['id']) ?? '',
       seq: num(row['seq']),
@@ -641,7 +684,8 @@ export class FlowStore {
       ...(num(row['mocked']) ? { mocked: true } : {}),
       ...(num(row['websocket']) ? { websocket: true } : {}),
       ...(num(row['sse']) ? { sse: true } : {}),
-      ...(text(row['replay_of']) ? { replayOf: text(row['replay_of'])! } : {})
+      ...(text(row['replay_of']) ? { replayOf: text(row['replay_of'])! } : {}),
+      ...(security ? { security } : {})
     }
   }
 
@@ -1086,6 +1130,7 @@ export class FlowStore {
         replayOf: detail.replayOf,
         pausedAt: detail.pausedAt,
         rewritten: detail.rewritten,
+        security: detail.security,
         bodies: detail.bodies,
         messages: detail.messages.length
       }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { AgentsWorkbench } from './components/agents/AgentsWorkbench'
 import { BrowserDock } from './components/browser/BrowserDock'
 import { NetworkDock } from './components/network/NetworkDock'
+import { SendApprovalDialog } from './components/SendApprovalDialog'
 import { CommandPalette } from './components/CommandPalette'
 import { EditorWorkbench } from './components/editor/EditorWorkbench'
 import { Onboarding } from './components/onboarding/Onboarding'
@@ -305,6 +306,7 @@ export function App() {
         <SettingsView />
       </div>
       <CommandPalette />
+      <SendApprovalDialog />
       {projectDialog ? <ProjectDialog project={projectDialog.project} onClose={closeProjectDialog} /> : null}
       <ConfirmDialog />
       <Toasts />

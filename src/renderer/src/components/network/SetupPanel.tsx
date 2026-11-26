@@ -13,7 +13,8 @@ const DIAGNOSTIC_KIND: Record<NetworkDiagnostic['kind'], string> = {
   'tls-upstream': 'Upstream TLS',
   proxy: 'Proxy',
   'system-proxy': 'System proxy',
-  capture: 'Capture'
+  capture: 'Capture',
+  security: 'Send security'
 }
 
 function Group({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {

@@ -97,6 +97,79 @@ export interface NetworkProcessInfo {
   name: string
 }
 
+/* ───────────── Sending safely ───────────── */
+
+/**
+ * What happens to credential-shaped request headers when a send replays a
+ * captured request or is asked to carry credentials to another origin. The
+ * agent chooses; Roar never strips a credential on its own.
+ */
+export type CredentialPolicy = 'preserve' | 'omit' | 'replace'
+
+/** Where the credential-shaped headers a send carries came from. */
+export type NetworkCredentialSource = 'none' | 'stored' | 'explicit'
+
+/** How sensitive the resolved destination is. Only `public` is unrestricted. */
+export type NetworkDestinationClass = 'public' | 'private' | 'loopback' | 'link-local' | 'metadata' | 'reserved'
+
+export type NetworkSendApprovalState = 'not-required' | 'approved' | 'denied' | 'timeout'
+
+export type NetworkSendApprovalReason = 'cross-origin' | 'explicit-credentials' | 'unsafe-destination' | 'rule-rewrite' | 'redirect'
+
+/** What a send did with credentials and where it went, recorded with the flow. */
+export interface NetworkSendSecurity {
+  /** The final origin differs from the origin the credentials were captured from. */
+  originChanged: boolean
+  /** The stored flow's origin, or the final origin when the send has no stored baseline. */
+  baselineOrigin: string
+  finalOrigin: string
+  destinationClass: NetworkDestinationClass
+  /** The policy the caller chose, or `preserve` when same-origin replay needed none. */
+  credentialPolicy: CredentialPolicy | null
+  /** Names of the credential-shaped headers the send carried or withheld. */
+  credentialHeaders: string[]
+  credentialSource: NetworkCredentialSource
+  approval: NetworkSendApprovalState
+  /** Every origin the send visited, starting with the first destination. */
+  redirectChain: string[]
+  /** The address actually connected to, so a later DNS answer cannot change it. */
+  pinnedAddress: string | null
+}
+
+/** A send waiting for a person's decision. It does not run until this is answered. */
+export interface NetworkSendApprovalRequest {
+  id: string
+  method: string
+  /** The address as it would be sent, with credential-shaped query values hidden. */
+  url: string
+  baselineOrigin: string
+  finalOrigin: string
+  destinationClass: NetworkDestinationClass
+  /** Every address the host resolved to; all of them were classified. */
+  addresses: string[]
+  credentialPolicy: CredentialPolicy | null
+  credentialHeaders: string[]
+  credentialSource: NetworkCredentialSource
+  /** The agent's explanation, when it supplied one. */
+  justification: string | null
+  reason: NetworkSendApprovalReason
+  /** A link-local or metadata destination, which needs an explicit acknowledgement. */
+  highRisk: boolean
+  /** The person may choose to keep or omit credentials for a redirect hop. */
+  allowCredentialChoice: boolean
+  redirectChain: string[]
+  createdAt: number
+  expiresAt: number
+}
+
+export interface NetworkSendApprovalDecision {
+  approved: boolean
+  /** Required to approve a link-local or metadata destination. */
+  acknowledgeHighRisk?: boolean
+  /** The choice for a redirect hop whose policy was `ask`. */
+  credentialPolicy?: CredentialPolicy
+}
+
 export interface NetworkFlowSummary {
   id: string
   seq: number
@@ -129,6 +202,8 @@ export interface NetworkFlowSummary {
   sse?: boolean
   /** This exchange was sent by network_send from another flow. */
   replayOf?: string
+  /** Where a sent exchange went and what it did with credentials. */
+  security?: NetworkSendSecurity
 }
 
 export interface NetworkBodyInfo {
@@ -428,7 +503,7 @@ export interface NetworkPacketCapture {
 
 /* ───────────── Diagnostics ───────────── */
 
-export type NetworkDiagnosticKind = 'trust' | 'pinning' | 'tls-upstream' | 'proxy' | 'system-proxy' | 'capture'
+export type NetworkDiagnosticKind = 'trust' | 'pinning' | 'tls-upstream' | 'proxy' | 'system-proxy' | 'capture' | 'security'
 
 export interface NetworkDiagnostic {
   id: string
@@ -509,6 +584,23 @@ export interface NetworkSendRequest {
   /** The flow this request is based on; its URL, method and headers are used unless overridden. */
   replayOf?: string
   timeoutMs?: number
+  /**
+   * What to do with credential-shaped headers. Required when the send changes
+   * origin or carries credentials to an address they were not captured from;
+   * same-origin replay defaults to `preserve`.
+   */
+  credentialPolicy?: CredentialPolicy
+  /** Why the credentials are needed. Required when a cross-origin send preserves them. */
+  credentialJustification?: string
+  /** The credentials to send when the policy is `replace`. */
+  replacementHeaders?: Record<string, string>
+  /** Follow 3xx responses (default manual: the redirect is returned as the response). */
+  redirectPolicy?: 'manual' | 'follow'
+  /**
+   * What to do with credentials on a redirect to another origin (default
+   * `ask`: the person chooses). Same-origin redirects always preserve.
+   */
+  redirectCredentialPolicy?: CredentialPolicy | 'ask'
 }
 
 export interface NetworkSendResult {
@@ -524,6 +616,8 @@ export interface NetworkSendResult {
   mocked: boolean
   /** Rules that changed the exchange, by name. */
   rules: string[]
+  /** Where the request went, which credentials it carried, and who approved it. Null when a rule answered. */
+  security: NetworkSendSecurity | null
 }
 
 export interface NetworkCompareResult {
@@ -548,6 +642,9 @@ export type NetworkEvent =
   | { type: 'rules'; version: number }
   | { type: 'packets' }
   | { type: 'cleared' }
+  /** A send is waiting for the person's decision; it has not been sent. */
+  | { type: 'send-approval'; approval: NetworkSendApprovalRequest }
+  | { type: 'send-approval-gone'; id: string }
 
 export interface NetworkPcapImport {
   /** A file the user picked; the main process reads it. */
@@ -588,11 +685,30 @@ export const networkSendRequestSchema = z
     bodyBase64: z.string().max(4_000_000).optional(),
     applyRules: z.boolean().optional(),
     replayOf: z.string().min(1).max(64).optional(),
-    timeoutMs: z.number().int().min(1_000).max(300_000).optional()
+    timeoutMs: z.number().int().min(1_000).max(300_000).optional(),
+    credentialPolicy: z.enum(['preserve', 'omit', 'replace']).optional(),
+    credentialJustification: z.string().trim().max(2_000).optional(),
+    replacementHeaders: z.record(z.string().max(200), z.string().max(20_000)).optional(),
+    redirectPolicy: z.enum(['manual', 'follow']).optional(),
+    redirectCredentialPolicy: z.enum(['preserve', 'omit', 'replace', 'ask']).optional()
   })
   .refine((value) => Boolean(value.replayOf || (value.url && value.method)), {
     message: 'Give a method and URL, or the id of a flow to replay.'
   })
+  .superRefine((value, context) => {
+    if (value.credentialPolicy === 'replace' && Object.keys(value.replacementHeaders ?? {}).length === 0) {
+      context.addIssue({ code: 'custom', path: ['replacementHeaders'], message: 'A replace policy needs at least one replacement header.' })
+    }
+    if (value.replacementHeaders !== undefined && value.credentialPolicy !== 'replace') {
+      context.addIssue({ code: 'custom', path: ['replacementHeaders'], message: 'Replacement headers are only used with credentialPolicy "replace".' })
+    }
+  })
+
+export const networkSendApprovalDecisionSchema = z.object({
+  approved: z.boolean(),
+  acknowledgeHighRisk: z.boolean().optional(),
+  credentialPolicy: z.enum(['preserve', 'omit', 'replace']).optional()
+})
 
 /** An address is accepted by network_send only when it is http or https. */
 export function parseNetworkUrl(raw: string): URL | null {

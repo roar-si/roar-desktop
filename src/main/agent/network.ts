@@ -19,6 +19,7 @@ import type {
   NetworkRuleState,
   NetworkRuleTrace,
   NetworkSendRequest,
+  NetworkSendSecurity,
   NetworkStatus
 } from '@shared/network'
 import type { NetworkService } from '../network/service'
@@ -139,7 +140,12 @@ export const networkInputs = {
     body_base64: z.string().max(4_000_000).optional(),
     apply_rules: z.boolean().optional(),
     replay_of: idField.optional(),
-    timeout_ms: z.number().int().min(1_000).max(300_000).optional()
+    timeout_ms: z.number().int().min(1_000).max(300_000).optional(),
+    credential_policy: z.enum(['preserve', 'omit', 'replace']).optional(),
+    credential_justification: z.string().trim().max(2_000).optional(),
+    replacement_headers: z.record(z.string().max(200), z.string().max(20_000)).optional(),
+    redirect_policy: z.enum(['manual', 'follow']).optional(),
+    redirect_credential_policy: z.enum(['preserve', 'omit', 'replace', 'ask']).optional()
   }),
   network_compare: z.object({ a: idField, b: idField }),
   network_rules: z.object({
@@ -250,7 +256,7 @@ export function networkDefinitions(): ToolDefinition[] {
     {
       name: 'network_send',
       description:
-        "Send an HTTP request through Roar's network stack, recorded as a flow. url and method are required unless replay_of names an existing flow, whose address, method and headers are the starting point; headers, body (UTF-8) or body_base64 add to or replace them. apply_rules (default true) runs the request and response rules, so mocks, redirects, rewrites and breakpoints apply. Use it to test an endpoint, replay a request after a change, or confirm a rule. Returns the status, response headers, a bounded masked body preview, timing, the new flow id and the rules that changed the exchange.",
+        "Send an HTTP request through Roar's network stack, recorded as a flow. url and method are required unless replay_of names an existing flow, whose address, method and headers are the starting point; headers, body (UTF-8) or body_base64 add to or replace them. apply_rules (default true) runs the request and response rules, so mocks, redirects, rewrites and breakpoints apply.\n\nCredentials (Authorization, Cookie, x-api-key and similar): a replay keeps them automatically only for the origin they were captured from. To send them anywhere else you must choose credential_policy — preserve (send them; needs credential_justification), omit (send without them) or replace (send replacement_headers instead). Without a policy, a request that would change origin fails with E_SEND_POLICY_REQUIRED and sends nothing. Roar never strips credentials on its own.\n\nDestinations that are not on the public internet (private, loopback, link-local, cloud metadata) pause for the person's approval in a dialog; link-local and metadata addresses also need an explicit acknowledgement. If nobody answers before the configured wait it is refused. A refusal is final: do not retry it through another address or tool.\n\nredirect_policy is manual by default, so a 3xx is returned as the response. With follow, every hop is re-checked; a hop to another origin re-asks you (or the person, with redirect_credential_policy ask) what to do with credentials.\n\nThe result reports status, response headers, a bounded masked body preview, timing, the new flow id, the rules that changed the exchange, and a Security section: baseline and final origin, destination class, credential policy and headers, who approved it, the redirect chain and the pinned address. Read the Security section before reporting success — an omitted credential is usually why a response is 401 or 403.",
       parameters: object(
         {
           method: str('The HTTP method. Required unless replay_of supplies it.'),
@@ -260,7 +266,28 @@ export function networkDefinitions(): ToolDefinition[] {
           body_base64: str('A base64 request body, for binary payloads.'),
           apply_rules: bool('Run the rules (default true).'),
           replay_of: str('A flow id to base the request on.'),
-          timeout_ms: int('How long to wait for the response (default 60000, at most 300000).')
+          timeout_ms: int('How long to wait for the response (default 60000, at most 300000).'),
+          credential_policy: {
+            type: 'string',
+            enum: ['preserve', 'omit', 'replace'],
+            description: 'What to do with credential-shaped headers when the origin changes or the caller supplies credentials: preserve, omit, or replace.'
+          },
+          credential_justification: str('Why the credentials are needed. Required when credential_policy is preserve and the origin changes.'),
+          replacement_headers: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'The credential headers to send instead, when credential_policy is replace.'
+          },
+          redirect_policy: {
+            type: 'string',
+            enum: ['manual', 'follow'],
+            description: 'manual (default) returns a 3xx as the response; follow re-checks and sends each hop.'
+          },
+          redirect_credential_policy: {
+            type: 'string',
+            enum: ['preserve', 'omit', 'replace', 'ask'],
+            description: 'Credentials on a redirect to another origin: ask (default, the person chooses), preserve, omit or replace.'
+          }
         },
         []
       )
@@ -610,6 +637,48 @@ function sessionLine(session: { id: string; name: string; startedAt: number; end
   return `${session.id} ${JSON.stringify(session.name)} · ${formatTime(session.startedAt)} → ${session.endedAt === null ? 'now' : formatTime(session.endedAt)} · ${session.flows} flows · ${formatBytes(session.bytes)}`
 }
 
+/** What a send did with credentials and where it went, for the agent's report. */
+function formatSendSecurity(security: NetworkSendSecurity): string[] {
+  const lines = ['Security:']
+  if (security.originChanged) lines.push(`  Origin changed: ${security.baselineOrigin} → ${security.finalOrigin}`)
+  else lines.push(`  Origin: ${security.finalOrigin}`)
+  const destination = `${security.destinationClass}${security.pinnedAddress ? ` · connected to ${security.pinnedAddress}` : ''}`
+  lines.push(`  Destination: ${destination}`)
+  if (security.credentialHeaders.length === 0) {
+    lines.push(`  Credentials: none${security.credentialPolicy ? ` (policy ${security.credentialPolicy})` : ''}`)
+  } else {
+    const policy = security.credentialPolicy ? ` · policy ${security.credentialPolicy}` : ''
+    const source = security.credentialSource === 'stored' ? 'from the captured request' : security.credentialSource === 'explicit' ? 'supplied with this send' : 'source unknown'
+    lines.push(`  Credentials: ${security.credentialHeaders.join(', ')} · ${source}${policy}`)
+  }
+  lines.push(`  Approval: ${security.approval}`)
+  if (security.redirectChain.length > 1) lines.push(`  Redirect chain: ${security.redirectChain.join(' → ')}`)
+  return lines
+}
+
+/**
+ * The next step for a refused send. The message the service raises already says
+ * what happened; this says what the agent can do about it, without inviting it
+ * to route around the person's decision.
+ */
+function sendRefusalGuidance(error: NetworkServiceError): string {
+  const headers = error.detail.credentialHeaders?.length ? error.detail.credentialHeaders.join(', ') : 'credential-shaped headers'
+  switch (error.code) {
+    case 'E_SEND_POLICY_REQUIRED':
+      return `The request carries ${headers} and goes from ${error.detail.baselineOrigin ?? 'its origin'} to ${error.detail.finalOrigin ?? 'another origin'}. Nothing was sent. Choose credential_policy: preserve with credential_justification (the person must approve), omit (send without them), or replace with replacement_headers. Do not guess which one is right — preserve only when the destination is the same service, omit when the credentials are not the destination's.`
+    case 'E_SEND_BLOCKED':
+      return `${error.detail.destinationClass ? `The destination is ${error.detail.destinationClass}, which the send policy does not allow. ` : ''}Nothing was sent. Choose a destination that is reachable under the policy, or ask the person to allow it in Settings → Network → Sending requests.`
+    case 'E_APPROVAL_DENIED':
+      return 'The person declined this send. It was not sent, and there is no approval to reuse. Ask them directly if you believe it should go ahead; do not retry the same request or try to reach the destination another way.'
+    case 'E_APPROVAL_TIMEOUT':
+      return 'Nobody answered the approval in time, so the request was refused and not sent. Ask again only when someone is present to approve it.'
+    case 'E_APPROVAL_UNAVAILABLE':
+      return 'A Roar window has to be open for the person to approve this send, and none was available. Tell them to open Roar and ask again.'
+    default:
+      return 'Nothing was sent.'
+  }
+}
+
 function packetLine(summary: NetworkPacketSummary): string {
   return `${summary.id} ${JSON.stringify(summary.name)} · ${summary.format} · ${summary.packets} packets · ${formatBytes(summary.bytes)} · ${formatTime(summary.firstAt)} → ${formatTime(summary.lastAt)} · ${summary.connections} connections · ${summary.correlatedFlows} correlated flows${summary.truncated ? ' · cut at the import limit' : ''}`
 }
@@ -846,9 +915,20 @@ export class NetworkTools {
       ...(args.body_base64 !== undefined ? { bodyBase64: args.body_base64 } : {}),
       ...(args.apply_rules !== undefined ? { applyRules: args.apply_rules } : {}),
       ...(args.replay_of ? { replayOf: args.replay_of } : {}),
-      ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {})
+      ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),
+      ...(args.credential_policy ? { credentialPolicy: args.credential_policy } : {}),
+      ...(args.credential_justification ? { credentialJustification: args.credential_justification } : {}),
+      ...(args.replacement_headers ? { replacementHeaders: args.replacement_headers } : {}),
+      ...(args.redirect_policy ? { redirectPolicy: args.redirect_policy } : {}),
+      ...(args.redirect_credential_policy ? { redirectCredentialPolicy: args.redirect_credential_policy } : {})
     }
-    const result = await this.service.send(request)
+    let result: Awaited<ReturnType<NetworkService['send']>>
+    try {
+      result = await this.service.send(request)
+    } catch (error) {
+      if (!(error instanceof NetworkServiceError) || error.code === null) throw error
+      throw new NetworkServiceError(`${error.message}\n\n${sendRefusalGuidance(error)}`, error.code, error.detail)
+    }
     const what = args.url ?? (args.replay_of ? `replay of ${args.replay_of}` : 'request')
     const lines = [
       `Sent ${args.method ?? 'request'} to ${what} → ${result.status} ${result.statusText} in ${formatDuration(result.durationMs)}${result.mocked ? ' (answered by a rule)' : ''}${result.rules.length > 0 ? ` · rules: ${result.rules.join(', ')}` : ''}`,
@@ -858,6 +938,8 @@ export class NetworkTools {
       'Response headers:',
       ...headerLines(result.headers)
     ]
+    if (result.security) lines.push('', ...formatSendSecurity(result.security))
+    else lines.push('', 'Security: a rule answered, so nothing left Roar and no credentials were sent.')
     if (result.preview) lines.push('', 'Response preview:', result.preview)
     return { output: redactSecrets(lines.join('\n')), isError: false }
   }

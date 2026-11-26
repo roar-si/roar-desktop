@@ -43,7 +43,14 @@ import type { BrowserManager } from './browser/manager'
 import { maskBody, maskHeaders, maskUrl, userUrl } from './browser/policy'
 import { findSource } from './browser/source'
 import { TabError } from './browser/tab'
-import { breakpointResumeSchema, networkBodyRequestSchema, networkFlowQuerySchema, networkRuleDraftSchema, networkSendRequestSchema } from '@shared/network'
+import {
+  breakpointResumeSchema,
+  networkBodyRequestSchema,
+  networkFlowQuerySchema,
+  networkRuleDraftSchema,
+  networkSendApprovalDecisionSchema,
+  networkSendRequestSchema
+} from '@shared/network'
 import { NetworkServiceError, type NetworkService } from './network/service'
 
 /** A verification log or screenshot that cannot be opened (gone, or not one the agent saved). */
@@ -557,6 +564,8 @@ function registerNetwork(on: Handle, deps: IpcDependencies): void {
   on(IPC.networkBody, z.tuple([networkBodyRequestSchema]), ([request]) => network.body(request))
   on(IPC.networkCompare, z.tuple([id, id]), ([a, b]) => network.compare(a, b))
   on(IPC.networkSend, z.tuple([networkSendRequestSchema]), ([request]) => network.send(request))
+  on(IPC.networkSendApprovals, none, () => network.pendingSendApprovals())
+  on(IPC.networkSendApproval, z.tuple([id, networkSendApprovalDecisionSchema]), ([approvalId, decision]) => network.resolveSendApproval(approvalId, decision))
   on(IPC.networkClearFlows, z.tuple([id.optional()]), ([sessionId]) => network.clearFlows(sessionId))
   on(IPC.networkExportHar, z.tuple([id.optional()]), async ([sessionId]) => {
     const path = await pickSavePath(`roar-${fileStamp()}`, 'har', 'HAR file')

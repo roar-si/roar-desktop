@@ -460,6 +460,218 @@ describe('flow store', () => {
   })
 })
 
+/* ───────────── Schema history ───────────── */
+
+/** The flows table exactly as version 1 of the history wrote it. */
+const V1_FLOWS = `
+CREATE TABLE flows (
+  id TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL UNIQUE,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  duration_ms INTEGER,
+  protocol TEXT NOT NULL,
+  scheme TEXT NOT NULL,
+  method TEXT NOT NULL,
+  url TEXT NOT NULL,
+  host TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  status INTEGER,
+  status_text TEXT,
+  request_headers TEXT NOT NULL DEFAULT '[]',
+  response_headers TEXT NOT NULL DEFAULT '[]',
+  request_bytes INTEGER NOT NULL DEFAULT 0,
+  response_bytes INTEGER NOT NULL DEFAULT 0,
+  body_bytes INTEGER NOT NULL DEFAULT 0,
+  mime_type TEXT,
+  tab_id TEXT,
+  pid INTEGER,
+  process_name TEXT,
+  rules TEXT NOT NULL DEFAULT '[]',
+  rule_trace TEXT NOT NULL DEFAULT '[]',
+  error TEXT,
+  mocked INTEGER NOT NULL DEFAULT 0,
+  websocket INTEGER NOT NULL DEFAULT 0,
+  sse INTEGER NOT NULL DEFAULT 0,
+  replay_of TEXT,
+  client_address TEXT NOT NULL,
+  client_port INTEGER NOT NULL,
+  server_address TEXT NOT NULL,
+  server_port INTEGER NOT NULL,
+  tls TEXT,
+  bodies TEXT NOT NULL DEFAULT '{}',
+  messages TEXT NOT NULL DEFAULT '[]',
+  upstream_local_port INTEGER,
+  paused_at TEXT,
+  rewritten INTEGER NOT NULL DEFAULT 0,
+  changed INTEGER NOT NULL DEFAULT 0
+)`
+
+const V1_FLOW_ID = 'flow-from-v1'
+
+/**
+ * Writes a history file the way an older Roar left it: the version-1 table, a
+ * session, one captured exchange, and the version marker.
+ */
+function writeHistory(version: string, flows = V1_FLOWS): void {
+  const db = new DatabaseSync(join(dir, 'flows.db'))
+  try {
+    db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER)')
+    db.exec(flows)
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema', version)
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('seq', '1')
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('dropped', '0')
+    db.prepare('INSERT INTO sessions (id, name, started_at, ended_at) VALUES (?, ?, ?, ?)').run('session-1', 'Captured before the upgrade', 1_000, 2_000)
+    const withProcess = /\bpid INTEGER/.test(flows)
+    db.prepare(
+      `INSERT INTO flows (id, seq, session_id, started_at, ended_at, duration_ms, protocol, scheme, method, url, host, port,
+        status, status_text, request_headers, response_headers, request_bytes, response_bytes, client_address, client_port,
+        server_address, server_port${withProcess ? ', pid, process_name' : ''})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${withProcess ? ', ?, ?' : ''})`
+    ).run(
+      ...([
+        V1_FLOW_ID,
+        1,
+        'session-1',
+        1_000,
+        1_050,
+        50,
+        'http/1.1',
+        'https',
+        'GET',
+        'https://example.test/hello',
+        'example.test',
+        443,
+        200,
+        'OK',
+        JSON.stringify([{ name: 'accept', value: '*/*' }]),
+        JSON.stringify([{ name: 'content-type', value: 'text/plain' }]),
+        120,
+        42,
+        '127.0.0.1',
+        50_000,
+        '93.184.216.34',
+        443,
+        ...(withProcess ? [4_242, 'roar'] : [])
+      ] as Array<string | number>)
+    )
+  } finally {
+    db.close()
+  }
+}
+
+function columns(): string[] {
+  const db = new DatabaseSync(join(dir, 'flows.db'))
+  try {
+    return (db.prepare('PRAGMA table_info(flows)').all() as Array<Record<string, unknown>>).map((column) => String(column['name'])).sort()
+  } finally {
+    db.close()
+  }
+}
+
+describe('schema history', () => {
+  it('reads a version 1 history, adds the security column and keeps its exchange', async () => {
+    writeHistory('1')
+    expect(columns()).not.toContain('security')
+
+    const store = await flowStore()
+    expect(columns()).toContain('security')
+    const detail = store.detail(V1_FLOW_ID)
+    expect(detail).toMatchObject({
+      id: V1_FLOW_ID,
+      seq: 1,
+      sessionId: 'session-1',
+      method: 'GET',
+      url: 'https://example.test/hello',
+      status: 200,
+      requestBytes: 120,
+      responseBytes: 42,
+      process: { pid: 4_242, name: 'roar' }
+    })
+    // The row predates the security record; nothing is invented for it.
+    expect(detail?.security).toBeUndefined()
+    expect(store.summary(V1_FLOW_ID)?.security).toBeUndefined()
+    // And the file now says it is current, so the migration does not run again.
+    const db = new DatabaseSync(join(dir, 'flows.db'))
+    try {
+      expect((db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string }).value).toBe('2')
+    } finally {
+      db.close()
+    }
+  })
+
+  it('writes a security record into a migrated history and reads it back', async () => {
+    writeHistory('1')
+    const store = await flowStore()
+    const session = store.startSession('After the upgrade')
+    const { flow } = store.insert(flowStart(session.id, { url: 'https://api.test/login', host: 'api.test' }))
+    const security = {
+      originChanged: true,
+      baselineOrigin: 'https://app.test',
+      finalOrigin: 'https://api.test',
+      destinationClass: 'public' as const,
+      credentialPolicy: 'omit' as const,
+      credentialHeaders: ['authorization'],
+      credentialSource: 'stored' as const,
+      approval: 'approved' as const,
+      redirectChain: ['https://app.test', 'https://api.test'],
+      pinnedAddress: '93.184.216.34'
+    }
+    await store.finish(flow.id, { status: 200, security })
+
+    expect(store.detail(flow.id)?.security).toEqual(security)
+    expect(store.summary(flow.id)?.security).toEqual(security)
+    // The migrated row still reads beside the new one.
+    expect(store.detail(V1_FLOW_ID)?.status).toBe(200)
+  })
+
+  it('adds any column a table predates without rewriting its rows', async () => {
+    // A table from before the process and rule-trace columns existed.
+    writeHistory(
+      '1',
+      V1_FLOWS.replace(/\n\s*pid INTEGER,/, '').replace(/\n\s*process_name TEXT,/, '').replace(/\n\s*rule_trace TEXT NOT NULL DEFAULT '\[\]',/, '')
+    )
+    expect(columns()).not.toContain('rule_trace')
+
+    const store = await flowStore()
+    expect(columns()).toEqual(expect.arrayContaining(['pid', 'process_name', 'rule_trace', 'rewritten', 'changed', 'security']))
+    const detail = store.detail(V1_FLOW_ID)
+    expect(detail).toMatchObject({ id: V1_FLOW_ID, url: 'https://example.test/hello', status: 200 })
+    expect(detail?.process).toBeUndefined()
+    expect(detail?.ruleTrace).toEqual([])
+  })
+
+  it('refuses a history from a newer version and leaves the file in place', async () => {
+    writeHistory('3')
+    await expect(flowStore()).rejects.toBeInstanceOf(FlowStoreError)
+    await expect(flowStore()).rejects.toThrow(/schema 3.*schema 2/s)
+    // Refusing must not be mistaken for corruption: the history is evidence.
+    expect((await readdir(dir)).some((name) => name.includes('.corrupt-'))).toBe(false)
+  })
+
+  it('refuses a version marker that is not a number', async () => {
+    writeHistory('current')
+    await expect(flowStore()).rejects.toBeInstanceOf(FlowStoreError)
+    await expect(flowStore()).rejects.toThrow(/schema current/)
+  })
+
+  it('starts fresh when a history has no version marker', async () => {
+    const db = new DatabaseSync(join(dir, 'flows.db'))
+    try {
+      db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+      db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER)')
+      db.exec(V1_FLOWS)
+    } finally {
+      db.close()
+    }
+    const store = await flowStore()
+    expect(columns()).toContain('security')
+    expect(store.stats().flows).toBe(0)
+  })
+})
+
 /* ───────────── Packet captures ───────────── */
 
 function ipv4Bytes(address: string): Buffer {

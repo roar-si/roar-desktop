@@ -634,6 +634,31 @@ export type Layout = z.infer<typeof layoutSchema>
 export const DEFAULT_LAYOUT: Layout = layoutSchema.parse({ agents: {}, editor: {} })
 
 /**
+ * What `network_send` may reach without asking. Public destinations need no
+ * approval; every other class does unless the person opted in here or listed
+ * the host. Metadata and link-local destinations are high-risk: their approval
+ * needs an explicit acknowledgement unless they were opted in deliberately.
+ */
+export const networkSendPolicySchema = z.object({
+  /** Private ranges (10/8, 172.16/12, 192.168/16, CGNAT, unique-local IPv6). */
+  allowPrivate: z.boolean().catch(false),
+  /** Link-local ranges (169.254/16, fe80::/10), including LAN device addresses. */
+  allowLinkLocal: z.boolean().catch(false),
+  /** Cloud instance metadata endpoints (169.254.169.254, fd00:ec2::254 and peers). */
+  allowMetadata: z.boolean().catch(false),
+  /**
+   * Hosts or IP literals that need no destination approval, such as a local
+   * test server. An entry never covers a link-local or cloud metadata
+   * destination: those need their own switch or the high-risk acknowledgement.
+   */
+  allowlist: z.array(z.string().trim().min(1).max(300)).max(200).catch([]),
+  /** How long an unanswered send approval waits before it is denied. */
+  approvalTimeoutSeconds: z.number().int().min(10).max(600).catch(120)
+})
+export type NetworkSendPolicySettings = z.infer<typeof networkSendPolicySchema>
+export const DEFAULT_NETWORK_SEND_POLICY: NetworkSendPolicySettings = networkSendPolicySchema.parse({})
+
+/**
  * Roar's network environment: the local proxy, what it captures, and what the
  * agent may do with it. Every field has a default so an older or hand-edited
  * config keeps working.
@@ -665,7 +690,9 @@ export const networkSettingsSchema = z.object({
     .max(4000)
     .catch('authorization,cookie,set-cookie,proxy-authorization,x-api-key,x-auth-token,x-csrf-token,x-xsrf-token'),
   /** Redact credential-shaped values in captured bodies before showing them. */
-  redactBodies: z.boolean().catch(true)
+  redactBodies: z.boolean().catch(true),
+  /** What a sent request may reach and do with credentials without asking. */
+  sendPolicy: networkSendPolicySchema.catch(() => structuredClone(DEFAULT_NETWORK_SEND_POLICY))
 })
 export type NetworkSettings = z.infer<typeof networkSettingsSchema>
 export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = networkSettingsSchema.parse({})
