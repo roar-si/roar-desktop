@@ -533,17 +533,19 @@ jobs:
           if (-not $elevated) { Write-Output '::error::this runner is not elevated, so IpForwardEntry2 would be refused and the privileged tests would skip'; exit 1 }
           route print
 
-      - name: Build the routes test binary
-        run: go test -c -o "$env:RUNNER_TEMP\routes.test.exe" ./internal/routes/
-
       # GitHub's windows-latest runner runs this step elevated already, so the
-      # test binary is invoked directly. The environment flag is what the test
-      # refuses to run without; the elevation is what lets IpForwardEntry2 work.
+      # tests run directly. The environment flag is what the test refuses to run
+      # without; the elevation is what lets IpForwardEntry2 work.
+      #
+      # `go test` is used rather than invoking the compiled binary, because
+      # PowerShell 5.1 mangles `-test.run` into `-test` when it launches a native
+      # executable, and the binary then exits on "flag provided but not defined:
+      # -test". `go test` passes the same flags correctly.
       - name: Run the privileged Windows routing tests
         env:
           ROAR_E2E_ALLOW_PRIVILEGED: '1'
         run: |
-          & "$env:RUNNER_TEMP\routes.test.exe" -test.run '^TestWindows(System|Takeover|Delete)' -test.v -test.timeout 5m 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\windows-routes.log"
+          go test -count=1 -v -timeout 5m -run '^TestWindows(System|Takeover|Delete)' ./internal/routes/ 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\windows-routes.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Assert the privileged routing tests ran and passed

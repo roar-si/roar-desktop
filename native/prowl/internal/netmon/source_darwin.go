@@ -4,6 +4,7 @@ package netmon
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -151,25 +152,51 @@ func watchForSleepWake(done <-chan struct{}, ticks <-chan time.Time, deliver fun
 	}
 }
 
+// routeMessageHeaderSize is the fixed prefix every routing-socket message
+// starts with: rtm_msglen (uint16), rtm_version (uint8), rtm_type (uint8).
+const routeMessageHeaderSize = 4
+
 // parseRouteEvents decodes one routing-socket buffer into the events it
 // carries. It is pure so tests can feed it hand-built messages.
+//
+// It walks the header itself instead of calling syscall.ParseRoutingMessage,
+// which reaches the message through unsafe.Pointer casts. That cast is what the
+// race detector's checkptr instrumentation rejects — "converted pointer
+// straddles multiple allocations" — and this parse runs on every read of the
+// live routing socket, so the crash was reachable in the daemon, not only in
+// the test that happened to trigger it first.
 func parseRouteEvents(buffer []byte) []Event {
-	messages, err := syscall.ParseRoutingMessage(buffer)
-	if err != nil {
-		return nil
-	}
 	var events []Event
-	for _, message := range messages {
-		switch m := message.(type) {
-		case *syscall.InterfaceMessage:
-			events = append(events, Event{Kind: KindInterface, Reason: "an interface changed"})
-		case *syscall.InterfaceAddrMessage:
-			events = append(events, Event{Kind: KindAddress, Reason: "an interface address changed"})
-		case *syscall.RouteMessage:
-			events = append(events, Event{Kind: KindRoute, Reason: "the routing table changed"})
-		default:
-			_ = m
+	for offset := 0; offset+routeMessageHeaderSize <= len(buffer); {
+		length := int(binary.NativeEndian.Uint16(buffer[offset : offset+2]))
+		// A length shorter than the header cannot advance the walk, and one
+		// past the buffer is a truncated message. Either way the rest is not
+		// trustworthy, so the whole buffer is dropped rather than half-read.
+		if length < routeMessageHeaderSize || offset+length > len(buffer) {
+			return nil
 		}
+		if event, ok := eventForRouteMessage(buffer[offset+3]); ok {
+			events = append(events, event)
+		}
+		offset += length
 	}
 	return events
+}
+
+// eventForRouteMessage classifies one routing-socket message by its rtm_type.
+// Interface and address changes get their own kinds because the monitor reacts
+// to them differently; everything else is a routing-table change.
+func eventForRouteMessage(messageType byte) (Event, bool) {
+	switch messageType {
+	case syscall.RTM_IFINFO, syscall.RTM_IFINFO2:
+		return Event{Kind: KindInterface, Reason: "an interface changed"}, true
+	case syscall.RTM_NEWADDR, syscall.RTM_DELADDR:
+		return Event{Kind: KindAddress, Reason: "an interface address changed"}, true
+	case syscall.RTM_ADD, syscall.RTM_DELETE, syscall.RTM_CHANGE, syscall.RTM_GET,
+		syscall.RTM_LOSING, syscall.RTM_REDIRECT, syscall.RTM_MISS, syscall.RTM_LOCK,
+		syscall.RTM_RESOLVE, syscall.RTM_GET2:
+		return Event{Kind: KindRoute, Reason: "the routing table changed"}, true
+	default:
+		return Event{}, false
+	}
 }
