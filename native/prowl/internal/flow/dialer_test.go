@@ -182,8 +182,15 @@ func TestDatagramRelayDropsUnderLoadAndCountsTheDrops(t *testing.T) {
 }
 
 func TestDatagramRelayCarriesMaximumSizedDatagrams(t *testing.T) {
-	// A datagram at the protocol's maximum must arrive whole: the relay's
-	// own buffers are sized so it never truncates one.
+	// A datagram at the platform's maximum must arrive whole: the relay's own
+	// buffers (maxDatagramSize) are sized so it never truncates one.
+	//
+	// The payload is the platform's own limit, not an assumed 65507. Darwin caps
+	// UDP payloads at net.inet.udp.maxdgram (9216 by default) and the loopback
+	// send fails with EMSGSIZE above it, so a fixed 64 KiB payload asserts
+	// something the operating system refuses to do rather than something the
+	// relay does.
+	payload := make([]byte, maxDatagramPayload(t))
 	m, _ := NewManager(Config{UDPIdleTimeout: 5 * time.Second})
 	defer m.Close()
 
@@ -192,13 +199,11 @@ func TestDatagramRelayCarriesMaximumSizedDatagrams(t *testing.T) {
 	outcome := make(chan Outcome, 1)
 	go func() { outcome <- m.RelayDatagrams(context.Background(), client, upstream, 5*time.Second) }()
 
-	// 65507 is the largest UDP payload an IPv4 datagram can carry.
-	payload := make([]byte, 65507)
 	for i := range payload {
 		payload[i] = byte(i)
 	}
 	if _, err := clientEnd.Write(payload); err != nil {
-		t.Fatalf("writing a maximum datagram: %v", err)
+		t.Fatalf("writing a maximum datagram (%d bytes): %v", len(payload), err)
 	}
 
 	got := make([]byte, len(payload))

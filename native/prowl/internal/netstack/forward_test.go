@@ -177,11 +177,18 @@ func dialUDP(t *testing.T, client *bridgeDevice, addr netip.AddrPort) *gonet.UDP
 // and, unless the test decides otherwise, accepts it and echoes the
 // connection's bytes back until the client hangs up. Failures are reported
 // through t; Errorf is safe from the handler's goroutine, Fatal is not.
+//
+// The request is published to the test only after the handshake is settled.
+// Publishing first let a test that only inspects the request return, run its
+// cleanup and close the stack while CreateEndpoint was still in flight, which
+// aborted the handshake and failed the run as "operation aborted" — a race in
+// the harness, not in the stack, that showed up only on the slower arm64
+// runner.
 func collectRequests(t *testing.T, requests chan<- *TCPRequest, accept func(*TCPRequest) bool) TCPHandler {
 	return func(request *TCPRequest) {
-		requests <- request
 		if !accept(request) {
 			request.Reject()
+			requests <- request
 			return
 		}
 		conn, err := request.Accept()
@@ -189,6 +196,10 @@ func collectRequests(t *testing.T, requests chan<- *TCPRequest, accept func(*TCP
 			t.Errorf("accepting the connection to %s: %v", request.Destination, err)
 			return
 		}
+		// A nil accept here is what a test that only inspects the request leaves
+		// behind. The connection is already established, so the test may finish
+		// and close the stack while this goroutine is still running.
+		requests <- request
 		defer conn.Close()
 		_, _ = io.Copy(conn, conn)
 	}

@@ -108,7 +108,7 @@ func doctorCommand(args []string, stdout, stderr io.Writer) int {
 
 	report := doctorReport{
 		Version:  version,
-		Platform: runtime.GOOS,
+		Platform: ipc.ThisPlatform(),
 		Arch:     runtime.GOARCH,
 		Endpoint: endpoint,
 		StateDir: stateDir,

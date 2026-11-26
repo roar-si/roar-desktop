@@ -506,9 +506,14 @@ jobs:
     name: windows/amd64 routing kernel integration (administrator)
     runs-on: windows-latest
     timeout-minutes: 20
+    # A job-level `defaults.run` replaces the workflow-level one rather than
+    # merging with it, so working-directory has to be repeated here. Without it
+    # the Go commands run at the repository root, where there is no go.mod, and
+    # `go test -c` fails with "cannot find main module".
     defaults:
       run:
         shell: pwsh
+        working-directory: native/prowl
     steps:
       - uses: actions/checkout@v4
 

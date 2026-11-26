@@ -179,10 +179,17 @@ func TestAFailedTunnelOpenLeavesNothingBehind(t *testing.T) {
 func TestAFailedRouteApplyClosesTheTunnel(t *testing.T) {
 	device := newFakeDevice("roar-test0")
 	fake := newFakeRoutes()
-	fake.appErr = errors.New("the prefix is taken")
+	// The failure has to come from a route write, not from an earlier step. The
+	// fake table's "eth0" is not a real interface, so without a dialer of its own
+	// the backend refuses while resolving the bypass interface — on a machine
+	// where eth0 does exist (a Linux CI runner) it instead reaches Apply, where
+	// nothing fails and the assertion below sees no error at all. Installing the
+	// first route is what has to fail here.
+	fake.addErr = errors.New("the prefix is taken")
 	backend := New(Config{
 		Logger:     quietLogger(),
 		Routes:     fake,
+		Dialer:     refusingDialer{},
 		OpenTunnel: func(tun.Config) (netstack.Device, error) { return device, nil },
 	})
 

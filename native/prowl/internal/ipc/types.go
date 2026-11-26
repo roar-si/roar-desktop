@@ -10,9 +10,42 @@
 // version bump, which is exactly the version skew the handshake exists to catch.
 package ipc
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"runtime"
+)
 
 /* ───────────── Enumerations ───────────── */
+
+// The platform names the contract uses, which are not Go's GOOS values: macOS
+// is "macos" on the wire, not "darwin". Every place the daemon describes itself
+// goes through PlatformName so the control plane's prowlPlatformSchema never
+// sees a name it does not know.
+const (
+	PlatformWindows = "windows"
+	PlatformMacOS   = "macos"
+	PlatformLinux   = "linux"
+)
+
+// PlatformName maps a GOOS value to the contract's platform name. An
+// unrecognised GOOS is returned unchanged: the daemon can be built for a target
+// this contract has no name for, and reporting the raw value is the honest
+// answer rather than pretending it is one of the three.
+func PlatformName(goos string) string {
+	switch goos {
+	case "windows":
+		return PlatformWindows
+	case "darwin":
+		return PlatformMacOS
+	case "linux":
+		return PlatformLinux
+	default:
+		return goos
+	}
+}
+
+// ThisPlatform is PlatformName for the running binary.
+func ThisPlatform() string { return PlatformName(runtime.GOOS) }
 
 // Capability names an interception power the daemon actually has. A capability
 // that is absent is a boundary the UI reports, never one it hides.

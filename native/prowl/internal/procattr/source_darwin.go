@@ -73,28 +73,13 @@ func (s *lsofSource) read(ctx context.Context, selection, protocol string) ([]So
 }
 
 // parseLsof walks lsof's -F output: p opens a process, c names it, L gives
-// the login, and each n that follows belongs to the current process and
-// selection. A name without a process is skipped, not guessed at.
+// the login, and each n names one socket that belongs to the current process
+// and selection. lsof emits one n per socket, so each one is its own row; a
+// name without a process is skipped, not guessed at.
 func parseLsof(output, protocol string) []SocketRow {
-	var name, processName, login string
+	var processName, login string
 	var pid int
 	var rows []SocketRow
-	flush := func() {
-		if pid <= 0 || name == "" {
-			return
-		}
-		endpoint, ok := parseLsofEndpoint(name)
-		if !ok {
-			return
-		}
-		rows = append(rows, SocketRow{
-			Protocol: protocol,
-			Local:    endpoint,
-			PID:      pid,
-			Name:     processName,
-			User:     login,
-		})
-	}
 	for _, line := range strings.Split(output, "\n") {
 		if line == "" {
 			continue
@@ -102,8 +87,7 @@ func parseLsof(output, protocol string) []SocketRow {
 		field, value := line[0], line[1:]
 		switch field {
 		case 'p':
-			flush()
-			name, processName, login = "", "", ""
+			processName, login = "", ""
 			parsed, err := strconv.Atoi(value)
 			if err != nil || parsed <= 0 {
 				pid = 0
@@ -115,10 +99,25 @@ func parseLsof(output, protocol string) []SocketRow {
 		case 'L':
 			login = value
 		case 'n':
-			name = value
+			// A process block holds several sockets, and lsof starts a new n for
+			// each. Emitting only the last one per process would under-report the
+			// table and leave a flow unattributed.
+			if pid <= 0 {
+				continue
+			}
+			endpoint, ok := parseLsofEndpoint(value)
+			if !ok {
+				continue
+			}
+			rows = append(rows, SocketRow{
+				Protocol: protocol,
+				Local:    endpoint,
+				PID:      pid,
+				Name:     processName,
+				User:     login,
+			})
 		}
 	}
-	flush()
 	return rows
 }
 

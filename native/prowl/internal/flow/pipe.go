@@ -138,8 +138,8 @@ func Relay(ctx context.Context, client, upstream net.Conn, idle time.Duration) O
 		case toClient:
 			out.Received = r.sent
 		}
-		if r.err != nil && out.Err == nil {
-			out.Err = r.err
+		if r.err != nil {
+			out.Err = pickRelayCause(out.Err, r.err)
 		}
 	}
 	close(finished)
@@ -147,6 +147,39 @@ func Relay(ctx context.Context, client, upstream net.Conn, idle time.Duration) O
 		out.Err = ErrClosed
 	}
 	return out
+}
+
+// pickRelayCause chooses which direction's error explains why the relay ended.
+//
+// Both pumps normally observe the same idle timeout a moment apart, and the
+// first to notice closes both sockets — so the other wakes with "use of closed
+// network connection", an artifact of the teardown rather than its cause. The
+// outcome must name the cause: an idle timeout outranks a closed-connection
+// error, which in turn outranks anything else. Without this the reported reason
+// was whichever pump happened to report first, and the same idle flow was
+// ErrIdleTimeout on one run and a closed-connection error on the next.
+func pickRelayCause(current, incoming error) error {
+	if current == nil {
+		return incoming
+	}
+	if chattyRelayRank(incoming) > chattyRelayRank(current) {
+		return incoming
+	}
+	return current
+}
+
+// chattyRelayRank orders relay causes by how much they explain: an idle
+// timeout is the cause, a teardown is its consequence, and any other error is
+// the least specific answer a pump can give.
+func chattyRelayRank(err error) int {
+	switch {
+	case errors.Is(err, ErrIdleTimeout):
+		return 3
+	case errors.Is(err, ErrClosed), errors.Is(err, net.ErrClosed):
+		return 2
+	default:
+		return 1
+	}
 }
 
 // halfClose forwards an EOF as a FIN. A connection without a half-close —

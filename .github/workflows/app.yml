@@ -51,9 +51,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # node:sqlite (src/main/codebase/store.ts, src/main/network/flowStore.ts)
+      # is unflagged from 22.13.0; 22.12 requires --experimental-sqlite and the
+      # suite fails to load with "No such built-in module: node:sqlite".
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.12'
+          node-version: '22.20'
           cache: npm
 
       - name: Install
@@ -78,7 +81,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.12'
+          node-version: '22.20'
           cache: npm
 
       - uses: actions/setup-go@v5
@@ -135,7 +138,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.12'
+          node-version: '22.20'
           cache: npm
 
       - uses: actions/setup-go@v5

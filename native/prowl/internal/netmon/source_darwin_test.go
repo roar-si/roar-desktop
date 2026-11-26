@@ -5,6 +5,7 @@ package netmon
 import (
 	"context"
 	"encoding/binary"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,15 +19,28 @@ func TestDarwinWatchForSleepWakeDetectsAJump(t *testing.T) {
 	done := make(chan struct{})
 	ticks := make(chan time.Time)
 	delivered := make(chan Event, 8)
+	// The watcher reads the clock from its own goroutine while the test moves it
+	// forward, so the clock is guarded. The race detector is on in every job that
+	// runs this test, and an unsynchronised shared time.Time fails there.
+	var clockMu sync.Mutex
 	current := time.Unix(1_000_000, 0)
-	now := func() time.Time { return current }
+	advance := func(by time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		current = current.Add(by)
+	}
+	now := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return current
+	}
 
 	go watchForSleepWake(done, ticks, func(event Event) { delivered <- event }, now)
 
 	// Two ordinary ticks report nothing.
-	current = current.Add(time.Second)
+	advance(time.Second)
 	ticks <- time.Now()
-	current = current.Add(time.Second)
+	advance(time.Second)
 	ticks <- time.Now()
 	select {
 	case event := <-delivered:
@@ -35,7 +49,7 @@ func TestDarwinWatchForSleepWakeDetectsAJump(t *testing.T) {
 	}
 
 	// A suspension between ticks shows up as a wall-clock jump.
-	current = current.Add(30 * time.Second)
+	advance(30 * time.Second)
 	ticks <- time.Now()
 	select {
 	case event := <-delivered:

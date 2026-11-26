@@ -77,6 +77,8 @@ func TestLinuxParseNetlinkEventsReadsAnAddressMessage(t *testing.T) {
 func TestLinuxParseNetlinkEventsSkipsTheDaemonsOwnTable(t *testing.T) {
 	// The daemon's private table (docs/routing-linux.md) churns on every
 	// install; those events carry no decision the monitor has to make.
+	// When the table fits in the header's eight-bit field the kernel sends no
+	// RTA_TABLE, so the wide attribute is present only in the daemon's case.
 	payload := make([]byte, unix.SizeofRtMsg)
 	payload[6] = 0x72 // rtmsg.rtm_table, the low eight bits of 0x726f
 	attributes := buildAttribute(unix.RTA_TABLE, []byte{0x6f, 0x72, 0, 0})
@@ -85,8 +87,12 @@ func TestLinuxParseNetlinkEventsSkipsTheDaemonsOwnTable(t *testing.T) {
 		t.Fatalf("the daemon's own route churn produced %v, want nothing", events)
 	}
 
-	payload[6] = 0xfe // main
-	events = parseNetlinkEvents(buildNetlinkMessage(unix.RTM_DELROUTE, payload, attributes))
+	// The main table is named by the header field alone. Reusing the RTA_TABLE
+	// attribute here would keep reporting the daemon's table, and routeTable
+	// prefers the wide attribute, so the event would be skipped again.
+	mainPayload := make([]byte, unix.SizeofRtMsg)
+	mainPayload[6] = 0xfe // main
+	events = parseNetlinkEvents(buildNetlinkMessage(unix.RTM_DELROUTE, mainPayload, nil))
 	if len(events) != 1 || events[0].Kind != KindRoute {
 		t.Fatalf("a main-table route event produced %+v, want one route event", events)
 	}

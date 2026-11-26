@@ -61,7 +61,7 @@ const readErrorBackoff = time.Millisecond
 // device genuinely has no link header, and declaring one would make the stack
 // reserve bytes that then had to be filled with something.
 type deviceEndpoint struct {
-	device Device
+	device   Device
 	counters *counters
 
 	// mtu is written once at Open and re-read through an atomic so SetMTU can

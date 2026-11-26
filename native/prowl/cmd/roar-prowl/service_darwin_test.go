@@ -26,8 +26,8 @@ func jobInstall() Install {
 type plistDocument struct {
 	XMLName xml.Name `xml:"plist"`
 	Dict    struct {
-		Keys    []string `xml:"key"`
-		Arrays  []struct {
+		Keys   []string `xml:"key"`
+		Arrays []struct {
 			Values []string `xml:"string"`
 		} `xml:"array"`
 		Scalars []string `xml:"string"`

@@ -234,7 +234,7 @@ func serveWithBuild(ctx context.Context, config runConfig, logger *slog.Logger, 
 	executable, _ := os.Executable()
 	engineConfig := engine.Config{
 		Version:      version,
-		Platform:     runtime.GOOS,
+		Platform:     ipc.ThisPlatform(),
 		Arch:         runtime.GOARCH,
 		Host:         hostname,
 		Executable:   executable,
