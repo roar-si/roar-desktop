@@ -1,8 +1,7 @@
 # Status: Roar native network environment
 
-As of 2026-11-25, on branch `prowl-ci-linux-validation` (three commits on top of
-`3885fa7`; the Task 2 work described here is uncommitted at the time of
-writing).
+As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 3
+work (`internal/netstack`) committed on top of the Phase 1 foundation.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -28,18 +27,19 @@ Companion documents:
 
 The plan has eight phases. Phase 0 is complete. Phase 1 is well underway: the
 Go daemon's foundation (authenticated control channel, lifecycle engine, IPC
-contract, routing policy and its three platform implementations) exists and is
-tested, and — as of this session — so do `cmd/roar-prowl` and `internal/tun`, the
-privileged entry point and the tunnel device it drives. What is still missing from
-Phase 1 is the data plane those carry: `internal/netstack`, `internal/flow`,
-`internal/procattr` and the `Backend` implementation that ties them together.
-Phases 2 through 7 are not started. No TypeScript module connects to the daemon
-yet.
+contract, routing policy and its three platform implementations), the privileged
+entry point and tunnel device (`cmd/roar-prowl`, `internal/tun`), and — as of
+this session — the data plane's protocol stack (`internal/netstack`), which
+turns the tunnel's packets into intercepted TCP connections and UDP sessions.
+What is still missing from Phase 1 is the flow layer that consumes the
+netstack's output (`internal/flow`, `internal/procattr`) and the `Backend`
+implementation that ties them together. Phases 2 through 7 are not started. No
+TypeScript module connects to the daemon yet.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
-| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl` and `internal/tun` are done (§4); netstack, flow, procattr and the `Backend` remain (§6) |
+| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun` and `internal/netstack` are done (§4); flow, procattr and the `Backend` remain (§6) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | Not started |
 | 3 | QUIC/HTTP-3, DNS, UDP | Not started |
 | 4 | Live capture and visibility | Not started |
@@ -51,8 +51,9 @@ yet.
 
 ## 2. What `native/prowl` contains
 
-29 Go files, ~8,800 lines, module `roar.app/prowl` (Go 1.27.4), own `go.mod`
-and `go.sum`, source in-repo, no committed binaries.
+78 Go files (~10,600 lines, of which `internal/netstack` is 792 source + 994
+test lines), module `roar.app/prowl` (Go 1.27.4), own `go.mod` and `go.sum`,
+source in-repo, no committed binaries.
 
 ```
 native/prowl/
@@ -70,6 +71,10 @@ native/prowl/
   internal/routes/     route policy, and system_{windows,darwin,linux}.go
   internal/tun/        the tunnel device: one whole-IP-packet interface over
                        Wintun (Windows), utun (macOS) and /dev/net/tun (Linux)
+  internal/netstack/   the protocol stack: gVisor over the tunnel device, with
+                       promiscuous mode and spoofing, TCP and UDP forwarders,
+                       original-destination extraction, the tunnel's addresses
+                       and the device's reply direction
 ```
 
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
@@ -79,23 +84,27 @@ release signing gate, §8), and the `build.win.extraResources` wiring in
 `package.json`.
 
 Dependencies declared in `go.mod`: `golang.zx2c4.com/wireguard` (the TUN
-abstraction) and `golang.org/x/sys` are direct, since `internal/tun` and
-`internal/routes` import them; `go-winio` and `x/net` are direct through
-`internal/control`. `gvisor.dev/gvisor` and `wintun` are indirect — the latter
-because the wireguard tun module loads it on Windows, the former because only
-that module's own tests import it. `quic-go`, `gopacket` and `x/crypto` are not
-in the graph at all until their phases add an import; `go mod tidy` removed the
-unused declarations rather than leaving them to rot.
+abstraction), `golang.org/x/sys` and `gvisor.dev/gvisor` are direct, since
+`internal/tun`, `internal/routes` and `internal/netstack` import them;
+`go-winio` and `x/net` are direct through `internal/control`. `wintun` remains
+indirect — the wireguard tun module loads it on Windows. **The gVisor pin is the
+`go` branch**, not `master`: gVisor's master tree uses the Bazel layout, and a
+test file there (`pkg/tcpip/stack/bridge_test.go`, `package bridge_test` inside
+the `stack` directory) makes every Go 1.27 module consumer fail to load the
+package with `found packages stack and bridge` — a long-standing, known problem
+upstream. The `go` branch is the gVisor-maintained Go-module layout and carries
+the same code with a small dependency footprint. `quic-go`, `gopacket` and
+`x/crypto` are not in the graph at all until their phases add an import.
 
 **Absent from the module** (required before the daemon can relay anything):
-`internal/netstack`, `internal/flow`, `internal/httpstack`, `internal/quic`,
-`internal/dns`, `internal/capture`, `internal/procattr`, `internal/rules`,
-`internal/security`, `internal/certs`, `internal/netmon`, and the `Backend`
-implementation that ties them together. `internal/engine` defines the `Backend`
-interface and drives it, but no implementation exists in the module, so
-`run` starts a daemon whose `system.start` correctly answers `E_UNAVAILABLE`
-rather than pretending to intercept — a state the CLI's `doctor` names
-explicitly and the `cmd/roar-prowl` tests assert.
+`internal/flow`, `internal/httpstack`, `internal/quic`, `internal/dns`,
+`internal/capture`, `internal/procattr`, `internal/rules`, `internal/security`,
+`internal/certs`, `internal/netmon`, and the `Backend` implementation that ties
+them together. `internal/engine` defines the `Backend` interface and drives it,
+but no implementation exists in the module, so `run` starts a daemon whose
+`system.start` correctly answers `E_UNAVAILABLE` rather than pretending to
+intercept — a state the CLI's `doctor` names explicitly and the `cmd/roar-prowl`
+tests assert.
 
 ---
 
@@ -359,6 +368,102 @@ view of it.
 
 ---
 
+## 4B. `internal/netstack` — the protocol stack, implemented
+
+The stack turns the tunnel's whole-IP-packet stream into the flows the daemon
+relays. It is gVisor (`gvisor.dev/gvisor/pkg/tcpip`) over one interface, and it
+owns the four things the plan assigns to it:
+
+- **Promiscuous mode and spoofing.** A packet to `203.0.113.7` is addressed to
+  neither the daemon nor the tunnel, so the NIC is put in promiscuous mode —
+  without it the stack discards nearly every packet the tunnel delivers. The
+  handshake's replies are sourced from `203.0.113.7`, an address the tunnel does
+  not own, which is what spoofing permits. Both are set in `Open`, not left to
+  the caller, and the tests assert the flag and exercise the consequence.
+- **The tunnel's addresses are the stack's to assign.** `Open` assigns one IPv4
+  and one IPv6 address — by default `198.18.0.1/30` (RFC 2544 benchmarking
+  space, never routed on the public internet) and `fd00:726f:6172::1/64` (a
+  unique-local whose middle bits spell "roar") — and reports them through
+  `Addresses()` for the backend's status. The stack also gets a default route
+  per family through the tunnel: without one, the handshake's own route lookup
+  fails (`FindRoute` consults the route table even for a reply out the same
+  interface, as `accept.go`'s call during `CreateEndpoint` shows) and no
+  connection ever completes. The requirement was found in gVisor's handshake
+  code before the first run; the two-stack tests pin it.
+- **TCP and UDP forwarders, with original-destination extraction.**
+  `tcp.NewForwarder` handles each SYN not claimed by an endpoint; the request's
+  `ID()` gives the 5-tuple whose local half *is* the original destination, and
+  the handler receives a `TCPRequest` carrying `Destination` and `Source` as
+  `netip.AddrPort`. `Accept()` completes the client's handshake and returns an
+  ordinary `net.Conn`; `Reject()` resets the client. Accepting is the caller's
+  decision and happens after the handler's own work, which is the seam the
+  dial-before-handshake rule needs: a backend that dials upstream first accepts
+  only after the dial succeeded, so an unreachable destination is a real
+  connection failure for the application. On the UDP side,
+  `udp.NewForwarder` sees only *new* 5-tuples (gVisor's demuxer runs before the
+  default handler, so later datagrams on a known tuple go straight into the
+  existing endpoint); each new tuple becomes a `UDPSession` whose first datagram
+  is already queued, handed to the handler on its own goroutine so the packet
+  path never waits for a consumer.
+- **The device's reply direction.** The stack's packets leave through a
+  `stack.LinkEndpoint` this package builds around the `Device`: raw IP, no link
+  header (`MaxHeaderLength` 0, `ARPHardwareType` none, no offloads), reads in
+  batches of eight buffers with the tunnel's headroom, writes each outbound
+  batch to the device in one call, and counts what happens: bytes and packets
+  in and out, drops when the device refuses a write (the whole batch is
+  dropped, counted, and reported as an error — never a fabricated success),
+  malformed non-IP packets, and read errors other than a clean close. The read
+  loop starts only after addresses, promiscuous mode, spoofing and forwarders
+  are all in place, so a packet can never reach a half-built stack. `Close`
+  runs the teardown in the reverse order — NIC removed, stack closed so
+  accepted flows end, device closed last so a blocked read returns — waits for
+  the loop to exit, and is idempotent.
+
+The `Device` interface is the tunnel's method set (`Read`/`Write`/`Name`/
+`MTU`/`Events`/`Close`), so `*tun.Tunnel` satisfies it directly, and the whole
+package is testable without a privileged device.
+
+### 4B.1 Netstack tests
+
+- `netstack_test.go` — configuration: the defaults land in reserved space,
+  wrong-family and unspecified addresses are refused before anything is built,
+  the device's MTU is read through (and an impossible or unreadable one refused,
+  leaving the device for its owner), custom addresses are honored, the
+  interface comes up in promiscuous mode carrying both addresses, stats start at
+  zero, and `Close` is idempotent, closes the device exactly once, and surfaces
+  the device's own close error.
+- `device_test.go` — the endpoint's contracts, driven directly: what the stack
+  writes lands in the device's buffers at the tunnel's headroom with contents
+  intact and the counters matching; a refused write counts the whole batch as
+  dropped and counts nothing as written; a batch reaches the device in one call;
+  a closed stack refuses writes; the read loop skips and counts non-IP packets
+  and keeps reading; a failed (not closed) read is counted and the loop
+  survives it; `Close` unblocks a waiting read and nothing is delivered after
+  it; and the endpoint describes itself as a raw IP link (no header length, no
+  link address, no ARP hardware, no capabilities).
+- `forward_test.go` — **two real gVisor stacks against each other**. The far
+  end is the wireguard module's own netstack (`tun/netstack.CreateNetTUN`),
+  whose `Net` speaks ordinary `net.Conn`, connected to the stack under test
+  through an in-memory packet bridge laid out with the tunnel's headroom. The
+  client dials RFC 5737 documentation addresses nobody owns, which is what makes
+  these tests prove promiscuous mode (the packets are accepted at all) and
+  spoofing (the replies arrive as if from the dialed host): the original
+  destination and source arrive in the TCP handler for both families; a round
+  trip carries data both ways and honors a half-close as EOF; a rejected
+  request leaves the client with a refused dial, not a timeout; two flows to two
+  destinations run concurrently and both echo; closing the stack ends accepted
+  flows rather than freezing them. On UDP: a session carries the original
+  destination, its first datagram is queued before the handler sees it, the
+  reply reaches the client with `203.0.113.7:53` as its source address, and two
+  datagrams on one tuple produce exactly one handler call — the session is
+  reused through the demuxer. Stats count both directions after real flows with
+  zero drops or errors.
+
+Every test is platform-independent and needs no privilege; the whole suite runs
+under `-race` in seconds.
+
+---
+
 The Linux implementation has now executed on a real kernel, and the tunnel, the
 Unix control listener and the daemon have executed on real Linux and macOS
 runners. The full record — runner identity, kernel version, every command, every
@@ -377,6 +482,22 @@ result, and the list of checks CI cannot run with the reason for each — is in
 | TypeScript unit suite (unchanged by this work) | this machine | 917 pass, 2 fail (both pre-existing, §7) |
 | Dependency pinning: missing file, one-byte alteration, corrupt cache, 404 | this machine, `scripts/prepare-prowl-deps.mjs` | all fail closed; a corrupt cache is re-fetched and re-verified |
 | Signing gate: every branch for win/mac/linux | this machine, `scripts/require-signing.mjs` | release without identity fails; development build marked unsigned; partial notarization refused |
+
+For the netstack work specifically, executed on this machine (Windows 11,
+go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
+
+| Check | Where | Result |
+|---|---|---|
+| `go build ./...`, `go vet ./...`, `go mod verify` | this machine | pass |
+| `go test -race -count=1 -timeout 10m ./...` — every package, netstack's 27 tests included | this machine | pass |
+| The two-stack forwarder suite verbosely (`-run "TCP\|UDP\|Stats"`) | this machine | 9/9 pass in ~20 ms — original destination (v4 and v6), round trip with half-close, reject-as-refusal, concurrent flows, UDP destination and spoofed source, tuple reuse, both-direction stats |
+| Cross build + vet + netstack test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass |
+
+The netstack tests have not yet run on a Linux or macOS runner; the `linux`,
+`native` and `cross` CI jobs will pick them up on the next push of this branch,
+and nothing in the suite is platform-shaped (no cgo, no privilege, no filesystem
+or network dependence beyond the in-memory bridge), so §4 records that gap
+rather than implying coverage it does not have.
 
 The first execution of this tree on Linux and macOS (run `45545415122`) failed,
 and the failures were worth having: a data race between the two by-design
@@ -406,10 +527,11 @@ privileged test, and that is recorded there rather than left implicit.
    compile-checked, but creating a utun needs root and the macOS CI job does not
    run tests as root, so it skips there. The Linux `/dev/net/tun` device is
    covered by the `kernel` job.
-4. **No runnable data plane.** `cmd/roar-prowl` now builds, but with no `Backend`
-   `system.start` still answers `E_UNAVAILABLE`; the engine is tested through a
-   fake backend and the tunnel through a fake and a real device, but nothing
-   relays a packet yet.
+4. **No wired data plane.** `internal/netstack` is implemented and tested end
+   to end against a second real stack (§4B), but with no `Backend` nothing in
+   the daemon calls it: `system.start` still answers `E_UNAVAILABLE`, the engine
+   is tested through a fake backend, and no packet yet moves from the tunnel to
+   an upstream socket in the running daemon.
 5. **No integration/e2e/security/packaged runs.** The plan's `test:integration`,
    `test:transparent`, `test:http3`, `test:live-capture`, `test:control-channel`,
    `test:security` and `test:packaged` scripts do not exist.
@@ -427,10 +549,13 @@ regresses.
    licensing question was decided before this item (§8 item 1,
    `docs/third-party.md` §1); `npm run prowl:deps` stages the DLL next to the
    daemon, and the Windows test asserts the fail-closed path when it is absent.
-3. **`internal/netstack`** — gVisor stack, promiscuous/spoofing, TCP and UDP
-   forwarders, original-destination from `ForwarderRequest.ID()`. This is also
-   where the tunnel's addresses and the reply direction of the device are
-   exercised, because they are the stack's to assign.
+3. ~~**`internal/netstack`**~~ — **done** (§4B). gVisor stack with
+   promiscuous mode and spoofing, TCP and UDP forwarders with
+   original-destination extraction from the forwarders' connection identifiers,
+   the tunnel's addresses assigned by the stack, and the device's reply
+   direction owned by its link endpoint. The gVisor pin moved from a `master`
+   snapshot to the `go` branch, which is gVisor's Go-module layout — the
+   master tree fails to load on Go 1.27 for every module consumer (§2).
 4. **`internal/flow`** — lifecycle, correlation, backpressure, bounded queues,
    drop counters; upstream sockets bound to the pre-existing default-route
    interface.
@@ -471,8 +596,9 @@ regresses.
 **Broken or incomplete in this work**
 
 - No `Backend`: `cmd/roar-prowl` builds and runs, but `system.start` has no data
-  plane behind it and correctly answers `E_UNAVAILABLE`. Nothing relays a packet
-  yet.
+  plane behind it and correctly answers `E_UNAVAILABLE`. The protocol stack it
+  will drive now exists and is tested (§4B); nothing in the daemon calls it yet,
+  so no packet is relayed in production.
 - No TypeScript engine client: `src/shared/prowl.ts` is a contract with no peer
   on the TypeScript side.
 - Windows peer executable path is recorded but not enforced
@@ -482,6 +608,9 @@ regresses.
 - macOS and Windows routing have never executed under privilege; Linux has
   (`docs/validation.md`). The macOS utun test exists but skips in CI because the
   macOS runner does not run tests as root.
+- The netstack tests have run only on this Windows machine; the Linux and macOS
+  CI jobs will execute them on the next push (recorded in the validation table
+  in §4 rather than left implicit).
 
 **Known limitations of `internal/tun`** (design decisions, not defects)
 
@@ -496,6 +625,27 @@ regresses.
   contract, documented on the method.
 - `BatchSize` and `File` are not exposed: nothing consumes them yet, and an
   unused accessor is a promise the package would have to keep.
+
+**Known limitations of `internal/netstack`** (design decisions, not defects)
+
+- The stack forwards what its handlers accept and refuses what they refuse; it
+  has no rules, no TLS, no DNS and no QUIC — those are later phases. A `Config`
+  with nil handlers is a stack that resets every TCP attempt and answers every
+  UDP datagram with an ICMP port-unreachable, which is the correct behavior for
+  a data plane that is not wired up.
+- The TCP request boundary is deliberately low-level: the handler decides when
+  (and whether) the client handshake completes, which is what the plan's
+  dial-before-handshake semantics need. The 10 s dial timeout and the RST on
+  failure belong to the flow layer and the `Backend` (§6 item 5); a handler
+  that abandons a request holds its in-flight slot, and the netstack counts on
+  its documented contract rather than enforcing a deadline it cannot know.
+- UDP sessions are created one goroutine per new 5-tuple, and the session lives
+  until its consumer closes it; idle-timeout eviction and the bounded flow
+  table are the flow layer's business (§6 item 4), not the stack's.
+- The gVisor pin is a branch snapshot (`v0.0.0-20261126180955-5c59f4b3e772`
+  from the `go` branch), not a tagged release — gVisor publishes no tags. The
+  branch is maintained for Go-module consumers; a periodic re-pin is part of
+  dependency maintenance.
 
 **Pre-existing failures, not caused by this work**
 
@@ -582,17 +732,23 @@ rather than producing a different artifact.
 
 ## 9. Preserved state
 
-- Branch `prowl-ci-linux-validation`, three commits on top of `3885fa7`
-  (daemon source and workflow; the netlink kind-offset test fix; the skip
-  assertion fix). Run `45527224127` is green. The `cmd/roar-prowl`,
-  `internal/tun`, third-party and validation work described here is committed
-  separately on top of those.
+- Branch `worktree-native-network-env` carries the Phase 1 foundation
+  (`cmd/roar-prowl`, `internal/tun`, third-party and validation work) and now
+  the `internal/netstack` work (§4B) as its newest commit; before this branch,
+  `prowl-ci-linux-validation` held three commits on top of `3885fa7`, with run
+  `45527224127` green.
+- The gVisor pin is `v0.0.0-20261126180955-5c59f4b3e772` — a snapshot of
+  gVisor's `go` branch, the layout maintained for Go-module consumers. The
+  previously pinned `master` snapshot cannot be loaded by Go 1.27 at all
+  (`pkg/tcpip/stack/bridge_test.go` breaks the package scan for every
+  importer, §2); nothing in this module imported gVisor before the netstack,
+  which is why the defect was invisible until now.
 - No binary is tracked — `resources/prowl/` is ignored, and `wintun.dll` is
   fetched at packaging time and never committed.
-- The unrelated Phase-0 TypeScript changes in `src/` and `tests/` remain in the
-  working tree, untouched by this work.
+- The Phase-0 TypeScript work in `src/` and `tests/` is committed on this
+  branch and was untouched by the netstack work.
 - The plan file and `docs/routing-linux.md` are the design authorities;
   `docs/third-party.md` is the authority for the third-party decisions.
 - Outstanding work is §6, open issues §7, release-gate state §8.
-- The next task, when work resumes, is item 3 of §6 (`internal/netstack`),
+- The next task, when work resumes, is item 4 of §6 (`internal/flow`),
   unless instructed otherwise.
