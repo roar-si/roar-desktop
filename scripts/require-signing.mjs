@@ -48,7 +48,14 @@ function requiredFor(platform) {
       return {
         target: 'Authenticode: Roar Setup *.exe, Roar.exe and roar-prowl.exe',
         variables: azure ? ['AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET'] : ['CSC_LINK', 'CSC_KEY_PASSWORD'],
-        mechanism: azure ? 'win.azureSignOptions' : 'win.certificateFile (CSC_LINK / CSC_KEY_PASSWORD)'
+        mechanism: azure ? 'win.azureSignOptions' : 'win.certificateFile (CSC_LINK / CSC_KEY_PASSWORD)',
+        // The daemon verifies its control-plane peer's executable by this signer
+        // thumbprint (docs/third-party.md §3). A release must carry it so the
+        // installer writes it into the service's peer-signature policy.
+        peerSigner: {
+          variables: ['ROAR_PEER_SIGNER_THUMBPRINT'],
+          mechanism: 'ROAR_PEER_SIGNER_THUMBPRINT → roar-prowl install --require-peer-signature --peer-signer-thumbprint'
+        }
       }
     }
     case 'mac':
@@ -60,7 +67,11 @@ function requiredFor(platform) {
         notarization: [
           ['APPLE_API_KEY', 'APPLE_API_KEY_ID', 'APPLE_API_ISSUER'],
           ['APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD']
-        ]
+        ],
+        peerSigner: {
+          variables: ['ROAR_PEER_SIGNER_TEAM_ID'],
+          mechanism: 'ROAR_PEER_SIGNER_TEAM_ID → roar-prowl install --require-peer-signature --peer-signer-team-id'
+        }
       }
     case 'linux':
       return {
@@ -104,4 +115,23 @@ if (!hasIdentity) {
   log(`Unsigned development build for ${platform} (${missing.join(', ')} unset). It must not be published.`)
 } else {
   log(`Signing identity present for ${platform}: ${needs.mechanism}; target ${needs.target}.`)
+}
+
+// The control channel's peer-signature policy needs the release signer's
+// identity so the installer can write it into the daemon's service definition
+// (docs/third-party.md §3). A release build that signs the app but cannot name
+// its signer to the daemon would ship a helper that admits any admitted
+// account's program, which is the gap this check closes.
+if (needs.peerSigner) {
+  const peerMissing = unset(needs.peerSigner.variables)
+  if (peerMissing.length > 0) {
+    if (release && hasIdentity) {
+      fail(
+        `Refusing to package a signed release for ${platform}: the peer-signature policy needs ${needs.peerSigner.variables.join(', ')} (${needs.peerSigner.mechanism}), and ${peerMissing.join(', ')} ${peerMissing.length === 1 ? 'is' : 'are'} unset.`
+      )
+    }
+    log(`Warning: ${peerMissing.join(', ')} unset, so the packaged daemon will not enforce a peer executable signature. A release must set it.`)
+  } else {
+    log(`Peer-signature identity present for ${platform}: ${needs.peerSigner.variables.join(', ')}.`)
+  }
 }

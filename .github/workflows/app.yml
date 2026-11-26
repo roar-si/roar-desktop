@@ -121,19 +121,14 @@ jobs:
           - os: windows-latest
             platform: win
             script: dist
-            signing_secret: WINDOWS_CSC_LINK
-            password_secret: WINDOWS_CSC_KEY_PASSWORD
             artifact_glob: dist/*.exe
           - os: macos-latest
             platform: mac
             script: dist:mac
-            signing_secret: MACOS_CSC_LINK
-            password_secret: MACOS_CSC_KEY_PASSWORD
             artifact_glob: dist/*.dmg
           - os: ubuntu-latest
             platform: linux
             script: dist:linux
-            signing_secret: GPG_PRIVATE_KEY
             artifact_glob: dist/*.AppImage
     steps:
       - uses: actions/checkout@v4
@@ -153,21 +148,38 @@ jobs:
 
       # The signing certificates the release needs, as repository secrets. Each
       # value is a base64-encoded certificate or key, the form electron-builder
-      # and `scripts/require-signing.mjs` expect through CSC_LINK.
-      - name: Decode the code-signing certificate
-        if: matrix.platform != 'linux'
+      # and `scripts/require-signing.mjs` expect through CSC_LINK. The secrets are
+      # named literally (not indexed from the matrix) because GitHub Actions
+      # cannot resolve a `secrets[...]` expression; each platform reads its own.
+      - name: Decode the Windows code-signing certificate
+        if: matrix.platform == 'win'
         shell: bash
         env:
-          CSC_LINK_B64: ${{ secrets[matrix.signing_secret] }}
-          CSC_KEY_PASSWORD: ${{ secrets[matrix.password_secret] }}
+          WINDOWS_CSC_LINK_B64: ${{ secrets.WINDOWS_CSC_LINK }}
+          WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
         run: |
-          if [ -z "$CSC_LINK_B64" ]; then
-            echo "::error::the release signing secret ${{ matrix.signing_secret }} is not configured; a release build must be signed (docs/third-party.md §3)"
+          if [ -z "$WINDOWS_CSC_LINK_B64" ]; then
+            echo "::error::WINDOWS_CSC_LINK is not configured; a Windows release build must be signed (docs/third-party.md §3)"
             exit 1
           fi
-          echo "$CSC_LINK_B64" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          echo "$WINDOWS_CSC_LINK_B64" | base64 --decode > "$RUNNER_TEMP/signing.p12"
           echo "CSC_LINK=$RUNNER_TEMP/signing.p12" >> "$GITHUB_ENV"
-          echo "CSC_KEY_PASSWORD=$CSC_KEY_PASSWORD" >> "$GITHUB_ENV"
+          echo "CSC_KEY_PASSWORD=$WINDOWS_CSC_KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Decode the macOS code-signing certificate
+        if: matrix.platform == 'mac'
+        shell: bash
+        env:
+          MACOS_CSC_LINK_B64: ${{ secrets.MACOS_CSC_LINK }}
+          MACOS_CSC_KEY_PASSWORD: ${{ secrets.MACOS_CSC_KEY_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CSC_LINK_B64" ]; then
+            echo "::error::MACOS_CSC_LINK is not configured; a macOS release build must be signed and notarized (docs/third-party.md §3)"
+            exit 1
+          fi
+          echo "$MACOS_CSC_LINK_B64" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          echo "CSC_LINK=$RUNNER_TEMP/signing.p12" >> "$GITHUB_ENV"
+          echo "CSC_KEY_PASSWORD=$MACOS_CSC_KEY_PASSWORD" >> "$GITHUB_ENV"
 
       - name: Decode the Linux GPG key
         if: matrix.platform == 'linux'

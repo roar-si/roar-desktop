@@ -360,6 +360,6 @@ failed the assertion — which is the check doing its job, not a defect.
 | Not run here | Where it runs |
 |---|---|
 | The macOS utun and routing tests as root | the `darwin-kernel` CI job, `sudo env ROAR_E2E_ALLOW_PRIVILEGED=1 …`, asserted not to skip |
-| linux/arm64 and darwin/amd64 execution | the `execute` CI job (arm64 container under QEMU; the Intel `macos-13` runner) |
+| linux/arm64 and darwin/amd64 execution | the `execute` CI job (arm64 container under QEMU; the Intel `macos-15-intel` runner) |
 | The integration suites on Linux and macOS | the `app.yml` `integration` job, on all three OSes |
 | A real `system.start` with the privilege to open a tunnel | still a gap: the daemon's data plane has not run under privilege on any machine (§7) |

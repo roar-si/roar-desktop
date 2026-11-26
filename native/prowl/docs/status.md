@@ -1222,8 +1222,9 @@ the work in this session; what remains is recorded honestly rather than implied.
    `darwin-kernel` CI job.
 2. ~~**Executing linux/arm64 and darwin/amd64 test binaries**~~ — **closed.**
    The `execute` CI job runs the suite under the race detector on each: darwin/
-   amd64 on the Intel `macos-13` runner, linux/arm64 in an arm64 container under
-   QEMU (`docker/setup-qemu-action`), so the binaries execute rather than only
+   amd64 on the Intel `macos-15-intel` runner (the x86_64 image; `macos-13` was
+   retired in December 2025), linux/arm64 in an arm64 container under QEMU
+   (`docker/setup-qemu-action`), so the binaries execute rather than only
    compile.
 3. ~~**The macOS utun device**~~ — **closed.** The `darwin-kernel` CI job runs
    `TestDarwinDeviceAgainstTheKernel` and `TestDarwinSystemAgainstTheKernel` as

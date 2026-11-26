@@ -296,11 +296,12 @@ jobs:
   # the two architectures §5 recorded as compile-only — linux/arm64 and
   # darwin/amd64 — under the race detector.
   #
-  # darwin/amd64 runs on the Intel macOS runner (`macos-13` is x86_64). linux/arm64
-  # runs inside an arm64 container under QEMU emulation, so the test binaries
-  # execute against an arm64 kernel and libc rather than being only compiled; the
-  # native `ubuntu-24.04-arm` label is public-repository-only, and QEMU keeps the
-  # job working regardless of the repository's visibility.
+  # darwin/amd64 runs on the Intel macOS runner (`macos-15-intel` is x86_64;
+  # `macos-13` was retired in December 2025). linux/arm64 runs inside an arm64
+  # container under QEMU emulation, so the test binaries execute against an arm64
+  # kernel and libc rather than being only compiled; the native `ubuntu-24.04-arm`
+  # label is public-repository-only, and QEMU keeps the job working regardless of
+  # the repository's visibility.
   execute:
     name: run tests on ${{ matrix.label }}
     runs-on: ${{ matrix.runs_on }}
@@ -314,7 +315,7 @@ jobs:
             goos: linux
             goarch: arm64
           - label: darwin/amd64
-            runs_on: macos-13
+            runs_on: macos-15-intel
             goos: darwin
             goarch: amd64
     steps:

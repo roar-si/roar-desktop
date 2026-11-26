@@ -142,11 +142,21 @@ async function download(url, destination, expected) {
   }
   await mkdir(dirname(destination), { recursive: true })
   log(`Downloading ${url}`)
-  const response = await fetch(url, {
-    redirect: 'follow',
-    headers: { 'User-Agent': 'Roar-build/1.0' },
-    signal: AbortSignal.timeout(10 * 60_000)
-  })
+  // A source that cannot be reached is the failure this whole script exists to
+  // surface: the Windows release build must stop, not carry on without the
+  // pinned artifact and not substitute a different one. A rejected fetch (DNS,
+  // an unreachable host, a refused connection, the 10-minute timeout) is caught
+  // here so the reason is a one-line message rather than an unhandled rejection.
+  let response
+  try {
+    response = await fetch(url, {
+      redirect: 'follow',
+      headers: { 'User-Agent': 'Roar-build/1.0' },
+      signal: AbortSignal.timeout(10 * 60_000)
+    })
+  } catch (error) {
+    fail(`The pinned artifact could not be reached: ${url} (${error?.cause?.message ?? error?.message ?? error}). The vendor's host must be available; this build does not substitute a different release, and a Windows release build fails rather than ship without it.`)
+  }
   if (!response.ok) {
     fail(`Download failed: ${response.status} ${response.statusText} for ${url}. The pinned artifact must remain available; this build does not substitute a different release.`)
   }
