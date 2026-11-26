@@ -15,6 +15,7 @@ import { CloudShell, type SocketFactory, type TokenSource } from './cloudshell'
 import { formatSearchResponse, formatSymbolResult } from './codebase'
 import { ToolError, editFileTool, globTool, grepTool, listDirectoryTool, readFileTool, resolvePath, writeFileTool } from './files'
 import { executeFoldTool, foldDefinitions, foldInputs, type FoldArchive, type FoldToolBudget } from './folds'
+import { MEMORY_INDEX, MemoryTools, memoryCallReadsOnly, memoryDefinitions, memoryInputs, type MemoryScope, type MemoryToolName } from './memory'
 import { NetworkTools, networkCallReadsOnly, networkDefinitions, networkInputs, type NetworkAccess, type NetworkToolName } from './network'
 import { MAX_RESULT_CHARS, conversationDir, previewOutput, privateDir, saveToolOutput } from './output'
 import { commandRisks, redactSecrets, secretPathReason, workspaceViolation, type AgentScope } from './policy'
@@ -25,7 +26,7 @@ import { ShellRegistry, findOnPath, type ShellId, type ShellInfo } from './shell
 import { bool, int, object, str, strings } from './toolSchema'
 import type { PlannedCheck } from './verify/detect'
 import type { PageInspector } from './verify/probes'
-import { leavesBase } from './verify/paths'
+import { isInside, leavesBase } from './verify/paths'
 import { VerificationSession, type CommandRecord, type Progress } from './verify/session'
 import { VerificationStore } from './verify/store'
 import { verifyDefinition, verifyInputs } from './verify/tool'
@@ -89,6 +90,12 @@ export interface AgentPolicy {
 export interface ToolContext {
   cwd: string
   signal: AbortSignal
+  /**
+   * The memory folder this reply may read and write. It is the one place the
+   * workspace boundary does not reach, so it is stated explicitly rather than
+   * derived from `cwd`, and the memory tools are the only way into it.
+   */
+  memory?: MemoryScope
   /** Folded parts of this conversation, readable through the context tools. */
   folds?: FoldArchive[]
   /** Where complete results and previous file versions are kept. Without it, long results are clipped. */
@@ -121,6 +128,8 @@ export interface AgentSession {
   memoryDir?: string
   /** Whether the memory folder is the project's own or shared by chats outside projects. */
   memoryScope: 'project' | 'general'
+  /** The same folder as the memory tools take it, when there is one. */
+  memory?: MemoryScope
   startedAt?: number
 }
 
@@ -239,7 +248,8 @@ const inputs = {
   ...verifyInputs,
   ...foldInputs,
   ...browserInputs,
-  ...networkInputs
+  ...networkInputs,
+  ...memoryInputs
 } as const
 type ToolName = keyof typeof inputs
 
@@ -474,6 +484,7 @@ export class AgentRuntime {
   private readonly verificationStore: VerificationStore | undefined
   private readonly browserTools: BrowserTools | undefined
   private readonly networkTools: NetworkTools | undefined
+  private readonly memoryTools = new MemoryTools()
 
   constructor(
     private readonly log: Logger,
@@ -508,6 +519,7 @@ export class AgentRuntime {
       outputDir: conversationDir(this.paths?.outputs, request.conversationId, requestId),
       memoryDir,
       memoryScope: scope,
+      ...(memoryDir ? { memory: { root: memoryDir, scope } } : {}),
       startedAt: request.startedAt
     }
   }
@@ -533,6 +545,7 @@ export class AgentRuntime {
     if (call.name === 'web_crawl') return call.input['save_dir'] === undefined
     if (call.name.startsWith('browser_')) return browserCallReadsOnly(call.name, call.input)
     if (call.name.startsWith('network_')) return networkCallReadsOnly(call.name, call.input)
+    if (call.name in memoryInputs) return memoryCallReadsOnly(call.name as MemoryToolName, call.input)
     return false
   }
 
@@ -552,6 +565,8 @@ export class AgentRuntime {
     const tools = definitions(await this.shells.shells(), await this.shells.defaultShell())
     if (this.browserEnabled()) tools.push(...browserDefinitions())
     if (this.networkEnabled()) tools.push(...networkDefinitions())
+    // Memory is the agent's own folder, outside the workspace; without one there is nothing to offer.
+    if (this.paths?.memory) tools.push(...memoryDefinitions())
     return includeFoldTools ? [...tools, ...foldDefinitions()] : tools
   }
 
@@ -616,9 +631,9 @@ export class AgentRuntime {
       ...shellLines,
       '',
       '# How tools behave',
-      '- Calls in one turn that only read (read_file, list_directory, glob, grep, search_repo, find_symbol, load_instructions, command_output, web_search, web_scrape, web_fetch and web_crawl without a save location, update_plan, and the context tools) run at the same time. Calls that change something run one at a time, in the order given, after the reads listed before them.',
+      '- Calls in one turn that only read (read_file, list_directory, glob, grep, search_repo, find_symbol, load_instructions, command_output, web_search, web_scrape, web_fetch and web_crawl without a save location, update_plan, the memory tools that read, and the context tools) run at the same time. Calls that change something run one at a time, in the order given, after the reads listed before them.',
       `- A result longer than ${tokens(facts.resultLimit)} characters is saved in full to a file: you see its beginning and end and the file's path, and can read or search that file like any other.`,
-      '- write_file and edit_file save the previous version of a file they change, and the result names the copy. edit_file needs the exact current text of the file.',
+      '- write_file, edit_file, memory_write and memory_edit save the previous version of a file they change, and the result names the copy. edit_file and memory_edit need the exact current text of the file.',
       '- Commands get no interactive input. Start servers, watchers and other long-running processes with background: true and read them with command_output.',
       '- Files that hold credentials — .env files (except .env.example and similar templates), private keys, secrets.json, credentials.json, .ssh and .gnupg contents, .git-credentials and .netrc — are refused to every tool, and recursive searches skip them. Values shaped like tokens are redacted from command output. Never work around this by copying a secret with a shell command; ask the user instead.'
     ]
@@ -680,10 +695,13 @@ export class AgentRuntime {
     if (session) lines.push(`- Complete results and previous file versions from this conversation are kept in ${session.outputDir}.`)
 
     if (session?.memoryDir) {
+      const scope = session.memoryScope === 'project' ? 'in this project' : 'outside projects'
       lines.push(
         '',
         '# Memory',
-        `- ${session.memoryDir} persists across conversations ${session.memoryScope === 'project' ? 'in this project' : 'outside projects'}. Keep there what later work should know: the user's preferences, facts about their setup, decisions and why they were made, lessons from what failed. MEMORY.md in it is the index; a few organized topic files serve better than a log. It may be empty.`
+        `- Your memory folder is ${session.memoryDir}. It persists across conversations ${scope} and is kept apart from the workspace: the file tools do not write it. What later work should know belongs there — the user's preferences, facts about their setup, decisions and why they were made, lessons from what failed.`,
+        `- Use the memory tools. Read the index with memory_read (no path) or see the files with memory_list; search them with memory_search. Write a topic with memory_write and a one-sentence description; add to it with mode "append", change it with memory_edit, and organize it with memory_move. memory_delete archives a file rather than destroying it, and the index (${MEMORY_INDEX}) is generated from the files after every change, so edit the topic files and never the index.`,
+        '- Write memory when it will save a later conversation real work: a preference that changed your approach, a fact you had to discover, a decision and its reason. Do not record what only matters to this task, and do not ask before saving a short note.'
       )
     }
 
@@ -924,6 +942,22 @@ export class AgentRuntime {
         const outcome = await this.networkTools.run(name as NetworkToolName, input, { resultLimit: context.resultLimit ?? MAX_RESULT_CHARS })
         return { output: outcome.output, isError: outcome.isError }
       }
+      case 'memory_status':
+      case 'memory_read':
+      case 'memory_write':
+      case 'memory_edit':
+      case 'memory_list':
+      case 'memory_search':
+      case 'memory_move':
+      case 'memory_delete':
+      case 'memory_index': {
+        const outcome = await this.memoryTools.run(name as MemoryToolName, input as Record<string, unknown>, {
+          scope: this.memoryScope(context),
+          pageChars: Math.max(1_000, (context.resultLimit ?? MAX_RESULT_CHARS) - 1_000),
+          ...(backups ? { backups } : {})
+        })
+        return { output: outcome.output, isError: outcome.isError, ...(outcome.change ? { change: outcome.change } : {}) }
+      }
       case 'unfold_context':
         return executeFoldTool('unfold_context', input as z.infer<typeof inputs.unfold_context>, context.folds, this.foldBudget(context))
       case 'search_context':
@@ -947,15 +981,37 @@ export class AgentRuntime {
     throw new ToolError(`The shell "${requested}" is not available on this computer. Available: ${shells.map((candidate) => candidate.id).join(', ')}.`)
   }
 
-  /** Refuses a file tool write outside the workspace, or to a credential file. */
+  /** The memory folder of this reply; a reply without one cannot use the memory tools. */
+  private memoryScope(context: ToolContext): MemoryScope {
+    if (!context.memory) throw new ToolError('This conversation has no memory folder, so the memory tools are not available here.')
+    return context.memory
+  }
+
+  /**
+   * Refuses a file tool write outside the workspace or to a credential file.
+   * The memory folder is outside the workspace by design, so it is refused
+   * here with a pointer to the memory tools: those are the capability's own
+   * way in, and they enforce its limits (plain relative names, no symbolic
+   * links out, a size budget). Widening the boundary instead would hand the
+   * file tools the whole app data folder.
+   */
   private async assertWritable(path: string, context: ToolContext): Promise<void> {
     const secret = secretPathReason(path)
     if (secret) throw new ToolError(`${path} is not available to the agent: ${secret}. Credential files are protected in every mode.`)
+    if (context.memory && isInside(path, context.memory.root)) {
+      throw new ToolError(
+        `${path} is in the agent's memory folder, which the file tools do not write. Use the memory tools: memory_write, memory_edit, memory_move and memory_delete.`
+      )
+    }
     const scope = context.policy?.scope ?? 'workspace'
     const violation = await workspaceViolation(path, context.cwd, scope)
     if (violation) {
+      const memoryHint =
+        context.memory && !isInside(path, context.memory.root)
+          ? ` Notes for later conversations belong there and are written with memory_write, not inside the workspace.`
+          : ''
       throw new ToolError(
-        `${path} cannot be written: ${violation}. Writes stay inside the workspace in this mode. The user can allow writes anywhere in Settings → General → Agent workspace.`
+        `${path} cannot be written: ${violation}. Writes stay inside the workspace in this mode.${memoryHint} The user can allow writes anywhere in Settings → General → Agent workspace.`
       )
     }
   }

@@ -1,4 +1,4 @@
-import { AppWindow, BookOpenCheck, Braces, Camera, ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, ListTree, LoaderCircle, MousePointerClick, Network, Radio, Scan, ScanSearch, Search, SearchCode, ShieldCheck, SquareTerminal, Terminal, TerminalSquare, Wrench } from 'lucide-react'
+import { AppWindow, BookMarked, BookOpenCheck, Braces, Brain, Camera, ChevronDown, CircleCheck, CircleX, FilePen, FilePlus, FileText, FolderOpen, Globe, LibraryBig, ListTree, LoaderCircle, MousePointerClick, Network, NotebookPen, Radio, RefreshCw, Scan, ScanSearch, Search, SearchCode, ShieldCheck, SquareTerminal, Terminal, TerminalSquare, Trash2, Wrench } from 'lucide-react'
 import { memo, useState, type ReactNode } from 'react'
 import type { ToolCall } from '@shared/schemas'
 import { cn } from '@/lib/utils'
@@ -23,6 +23,15 @@ export const ICONS: Record<string, typeof Terminal> = {
   web_scrape: Scan,
   web_crawl: Network,
   verify: ShieldCheck,
+  memory_status: Brain,
+  memory_read: BookMarked,
+  memory_write: NotebookPen,
+  memory_edit: FilePen,
+  memory_list: LibraryBig,
+  memory_search: Search,
+  memory_move: FolderOpen,
+  memory_delete: Trash2,
+  memory_index: RefreshCw,
   browser_navigate: AppWindow,
   browser_snapshot: ListTree,
   browser_act: MousePointerClick,
@@ -51,6 +60,15 @@ export const LABELS: Record<string, string> = {
   web_scrape: 'Scrape',
   web_crawl: 'Crawl',
   verify: 'Verify',
+  memory_status: 'Memory',
+  memory_read: 'Remember',
+  memory_write: 'Remember',
+  memory_edit: 'Update memory',
+  memory_list: 'Memory files',
+  memory_search: 'Search memory',
+  memory_move: 'Move memory',
+  memory_delete: 'Archive memory',
+  memory_index: 'Memory index',
   browser_navigate: 'Browser',
   browser_snapshot: 'Read page',
   browser_act: 'Page',
@@ -103,6 +121,24 @@ export function summary(call: ToolCall): string {
       return `${str(input['url'])}${input['selector'] ? `  ${str(input['selector'])}` : ''}`
     case 'web_crawl':
       return `${str(input['url'])}${typeof input['max_pages'] === 'number' ? `  (≤ ${input['max_pages']} pages)` : ''}`
+    case 'memory_status':
+      return 'what is remembered'
+    case 'memory_read':
+      return str(input['path']) || 'MEMORY.md'
+    case 'memory_write':
+      return `${str(input['path'])}${input['mode'] === 'append' ? '  (append)' : ''}`
+    case 'memory_edit':
+      return str(input['path'])
+    case 'memory_list':
+      return input['include_archive'] === true ? 'with the archive' : 'active files'
+    case 'memory_search':
+      return `/${str(input['pattern'])}/${input['path'] ? `  in ${str(input['path'])}` : ''}`
+    case 'memory_move':
+      return `${str(input['from'])}  →  ${str(input['to'])}`
+    case 'memory_delete':
+      return str(input['path'])
+    case 'memory_index':
+      return str(input['action']) || 'read'
     case 'verify': {
       const parts: string[] = [str(input['path']) || 'changed projects']
       if (Array.isArray(input['checks'])) parts.push(input['checks'].map(String).join(', '))
@@ -173,6 +209,25 @@ function InputDetails({ call }: { call: ToolCall }) {
     )
   }
   if (call.name === 'write_file') return <Block label="Content">{str(input['content']) || '(empty)'}</Block>
+  if (call.name === 'memory_write') {
+    const extras = [str(input['description']) ? `description: ${str(input['description'])}` : '', Array.isArray(input['tags']) && input['tags'].length > 0 ? `tags: ${input['tags'].map(String).join(', ')}` : '']
+      .filter((part) => part.length > 0)
+      .join('  ·  ')
+    return (
+      <>
+        {extras ? <p className="font-mono text-secondary text-subtle">{extras}</p> : null}
+        <Block label={input['mode'] === 'append' ? 'Appended content' : 'Content'}>{str(input['content']) || '(empty)'}</Block>
+      </>
+    )
+  }
+  if (call.name === 'memory_edit') {
+    return (
+      <>
+        <Block label="Replace">{str(input['old_string']) || '(empty)'}</Block>
+        <Block label="With">{str(input['new_string']) || '(empty)'}</Block>
+      </>
+    )
+  }
   return <Block label="Input">{JSON.stringify(input, null, 2)}</Block>
 }
 

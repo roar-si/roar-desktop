@@ -141,6 +141,55 @@ describe.each(['openai', 'anthropic', 'gemini'] as const)('agent loop over %s', 
   })
 }, 30_000)
 
+describe('memory through the agent loop', () => {
+  it('writes memory in one conversation and reads it in the next, while the file tools still refuse it', async () => {
+    const withPaths = new AgentRuntime(silent, globalThis.fetch, undefined, {}, { outputs: join(dir, 'agent', 'outputs'), memory: join(dir, 'agent', 'memory') })
+    // The providers the outer beforeEach saved, read back from the same data folder.
+    const configuration = new ConfigStore(dir, vault, silent)
+    await configuration.load()
+    const memoryManager = new ChatManager(configuration, new AttachmentStore(join(dir, 'attachments')), globalThis.fetch, silent, withPaths)
+    const runMemory = async (prompt: string, conversationId: string, projectId = 'proj1'): Promise<{ text: string; results: Array<{ name: string; output: string; isError: boolean }> }> => {
+      const events: ChatEvent[] = []
+      const request = agentRequest('openai', prompt, { agent: { cwd: work, conversationId, projectId } })
+      await memoryManager.run(request, (event) => events.push(event))
+      // A result names only its call id; the round holds the tool's name.
+      const names = new Map(events.flatMap((event) => (event.type === 'round' ? event.calls.map((call): [string, string] => [call.id, call.name]) : [])))
+      return {
+        text: textOf(events),
+        results: events
+          .filter((event): event is Extract<ChatEvent, { type: 'tool_result' }> => event.type === 'tool_result')
+          .map((event) => ({ name: names.get(event.id) ?? '', output: event.output, isError: event.isError }))
+      }
+    }
+
+    try {
+      const wrote = await runMemory(
+        `agent: ${JSON.stringify([{ name: 'memory_write', input: { path: 'prefs.md', content: 'Use pnpm, never npm.', description: 'Package manager' } }])}`,
+        'conv-a'
+      )
+      expect(wrote.results[0]).toMatchObject({ name: 'memory_write', isError: false })
+      expect(wrote.results[0]!.output).toContain('Created prefs.md')
+
+      // Another conversation in the same project: the index lists what the first one learned.
+      const read = await runMemory(`agent: ${JSON.stringify([{ name: 'memory_read', input: {} }])}`, 'conv-b')
+      expect(read.results[0]).toMatchObject({ name: 'memory_read', isError: false })
+      expect(read.results[0]!.output).toContain('- prefs.md — Package manager')
+      expect(read.text).toContain('prefs.md')
+
+      // A different project sees none of it.
+      const elsewhere = await runMemory(`agent: ${JSON.stringify([{ name: 'memory_list', input: {} }])}`, 'conv-c', 'proj2')
+      expect(elsewhere.results[0]!.output).toContain('is empty')
+
+      // The workspace boundary still refuses the folder to the file tools, and the
+      // refusal names the memory tools.
+      const direct = await runMemory(`agent: ${JSON.stringify([{ name: 'write_file', input: { path: join(dir, 'agent', 'memory', 'project-proj1', 'sneak.md'), content: 'x' } }])}`, 'conv-d')
+      expect(direct.results[0]).toMatchObject({ name: 'write_file', isError: true, output: expect.stringContaining('memory tools') })
+    } finally {
+      withPaths.dispose()
+    }
+  }, 60_000)
+})
+
 describe('agent loop details', () => {
   it('passes Anthropic thinking blocks with their signatures back within the run', async () => {
     const calls = [{ name: 'list_directory', input: {} }]

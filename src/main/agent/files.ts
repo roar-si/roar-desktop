@@ -69,7 +69,7 @@ function describeFsError(error: unknown, path: string): never {
   throw new ToolError(error instanceof Error ? error.message : String(error))
 }
 
-function formatSize(bytes: number): string {
+export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
@@ -159,7 +159,7 @@ export async function readFileTool(path: string, offset: number | undefined, lim
  * can be undone by the user or by the agent itself. Returns the copy's path and
  * a sentence for the tool result naming it.
  */
-async function backUp(path: string, backupDir: string | undefined): Promise<{ note: string; path?: string }> {
+export async function savePreviousVersion(path: string, backupDir: string | undefined): Promise<{ note: string; path?: string }> {
   if (!backupDir) return { note: '' }
   try {
     const info = await stat(path)
@@ -197,7 +197,7 @@ export async function writeFileTool(path: string, content: string, backupDir?: s
     if (error instanceof ToolError) throw error
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') describeFsError(error, path)
   }
-  const saved = existed ? await backUp(path, backupDir) : { note: '' }
+  const saved = existed ? await savePreviousVersion(path, backupDir) : { note: '' }
   try {
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, content, 'utf8')
@@ -221,8 +221,40 @@ function countOccurrences(haystack: string, needle: string): number {
   return count
 }
 
+/** The result of an exact-text edit: the new content, how many occurrences were replaced, and where the first one was. */
+export interface ExactEdit {
+  updated: string
+  count: number
+  index: number
+}
+
+/**
+ * Replaces exact text the way `edit_file` and the memory tools do: one unique
+ * occurrence, or every occurrence with `replaceAll`, on an LF or CRLF file.
+ */
+export function applyExactEdit(content: string, oldString: string, newString: string, replaceAll: boolean, path: string): ExactEdit {
+  if (oldString === newString) throw new ToolError('old_string and new_string are identical; there is nothing to change.')
+  let target = oldString
+  let replacement = newString
+  let count = countOccurrences(content, target)
+  // The model usually writes LF; match a CRLF file by converting both sides.
+  if (count === 0 && content.includes('\r\n') && !oldString.includes('\r\n')) {
+    target = oldString.replace(/\n/g, '\r\n')
+    replacement = newString.replace(/\r?\n/g, '\r\n')
+    count = countOccurrences(content, target)
+  }
+  if (count === 0) throw new ToolError(`old_string was not found in ${path}. Read the file again and copy the exact current text, including whitespace and indentation.`)
+  if (count > 1 && !replaceAll) {
+    throw new ToolError(`old_string occurs ${count} times in ${path}. Include more surrounding lines to make it unique, or set replace_all to true to change every occurrence.`)
+  }
+  const index = content.indexOf(target)
+  // Slicing, not String.replace: replacement text containing `$&` or `$1` must stay literal.
+  const updated = replaceAll ? content.split(target).join(replacement) : content.slice(0, index) + replacement + content.slice(index + target.length)
+  return { updated, count, index }
+}
+
 /** A few numbered lines around an edit, so the model can confirm it landed as intended. */
-function snippetAround(content: string, index: number, length: number): string {
+export function snippetAround(content: string, index: number, length: number): string {
   const lines = content.split('\n')
   const firstLine = content.slice(0, index).split('\n').length
   const lastLine = content.slice(0, index + length).split('\n').length
@@ -235,7 +267,6 @@ function snippetAround(content: string, index: number, length: number): string {
 
 export async function editFileTool(path: string, oldString: string, newString: string, replaceAll: boolean, backupDir?: string): Promise<FileWriteResult> {
   assertNotSecret(path)
-  if (oldString === newString) throw new ToolError('old_string and new_string are identical; there is nothing to change.')
   let content: string
   try {
     content = await readFile(path, 'utf8')
@@ -252,32 +283,16 @@ export async function editFileTool(path: string, oldString: string, newString: s
     return { ...written, output: `Wrote the new content into the empty file ${path}.${written.backupPath ? ` Previous version saved at ${written.backupPath}.` : ''}` }
   }
 
-  let target = oldString
-  let replacement = newString
-  let count = countOccurrences(content, target)
-  // The model usually writes LF; match a CRLF file by converting both sides.
-  if (count === 0 && content.includes('\r\n') && !oldString.includes('\r\n')) {
-    target = oldString.replace(/\n/g, '\r\n')
-    replacement = newString.replace(/\r?\n/g, '\r\n')
-    count = countOccurrences(content, target)
-  }
-  if (count === 0) throw new ToolError(`old_string was not found in ${path}. Read the file again and copy the exact current text, including whitespace and indentation.`)
-  if (count > 1 && !replaceAll) {
-    throw new ToolError(`old_string occurs ${count} times in ${path}. Include more surrounding lines to make it unique, or set replace_all to true to change every occurrence.`)
-  }
-
-  const first = content.indexOf(target)
-  // Slicing, not String.replace: replacement text containing `$&` or `$1` must stay literal.
-  const updated = replaceAll ? content.split(target).join(replacement) : content.slice(0, first) + replacement + content.slice(first + target.length)
-  const saved = await backUp(path, backupDir)
+  const edit = applyExactEdit(content, oldString, newString, replaceAll, path)
+  const saved = await savePreviousVersion(path, backupDir)
   try {
-    await writeFile(path, updated, 'utf8')
+    await writeFile(path, edit.updated, 'utf8')
   } catch (error) {
     describeFsError(error, path)
   }
-  const summary = `Edited ${path}: replaced ${count} occurrence${count === 1 ? '' : 's'}.${saved.note}`
+  const summary = `Edited ${path}: replaced ${edit.count} occurrence${edit.count === 1 ? '' : 's'}.${saved.note}`
   return {
-    output: `${summary}\n\n${snippetAround(updated, first, replacement.length)}`,
+    output: `${summary}\n\n${snippetAround(edit.updated, edit.index, newString.length)}`,
     created: false,
     ...(saved.path ? { backupPath: saved.path } : {})
   }

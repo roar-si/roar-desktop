@@ -79,6 +79,21 @@ async function realExistingAncestor(path: string): Promise<string> {
 }
 
 /**
+ * Whether `path` reaches outside `root` once symbolic links are resolved. The
+ * deepest folder that exists on either side is compared, so a path that does
+ * not exist yet is checked by the folders it would be created in.
+ */
+export async function escapesThroughSymlink(path: string, root: string): Promise<boolean> {
+  try {
+    const [realRoot, realPath] = await Promise.all([realExistingAncestor(root), realExistingAncestor(path)])
+    return !isInside(realPath, realRoot)
+  } catch {
+    // Neither folder could be resolved; the lexical check that precedes this one holds.
+    return false
+  }
+}
+
+/**
  * Why a write (or a command's working directory) is outside the workspace, or
  * null when it is allowed. `workspace` scope limits writes to the chat's
  * working directory and refuses a path that leaves it through a symbolic link
@@ -88,12 +103,7 @@ async function realExistingAncestor(path: string): Promise<string> {
 export async function workspaceViolation(path: string, root: string, scope: AgentScope): Promise<string | null> {
   if (scope === 'unrestricted') return null
   if (!isInside(path, root)) return `it is outside the chat's workspace (${root})`
-  try {
-    const [realRoot, realPath] = await Promise.all([realExistingAncestor(root), realExistingAncestor(path)])
-    if (!isInside(realPath, realRoot)) return `it leaves the chat's workspace (${root}) through a symbolic link`
-  } catch {
-    // Neither folder could be resolved; the lexical check above already holds.
-  }
+  if (await escapesThroughSymlink(path, root)) return `it leaves the chat's workspace (${root}) through a symbolic link`
   return null
 }
 

@@ -364,6 +364,7 @@ export class ChatManager {
           ? {
               cwd: session.cwd,
               signal: controller.signal,
+              ...(session.memory ? { memory: session.memory } : {}),
               folds: archives,
               outputDir: session.outputDir,
               resultLimit: limit,

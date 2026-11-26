@@ -533,29 +533,33 @@ describe('tool-result clearing', () => {
     const prompt = agentPrompt([{ name: 'list_directory', input: {} }])
     const events = await run(small([...bigHistory(), { id: 'u2', role: 'user', content: prompt }]))
     const context = only(events, 'context')
-    expect(context).toHaveLength(1)
-    const cleared = context[0]!.cleared
-    // The oldest first; the newest three rounds are never cleared.
-    expect(cleared.map((entry) => [entry.messageId, entry.round, entry.call])).toEqual([0, 1, 2, 3, 4].map((round) => ['a1', round, 0]))
+    // A long reply may clear more than once, as each new round pushes the request back over the threshold.
+    const cleared = context.flatMap((event) => event.cleared)
+    // The oldest first, never skipping one; the newest three rounds are never cleared.
+    expect(cleared.map((entry) => entry.round)).toEqual(Array.from({ length: cleared.length }, (_, index) => index))
+    expect(cleared.length).toBeGreaterThanOrEqual(5)
+    expect(cleared.every((entry) => entry.messageId === 'a1' && entry.call === 0)).toBe(true)
+    const kept = [5, 6, 7, 8].filter((round) => !cleared.some((entry) => entry.round === round))
+    expect(kept.length).toBeGreaterThanOrEqual(3)
     expect(context[0]!.tokensAfter).toBeLessThan(context[0]!.tokensBefore)
 
-    const first = mock.log.filter((entry) => entry.protocol === 'openai').at(-2)!.body
-    const contents = toolContents(first)
+    // Every earlier request carried the notes once they were made.
+    const contents = toolContents(lastBody('openai'))
     for (const entry of cleared) {
       expect(contents[`call_r${entry.round}`]).toBe(clearedToolOutput(entry.outputPath))
       // The full result is in the file the note names.
       expect(await readFile(entry.outputPath, 'utf8')).toBe(`round ${entry.round}: ${'x'.repeat(6_500)}`)
       expect(entry.outputPath.startsWith(join(paths.outputs, 'conv1'))).toBe(true)
     }
-    for (const round of [5, 6, 7]) expect(contents[`call_r${round}`]).toContain(`round ${round}: xxx`)
-    expect(lines.some((line) => line.includes('cleared 5 tool result(s) from context'))).toBe(true)
+    for (const round of [6, 7]) expect(contents[`call_r${round}`]).toContain(`round ${round}: xxx`)
+    expect(lines.filter((line) => line.includes('tool result(s) from context'))).toHaveLength(context.length)
 
     // Recorded in the conversation, the next request sends the same notes and clears nothing more.
     const recorded = Object.fromEntries(cleared.map((entry) => [entry.round, entry.outputPath]))
     const again = await run(small([...bigHistory(recorded), { id: 'u2', role: 'user', content: 'thanks' }]))
     expect(only(again, 'context')).toHaveLength(0)
     const replayed = toolContents(lastBody('openai'))
-    for (const round of [0, 1, 2, 3, 4]) expect(replayed[`call_r${round}`]).toBe(contents[`call_r${round}`])
+    for (const entry of cleared) expect(replayed[`call_r${entry.round}`]).toBe(contents[`call_r${entry.round}`])
   })
 
   it('leaves the context alone when context management is off', async () => {
@@ -596,7 +600,7 @@ describe('agent session', () => {
     const prompt = await runtime.systemPrompt(session.cwd, session, facts)
     expect(prompt).toContain('Date: 2026-11-01 (the day this conversation started')
     expect(prompt).toContain(session.outputDir)
-    expect(prompt).toContain(`${session.memoryDir} persists across conversations in this project`)
+    expect(prompt).toContain(`Your memory folder is ${session.memoryDir}. It persists across conversations in this project`)
     expect(prompt).toContain('about 160,000 tokens')
     expect(prompt).toContain('200,000 tokens')
     expect(await runtime.systemPrompt(session.cwd, session, facts)).toBe(prompt)
