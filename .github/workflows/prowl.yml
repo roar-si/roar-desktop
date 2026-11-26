@@ -297,11 +297,10 @@ jobs:
   # darwin/amd64 — under the race detector.
   #
   # darwin/amd64 runs on the Intel macOS runner (`macos-15-intel` is x86_64;
-  # `macos-13` was retired in December 2025). linux/arm64 runs inside an arm64
-  # container under QEMU emulation, so the test binaries execute against an arm64
-  # kernel and libc rather than being only compiled; the native `ubuntu-24.04-arm`
-  # label is public-repository-only, and QEMU keeps the job working regardless of
-  # the repository's visibility.
+  # `macos-13` was retired in December 2025). linux/arm64 runs on the native
+  # arm64 runner `ubuntu-24.04-arm`, which GitHub provides to private
+  # repositories as well, so both suites execute on their real architecture
+  # rather than under emulation.
   execute:
     name: run tests on ${{ matrix.label }}
     runs-on: ${{ matrix.runs_on }}
@@ -311,7 +310,7 @@ jobs:
       matrix:
         include:
           - label: linux/arm64
-            runs_on: ubuntu-latest
+            runs_on: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
           - label: darwin/amd64
@@ -331,45 +330,19 @@ jobs:
           uname -a
           go version
 
-      # linux/arm64 executes the suite inside an arm64 container. QEMU registers
-      # the binfmt handler that lets the amd64 host run the arm64 binaries, so the
-      # tests run against an arm64 kernel ABI and libc — not a cross-compile that
-      # is only checked for errors.
-      - name: Register the arm64 emulator
-        if: matrix.goos == 'linux'
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
-
-      - name: Execute linux/arm64 under QEMU
-        if: matrix.goos == 'linux'
-        run: |
-          docker run --rm --platform linux/arm64 \
-            -v "$PWD/native/prowl:/src" -w /src \
-            golang:1.27-bookworm \
-            bash -c '
-              set -e
-              go version
-              actual="$(go env GOOS)/$(go env GOARCH)"
-              echo "executing on $actual"
-              if [ "$actual" != "linux/arm64" ]; then
-                echo "::error::the container is $actual, not linux/arm64"; exit 1
-              fi
-              go build ./...
-              go vet ./...
-              go test -race -count=1 -timeout 10m ./...
-            '
-
-      # darwin/amd64: the Intel runner executes the suite directly.
-      - name: Execute darwin/amd64 natively
-        if: matrix.goos == 'darwin'
+      # The assertion below is what makes this job evidence: a runner that is
+      # not the architecture under test fails here instead of silently passing a
+      # suite it did not execute.
+      - name: Build, vet and run the suite natively
         run: |
           set -e
           actual="$(go env GOOS)/$(go env GOARCH)"
           echo "executing on $actual"
-          if [ "$actual" != "darwin/amd64" ]; then
-            echo "::error::this runner is $actual, not darwin/amd64"; exit 1
+          if [ "$actual" != "${{ matrix.goos }}/${{ matrix.goarch }}" ]; then
+            echo "::error::this runner is $actual, not ${{ matrix.goos }}/${{ matrix.goarch }}"
+            exit 1
           fi
+          go mod verify
           go build ./...
           go vet ./...
           go test -race -count=1 -timeout 10m ./...
