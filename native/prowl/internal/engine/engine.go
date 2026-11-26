@@ -19,6 +19,7 @@ import (
 
 	"roar.app/prowl/internal/control"
 	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/wire"
 )
 
@@ -128,6 +129,10 @@ type Config struct {
 	Logger       *slog.Logger
 	// CaptureDir is the directory the installer created for capture files.
 	CaptureDir string
+	// JournalPath is where the backend records the routes it installs, so
+	// `doctor --fix` can remove them after a crash. Empty disables the check,
+	// which is what a test that constructs an engine directly gets.
+	JournalPath string
 	// WatchdogInterval is how often the control channel is re-checked. Zero
 	// means 500 ms, which is fine-grained enough that a ten-second loss
 	// threshold is always observed as lost before it expires.
@@ -439,6 +444,20 @@ func (e *Engine) Doctor(ctx context.Context) (ipc.DoctorResult, *wire.Error) {
 		add("netmon", ipc.CheckOK, "The daemon watches for network changes and keeps interception aligned with them.", "")
 	}
 	add("state", ipc.CheckOK, fmt.Sprintf("The daemon is %s.", e.State()), "")
+	// A journal that outlived the run that wrote it is the one piece of state a
+	// crash leaves behind. Report it so the app's doctor view names the fix
+	// before anyone runs it.
+	if e.config.JournalPath != "" {
+		_, found, err := routes.LoadJournal(e.config.JournalPath)
+		switch {
+		case err != nil:
+			add("routes", ipc.CheckWarning, fmt.Sprintf("The route journal cannot be read: %v.", err), "Run `roar-prowl doctor --fix` to clear it.")
+		case found && e.State() == ipc.StateIdle:
+			add("routes", ipc.CheckWarning, "A previous run left its routes behind after a crash.", "Run `roar-prowl doctor --fix` (or doctor with fix from the app) to remove them.")
+		default:
+			add("routes", ipc.CheckOK, "The routing table holds no leftover state from a crashed run.", "")
+		}
+	}
 	ok := true
 	for _, check := range checks {
 		if check.Status == ipc.CheckFailed {
@@ -446,6 +465,45 @@ func (e *Engine) Doctor(ctx context.Context) (ipc.DoctorResult, *wire.Error) {
 		}
 	}
 	return ipc.DoctorResult{OK: ok, Checks: checks}, nil
+}
+
+// Repair removes the route state a crashed run left behind. It is the daemon's
+// half of `doctor --fix`: the app can ask for it over the control channel, and
+// the CLI can ask for the same repair in a process started for the purpose.
+//
+// It refuses while interception is running. The journal is live then, and the
+// routes it names are the ones the data plane depends on; removing them would be
+// a teardown behind the app's back, not a repair.
+func (e *Engine) Repair(ctx context.Context) ipc.DoctorCheck {
+	if e.config.JournalPath == "" {
+		return ipc.DoctorCheck{ID: "routes", Status: ipc.CheckOK, Message: "This build keeps no route journal."}
+	}
+	switch e.State() {
+	case ipc.StateRunning, ipc.StateDegraded, ipc.StateStarting:
+		return ipc.DoctorCheck{
+			ID:      "routes",
+			Status:  ipc.CheckWarning,
+			Message: "Interception is running, so its routes are live and were not touched.",
+			Fix:     "Stop interception, then run the repair again.",
+		}
+	}
+	report, err := routes.CleanJournal(ctx, routes.NewSystem(), e.config.JournalPath)
+	if err != nil {
+		return ipc.DoctorCheck{
+			ID:      "routes",
+			Status:  ipc.CheckFailed,
+			Message: fmt.Sprintf("The routes a crashed run left behind could not all be removed: %v.", err),
+			Fix:     "Run `roar-prowl doctor --fix` as an administrator; the journal is kept so a later run can finish.",
+		}
+	}
+	if !report.Found {
+		return ipc.DoctorCheck{ID: "routes", Status: ipc.CheckOK, Message: "The routing table holds no leftover state from a crashed run."}
+	}
+	return ipc.DoctorCheck{
+		ID:      "routes",
+		Status:  ipc.CheckOK,
+		Message: fmt.Sprintf("Removed %d route(s) and restored %d takeover(s) a crashed run left behind.", report.RemovedRoutes, report.RevertedTakeovers),
+	}
 }
 
 // hasProxy reports whether proxy mode is available in this build.

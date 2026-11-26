@@ -40,6 +40,10 @@ type Install struct {
 	PeerUIDs     []uint32
 	PeerGroups   []uint32
 	PeerAccounts []string
+	// PeerSignature is the control channel's executable-signature policy. A
+	// release install writes it into the service definition so the daemon verifies
+	// every connecting executable; an unsigned development install leaves it off.
+	PeerSignature control.SignaturePolicy
 	// TokenPath is the install token's location.
 	TokenPath string
 	// LogFile is where the daemon's stderr goes on platforms whose service
@@ -70,6 +74,18 @@ func (i Install) runArgs() []string {
 	for _, account := range i.PeerAccounts {
 		args = append(args, "--peer-account", account)
 	}
+	// The signature policy is part of what the service definition admits, so it is
+	// written here rather than left for a later doctor pass to discover. An empty
+	// policy writes nothing, which is what a development install produces.
+	if i.PeerSignature.Require {
+		args = append(args, "--require-peer-signature")
+		for _, thumbprint := range i.PeerSignature.Thumbprints {
+			args = append(args, "--peer-signer-thumbprint", thumbprint)
+		}
+		for _, team := range i.PeerSignature.TeamIDs {
+			args = append(args, "--peer-signer-team-id", team)
+		}
+	}
 	return args
 }
 
@@ -94,7 +110,10 @@ type installOptions struct {
 	peerUIDs     uint32List
 	peerGIDs     uint32List
 	peerAccounts stringList
-	start        bool
+	// peerSignature is the release signing gate: a release install names the
+	// identity that signed the app, and the daemon then verifies it.
+	peerSignature control.SignaturePolicy
+	start         bool
 }
 
 // uninstallOptions are the flags uninstall shares.
@@ -116,6 +135,9 @@ func installCommand(args []string, stdout, stderr io.Writer) int {
 	set.Var(&options.peerUIDs, "peer-uid", "a Unix uid the control endpoint admits (repeatable)")
 	set.Var(&options.peerGIDs, "peer-gid", "a Unix gid the control endpoint admits (repeatable)")
 	set.Var(&options.peerAccounts, "peer-account", "a Windows account the control endpoint admits (repeatable)")
+	set.BoolVar(&options.peerSignature.Require, "require-peer-signature", false, "make the daemon verify every connecting executable's code signature")
+	set.Var(&stringSliceFlag{values: &options.peerSignature.Thumbprints}, "peer-signer-thumbprint", "an allowed Windows signer certificate thumbprint (repeatable)")
+	set.Var(&stringSliceFlag{values: &options.peerSignature.TeamIDs}, "peer-signer-team-id", "an allowed macOS signing team identifier (repeatable)")
 	set.BoolVar(&options.start, "start", true, "start the service after installing it")
 	if err := parseFlags(set, args, stderr); err != nil {
 		if errors.Is(err, errHelp) {
@@ -221,15 +243,16 @@ func resolveInstall(options installOptions) (Install, error) {
 	}
 
 	install := Install{
-		Binary:       absolute,
-		StateDir:     stateDir,
-		CaptureDir:   captureDir,
-		Endpoint:     endpoint,
-		TokenPath:    control.TokenPath(stateDir),
-		PeerUIDs:     append([]uint32(nil), options.peerUIDs...),
-		PeerGroups:   append([]uint32(nil), options.peerGIDs...),
-		PeerAccounts: append([]string(nil), options.peerAccounts...),
-		Version:      version,
+		Binary:        absolute,
+		StateDir:      stateDir,
+		CaptureDir:    captureDir,
+		Endpoint:      endpoint,
+		TokenPath:     control.TokenPath(stateDir),
+		PeerUIDs:      append([]uint32(nil), options.peerUIDs...),
+		PeerGroups:    append([]uint32(nil), options.peerGIDs...),
+		PeerAccounts:  append([]string(nil), options.peerAccounts...),
+		PeerSignature: options.peerSignature,
+		Version:       version,
 	}
 	install.LogFile = logFileFor(stateDir)
 	if err := install.validate(); err != nil {
@@ -254,6 +277,9 @@ func (i Install) validate() error {
 	}
 	if len(i.PeerAccounts) == 0 && len(i.PeerUIDs) == 0 && len(i.PeerGroups) == 0 {
 		return errors.New("no account is allowed to use the control channel: pass --peer-uid, --peer-gid or --peer-account so the endpoint admits the app and nobody else")
+	}
+	if i.PeerSignature.Require && len(i.PeerSignature.Thumbprints) == 0 && len(i.PeerSignature.TeamIDs) == 0 {
+		return errors.New("--require-peer-signature needs at least one allowed identity: pass --peer-signer-thumbprint (Windows) or --peer-signer-team-id (macOS)")
 	}
 	if i.CaptureDir != "" && !within(i.CaptureDir, i.StateDir) {
 		return fmt.Errorf("the capture directory %s must be inside %s, so the service's write access is the state directory and nothing else", i.CaptureDir, i.StateDir)

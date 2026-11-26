@@ -15,6 +15,7 @@ import (
 
 	"roar.app/prowl/internal/control"
 	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/wire"
 )
 
@@ -34,10 +35,24 @@ type doctorReport struct {
 	StateDir string `json:"stateDir"`
 	Token    string `json:"tokenPath"`
 	// Daemon is what the running daemon said, or absent when nothing answered.
-	Daemon    *daemonReport      `json:"daemon,omitempty"`
-	Status    *ipc.StatusResult  `json:"status,omitempty"`
-	Checks    []ipc.DoctorCheck  `json:"checks"`
-	Connected bool               `json:"daemonConnected"`
+	Daemon *daemonReport     `json:"daemon,omitempty"`
+	Status *ipc.StatusResult `json:"status,omitempty"`
+	Checks []ipc.DoctorCheck `json:"checks"`
+	// Fix is the route recovery `--fix` ran, or absent when it was not asked for.
+	Fix       *fixReport `json:"fix,omitempty"`
+	Connected bool       `json:"daemonConnected"`
+}
+
+// fixReport is what a `--fix` run removed. It is separate from the checks so CI
+// can read the counts without parsing prose.
+type fixReport struct {
+	JournalPath       string   `json:"journalPath"`
+	StaleJournal      bool     `json:"staleJournal"`
+	RemovedRoutes     int      `json:"removedRoutes"`
+	RevertedTakeovers int      `json:"revertedTakeovers"`
+	RuleRemoved       bool     `json:"ruleRemoved"`
+	Failures          []string `json:"failures,omitempty"`
+	SkippedReason     string   `json:"skippedReason,omitempty"`
 }
 
 // daemonReport is the daemon's identity and its own health report.
@@ -48,10 +63,12 @@ type daemonReport struct {
 
 // doctorOptions are the flags `doctor` accepts.
 type doctorOptions struct {
-	stateDir string
-	endpoint string
+	stateDir  string
+	endpoint  string
 	tokenPath string
-	asJSON   bool
+	asJSON    bool
+	// fix asks doctor to remove the route state a crashed run left behind.
+	fix bool
 }
 
 // doctorCommand checks this machine and, when it is running, the daemon. It
@@ -65,6 +82,7 @@ func doctorCommand(args []string, stdout, stderr io.Writer) int {
 	set.StringVar(&options.endpoint, "endpoint", "", "the control endpoint (default: the platform's)")
 	set.StringVar(&options.tokenPath, "token-file", "", "the install token (default: <state-dir>/token)")
 	set.BoolVar(&options.asJSON, "json", false, "print the report as JSON")
+	set.BoolVar(&options.fix, "fix", false, "remove the routes a crashed daemon left behind (needs an administrator)")
 	if err := parseFlags(set, args, stderr); err != nil {
 		if errors.Is(err, errHelp) {
 			return exitOK
@@ -116,6 +134,13 @@ func doctorCommand(args []string, stdout, stderr io.Writer) int {
 		})
 	}
 	report.Checks = append(report.Checks, runRemoteChecks(context.Background(), endpoint, token, &report))
+	// `--fix` is deliberately local: the daemon that would have done the restore
+	// is the one that crashed, so the recovery runs in this process, against the
+	// journal the daemon wrote before it installed the routes.
+	if options.fix {
+		report.Fix = runRouteRepair(stateDir, report.Connected)
+		report.Checks = append(report.Checks, routeRepairCheck(*report.Fix))
+	}
 
 	report.OK = true
 	for _, check := range report.Checks {
@@ -137,6 +162,70 @@ func doctorCommand(args []string, stdout, stderr io.Writer) int {
 		return exitFailure
 	}
 	return exitOK
+}
+
+// journalName is the crash-recovery record the daemon writes beside its token.
+// doctor and the daemon must agree on it, so it is spelled once.
+const journalName = "routes.json"
+
+// runRouteRepair removes the routes a crashed run left behind, using the journal
+// the daemon wrote before it installed them. A daemon that is running owns its
+// routes and is never touched: repairing a live interception would tear it down
+// behind the app's back.
+func runRouteRepair(stateDir string, daemonConnected bool) *fixReport {
+	path := filepath.Join(stateDir, journalName)
+	if daemonConnected {
+		return &fixReport{JournalPath: path, SkippedReason: "the daemon is running, so its routes are live and are left alone"}
+	}
+	report, err := routes.CleanJournal(context.Background(), routes.NewSystem(), path)
+	result := &fixReport{
+		JournalPath:       path,
+		StaleJournal:      report.Found,
+		RemovedRoutes:     report.RemovedRoutes,
+		RevertedTakeovers: report.RevertedTakeovers,
+		RuleRemoved:       report.RuleRemoved,
+		Failures:          report.Failures,
+	}
+	if err != nil && len(report.Failures) == 0 {
+		// A journal that could not be read is a failure to report, not a silent
+		// "nothing to do".
+		result.Failures = []string{err.Error()}
+	}
+	return result
+}
+
+// routeRepairCheck renders a fix report as a doctor check. A successful repair
+// is an OK check; a skipped one is a warning, because the caller asked for a
+// repair that could not run.
+func routeRepairCheck(report fixReport) ipc.DoctorCheck {
+	switch {
+	case report.SkippedReason != "":
+		return ipc.DoctorCheck{
+			ID:      "routes",
+			Status:  ipc.CheckWarning,
+			Message: report.SkippedReason + ".",
+			Fix:     "Stop interception from the app first, then run `roar-prowl doctor --fix`.",
+		}
+	case len(report.Failures) > 0:
+		return ipc.DoctorCheck{
+			ID:      "routes",
+			Status:  ipc.CheckFailed,
+			Message: fmt.Sprintf("Recovered %d route(s) and %d takeover(s), but %d could not be removed: %s.", report.RemovedRoutes, report.RevertedTakeovers, len(report.Failures), strings.Join(report.Failures, "; ")),
+			Fix:     "Run this command as an administrator. The journal is kept so a later run can finish the job.",
+		}
+	case !report.StaleJournal:
+		return ipc.DoctorCheck{
+			ID:      "routes",
+			Status:  ipc.CheckOK,
+			Message: "The routing table holds no leftover state from a crashed daemon.",
+		}
+	default:
+		return ipc.DoctorCheck{
+			ID:      "routes",
+			Status:  ipc.CheckOK,
+			Message: fmt.Sprintf("Removed %d route(s) and restored %d takeover(s) a crashed daemon left behind.", report.RemovedRoutes, report.RevertedTakeovers),
+		}
+	}
 }
 
 // checkStateDir verifies the directory the daemon keeps its token and captures

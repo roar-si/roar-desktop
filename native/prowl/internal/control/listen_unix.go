@@ -172,7 +172,13 @@ func (l *unixListener) Peer(conn net.Conn) (Peer, error) {
 	if !l.policy.permits(peer) {
 		return peer, fmt.Errorf("%w: uid %d gid %d", ErrPeerRejected, peer.UID, peer.GID)
 	}
-	return peer, nil
+	// Resolving the executable is measurable work, so it happens only when a
+	// signature policy will use it. Linux and macOS name the peer's pid; a
+	// platform that does not leaves the path empty and a required policy refuses.
+	if peerSignatureCheckNeeded(l.policy.Signature) && peer.Executable == "" {
+		peer.Executable = executableForPID(peer.PID)
+	}
+	return enforceSignature(l.policy.Signature, peer)
 }
 
 // permits reports whether a peer is inside the endpoint's policy. Root is

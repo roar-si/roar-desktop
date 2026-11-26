@@ -597,6 +597,13 @@ type DoctorResult struct {
 	Checks []DoctorCheck `json:"checks"`
 }
 
+// DoctorParams asks for a health report. Fix asks the daemon to remove the
+// route state a crashed run left behind; it is refused while interception is
+// running, whose routes are live and not leftovers.
+type DoctorParams struct {
+	Fix bool `json:"fix"`
+}
+
 // Doctor check statuses.
 const (
 	CheckOK      = "ok"

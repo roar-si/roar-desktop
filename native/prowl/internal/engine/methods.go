@@ -105,8 +105,25 @@ func (e *Engine) handleStop(ctx context.Context, _ json.RawMessage) (any, *wire.
 	return e.Stop(ctx)
 }
 
-func (e *Engine) handleDoctor(ctx context.Context, _ json.RawMessage) (any, *wire.Error) {
-	return e.Doctor(ctx)
+func (e *Engine) handleDoctor(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.DoctorParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The doctor parameters are not valid.")
+		}
+	}
+	result, refusal := e.Doctor(ctx)
+	if refusal != nil {
+		return nil, refusal
+	}
+	if request.Fix {
+		check := e.Repair(ctx)
+		result.Checks = append(result.Checks, check)
+		if check.Status == ipc.CheckFailed {
+			result.OK = false
+		}
+	}
+	return result, nil
 }
 
 func (e *Engine) handleTrust(ctx context.Context, params json.RawMessage) (any, *wire.Error) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 
 	"roar.app/prowl/internal/backend"
@@ -22,6 +23,29 @@ import (
 	"roar.app/prowl/internal/tun"
 )
 
+// stringSliceFlag collects one repeatable identity into a []string. The
+// installer's peer list and the signature policy's allowed signers are both
+// repeatable flags, and this keeps them parsing the same way.
+type stringSliceFlag struct {
+	values *[]string
+}
+
+func (f *stringSliceFlag) String() string {
+	if f == nil || f.values == nil {
+		return ""
+	}
+	return strings.Join(*f.values, ",")
+}
+
+func (f *stringSliceFlag) Set(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return errors.New("an empty identity allows nothing")
+	}
+	*f.values = append(*f.values, trimmed)
+	return nil
+}
+
 // runConfig is everything `run` resolved from flags and the host.
 type runConfig struct {
 	StateDir     string
@@ -31,8 +55,15 @@ type runConfig struct {
 	PeerUIDs     []uint32
 	PeerGIDs     []uint32
 	PeerAccounts []string
-	LogLevel     string
-	LogFormat    string
+	// PeerSignature is the control channel's executable-signature policy: the
+	// daemon verifies that the process connecting to it is signed by the same
+	// identity. It is empty in a development build, where nothing is signed.
+	PeerSignature control.SignaturePolicy
+	LogLevel      string
+	LogFormat     string
+	// JournalPath is where the installed route set is recorded so a crash can be
+	// recovered by `doctor --fix`.
+	JournalPath string
 }
 
 // endpoint is the control endpoint this configuration describes.
@@ -43,6 +74,7 @@ func (c runConfig) endpoint() control.Endpoint {
 			AllowedUIDs:     append([]uint32(nil), c.PeerUIDs...),
 			AllowedGIDs:     append([]uint32(nil), c.PeerGIDs...),
 			AllowedAccounts: append([]string(nil), c.PeerAccounts...),
+			Signature:       c.PeerSignature,
 		},
 	}
 }
@@ -72,6 +104,9 @@ func runFlagSet(config *runConfig, peerUIDs *uint32List, peerGIDs *uint32List, p
 	set.Var(peerUIDs, "peer-uid", "a Unix uid the endpoint admits (repeatable)")
 	set.Var(peerGIDs, "peer-gid", "a Unix gid the endpoint admits (repeatable)")
 	set.Var(peerAccounts, "peer-account", "a Windows account the endpoint admits (repeatable)")
+	set.BoolVar(&config.PeerSignature.Require, "require-peer-signature", false, "refuse a control connection whose executable is not signed by an allowed identity")
+	set.Var(&stringSliceFlag{values: &config.PeerSignature.Thumbprints}, "peer-signer-thumbprint", "an allowed Windows signer certificate thumbprint (repeatable)")
+	set.Var(&stringSliceFlag{values: &config.PeerSignature.TeamIDs}, "peer-signer-team-id", "an allowed macOS signing team identifier (repeatable)")
 	set.StringVar(&config.LogLevel, "log-level", "info", "debug, info, warn or error")
 	set.StringVar(&config.LogFormat, "log-format", "text", "text or json")
 	return set
@@ -104,6 +139,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	if config.CaptureDir == "" {
 		config.CaptureDir = filepath.Join(config.StateDir, "captures")
 	}
+	if config.JournalPath == "" {
+		config.JournalPath = filepath.Join(config.StateDir, journalName)
+	}
 	if err := config.validate(); err != nil {
 		fmt.Fprintf(stderr, "roar-prowl run: %v\n", err)
 		return exitUsage
@@ -133,6 +171,12 @@ func (c runConfig) validate() error {
 	if len(c.PeerUIDs) == 0 && len(c.PeerGIDs) == 0 && len(c.PeerAccounts) == 0 {
 		return errors.New("no account is allowed to use the control channel: pass --peer-uid, --peer-gid or --peer-account (install writes these into the service)")
 	}
+	// A required signature policy with no allowed identity would admit nothing,
+	// which is a configuration mistake rather than a secure default: refuse it so
+	// an operator sees the missing flag instead of a daemon nothing can reach.
+	if c.PeerSignature.Require && len(c.PeerSignature.Thumbprints) == 0 && len(c.PeerSignature.TeamIDs) == 0 {
+		return errors.New("--require-peer-signature needs at least one allowed identity: pass --peer-signer-thumbprint (Windows) or --peer-signer-team-id (macOS)")
+	}
 	if err := os.MkdirAll(c.StateDir, 0o750); err != nil {
 		return fmt.Errorf("creating %s: %w", c.StateDir, err)
 	}
@@ -158,7 +202,7 @@ func serveInForeground(config runConfig, logger *slog.Logger) int {
 // backend's flow events and the engine's state events share one destination.
 func serve(ctx context.Context, config runConfig, logger *slog.Logger, ready func()) error {
 	sink := &eventSink{}
-	return serveWithBuild(ctx, config, logger, ready, sink, thisBuild(sink))
+	return serveWithBuild(ctx, config, logger, ready, sink, thisBuild(sink, config.JournalPath))
 }
 
 // serveWithBuild runs the daemon over an explicit build. The seam exists so
@@ -200,6 +244,7 @@ func serveWithBuild(ctx context.Context, config runConfig, logger *slog.Logger, 
 		StartedAt:    startTime,
 		Logger:       logger,
 		CaptureDir:   config.CaptureDir,
+		JournalPath:  config.JournalPath,
 	}
 
 	// The network monitor watches the machine for the changes interception
@@ -325,12 +370,13 @@ type daemonBuild struct {
 // warm exactly while interception is on. The network monitor is constructed
 // where the engine is, because it needs the engine for its fail-open
 // teardown; the capabilities here say this build watches and attributes.
-func thisBuild(emit backend.Emitter) daemonBuild {
+func thisBuild(emit backend.Emitter, journalPath string) daemonBuild {
 	processes := procattr.New(procattr.Config{})
 	backendInstance := backend.New(backend.Config{
-		Tunnel:    tun.Config{},
-		Emitter:   emit,
-		Processes: processes,
+		Tunnel:      tun.Config{},
+		Emitter:     emit,
+		Processes:   processes,
+		JournalPath: journalPath,
 	})
 	return daemonBuild{
 		components: engine.Components{

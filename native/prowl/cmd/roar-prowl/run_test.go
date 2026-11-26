@@ -44,7 +44,7 @@ const (
 func startServe(t *testing.T) *serveFixture {
 	t.Helper()
 	sink := &eventSink{}
-	return startServeWithBuild(t, sink, thisBuild(sink))
+	return startServeWithBuild(t, sink, thisBuild(sink, filepath.Join(t.TempDir(), "routes.json")))
 }
 
 // startServeWithBuild runs the daemon over an explicit build, so a test can

@@ -6,6 +6,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +16,7 @@ import (
 
 	"roar.app/prowl/internal/control"
 	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/wire"
 )
 
@@ -555,6 +559,92 @@ func TestDoctorIsHealthyWhenEverythingIsPresent(t *testing.T) {
 		}
 		t.Fatal("doctor reported a problem with every component present")
 	}
+}
+
+// TestDoctorReportsAStaleJournalAndRepairClearsIt is the crash-recovery path at
+// the engine: an idle daemon that finds a journal on disk reports it, and Repair
+// removes the routes the crashed run left and clears the record.
+func TestDoctorReportsAStaleJournalAndRepairClearsIt(t *testing.T) {
+	journalPath := filepath.Join(t.TempDir(), "routes.json")
+	// The journal names a route through a real interface, so the recovery's Delete
+	// reaches the platform. On an unprivileged machine the delete fails and the
+	// report says so; either way the engine reports the stale journal first.
+	added := routes.Entry{Destination: netip.MustParsePrefix("198.51.100.0/24"), Interface: firstInterface(t)}
+	if err := routes.WriteJournal(journalPath, routes.Journal{Added: []routes.Entry{added}}); err != nil {
+		t.Fatalf("writing the journal: %v", err)
+	}
+	config := testConfig(ipc.CapTun)
+	config.JournalPath = journalPath
+	engine := New(config, Components{Backend: &fakeBackend{}}, control.NewLiveness(time.Second, time.Second), &emitted{})
+
+	result, _ := engine.Doctor(context.Background())
+	if status := checkStatus(result.Checks, "routes"); status != ipc.CheckWarning {
+		t.Fatalf("doctor did not warn about a stale journal: %q (%+v)", status, result.Checks)
+	}
+
+	check := engine.Repair(context.Background())
+	if check.Status == ipc.CheckFailed && len(check.Fix) == 0 {
+		t.Fatalf("a failed repair carried no fix: %+v", check)
+	}
+	if check.Status == ipc.CheckOK {
+		if _, found, _ := routes.LoadJournal(journalPath); found {
+			t.Fatal("a successful repair left the journal behind")
+		}
+	}
+}
+
+// TestRepairSkipsWhileInterceptionRuns proves the guard at the engine: a running
+// daemon's journal is live, and a repair must not touch it.
+func TestRepairSkipsWhileInterceptionRuns(t *testing.T) {
+	journalPath := filepath.Join(t.TempDir(), "routes.json")
+	if err := routes.WriteJournal(journalPath, routes.Journal{Added: []routes.Entry{{Destination: netip.MustParsePrefix("198.51.100.0/24"), Interface: firstInterface(t)}}}); err != nil {
+		t.Fatal(err)
+	}
+	config := testConfig(ipc.CapTun)
+	config.JournalPath = journalPath
+	engine := New(config, Components{Backend: &fakeBackend{}}, control.NewLiveness(time.Second, time.Second), &emitted{})
+	if _, rpcErr := engine.Start(context.Background(), ipc.StartParams{Transparent: true}); rpcErr != nil {
+		t.Fatalf("starting: %v", rpcErr)
+	}
+	check := engine.Repair(context.Background())
+	if check.Status != ipc.CheckWarning || !strings.Contains(check.Message, "running") {
+		t.Fatalf("a repair of a running daemon did not skip: %+v", check)
+	}
+	if _, found, _ := routes.LoadJournal(journalPath); !found {
+		t.Fatal("a repair of a running daemon removed its live journal")
+	}
+}
+
+// TestRepairWithNoJournalIsClean is the ordinary case: nothing to recover.
+func TestRepairWithNoJournalIsClean(t *testing.T) {
+	config := testConfig(ipc.CapTun)
+	config.JournalPath = filepath.Join(t.TempDir(), "routes.json")
+	engine := New(config, Components{Backend: &fakeBackend{}}, control.NewLiveness(time.Second, time.Second), &emitted{})
+	check := engine.Repair(context.Background())
+	if check.Status != ipc.CheckOK {
+		t.Fatalf("a repair with nothing to do reported %q: %+v", check.Status, check)
+	}
+}
+
+// checkStatus finds one check's status, or "" when it is absent.
+func checkStatus(checks []ipc.DoctorCheck, id string) string {
+	for _, check := range checks {
+		if check.ID == id {
+			return check.Status
+		}
+	}
+	return ""
+}
+
+// firstInterface names an interface the machine has, so a recovery's Delete
+// reaches the platform's real code path.
+func firstInterface(t *testing.T) string {
+	t.Helper()
+	interfaces, err := net.Interfaces()
+	if err != nil || len(interfaces) == 0 {
+		t.Skip("this machine has no network interfaces")
+	}
+	return interfaces[0].Name
 }
 
 /* ───────────── Helpers ───────────── */

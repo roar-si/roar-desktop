@@ -53,14 +53,15 @@ func Listen(endpoint Endpoint) (Listener, error) {
 		}
 		return nil, fmt.Errorf("control: opening %s: %w", endpoint.Path, err)
 	}
-	return &pipeListener{inner: inner, path: endpoint.Path}, nil
+	return &pipeListener{inner: inner, path: endpoint.Path, policy: endpoint.Peers}, nil
 }
 
 // pipeListener wraps go-winio's listener and reads peer identity from the
 // accepted pipe handle.
 type pipeListener struct {
-	inner net.Listener
-	path  string
+	inner  net.Listener
+	path   string
+	policy PeerPolicy
 
 	// Close runs its work once, so the Listener contract holds here too: the
 	// server and the daemon's teardown both close, and a repeated close must
@@ -96,7 +97,10 @@ func (l *pipeListener) Peer(conn net.Conn) (Peer, error) {
 	peer := Peer{PID: pid}
 	peer.Executable, _ = processImage(pid)
 	peer.User, _ = processUser(pid)
-	return peer, nil
+	// The pipe's ACL decided that this account may connect; the signature policy
+	// decides that the process is one of our signed binaries rather than any
+	// program the account happens to run.
+	return enforceSignature(l.policy.Signature, peer)
 }
 
 // pipeDescriptor builds the SDDL the pipe is created with: SYSTEM and

@@ -123,6 +123,10 @@ type Options struct {
 	// Metric is the metric the tunnel routes are installed with. Zero means
 	// DefaultTunnelMetric.
 	Metric int
+	// JournalPath is where the installed route set is recorded so a crashed run
+	// can be cleaned up by `doctor --fix`. Empty means no journal is kept, which
+	// is what a test wants; the daemon always names one.
+	JournalPath string
 }
 
 // DefaultTunnelMetric is the metric the tunnel's own routes carry. It is low so
@@ -462,10 +466,11 @@ func sortEntries(entries []Entry) {
 type Manager struct {
 	system System
 
-	mu    sync.Mutex
-	added []Entry
-	held  []Change
-	plan  RouteSet
+	mu          sync.Mutex
+	added       []Entry
+	held        []Change
+	plan        RouteSet
+	journalPath string
 }
 
 // NewManager builds a manager over a platform routing table.
@@ -523,6 +528,21 @@ func (m *Manager) Apply(ctx context.Context, options Options) (RouteSet, error) 
 		}
 		installed = append(installed, entry)
 	}
+	// Record what was installed before reporting success. A start that cannot
+	// leave a recoverable record is rolled back like any other failed start: the
+	// alternative is routes that outlive a crash with nothing on disk naming
+	// them, which is the state `doctor --fix` exists to avoid.
+	if options.JournalPath != "" {
+		journal := Journal{Version: journalVersion, Tunnel: options.Tunnel, Added: installed, Held: held}
+		if err := WriteJournal(options.JournalPath, journal); err != nil {
+			failures := m.rollback(ctx, installed, held)
+			if len(failures) > 0 {
+				return RouteSet{}, fmt.Errorf("routes: recording the route set: %w (and the rollback also failed: %w)", err, errors.Join(failures...))
+			}
+			return RouteSet{}, fmt.Errorf("routes: recording the route set: %w", err)
+		}
+		m.journalPath = options.JournalPath
+	}
 	m.added = installed
 	m.held = held
 	m.plan = plan
@@ -543,6 +563,15 @@ func (m *Manager) Restore(ctx context.Context) error {
 	m.plan = RouteSet{}
 	if len(failures) > 0 {
 		return fmt.Errorf("routes: restoring the routing table: %w", errors.Join(failures...))
+	}
+	// A clean restore means there is nothing left to recover, so the journal
+	// goes. Keeping it would make `doctor --fix` act on routes that are already
+	// gone; removing it after the routes are gone is the correct order, because a
+	// crash between the two is harmless (the recovery tolerates missing routes).
+	if m.journalPath != "" {
+		path := m.journalPath
+		m.journalPath = ""
+		return RemoveJournal(path)
 	}
 	return nil
 }

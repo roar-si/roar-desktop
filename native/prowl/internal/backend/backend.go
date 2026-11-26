@@ -116,6 +116,10 @@ type Config struct {
 	Processes ProcessAttributor
 	// Emitter receives flow events.
 	Emitter Emitter
+	// JournalPath is where the installed route set is recorded so a crash can be
+	// recovered by `doctor --fix`. Empty disables the record, which is what a
+	// test wants; the daemon always names the file in its state directory.
+	JournalPath string
 }
 
 // Backend is the daemon's data plane. It is constructed once and driven by the
@@ -240,7 +244,7 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 	}
 
 	manager := routes.NewManager(system)
-	plan, err := manager.Apply(ctx, routes.Options{Tunnel: device.Name(), CaptureLan: params.CaptureLan})
+	plan, err := manager.Apply(ctx, routes.Options{Tunnel: device.Name(), CaptureLan: params.CaptureLan, JournalPath: b.config.JournalPath})
 	if err != nil {
 		_ = device.Close()
 		return engine.BackendStatus{}, engine.Refuse(wire.ErrRouteConflict, "%s", err)
@@ -441,7 +445,7 @@ func (b *Backend) reinstall(ctx context.Context, state liveState) error {
 	if err := state.routeManager.Restore(ctx); err != nil {
 		return fmt.Errorf("backend: removing the old route set: %w", err)
 	}
-	plan, err := state.routeManager.Apply(ctx, routes.Options{Tunnel: state.interfaceName, CaptureLan: state.captureLan})
+	plan, err := state.routeManager.Apply(ctx, routes.Options{Tunnel: state.interfaceName, CaptureLan: state.captureLan, JournalPath: b.config.JournalPath})
 	if err != nil {
 		return fmt.Errorf("backend: installing the route set again: %w", err)
 	}
