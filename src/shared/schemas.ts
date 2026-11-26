@@ -120,7 +120,13 @@ export const usageSchema = z.object({
 })
 export type Usage = z.infer<typeof usageSchema>
 
-export const finishReasonSchema = z.enum(['stop', 'length', 'refusal', 'content_filter', 'aborted', 'other'])
+/**
+ * `interrupted`: the app stopped or closed before the reply finished, so the
+ * stored text is everything the model had produced up to that point. It is
+ * distinct from `aborted` (the user stopped the run on purpose) because the
+ * reader needs to know the turn was cut short, not ended by them.
+ */
+export const finishReasonSchema = z.enum(['stop', 'length', 'refusal', 'content_filter', 'aborted', 'interrupted', 'other'])
 export type FinishReason = z.infer<typeof finishReasonSchema>
 
 /* ───────────── Verification evidence ───────────── */

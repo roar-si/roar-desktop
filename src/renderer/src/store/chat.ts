@@ -49,6 +49,10 @@ interface ActiveStream {
   firstTokenAt: number | null
   text: string
   reasoning: string
+  /** Writes the turn's progress to disk periodically, while the app is running. */
+  saveTimer: number | null
+  /** The turn changed since its last save. */
+  dirty: boolean
 }
 
 /** A destructive command waiting for the user, and the reply that asked. */
@@ -91,6 +95,8 @@ interface ChatStore {
   newChat(): void
   /** Shows the draft as it is, without starting it over. */
   focusDraft(): void
+  /** Writes every reply still streaming to disk, for when the window goes away. */
+  flushProgress(): void
   /** Sends into `target` (a session, or null for the draft), whichever session is focused. */
   send(text: string, attachments: Attachment[], target: string | null): Promise<boolean>
   /** Records the reader's decision on one file of a reply's review, and saves it with the session. */
@@ -114,6 +120,12 @@ interface ChatStore {
 
 const streams = new Map<string, ActiveStream>()
 let flushHandle: number | null = null
+/**
+ * How often a reply being generated is written to disk. A crash, a power loss
+ * or a forced quit then keeps everything the model had produced up to the last
+ * save instead of losing the whole turn.
+ */
+const STREAM_SAVE_INTERVAL_MS = 1_500
 
 function defaultDraft(): ChatConfig {
   const { settings, providers } = useApp.getState()
@@ -262,6 +274,7 @@ export const useChat = create<ChatStore>((set, get) => {
       const { text, reasoning } = stream
       stream.text = ''
       stream.reasoning = ''
+      stream.dirty = true
       patchMessage(stream.conversationId, stream.messageId, (message) => ({
         ...message,
         content: message.content + text,
@@ -269,6 +282,47 @@ export const useChat = create<ChatStore>((set, get) => {
       }))
     }
   }
+
+  /**
+   * Saves a reply that is still streaming, at most every STREAM_SAVE_INTERVAL_MS.
+   * Each save carries the message in its `streaming` state, which is what makes
+   * the main process settle it as interrupted rather than lost if the app closes
+   * without the turn ever finishing. The reply's content, reasoning, tool calls
+   * and results all travel with the conversation, so nothing it had produced is
+   * dropped.
+   */
+  const saveProgress = (stream: ActiveStream): void => {
+    if (stream.saveTimer !== null) return
+    stream.saveTimer = window.setTimeout(() => {
+      stream.saveTimer = null
+      if (streams.get(stream.requestId) !== stream || !stream.dirty) return
+      stream.dirty = false
+      void persist(stream.conversationId)
+    }, STREAM_SAVE_INTERVAL_MS)
+  }
+
+  const stopProgress = (stream: ActiveStream): void => {
+    if (stream.saveTimer === null) return
+    window.clearTimeout(stream.saveTimer)
+    stream.saveTimer = null
+  }
+
+  /**
+   * Writes every reply still streaming to disk right now. Used when the window
+   * is going away (a quit, a reload), so the last moments of a turn are not
+   * lost to the interval, and on `pagehide` even when the app is being torn down
+   * without a clean shutdown. The messages keep their `streaming` status; the
+   * main process settles them as interrupted on the next load.
+   */
+  const flushProgress = (): void => {
+    for (const stream of streams.values()) {
+      stopProgress(stream)
+      if (!stream.dirty) continue
+      stream.dirty = false
+      void persist(stream.conversationId)
+    }
+  }
+
   const scheduleFlush = (): void => {
     flushHandle ??= window.requestAnimationFrame(flushStreams)
   }
@@ -287,6 +341,7 @@ export const useChat = create<ChatStore>((set, get) => {
   const finishStream = (stream: ActiveStream, patch: (message: Message) => Message): void => {
     if (flushHandle !== null) window.cancelAnimationFrame(flushHandle)
     flushStreams()
+    stopProgress(stream)
     streams.delete(stream.requestId)
     setVerifying(stream.conversationId, null)
     // A stop or failure must not leave an approval dialog for this stream's
@@ -316,12 +371,16 @@ export const useChat = create<ChatStore>((set, get) => {
       case 'text':
         stream.firstTokenAt ??= Date.now()
         stream.text += event.delta
+        stream.dirty = true
         scheduleFlush()
+        saveProgress(stream)
         break
       case 'reasoning':
         stream.firstTokenAt ??= Date.now()
         stream.reasoning += event.delta
+        stream.dirty = true
         scheduleFlush()
+        saveProgress(stream)
         break
       case 'usage':
         patchMessage(stream.conversationId, stream.messageId, (message) => ({
@@ -333,6 +392,7 @@ export const useChat = create<ChatStore>((set, get) => {
         // The text streamed so far belongs to this step; the next step starts empty.
         if (flushHandle !== null) window.cancelAnimationFrame(flushHandle)
         flushStreams()
+        stream.dirty = true
         patchMessage(stream.conversationId, stream.messageId, (message) => ({
           ...message,
           content: '',
@@ -347,8 +407,10 @@ export const useChat = create<ChatStore>((set, get) => {
             }
           ]
         }))
+        saveProgress(stream)
         break
       case 'tool_result':
+        stream.dirty = true
         patchMessage(stream.conversationId, stream.messageId, (message) => ({
           ...message,
           rounds: message.rounds?.map((round) => ({
@@ -368,12 +430,16 @@ export const useChat = create<ChatStore>((set, get) => {
             )
           }))
         }))
+        // A long tool call is the most likely moment to crash or be closed, and
+        // its result is the part a later turn would most need.
+        saveProgress(stream)
         break
       case 'gate':
         // The model ended its turn with work that was not established: that turn
         // and Roar's message back to it form a round, and the next step starts empty.
         if (flushHandle !== null) window.cancelAnimationFrame(flushHandle)
         flushStreams()
+        stream.dirty = true
         patchMessage(stream.conversationId, stream.messageId, (message) => ({
           ...message,
           content: '',
@@ -389,6 +455,7 @@ export const useChat = create<ChatStore>((set, get) => {
             }
           ]
         }))
+        saveProgress(stream)
         break
       case 'verify_status':
         setVerifying(stream.conversationId, event.text)
@@ -687,7 +754,9 @@ export const useChat = create<ChatStore>((set, get) => {
       startedAt: Date.now(),
       firstTokenAt: null,
       text: '',
-      reasoning: ''
+      reasoning: '',
+      saveTimer: null,
+      dirty: false
     })
     set((state) => ({ streaming: { ...state.streaming, [conversationId]: requestId } }))
     void persist(conversationId)
@@ -735,6 +804,10 @@ export const useChat = create<ChatStore>((set, get) => {
     async init() {
       api.chat.onEvent(handleEvent)
       set({ metas: await api.conversations.list(), draft: defaultDraft() })
+    },
+
+    flushProgress() {
+      flushProgress()
     },
 
     async refreshList() {
@@ -918,7 +991,18 @@ export const useChat = create<ChatStore>((set, get) => {
 
     stop(conversationId) {
       const requestId = get().streaming[conversationId]
-      if (requestId) void api.chat.stop(requestId).catch((error) => logError('chat.stop', error))
+      if (!requestId) return
+      // What the reply has produced up to the stop is saved even if the run's
+      // own `done` never arrives (the app may close right after).
+      const stream = streams.get(requestId)
+      if (stream) {
+        if (flushHandle !== null) window.cancelAnimationFrame(flushHandle)
+        flushStreams()
+        stopProgress(stream)
+        stream.dirty = false
+        void persist(conversationId)
+      }
+      void api.chat.stop(requestId).catch((error) => logError('chat.stop', error))
     },
 
     approve(approvalId, approved) {

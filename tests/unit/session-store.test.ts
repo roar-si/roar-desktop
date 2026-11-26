@@ -500,6 +500,74 @@ describe('automatic context in the chat store', () => {
     await until(() => useChat.getState().streaming.c3 === undefined)
     expect(useChat.getState().structure).toBe(afterSend)
   }, 20_000)
+
+  it('writes a streaming reply to disk as it arrives, so a crash keeps its progress', async () => {
+    saved = [foldedConversation('c2')]
+    await useChat.getState().open('c2')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(await useChat.getState().send('a long job', [], useChat.getState().activeId)).toBe(true)
+    const request = started.at(-1)!
+
+    const leafNow = (): Message | undefined => {
+      const conversation = useChat.getState().conversations.c2!
+      return conversation.messages[conversation.leafId!]
+    }
+    const storedLeaf = (): Message | undefined => {
+      const conversation = saved.find((item) => item.id === 'c2')
+      return conversation ? conversation.messages[conversation.leafId!] : undefined
+    }
+
+    // Text arriving is saved mid-stream, with the reply still marked streaming.
+    emit!({ requestId: request.requestId, type: 'text', delta: 'Working on it.' })
+    await until(() => storedLeaf()?.content === 'Working on it.')
+    expect(storedLeaf()?.status).toBe('streaming')
+
+    // A tool call and its result are saved too, before the turn ends.
+    emit!({ requestId: request.requestId, type: 'round', calls: [{ id: 't1', name: 'grep', input: { pattern: 'x' } }] })
+    emit!({ requestId: request.requestId, type: 'tool_result', id: 't1', output: 'found it', isError: false })
+    await until(() => storedLeaf()?.rounds?.[0]?.calls[0]?.output === 'found it')
+    expect(storedLeaf()?.rounds?.[0]?.text).toBe('Working on it.')
+
+    // The live reply and the saved copy agree, so whatever was on screen is on disk.
+    expect(storedLeaf()?.content).toBe(leafNow()?.content)
+    expect(storedLeaf()?.rounds).toEqual(leafNow()?.rounds)
+
+    // Once the app closes mid-turn, the main process reads that copy as interrupted.
+    emit!({ requestId: request.requestId, type: 'done', finishReason: 'stop' })
+    await until(() => useChat.getState().streaming.c2 === undefined)
+  }, 20_000)
+
+  it('carries an interrupted reply into the next turn, so the agent knows what it already did', async () => {
+    // A reply that was cut off by a crash: the main process kept its text and
+    // marked it interrupted. Asking about its last command must reach the model
+    // with that command in the history.
+    const conversation = foldedConversation('c12')
+    const interrupted: Message = {
+      id: 'a2',
+      parentId: 'm9',
+      role: 'assistant',
+      content: 'I ran the build and it failed. Let me look at the process that crashed.',
+      createdAt: 90,
+      status: 'complete',
+      finishReason: 'interrupted',
+      rounds: [
+        {
+          text: '',
+          calls: [{ id: 'k1', name: 'run_command', input: { command: 'npm run build' }, output: 'Segmentation fault', isError: true }]
+        }
+      ]
+    }
+    conversation.messages.a2 = interrupted
+    conversation.leafId = 'a2'
+    saved = [conversation]
+
+    await useChat.getState().open('c12')
+    expect(await useChat.getState().send('Do not run that command again.', [], useChat.getState().activeId)).toBe(true)
+    const request = started.at(-1)!
+    const replayed = request.messages.find((item) => item.id === 'a2')
+    expect(replayed?.content).toContain('Let me look at the process that crashed')
+    expect(replayed?.rounds?.[0]?.calls[0]).toMatchObject({ id: 'k1', output: 'Segmentation fault' })
+  }, 20_000)
 })
 
 describe('agent state in the chat store', () => {

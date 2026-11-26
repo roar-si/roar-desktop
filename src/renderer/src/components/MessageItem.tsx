@@ -349,6 +349,22 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
       {message.status === 'complete' && message.finishReason === 'aborted' ? (
         <p className="mt-2 text-secondary text-subtle italic">Stopped</p>
       ) : null}
+      {message.status === 'complete' && message.finishReason === 'interrupted' ? (
+        <Notice tone="warn">
+          <CircleExclamationPoint className="mt-0.5 size-4 shrink-0 text-warning" />
+          <div className="min-w-0 flex-1">
+            <p className="selectable break-words">
+              The app closed before this reply finished. Everything it had produced up to that point is kept above, and the next message
+              carries it as context.
+            </p>
+            {isLast ? (
+              <Button size="sm" className="mt-2" disabled={busy} onClick={() => void send('Continue exactly where you left off.', [], conversationId)}>
+                Continue
+              </Button>
+            ) : null}
+          </div>
+        </Notice>
+      ) : null}
 
       {!streaming ? (
         <div className="mt-1.5 flex items-center justify-between gap-2">

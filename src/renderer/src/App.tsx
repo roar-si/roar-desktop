@@ -160,7 +160,13 @@ function useShortcuts(): void {
     }
     window.addEventListener('keydown', onKey)
     // A change made just before the window closes is written straight away.
-    window.addEventListener('pagehide', flushLayout)
+    // A reply still streaming is saved too, so a quit or a reload keeps the
+    // last of its progress instead of losing it to the save interval.
+    const flushBeforeClose = (): void => {
+      flushLayout()
+      useChat.getState().flushProgress()
+    }
+    window.addEventListener('pagehide', flushBeforeClose)
     // Keys pressed while a browser page has the keyboard: the app's own chords and the browser's.
     onBrowserKey((key) => {
       if (key.startsWith('app:')) {
@@ -188,7 +194,7 @@ function useShortcuts(): void {
     })
     return () => {
       window.removeEventListener('keydown', onKey)
-      window.removeEventListener('pagehide', flushLayout)
+      window.removeEventListener('pagehide', flushBeforeClose)
       unsubscribe()
     }
   }, [])

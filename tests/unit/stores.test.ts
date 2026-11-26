@@ -324,7 +324,57 @@ describe('ConversationStore', () => {
     await reloaded.load()
     const message = reloaded.get('c1')?.messages.a1
     expect(message?.status).toBe('complete')
-    expect(message?.finishReason).toBe('aborted')
+    expect(message?.finishReason).toBe('interrupted')
+    // What it had produced is still there: the reply is cut short, not discarded.
+    expect(message?.content).toBe('Partial answ')
+  })
+
+  it('keeps a reply\'s tool work when the app closes before the turn ends, and settles the call that never finished', async () => {
+    const attachments = new AttachmentStore(join(dir, 'attachments'))
+    const store = new ConversationStore(join(dir, 'conversations'), attachments, silent)
+    await store.load()
+    const interrupted = conversation('c10')
+    interrupted.agent = true
+    interrupted.messages.a1 = {
+      ...interrupted.messages.a1!,
+      content: '',
+      rounds: [
+        {
+          text: 'Let me check the build.',
+          calls: [
+            { id: 'k1', name: 'read_file', input: { path: 'a' }, output: 'file body', isError: false },
+            { id: 'k2', name: 'run_command', input: { command: 'npm test' } }
+          ]
+        }
+      ]
+    }
+    await store.save(interrupted)
+    const reloaded = new ConversationStore(join(dir, 'conversations'), attachments, silent)
+    await reloaded.load()
+    const reply = reloaded.get('c10')?.messages.a1
+    expect(reply?.status).toBe('complete')
+    expect(reply?.finishReason).toBe('interrupted')
+    // The call that reported a result keeps it; the one cut off says so plainly.
+    expect(reply?.rounds?.[0]?.text).toBe('Let me check the build.')
+    expect(reply?.rounds?.[0]?.calls[0]).toMatchObject({ id: 'k1', output: 'file body', isError: false })
+    expect(reply?.rounds?.[0]?.calls[1]).toMatchObject({ id: 'k2', isError: true })
+    expect(reply?.rounds?.[0]?.calls[1]?.output).toContain('The app closed before this call finished')
+  })
+
+  it('turns a reply with no output at all into an error, not an empty complete one', async () => {
+    const attachments = new AttachmentStore(join(dir, 'attachments'))
+    const folder = join(dir, 'empty-conversations')
+    const store = new ConversationStore(folder, attachments, silent)
+    await store.load()
+    const empty = conversation('c11')
+    empty.messages.a1 = { ...empty.messages.a1!, content: '', reasoning: '', rounds: [] }
+    await store.save(empty)
+    const reloaded = new ConversationStore(folder, attachments, silent)
+    await reloaded.load()
+    const reply = reloaded.get('c11')?.messages.a1
+    expect(reply?.status).toBe('error')
+    expect(reply?.error).toBe('The app closed before this response arrived.')
+    expect(reloaded.list().find((item) => item.id === 'c11')?.failed).toBe(true)
   })
 
   it('counts undecided changes as waiting for review this run, and as expired once reloaded', async () => {

@@ -36,13 +36,32 @@ function attachmentIds(conversation: Conversation): string[] {
   return ids
 }
 
-/** A reply that was mid-stream when the app closed must not stay "streaming" forever. */
+/** What the model is told about a tool call that never reported a result. */
+const INTERRUPTED_CALL = 'The app closed before this call finished, so it has no result.'
+
+/**
+ * A reply that was mid-stream when the app closed must not stay "streaming"
+ * forever. Whatever it had produced — text, reasoning, tool calls and their
+ * results — is kept and marked `interrupted`, so the next turn has the context
+ * of what the agent already did and the reader can see where it stopped. Only a
+ * reply with nothing at all is turned into an error.
+ */
 function settleInterrupted(conversation: Conversation): Conversation {
   for (const message of Object.values(conversation.messages)) {
     if (message.status !== 'streaming') continue
-    if (message.content.length > 0) {
+    const kept = message.content.trim().length > 0 || (message.reasoning ?? '').trim().length > 0 || (message.rounds ?? []).length > 0
+    if (kept) {
       message.status = 'complete'
-      message.finishReason = 'aborted'
+      message.finishReason = 'interrupted'
+      // A tool call that never reported a result did not finish; say so rather
+      // than leaving it looking like it is still running.
+      for (const round of message.rounds ?? []) {
+        for (const call of round.calls) {
+          if (call.output !== undefined) continue
+          call.output = INTERRUPTED_CALL
+          call.isError = true
+        }
+      }
     } else {
       message.status = 'error'
       message.error = 'The app closed before this response arrived.'
