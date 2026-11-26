@@ -298,7 +298,7 @@ export const prowlFlowStartSchema = z.object({
       name: z.string().max(260),
       path: z.string().max(4_096).optional(),
       user: z.string().max(128).optional(),
-      source: z.enum(['ip-helper', 'etw', 'libproc', 'procfs', 'ebpf', 'unresolved']),
+      source: z.enum(['ip-helper', 'etw', 'libproc', 'procfs', 'lsof', 'ebpf', 'unresolved']),
       status: z.enum(['resolved', 'unresolved'])
     })
     .optional(),

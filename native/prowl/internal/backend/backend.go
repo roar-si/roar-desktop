@@ -74,6 +74,20 @@ type UpstreamDialer interface {
 	DialDatagram(ctx context.Context, destination netip.AddrPort) (net.Conn, error)
 }
 
+// ProcessAttributor names the process behind a flow's client endpoint. The
+// process-attribution resolver is the production implementation; nil disables
+// attribution entirely, and the flows are reported without a process.
+type ProcessAttributor interface {
+	// Run keeps the socket-table snapshots warm until ctx is done. It is
+	// started with interception and stopped with it, so a daemon that is not
+	// intercepting reads no tables.
+	Run(ctx context.Context)
+	// Lookup attributes a flow's client endpoint. It is bounded on its own —
+	// the packet path never waits for it — and always answers, resolved or
+	// unresolved with the mechanism that was tried.
+	Lookup(ctx context.Context, protocol string, client netip.AddrPort) ipc.ProcessInfo
+}
+
 // Config is what the backend needs to run. The zero Tunnel configuration is a
 // valid tunnel on every platform; the zero Flow configuration takes the flow
 // layer's defaults.
@@ -96,6 +110,10 @@ type Config struct {
 	// reinstall rebuilds the upstream dialer. Nil uses flow.ResolveInterface,
 	// the production behavior.
 	ResolveInterface func(name string) (int, error)
+	// Processes attributes flows to the processes that own their sockets.
+	// Nil disables attribution: flows are reported without a process, which
+	// is the honest answer of a build that cannot know.
+	Processes ProcessAttributor
 	// Emitter receives flow events.
 	Emitter Emitter
 }
@@ -135,6 +153,10 @@ type liveState struct {
 	// change rebuilds the plan, and it must rebuild it the way the person
 	// asked for, not the plan's default.
 	captureLan bool
+	// processesCtx drives the attribution resolver's refresh loop, and
+	// processesCancel ends it with Stop.
+	processesCtx    context.Context
+	processesCancel context.CancelFunc
 }
 
 // ErrNoBypass reports that the machine no longer has a default route to bind
@@ -240,6 +262,16 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 		captureLan:    params.CaptureLan,
 	}
 
+	// Process attribution runs for exactly as long as interception does: the
+	// snapshots are warm from the first flow, and a stopped daemon reads no
+	// tables. The lifetime is the backend's own, not the start request's.
+	if b.config.Processes != nil {
+		runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		state.processesCtx = runCtx
+		state.processesCancel = cancel
+		go b.config.Processes.Run(runCtx)
+	}
+
 	stack, err := netstack.Open(netstack.Config{TCP: b.handleTCP, UDP: b.handleUDP}, device)
 	if err != nil {
 		// The stack owns the device only once Open succeeds; a failed Open
@@ -289,6 +321,9 @@ func (b *Backend) Stop(ctx context.Context) error {
 	}
 
 	var failures []error
+	if state.processesCancel != nil {
+		state.processesCancel()
+	}
 	if state.stack != nil {
 		if err := state.stack.Close(); err != nil {
 			failures = append(failures, fmt.Errorf("closing the protocol stack: %w", err))
@@ -506,6 +541,7 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 		flows.Finish(handle)
 		b.emitFinish(handle, record)
 	}()
+	b.attribute(handle, ipc.ProtoTCP, request.Source)
 
 	// Dial before handshake: the upstream dial carries the client's SYN
 	// retransmissions on its back. A dial that fails resets the client, so an
@@ -583,6 +619,7 @@ func (b *Backend) handleUDP(session *netstack.UDPSession) {
 		flows.Finish(handle)
 		b.emitFinish(handle, record)
 	}()
+	b.attribute(handle, ipc.ProtoUDP, session.Source)
 
 	upstream, err := dialer.DialDatagram(handle.Context(), session.Destination)
 	if err != nil {
@@ -664,6 +701,44 @@ func (b *Backend) emitFinish(handle *flow.Handle, record *flowRecord) {
 		finish.Error = &message
 	}
 	b.emitter.Emit(ipc.Event{Type: ipc.EventFlowFinished, Finish: &finish})
+}
+
+// attributionRetryDelay is how long a miss waits before its one retry. The
+// resolver refreshes every 500 ms, so the retry lands on the snapshot that
+// registers the connection — a short-lived process's socket is in the table
+// by then or it is gone for good.
+const attributionRetryDelay = 600 * time.Millisecond
+
+// attribute names a flow's process and reports it as a flow-updated event.
+// It runs beside the relay, never in it: the lookup is bounded on its own,
+// and the flow's events were already published without it. A miss is retried
+// once — the plan's answer to short-lived flows — and the outcome, resolved
+// or finally unresolved with the mechanism that was tried, is what the
+// control plane sees.
+func (b *Backend) attribute(handle *flow.Handle, protocol string, client netip.AddrPort) {
+	if b.config.Processes == nil || b.emitter == nil {
+		return
+	}
+	go func() {
+		info := b.config.Processes.Lookup(handle.Context(), protocol, client)
+		if info.Status != ipc.StatusResolved {
+			select {
+			case <-handle.Context().Done():
+				return
+			case <-time.After(attributionRetryDelay):
+			}
+			info = b.config.Processes.Lookup(handle.Context(), protocol, client)
+		}
+		b.emitUpdate(handle.ID, info)
+	}()
+}
+
+// emitUpdate publishes a flow's process attribution once it is known.
+func (b *Backend) emitUpdate(id string, info ipc.ProcessInfo) {
+	if b.emitter == nil {
+		return
+	}
+	b.emitter.Emit(ipc.Event{Type: ipc.EventFlowUpdated, ID: id, Process: &info})
 }
 
 // routeReport renders the plan's tunnel routes the way the status reports

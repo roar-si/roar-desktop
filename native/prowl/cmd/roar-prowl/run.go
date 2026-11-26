@@ -17,6 +17,7 @@ import (
 	"roar.app/prowl/internal/engine"
 	"roar.app/prowl/internal/ipc"
 	"roar.app/prowl/internal/netmon"
+	"roar.app/prowl/internal/procattr"
 	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/tun"
 )
@@ -320,23 +321,28 @@ type daemonBuild struct {
 // flow layer together; its construction is cheap and side-effect free — the
 // privileged work happens in Start, which the engine drives on system.start.
 // Its flow events go out through the same sink the engine's state events use.
-// The network monitor is constructed where the engine is, because it needs
-// the engine for its fail-open teardown; the capability here says this build
-// watches.
+// The process-attribution resolver rides with the backend: its snapshots are
+// warm exactly while interception is on. The network monitor is constructed
+// where the engine is, because it needs the engine for its fail-open
+// teardown; the capabilities here say this build watches and attributes.
 func thisBuild(emit backend.Emitter) daemonBuild {
+	processes := procattr.New(procattr.Config{})
 	backendInstance := backend.New(backend.Config{
-		Tunnel:  tun.Config{},
-		Emitter: emit,
+		Tunnel:    tun.Config{},
+		Emitter:   emit,
+		Processes: processes,
 	})
 	return daemonBuild{
 		components: engine.Components{
-			Backend: backendInstance,
+			Backend:   backendInstance,
+			Processes: processes,
 		},
 		capabilities: []string{
 			ipc.CapTun,
 			ipc.CapRoutes,
 			ipc.CapNetstack,
 			ipc.CapUDP,
+			ipc.CapProcesses,
 			ipc.CapNetmon,
 		},
 		backend: backendInstance,

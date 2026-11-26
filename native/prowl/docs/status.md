@@ -1,7 +1,7 @@
 # Status: Roar native network environment
 
-As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 6
-work (`internal/netmon`) committed on top of the Phase 1 foundation.
+As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 7
+work (`internal/procattr`) committed on top of the Phase 1 foundation.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -30,19 +30,19 @@ Go daemon's foundation (authenticated control channel, lifecycle engine, IPC
 contract, routing policy and its three platform implementations), the privileged
 entry point and tunnel device (`cmd/roar-prowl`, `internal/tun`), the data
 plane's protocol stack (`internal/netstack`), the flow layer
-(`internal/flow`), the `Backend` that ties the layers together, and — as of
-this session — the network monitor (`internal/netmon`), so a network change
-now re-installs the route set, a lost default route fails open, sleep tears
-the routes down and wake puts them back, and a full-tunnel VPN refuses a start
-with `E_VPN_DETECTED`. What is still missing from Phase 1 is
-`internal/procattr` and the TypeScript engine client.
+(`internal/flow`), the `Backend` that ties the layers together, the network
+monitor (`internal/netmon`), and — as of this session — native process
+attribution (`internal/procattr`), so flows now carry the process that owns
+their socket, attributed by bounded lookups over warm snapshots and reported
+as `flow-updated` events on the wire contract. What is still missing from
+Phase 1 is the TypeScript engine client.
 Phases 2 through 7 are not started. No TypeScript module connects to the daemon
 yet.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
-| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend` and `internal/netmon` are done (§4); procattr and the TypeScript engine client remain (§6) |
+| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend`, `internal/netmon` and `internal/procattr` are done (§4); the TypeScript engine client remains (§6) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | Not started |
 | 3 | QUIC/HTTP-3, DNS, UDP | Not started |
 | 4 | Live capture and visibility | Not started |
@@ -54,11 +54,12 @@ yet.
 
 ## 2. What `native/prowl` contains
 
-113 Go files (73 source at ~13,300 lines, 40 test files at ~9,900 lines, of
+118 Go files (77 source at ~14,300 lines, 41 test files at ~10,800 lines, of
 which `internal/flow` is 1,014 source + 1,351 test lines,
-`internal/backend` is 580 source + 902 test lines and `internal/netmon` is
-~1,040 source + ~1,110 test lines), module `roar.app/prowl`
-(Go 1.27.4), own `go.mod` and `go.sum`, source in-repo, no committed binaries.
+`internal/backend` is 580 source + 902 test lines, `internal/netmon` is
+~1,040 source + ~1,110 test lines and `internal/procattr` is ~1,090 source +
+~1,100 test lines), module `roar.app/prowl` (Go 1.27.4), own `go.mod` and
+`go.sum`, source in-repo, no committed binaries.
 
 ```
 native/prowl/
@@ -95,6 +96,12 @@ native/prowl/
                        detection, the route reinstall and upstream rebind,
                        sleep/wake handling, and the fail-open on a lost
                        default route
+  internal/procattr/   process attribution: the bounded 250 ms lookup over
+                       500 ms socket-table snapshots with the 2 s per-5-tuple
+                       cache, the IP Helper owner tables on Windows, /proc
+                       plus the fd scan on Linux, lsof on macOS, and the
+                       flow-updated events the backend publishes with a
+                       flow's process
 ```
 
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
@@ -118,12 +125,13 @@ Go-module layout and carries the same code with a small dependency footprint.
 phases add an import.
 
 **Absent from the module** (the phases that remain): `internal/httpstack`,
-`internal/quic`, `internal/dns`, `internal/capture`, `internal/procattr`,
-`internal/rules`, `internal/security`, and `internal/certs`. The `Backend`
+`internal/quic`, `internal/dns`, `internal/capture`, `internal/rules`,
+`internal/security`, and `internal/certs`. The `Backend`
 exists now (§4D): the engine drives it, and `system.start` opens the tunnel,
 installs the route set and relays flows, while `internal/netmon` (§4E) keeps
-that setup aligned with the machine. Nothing above the peek classifies traffic
-yet — that is Phase 2.
+that setup aligned with the machine and `internal/procattr` (§4F) names the
+processes behind its flows. Nothing above the peek classifies traffic yet —
+that is Phase 2.
 
 ---
 
@@ -825,6 +833,107 @@ default route), and the handshake's capability list gained `netmon`.
 
 ---
 
+## 4F. `internal/procattr` — process attribution, implemented
+
+A flow's client endpoint is the application's own socket — the tunnel
+preserves it all the way in — and the operating system holds the table that
+maps exactly that back to a process. `internal/procattr` reads that table,
+attributes every flow, and reports the answer on the wire contract, with the
+plan's timing rules enforced as guarantees rather than intentions.
+
+- **Snapshots are warm.** A refresh loop rebuilds the socket table every
+  500 ms, starting with one the moment interception turns on — the backend
+  starts the resolver with itself and stops it with itself, so a daemon that
+  is not intercepting reads no tables. A failed read keeps the last good
+  table (stale data attributes correctly more often than no data) and the
+  failure is logged once before it quiets down.
+- **Lookups are bounded at 250 ms.** The resolver checks the warm snapshot,
+  then waits across the *next* snapshot — a connecting socket registers in
+  the kernel's tables a moment after the flow is seen, which is exactly the
+  short-lived-connection case the bound exists for — and answers unresolved,
+  with the mechanism that was tried, if neither lands. The 5-tuple cache
+  holds resolved results for 2 s; misses are deliberately not cached, because
+  the finish-time retry exists to catch a snapshot that lands after the miss.
+- **The packet path never waits.** The backend attributes from a goroutine
+  beside the relay: a flow is emitted immediately without a process, and a
+  `flow-updated` event follows when attribution lands — resolved, or finally
+  unresolved after the one retry the plan gives a miss. Existing flows are
+  untouched by attribution; it is a report, not a dependency.
+- **The platforms read their own tables.** Windows reads the IP Helper's
+  owner tables (`GetExtendedTcpTable`/`GetExtendedUdpTable`, `OWNER_PID` —
+  the same source `netstat -ano` reads, working unprivileged), with the
+  image path and account read from the process itself through
+  `PROCESS_QUERY_LIMITED_INFORMATION`, which normally works across accounts.
+  Linux reads `/proc/net/{tcp,tcp6,udp,udp6}` and joins each socket's inode
+  to its owner through `/proc/<pid>/fd` — the reading account's processes
+  completely, another account's honestly (unresolved) unless the daemon runs
+  as root, as the production service does. macOS reads lsof — see the
+  deviation below. Each platform labels its answers on the wire:
+  `ip-helper`, `procfs`, `lsof` (`lsof` is a small contract addition,
+  mirrored in `src/shared/prowl.ts`, because an attribution that came from
+  lsof must not be labelled as one of the plan's native mechanisms).
+- **The macOS deviation, stated plainly.** The plan names libproc
+  (`PROC_PIDLISTFDS`, `PROC_PIDFDSOCKETINFO`, `proc_pidpath`). libproc is a
+  C library, the cross-build policy keeps cgo out of packages that must
+  build for every target, and a cgo file here would fail the darwin cross
+  builds outright — the same boundary §4E records for SystemConfiguration.
+  The socket table is therefore read through lsof, which asks the kernel for
+  exactly the same fd-to-socket mapping, with the pid, command name and
+  login carried by lsof's own output. The `Source` interface is where a
+  libproc implementation slots in if a native-only build ever justifies one;
+  the resolver above it cannot tell the difference.
+- **Metadata degrades, attribution does not disappear.** A pid whose name or
+  account cannot be read — a protected process, a token ACL refusal — is
+  still attributed by pid with `unknown` in the missing field; a process
+  that exited before its metadata was read is an unresolved flow, retried
+  once, never a silent hole. The per-pid metadata cache and the per-tuple
+  result cache are both bounded (4,096 entries each), evicted rather than
+  grown.
+- **`processes.list` is the same table.** The resolver implements the
+  engine's `ProcessLister`, so the daemon's `processes.list` method answers
+  from the live snapshot — bounded at 256 entries, sorted, each with its
+  mechanism — and the handshake gained the `processes` capability.
+
+### 4F.1 Procattr tests
+
+- `procattr_test.go` — 11 platform-independent tests over a scripted source
+  and a manual clock (one that flows with real time *and* jumps when the
+  test advances it, so a bounded wait consumes machine time both ways): the
+  exact-endpoint resolution with injected metadata and the mechanism label;
+  IPv4-mapped addresses folding onto their IPv4 spelling; the port fallback
+  for an unbound UDP socket; the bounded miss (giving up after the full
+  bound of machine time); the lookup that waits across the next snapshot and
+  resolves when the connection registers; resolved results surviving in the
+  cache past the table's churn and expiring at the TTL; misses never cached,
+  so the retry works; impossible protocols and ports refused; a failed read
+  keeping the last good table; `processes.list` deduplicating, sorting and
+  labelling; and clean shutdown on context cancellation.
+- `source_windows_test.go` — the real IP Helper tables: a listener, a
+  connected TCP socket and a UDP socket this test owns all come back
+  attributed to the test's own pid, which is what proves the tables' network
+  byte order for ports and addresses without trusting the comments; and the
+  process details of the test's own process (image name, path, account),
+  with a pid that cannot exist answering nothing.
+- `source_linux_test.go` — the kernel's hex address decoding pinned against
+  known spellings (127.0.0.1, ::1, the IPv4-mapped form folding to IPv4,
+  garbage refused); the real /proc tables attributing the test's own
+  listener and UDP socket to its own pid through the inode join; and the
+  process details of the test's own process.
+- `source_darwin_test.go` — the lsof parser pinned against recorded `-F`
+  output (local endpoint split from the remote half, the wildcard form, a
+  process line with no pid ending the previous one, a port that cannot parse
+  skipped); and the real lsof attributing the test's own listener and UDP
+  socket, skipped honestly on a machine without lsof.
+- The backend gained four tests (a resolved flow's `flow-updated` event with
+  the process, a relay untouched by it; the miss retried exactly once and
+  resolved on the later snapshot; the final miss reported as unresolved with
+  the mechanism tried; and the resolver's refresh loop stopping with the
+  backend), and the handshake's capability list gained `processes`. The
+  contract change — the `lsof` source value — is mirrored in
+  `src/shared/prowl.ts` and the TypeScript typecheck is clean.
+
+---
+
 The Linux implementation has now executed on a real kernel, and the tunnel, the
 Unix control listener and the daemon have executed on real Linux and macOS
 runners. The full record — runner identity, kernel version, every command, every
@@ -891,9 +1000,20 @@ go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
 | The real Windows registration: `NotifyIpInterfaceChange` + `NotifyRouteChange2` registered, cancelled, re-registered, and the power-window message mapping | this machine | pass |
 | Cross build + vet + netmon test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass — the darwin cross builds also prove the macOS source is cgo-free, which is what makes them compile at all (§4E) |
 
-The backend and netmon tests have not yet run on a Linux or macOS runner, and
-the daemon has not yet opened a real tunnel under privilege — the two-stack
-tests prove the data plane without a kernel device, and the
+For the procattr work specifically, executed on this machine (Windows 11,
+go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
+
+| Check | Where | Result |
+|---|---|---|
+| `go build ./...`, `go vet ./...`, `go mod verify` | this machine | pass |
+| `go test -race -count=1 -timeout 10m ./...` — every package, procattr's 11 resolver tests and both real Windows source tests included | this machine | pass |
+| The real Windows attribution: the IP Helper owner tables returning the test's own listener, TCP connection and UDP socket with the right pid, and the test process's own image path and account | this machine | pass |
+| TypeScript typecheck (`tsc --noEmit`, both projects) — the `lsof` process source added to the contract | this machine | pass |
+| Cross build + vet + procattr test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass |
+
+The backend, netmon and procattr tests have not yet run on a Linux or macOS
+runner, and the daemon has not yet opened a real tunnel under privilege — the
+two-stack tests prove the data plane without a kernel device, and the
 `linux`/`kernel` jobs will execute the suite on the next push. The netmon
 tests' Linux kernel case (`TestLinuxSourceAgainstTheKernel`, a dummy interface
 created and removed over netlink) is part of the privileged suite the `kernel`
@@ -974,8 +1094,16 @@ regresses.
    start veto, and fail-open on default-route loss. The macOS watcher consumes
    the kernel's routing socket rather than SystemConfiguration — cgo is the one
    thing the cross-build policy cannot carry, and §4E records the deviation.
-7. **`internal/procattr`** — Windows IP Helper/ETW, macOS libproc, Linux
-   `/proc` + eBPF, 250 ms bounded lookup over 500 ms snapshots.
+7. ~~**`internal/procattr`**~~ — **done** (§4F). Bounded 250 ms lookups over
+   500 ms snapshots with the 2 s per-tuple cache, the IP Helper owner tables
+   on Windows, `/proc` plus the fd scan on Linux, lsof on macOS, the
+   `flow-updated` events the backend publishes, and `processes.list` served
+   from the live snapshot. macOS libproc and the ETW/eBPF event feeds are the
+   two recorded deviations: libproc needs cgo the cross-build policy cannot
+   carry (§4F), and the event feeds are the short-lived-process enhancement
+   that belongs with Phase 4's live capture — the snapshot mechanism, the
+   bounds and the retry are all in place, which is what Phase 1's tests
+   cover.
 8. **TypeScript engine client** — `src/main/network/engine/{client,rpc,events,lifecycle}.ts`,
    wiring `NetworkService` to the daemon and implementing the transparent/proxy
    mode switch and fail-open fallback.
@@ -1019,12 +1147,36 @@ regresses.
 - macOS and Windows routing have never executed under privilege; Linux has
   (`docs/validation.md`). The macOS utun test exists but skips in CI because the
   macOS runner does not run tests as root.
-- The netstack, flow, backend and netmon tests have run only on this Windows
-  machine; the Linux and macOS CI jobs will execute them on the next push
-  (recorded in the validation tables in §4 rather than left implicit). The
-  netmon sources' own event delivery has never been exercised against real
-  kernel events outside the privileged Linux dummy-interface test (§4E.1,
-  §7's netmon limitations).
+- The netstack, flow, backend, netmon and procattr tests have run only on
+  this Windows machine; the Linux and macOS CI jobs will execute them on the
+  next push (recorded in the validation tables in §4 rather than left
+  implicit). The netmon sources' own event delivery has never been exercised
+  against real kernel events outside the privileged Linux dummy-interface
+  test (§4E.1, §7's netmon limitations).
+
+**Known limitations of `internal/procattr`** (design decisions, not defects)
+
+- macOS attributes through lsof, not libproc; §4F states the reason and the
+  boundary. lsof is spawned twice per snapshot (`-iTCP`, `-iUDP`), which is
+  measurable CPU on a busy macOS machine and the first thing a libproc
+  implementation would remove.
+- The ETW (Windows) and eBPF (Linux) event feeds — the plan's answer to
+  processes that die before their socket leaves the table — are not
+  implemented. The snapshot, the bounded lookup and the one retry are the
+  Phase 1 mechanism; the event feeds belong with Phase 4's live capture,
+  where short-lived attribution is tested end to end. The wire contract's
+  `etw` and `ebpf` source values are reserved for them.
+- A non-root daemon cannot read another account's file descriptors, so
+  Linux attribution under a non-root run is complete only for the daemon's
+  own account. The production service runs with the privileges that make
+  the table complete; the tests record what the reading account sees rather
+  than implying root coverage.
+- The port fallback — attributing by local port when the exact address is
+  not in the table — can misattribute when two sockets share a port across
+  addresses and the owner's own row is missing. It exists because an
+  application's unconnected UDP socket sits at `0.0.0.0` in the kernel's
+  table while the flow carries its concrete address; the exact match always
+  wins when it is present.
 
 **Known limitations of `internal/tun`** (design decisions, not defects)
 
@@ -1197,8 +1349,8 @@ rather than producing a different artifact.
 - Branch `worktree-native-network-env` carries the Phase 1 foundation
   (`cmd/roar-prowl`, `internal/tun`, third-party and validation work), the
   `internal/netstack` work (§4B), the `internal/flow` work (§4C), the
-  `internal/backend` work (§4D), and now the `internal/netmon` work (§4E) as
-  its newest commit; before this branch,
+  `internal/backend` work (§4D), the `internal/netmon` work (§4E) and the
+  `internal/procattr` work (§4F) as its newest commits; before this branch,
   `prowl-ci-linux-validation` held three commits on top of `3885fa7`, with run
   `45527224127` green.
 - The gVisor pin is `v0.0.0-20261126180955-5c59f4b3e772` — a snapshot of
@@ -1210,10 +1362,11 @@ rather than producing a different artifact.
 - No binary is tracked — `resources/prowl/` is ignored, and `wintun.dll` is
   fetched at packaging time and never committed.
 - The Phase-0 TypeScript work in `src/` and `tests/` is committed on this
-  branch; the backend touched one line of it — the flow-start schema's
-  `scheme` now allows `''` (§4D) — and the typecheck is clean.
+  branch; the backend touched two lines of it — the flow-start schema's
+  `scheme` now allows `''` (§4D) and the process source enum gained `lsof`
+  (§4F) — and the typecheck is clean.
 - The plan file and `docs/routing-linux.md` are the design authorities;
   `docs/third-party.md` is the authority for the third-party decisions.
 - Outstanding work is §6, open issues §7, release-gate state §8.
-- The next task, when work resumes, is item 7 of §6 (`internal/procattr`),
-  unless instructed otherwise.
+- The next task, when work resumes, is item 8 of §6 (the TypeScript engine
+  client), unless instructed otherwise.

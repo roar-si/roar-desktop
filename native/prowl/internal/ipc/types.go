@@ -79,11 +79,16 @@ const (
 )
 
 // ProcessSource names how a process was attributed, or that it was not.
+// ip-helper, etw, libproc, procfs and ebpf are the plan's native mechanisms;
+// lsof is the macOS socket table as the daemon actually reads it — the same
+// tool the macOS product path uses, chosen because libproc needs cgo — and
+// src/shared/prowl.ts mirrors it.
 const (
 	ProcessIPHelper     = "ip-helper"
 	ProcessETW          = "etw"
 	ProcessLibproc      = "libproc"
 	ProcessProcfs       = "procfs"
+	ProcessLsof         = "lsof"
 	ProcessEBPF         = "ebpf"
 	ProcessUnattributed = "unresolved"
 )
