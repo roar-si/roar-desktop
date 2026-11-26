@@ -14,7 +14,8 @@ const DIAGNOSTIC_KIND: Record<NetworkDiagnostic['kind'], string> = {
   proxy: 'Proxy',
   'system-proxy': 'System proxy',
   capture: 'Capture',
-  security: 'Send security'
+  security: 'Send security',
+  engine: 'Engine'
 }
 
 function Group({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {

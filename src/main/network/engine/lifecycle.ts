@@ -1,0 +1,166 @@
+import { readFile } from 'node:fs/promises'
+
+import {
+  ProwlError,
+  prowlDoctorResultSchema,
+  prowlStatusResultSchema,
+  PROWL_PROTOCOL_VERSION,
+  type ProwlDoctorResult,
+  type ProwlHelloResult,
+  type ProwlStartParams,
+  type ProwlStatusResult
+} from '../../../shared/prowl'
+import type { ProwlClient } from './client'
+
+/**
+ * The daemon's lifecycle operations, and the platform facts the control plane
+ * needs before its first request: where the daemon listens and where the
+ * installer wrote the per-install token. The paths mirror
+ * `internal/control`'s defaults and `cmd/roar-prowl`'s state directories, so a
+ * relocated install is a flag on the daemon and an override here, never a
+ * second copy of the layout.
+ *
+ * Installing the daemon itself belongs to the installer (Phase 6): what the
+ * control plane can do today is connect, negotiate, and drive start/stop and
+ * `doctor`'s report of what an install is missing.
+ */
+
+/** Windows: the named pipe `internal/control` listens on. */
+const WINDOWS_ENDPOINT = String.raw`\\.\pipe\roar-prowl`
+/** macOS: the LaunchDaemon's socket. */
+const MACOS_ENDPOINT = '/var/run/roar-prowl.sock'
+/** Linux: the systemd service's socket. */
+const LINUX_ENDPOINT = '/run/roar-prowl.sock'
+
+/** The endpoint the daemon listens on, per platform. */
+export function defaultEndpoint(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return WINDOWS_ENDPOINT
+  if (platform === 'darwin') return MACOS_ENDPOINT
+  return LINUX_ENDPOINT
+}
+
+/** Where the installer wrote the per-install token, per platform. */
+export function defaultTokenPath(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') {
+    const programData = process.env['ProgramData'] ?? String.raw`C:\ProgramData`
+    return `${programData}\\Roar\\prowl\\token`
+  }
+  if (platform === 'darwin') return '/Library/Application Support/Roar/prowl/token'
+  return '/var/lib/roar-prowl/token'
+}
+
+export const ENDPOINT_OVERRIDE_ENV = 'ROAR_PROWL_ENDPOINT'
+export const TOKEN_OVERRIDE_ENV = 'ROAR_PROWL_TOKEN'
+
+/** The endpoint to dial: an override, the environment's, or the platform's. */
+export function resolveEndpoint(override?: string, platform: NodeJS.Platform = process.platform): string {
+  return override?.trim() || process.env[ENDPOINT_OVERRIDE_ENV]?.trim() || defaultEndpoint(platform)
+}
+
+/**
+ * The install token: an override, the environment's, or the token file's. A
+ * token that cannot be read is not an error here — an uninstalled daemon is a
+ * normal state — so the answer is null and the caller decides what that means.
+ */
+export async function loadToken(override?: string, platform: NodeJS.Platform = process.platform): Promise<string | null> {
+  const explicit = override?.trim() || process.env[TOKEN_OVERRIDE_ENV]?.trim()
+  if (explicit) return explicit
+  try {
+    const raw = await readFile(defaultTokenPath(platform), 'utf8')
+    const token = raw.trim()
+    return token.length > 0 ? token : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * A handshake the two sides cannot agree on. `system.hello` refuses a protocol
+ * mismatch as `E_PROTOCOL`; this type carries both numbers so the UI can say
+ * which side has to move.
+ */
+export class ProwlProtocolMismatchError extends Error {
+  constructor(
+    readonly clientProtocol: number,
+    readonly daemonProtocol: number
+  ) {
+    super(
+      `Roar speaks control protocol ${clientProtocol} and the daemon speaks ${daemonProtocol}. Update Roar or the Roar network service so both speak the same protocol.`
+    )
+    this.name = 'ProwlProtocolMismatchError'
+  }
+}
+
+/** What interception should be started with. Phase 1 captures nothing to disk. */
+export interface ProwlStartChoices {
+  transparent: boolean
+  capture: boolean
+  captureLan: boolean
+  captureDir?: string
+  quic: boolean
+  dns: boolean
+  bodyLimit: number
+}
+
+/** The daemon's timeouts for the methods that do privileged work. */
+const START_STOP_TIMEOUT_MS = 65_000
+
+/** The lifecycle operations over one client, each mapping to one daemon method. */
+export class ProwlLifecycle {
+  constructor(private readonly client: ProwlClient) {}
+
+  /**
+   * Connects and returns the handshake. A protocol mismatch is typed; every
+   * other failure is the connection's own.
+   */
+  async negotiate(): Promise<ProwlHelloResult> {
+    try {
+      return await this.client.connect()
+    } catch (error) {
+      if (error instanceof ProwlError && error.prowlCode === 'E_PROTOCOL') {
+        const detail = error.detail as { client?: unknown; daemon?: unknown }
+        throw new ProwlProtocolMismatchError(numberOf(detail['client'], PROWL_PROTOCOL_VERSION), numberOf(detail['daemon'], PROWL_PROTOCOL_VERSION))
+      }
+      throw error
+    }
+  }
+
+  /** What the daemon is doing right now. */
+  async status(timeoutMs?: number): Promise<ProwlStatusResult> {
+    return this.client.request('system.status', undefined, prowlStatusResultSchema, timeoutMs)
+  }
+
+  /** Turns interception on. Resolves with the daemon's status once it is running. */
+  async start(choices: ProwlStartChoices, timeoutMs: number = START_STOP_TIMEOUT_MS): Promise<ProwlStatusResult> {
+    const params: ProwlStartParams = {
+      transparent: choices.transparent,
+      capture: choices.capture,
+      captureLan: choices.captureLan,
+      quic: choices.quic,
+      dns: choices.dns,
+      bodyLimit: choices.bodyLimit,
+      ...(choices.captureDir !== undefined ? { captureDir: choices.captureDir } : {})
+    }
+    return this.client.request('system.start', params, prowlStatusResultSchema, timeoutMs)
+  }
+
+  /** Turns interception off. Idempotent on the daemon side. */
+  async stop(timeoutMs: number = START_STOP_TIMEOUT_MS): Promise<ProwlStatusResult> {
+    return this.client.request('system.stop', undefined, prowlStatusResultSchema, timeoutMs)
+  }
+
+  /** The daemon's own health report, with a fix for each gap. */
+  async doctor(timeoutMs?: number): Promise<ProwlDoctorResult> {
+    return this.client.request('system.doctor', undefined, prowlDoctorResultSchema, timeoutMs)
+  }
+
+  /** Validates a handshake result against the protocol this side speaks. */
+  checkProtocol(hello: ProwlHelloResult): ProwlHelloResult {
+    if (hello.protocol !== PROWL_PROTOCOL_VERSION) throw new ProwlProtocolMismatchError(PROWL_PROTOCOL_VERSION, hello.protocol)
+    return hello
+  }
+}
+
+function numberOf(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}

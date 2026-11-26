@@ -76,6 +76,9 @@ export type ProwlEngineState = z.infer<typeof prowlEngineStateSchema>
 export const prowlFlowSourceSchema = z.enum(['transparent', 'proxy', 'device'])
 export type ProwlFlowSource = z.infer<typeof prowlFlowSourceSchema>
 
+/** The notification name every pushed event travels under. */
+export const PROWL_EVENT_METHOD = 'events.push'
+
 /* ───────────── Errors ───────────── */
 
 /**
@@ -438,6 +441,24 @@ export const prowlStartParamsSchema = z.object({
 })
 export type ProwlStartParams = z.infer<typeof prowlStartParamsSchema>
 
+/**
+ * Starts a live packet capture. It is separate from `system.start` because
+ * watching packets and intercepting them are separate decisions: a person can
+ * watch the device without changing how its traffic flows.
+ */
+export const prowlCaptureStartParamsSchema = z.object({
+  /** Inside the directory the installer created for the daemon. */
+  dir: z.string().max(4_096).optional(),
+  /** Includes on-link LAN unicast, not only internet destinations. */
+  lan: z.boolean().default(false),
+  /** How packets are read: through the tunnel or from the device. */
+  mode: z.enum(['tun', 'device']),
+  /** Rotate the file at whichever limit comes first; 0 disables the limit. */
+  rotateMb: z.number().int().min(0).max(1_048_576).default(0),
+  rotateMinutes: z.number().int().min(0).max(10_080).default(0)
+})
+export type ProwlCaptureStartParams = z.infer<typeof prowlCaptureStartParamsSchema>
+
 export const prowlTrustParamsSchema = z.object({
   /** PEM of the authority to add. The daemon never generates one. */
   certificate: z.string().min(1).max(64_000),
@@ -466,6 +487,95 @@ export const prowlBreakpointResumeParamsSchema = z.object({
   abort: z.boolean().default(false)
 })
 export type ProwlBreakpointResumeParams = z.infer<typeof prowlBreakpointResumeParamsSchema>
+
+/* ───────────── Results ───────────── */
+
+/**
+ * A replay from `events.since`. `truncated` means the requested sequence had
+ * already fallen out of the buffer, so the control plane treats the gap as
+ * incomplete rather than pretending it saw everything. Each event still has to
+ * validate against `prowlEventSchema` on its own.
+ */
+export const prowlEventsSinceResultSchema = z.object({
+  events: z.array(z.unknown()).max(10_000),
+  oldest: z.number().int(),
+  latest: z.number().int(),
+  truncated: z.boolean()
+})
+export type ProwlEventsSinceResult = z.infer<typeof prowlEventsSinceResultSchema>
+
+/** One self-check the daemon ran, and what it found. */
+export const prowlDoctorCheckSchema = z.object({
+  id: z.string().max(64),
+  status: z.enum(['ok', 'warning', 'failed']),
+  message: z.string().max(2_000),
+  /** What the person can change, when the check did not pass. */
+  fix: z.string().max(2_000).optional()
+})
+export type ProwlDoctorCheck = z.infer<typeof prowlDoctorCheckSchema>
+
+export const prowlDoctorResultSchema = z.object({
+  ok: z.boolean(),
+  checks: z.array(prowlDoctorCheckSchema).max(64)
+})
+export type ProwlDoctorResult = z.infer<typeof prowlDoctorResultSchema>
+
+/** Where the authority ended up after a trust instruction. */
+export const prowlTrustResultSchema = z.object({
+  installed: z.boolean(),
+  store: z.string().max(128),
+  fingerprint: z.string().max(128)
+})
+export type ProwlTrustResult = z.infer<typeof prowlTrustResultSchema>
+
+export const prowlRulesUpdateResultSchema = z.object({
+  version: z.number().int().min(0),
+  accepted: z.number().int().min(0)
+})
+export type ProwlRulesUpdateResult = z.infer<typeof prowlRulesUpdateResultSchema>
+
+export const prowlBreakpointInfoSchema = z.object({
+  id: flowId,
+  stage: z.enum(['request', 'response']),
+  since: z.number().int()
+})
+export type ProwlBreakpointInfo = z.infer<typeof prowlBreakpointInfoSchema>
+
+export const prowlBreakpointsResultSchema = z.object({
+  breakpoints: z.array(prowlBreakpointInfoSchema).max(500)
+})
+export type ProwlBreakpointsResult = z.infer<typeof prowlBreakpointsResultSchema>
+
+export const prowlCaptureInfoSchema = z.object({
+  id: z.string().max(64),
+  path: z.string().max(4_096),
+  startedAt: z.number().int(),
+  endedAt: z.number().int().nullish(),
+  bytes: z.number().int().min(0),
+  packets: z.number().int().min(0),
+  drops: z.number().int().min(0),
+  active: z.boolean()
+})
+export type ProwlCaptureInfo = z.infer<typeof prowlCaptureInfoSchema>
+
+export const prowlCapturesResultSchema = z.object({
+  captures: z.array(prowlCaptureInfoSchema).max(1_000)
+})
+export type ProwlCapturesResult = z.infer<typeof prowlCapturesResultSchema>
+
+export const prowlProcessEntrySchema = z.object({
+  pid: z.number().int().min(0),
+  name: z.string().max(260),
+  path: z.string().max(4_096).optional(),
+  user: z.string().max(128).optional(),
+  source: z.string().max(32)
+})
+export type ProwlProcessEntry = z.infer<typeof prowlProcessEntrySchema>
+
+export const prowlProcessesResultSchema = z.object({
+  processes: z.array(prowlProcessEntrySchema).max(2_048)
+})
+export type ProwlProcessesResult = z.infer<typeof prowlProcessesResultSchema>
 
 /* ───────────── The method table ───────────── */
 

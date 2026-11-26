@@ -666,6 +666,12 @@ export const DEFAULT_NETWORK_SEND_POLICY: NetworkSendPolicySettings = networkSen
 export const networkSettingsSchema = z.object({
   /** The proxy runs and captures traffic. */
   enabled: z.boolean().catch(false),
+  /**
+   * How traffic is captured: `auto` prefers the privileged daemon and falls
+   * back to the local proxy when it cannot run, `transparent` requires the
+   * daemon, and `proxy` uses only the local proxy.
+   */
+  engineMode: z.enum(['auto', 'transparent', 'proxy']).catch('auto'),
   /** Loopback port the proxy listens on. */
   port: z.number().int().min(1024).max(65535).catch(8899),
   /** Decrypt HTTPS. With this off, CONNECT tunnels are forwarded without inspection. */

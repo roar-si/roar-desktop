@@ -1,7 +1,8 @@
 # Status: Roar native network environment
 
-As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 7
-work (`internal/procattr`) committed on top of the Phase 1 foundation.
+As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 8
+work (the TypeScript engine client) committed on top of the Phase 1
+foundation.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -25,24 +26,26 @@ Companion documents:
 
 ## 1. Where the work stands
 
-The plan has eight phases. Phase 0 is complete. Phase 1 is well underway: the
+The plan has eight phases. Phase 0 is complete. **Phase 1 is complete**: the
 Go daemon's foundation (authenticated control channel, lifecycle engine, IPC
-contract, routing policy and its three platform implementations), the privileged
-entry point and tunnel device (`cmd/roar-prowl`, `internal/tun`), the data
-plane's protocol stack (`internal/netstack`), the flow layer
+contract, routing policy and its three platform implementations), the
+privileged entry point and tunnel device (`cmd/roar-prowl`, `internal/tun`),
+the data plane's protocol stack (`internal/netstack`), the flow layer
 (`internal/flow`), the `Backend` that ties the layers together, the network
-monitor (`internal/netmon`), and — as of this session — native process
-attribution (`internal/procattr`), so flows now carry the process that owns
-their socket, attributed by bounded lookups over warm snapshots and reported
-as `flow-updated` events on the wire contract. What is still missing from
-Phase 1 is the TypeScript engine client.
-Phases 2 through 7 are not started. No TypeScript module connects to the daemon
-yet.
+monitor (`internal/netmon`), native process attribution (`internal/procattr`),
+and — as of this session — the TypeScript engine client
+(`src/main/network/engine/`, §4G), so `NetworkService` now connects to the
+daemon, switches between transparent and proxy modes, and falls back with a
+visible diagnostic when the daemon cannot serve it. What remains of Phase 1's
+promise on the TypeScript side is ingestion of daemon flows into the flow
+history, which belongs with FlowStore v2 (Phase 2), and the privileged run
+itself, which no machine has yet executed (§7). Phases 2 through 7 are not
+started.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
-| 1 | Native Go foundation | **Partial** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend`, `internal/netmon` and `internal/procattr` are done (§4); the TypeScript engine client remains (§6) |
+| 1 | Native Go foundation | **Complete** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend`, `internal/netmon`, `internal/procattr` and the TypeScript engine client are done (§4, §4A–§4G) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | Not started |
 | 3 | QUIC/HTTP-3, DNS, UDP | Not started |
 | 4 | Live capture and visibility | Not started |
@@ -107,8 +110,16 @@ native/prowl/
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
 validation matrix, §5), `scripts/prepare-prowl-deps.mjs` (pinned acquisition of
 the Windows third-party binaries, §8), `scripts/require-signing.mjs` (the
-release signing gate, §8), and the `build.win.extraResources` wiring in
-`package.json`.
+release signing gate, §8), the `build.win.extraResources` wiring in
+`package.json`, and — new this session — the TypeScript engine client in
+`src/main/network/engine/` (§4G): four modules at ~750 lines (`rpc.ts`,
+`events.ts`, `client.ts`, `lifecycle.ts`), a wire-accurate fake daemon the
+tests drive (`tests/helpers/prowl-daemon.ts`, ~260 lines), and five test files
+at ~850 lines. `src/shared/prowl.ts` gained the result schemas every
+`PROWL_METHODS` entry lacked (events replay, doctor, trust, rules,
+breakpoints, captures, processes, capture start), `networkSettingsSchema`
+gained `engineMode`, `NetworkStatus` gained an `engine` block, and
+`src/main/index.ts` wires the service to the daemon at app start.
 
 Dependencies declared in `go.mod`: `golang.zx2c4.com/wireguard` (the TUN
 abstraction), `golang.org/x/sys` and `gvisor.dev/gvisor` are direct, since
@@ -218,9 +229,9 @@ tests in `engine_test.go`.
 errors); 12 tests in `wire_test.go`. The Go constants cover the full plan
 vocabulary (`tun`, `routes`, `netstack`, `tls`, `http1`–`http3`, `dns`, `udp`,
 `capture`, `processes`, `netmon`, `proxy`, `trust`; states; sources;
-inspection; protocols; transports). `src/shared/prowl.ts` mirrors them. **No
-TypeScript `src/main/network/engine/` client exists yet**, so the two sides are
-written to the same contract but never talk.
+inspection; protocols; transports). `src/shared/prowl.ts` mirrors them, and
+since §4G the two sides talk: `src/main/network/engine/` is the control plane
+half of this contract.
 
 ### 4.4 Routing — implemented for all three platforms
 
@@ -934,6 +945,139 @@ plan's timing rules enforced as guarantees rather than intentions.
 
 ---
 
+## 4G. The TypeScript engine client — implemented
+
+`src/main/network/engine/` is the control plane's half of the wire contract:
+the first TypeScript code that talks to the daemon. It is four modules, each
+owning one layer, plus the wiring in `NetworkService` that turns them into
+user-visible behaviour.
+
+- **`rpc.ts` — framing and one connection's request channel.** A
+  `FrameDecoder`/`encodeFrame` pair that matches `internal/wire` byte for byte
+  (4-byte big-endian length, 8 MiB cap, empty frames refused), and `ProwlRpc`
+  over it: JSON-RPC 2.0 with numbered ids matched back to callers, per-call
+  timeouts (30 s default, like the daemon's handler timeout), cancellation
+  when the connection closes, and zod validation of every result against the
+  schema the caller supplies — so a field the daemon added without a protocol
+  bump is a refused call, not a silent shape change. Daemon refusals come back
+  as the contract's `ProwlError` with its typed code; malformed frames, an
+  answer to an unknown id, or a wrong-shaped error are protocol breaches that
+  close the connection rather than guesses. A call's deadline timer is reffed
+  on purpose: it is the one thing that must fire when nothing else is
+  happening, or a half-dead pipe stalls its caller forever.
+- **`events.ts` — the event stream.** `ProwlEventStream` consumes
+  `events.push` notifications, validates each against `prowlEventSchema`,
+  drops duplicates by sequence number (a live event that arrives while its
+  replay is in flight wins exactly once), and fans out to subscribers with one
+  listener's failure unable to stop the others. `replay()` asks
+  `events.since` for everything after the last sequence seen and delivers it
+  through the same path; a truncated replay — events the daemon's bounded
+  buffer has already dropped — is reported as a gap via `onEventGap`, never
+  papered over, which is the control-plane side of "missed flow starts are
+  marked incomplete, never silently dropped". `reset()` starts the count over
+  for a different daemon run, whose sequence numbers begin at one again.
+- **`client.ts` — the connection.** `ProwlClient` dials the platform endpoint
+  (named pipe on Windows, Unix socket elsewhere, a `dial` seam for tests),
+  exchanges `system.hello` with the install token and the protocol version,
+  starts the two-second heartbeat the daemon's liveness monitor is tuned for
+  (a heartbeat the daemon does not answer drops the pipe and starts a clean
+  reconnect), and after every handshake replays events before telling the
+  owner. A drop after a successful handshake reconnects in the background with
+  doubling backoff (1 s to 15 s); a handshake with a different `startedAt`
+  resets the event stream, because sequence numbers count per daemon run.
+  Requests while disconnected reject immediately — the caller decides what a
+  missing daemon means, the client never queues into a dead channel.
+- **`lifecycle.ts` — operations and platform facts.** The endpoint and token
+  paths mirror `internal/control`'s defaults and `cmd/roar-prowl`'s state
+  directories (`\\.\pipe\roar-prowl`, `/var/run/roar-prowl.sock`,
+  `/run/roar-prowl.sock`; the token under `ProgramData\Roar\prowl`,
+  `/Library/Application Support/Roar/prowl`, `/var/lib/roar-prowl`), with
+  `ROAR_PROWL_ENDPOINT`/`ROAR_PROWL_TOKEN` overrides for relocated installs
+  and tests. `ProwlLifecycle` maps start/stop/status/doctor onto the daemon's
+  methods with the daemon's own 60 s budget for privileged work, and types a
+  handshake disagreement as `ProwlProtocolMismatchError` carrying both sides'
+  protocol numbers. A token that cannot be read is not an error — an
+  uninstalled daemon is a normal state; the service runs the proxy only.
+
+### 4G.1 `NetworkService` wiring — the mode switch and the fallback
+
+`NetworkService` owns the policy; the client owns the channel.
+
+- **Modes.** `engineMode: 'auto' | 'transparent' | 'proxy'` (default `auto`,
+  so old configs load) decides the capture path once per start. `proxy` never
+  touches the daemon. `transparent` requires it. `auto` tries the daemon and,
+  when the connection, handshake, version check or `system.start` fails, falls
+  back to the local proxy with a visible warning diagnostic — capture is
+  degraded, never silently lost. An explicit `transparent` choice fails the
+  environment instead: silently switching to a weaker capture path is what the
+  choice was made against. A daemon found already running — the restart race,
+  where the app returns before the daemon's watchdog has failed open — is
+  adopted rather than fought.
+- **The engine path starts honestly.** `system.start` is sent with
+  `transparent: true` and `bodyLimit` from settings; `capture`, `captureLan`,
+  `quic` and `dns` are false because this build's daemon captures nothing to
+  disk and inspects nothing — the service must not claim flags the daemon
+  would only ignore. The OS proxy is reset rather than set (transparent mode
+  exists so QUIC is not disabled by an explicit proxy) and the browser
+  integration is released; the local proxy listener does not run.
+- **Daemon events drive the environment.** `state` and `routes-changed` events
+  update the engine status the UI reads (connection, daemon state, version,
+  capabilities, tunnel interface, flow count — a new `engine` block on
+  `NetworkStatus`); `diagnostic` events become environment diagnostics of the
+  new `engine` kind; `network-changed` becomes an info diagnostic. Flow
+  events are logged, not yet stored — history ingestion is FlowStore v2 work.
+- **Fail-open has a control-plane side too.** An `idle` or `failed` state
+  event arriving while the service believes interception is on — the daemon
+  failed open on a lost default route, or was stopped behind its back — ends
+  the engine path: auto mode restarts the local proxy with a warning,
+  transparent mode marks the environment failed. A dropped channel gets a
+  grace window (10 s, a test seam); if the daemon does not return, or returns
+  as a restarted idle daemon (the service-definition restart the handshake's
+  `startedAt` exposes), the same loss path runs. Stop clears the flag before
+  asking the daemon, so the teardown's own stopping/idle events cannot read as
+  a loss.
+- **Mode changes while running restart the environment** — the capture path is
+  chosen once per run, so `engineMode` edits stop and start rather than hot-
+  swap. `dispose` closes the channel after the daemon is stopped, keeping the
+  quit ordering (capture first, then the daemon).
+
+### 4G.2 Engine client tests
+
+61 new tests over a wire-accurate fake daemon (`tests/helpers/prowl-daemon.ts`)
+that speaks the real framing on both ends of an in-memory duplex pair and
+implements the Phase 1 method table with the daemon's real refusal codes:
+
+- `network-engine-rpc.test.ts` (15) — framing round trips, chunks split at
+  every boundary, oversized and empty frames refused; request/response
+  matching, params serialization, typed refusal errors, cancel-on-close,
+  deadline expiry, notification routing, and the three protocol breaches that
+  close the connection (unknown id, malformed JSON, non-2.0 version).
+- `network-engine-events.test.ts` (12) — fan-out and sequence tracking, stale
+  and duplicate drops, hole reporting, invalid events refused without ending
+  the stream, replay delivering exactly what was missed with live events
+  winning the race, truncated replays and failed replays reported as gaps, the
+  run reset, and listener unsubscribe semantics.
+- `network-engine-client.test.ts` (12) — handshake shape, handshake reuse,
+  `E_PIPE_AUTH` and `E_PROTOCOL` with both versions, heartbeat cadence, event
+  delivery, replay across a reconnect, the sequence reset when a different
+  daemon run answers, rejection while disconnected, no reconnect after close,
+  and the heartbeat stopping with the channel and resuming after it.
+- `network-engine-lifecycle.test.ts` (7) — the per-platform endpoint and token
+  paths, endpoint override order, negotiate/start/status/stop over the fake,
+  the typed protocol mismatch, doctor, and the daemon's typed start refusal
+  (`E_VPN_DETECTED`) carried as-is.
+- `network-engine-service.test.ts` (15) — the service against the fake daemon:
+  transparent start leaving the proxy out, stop, adoption of an
+  already-running daemon, daemon diagnostics and flow counts reaching the
+  environment, proxy mode never dialing, the missing-engine status, the auto
+  fallback on a start refusal, the explicit transparent failure, the fail-open
+  state event falling back (auto) or failing (transparent), the restarted-idle
+  daemon falling back after a reconnect, the never-returning daemon falling
+  back at the grace deadline, and the mode switch restarting the environment
+  in both directions.
+
+---
+
 The Linux implementation has now executed on a real kernel, and the tunnel, the
 Unix control listener and the daemon have executed on real Linux and macOS
 runners. The full record — runner identity, kernel version, every command, every
@@ -1010,6 +1154,23 @@ go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
 | The real Windows attribution: the IP Helper owner tables returning the test's own listener, TCP connection and UDP socket with the right pid, and the test process's own image path and account | this machine | pass |
 | TypeScript typecheck (`tsc --noEmit`, both projects) — the `lsof` process source added to the contract | this machine | pass |
 | Cross build + vet + procattr test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass |
+
+For the engine client work specifically, executed on this machine (Windows 11,
+node 26.12.1, TypeScript 7.0.2, vitest 5.1.0, 2026-11-26):
+
+| Check | Where | Result |
+|---|---|---|
+| TypeScript typecheck (`tsc --noEmit`, both projects) | this machine | pass |
+| TypeScript unit suite (`npx vitest run`) | this machine | 996 pass, 0 fail, 8 skipped — all pre-existing environment-guarded skips (the bundled search service, an optional analysis case, one large-repository case), none from the engine work |
+| `go build ./...` and `go vet ./...` (the module this work talks to, untouched) | this machine | pass |
+
+The engine client's integration surface is tested against the wire-accurate
+fake daemon, not against the real Go daemon; running the TypeScript client
+against a real `roar-prowl` binary over a real pipe is the integration run the
+plan's `test:control-channel` and `test:integration` scripts name, and §7
+records it as still missing. What the fake proves is the wire contract itself:
+framing, handshake, refusals, event sequencing, replay and the daemon's own
+state transitions are the same bytes the daemon sends.
 
 The backend, netmon and procattr tests have not yet run on a Linux or macOS
 runner, and the daemon has not yet opened a real tunnel under privilege — the
@@ -1104,9 +1265,15 @@ regresses.
    that belongs with Phase 4's live capture — the snapshot mechanism, the
    bounds and the retry are all in place, which is what Phase 1's tests
    cover.
-8. **TypeScript engine client** — `src/main/network/engine/{client,rpc,events,lifecycle}.ts`,
-   wiring `NetworkService` to the daemon and implementing the transparent/proxy
-   mode switch and fail-open fallback.
+8. ~~**TypeScript engine client**~~ — **done** (§4G). `src/main/network/engine/`
+   connects `NetworkService` to the daemon: framing and validated JSON-RPC
+   (`rpc.ts`), sequenced events with replay and gap reporting (`events.ts`),
+   handshake, heartbeat and reconnect (`client.ts`), platform endpoint and
+   token resolution with start/stop/doctor and protocol negotiation
+   (`lifecycle.ts`), the transparent/proxy mode switch behind the new
+   `engineMode` setting, and the auto-mode fail-open fallback with a visible
+   diagnostic. Ingesting the daemon's flow events into the flow history is
+   FlowStore v2 work and stays with Phase 2.
 9. **Phase 2** — TLS interception, h1/h2, explicit proxy listener, upstream
    h1/h2, WebSocket/SSE, ported rules/breakpoints, conformance corpus, then
    removal of `proxy.ts` / `upstream.ts` / `ruleEngine.ts` from the runtime path.
@@ -1138,8 +1305,16 @@ regresses.
   tunnel and install real routes. That run belongs with the next privileged
   validation pass, and `docs/validation.md` records it as a gap rather than a
   result.
-- No TypeScript engine client: `src/shared/prowl.ts` is a contract with no
-  peer on the TypeScript side (§6 item 8).
+- The TypeScript engine client has never talked to a real daemon process. It
+  is tested against a wire-accurate fake (§4G.2); the integration run — the
+  client connecting to a real `roar-prowl` binary over a real named pipe or
+  Unix socket — belongs with the plan's `test:integration` /
+  `test:control-channel` scripts and has not been executed.
+- The daemon's flow events are consumed but not yet stored: `NetworkService`
+  logs them and surfaces the daemon's flow count, and the flow history
+  ingests them only when FlowStore v2 carries the transport/source/
+  inspection/process columns (§6 item 9). Until then the daemon's flows are
+  visible as counts, not rows.
 - Windows peer executable path is recorded but not enforced
   (`docs/third-party.md` §3 decides the *signing* identities; the daemon's
   acceptance policy for a signed peer is still open, §8 item 4 — deliberately
@@ -1349,8 +1524,9 @@ rather than producing a different artifact.
 - Branch `worktree-native-network-env` carries the Phase 1 foundation
   (`cmd/roar-prowl`, `internal/tun`, third-party and validation work), the
   `internal/netstack` work (§4B), the `internal/flow` work (§4C), the
-  `internal/backend` work (§4D), the `internal/netmon` work (§4E) and the
-  `internal/procattr` work (§4F) as its newest commits; before this branch,
+  `internal/backend` work (§4D), the `internal/netmon` work (§4E), the
+  `internal/procattr` work (§4F) and the TypeScript engine client (§4G) as its
+  newest commits; before this branch,
   `prowl-ci-linux-validation` held three commits on top of `3885fa7`, with run
   `45527224127` green.
 - The gVisor pin is `v0.0.0-20261126180955-5c59f4b3e772` — a snapshot of
@@ -1364,9 +1540,13 @@ rather than producing a different artifact.
 - The Phase-0 TypeScript work in `src/` and `tests/` is committed on this
   branch; the backend touched two lines of it — the flow-start schema's
   `scheme` now allows `''` (§4D) and the process source enum gained `lsof`
-  (§4F) — and the typecheck is clean.
+  (§4F) — and this session completed its engine half (§4G): the missing
+  result schemas in `src/shared/prowl.ts`, `engineMode` in the network
+  settings (defaulted, so old configs load), the `engine` block on
+  `NetworkStatus`, the `engine` diagnostic kind, and the daemon wiring in
+  `src/main/index.ts`. The typecheck and the full unit suite are clean.
 - The plan file and `docs/routing-linux.md` are the design authorities;
   `docs/third-party.md` is the authority for the third-party decisions.
 - Outstanding work is §6, open issues §7, release-gate state §8.
-- The next task, when work resumes, is item 8 of §6 (the TypeScript engine
-  client), unless instructed otherwise.
+- The next task, when work resumes, is Phase 2 (item 9 of §6), unless
+  instructed otherwise.

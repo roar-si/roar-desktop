@@ -1,0 +1,292 @@
+import 'reflect-metadata'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import { ProwlError } from '../../src/shared/prowl'
+import { DEFAULT_SETTINGS, type AppSettings, type NetworkSettings } from '../../src/shared/schemas'
+import type { NetworkEvent } from '../../src/shared/network'
+import { NetworkService } from '../../src/main/network/service'
+import { FakeProwlDaemon } from '../helpers/prowl-daemon'
+
+/**
+ * The service's engine wiring: the transparent/proxy mode switch, the fail-open
+ * fallback, and what the daemon's events do to the environment. The daemon is
+ * the wire-accurate fake over an in-memory pair; everything else is the real
+ * service, store, and proxy.
+ */
+
+const silent = { debug() {}, info() {}, warn() {}, error() {} }
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function eventually(check: () => boolean | Promise<boolean>, timeout = 5_000): Promise<void> {
+  const started = Date.now()
+  while (!(await check())) {
+    if (Date.now() - started > timeout) throw new Error('The condition was not reached in time.')
+    await pause(10)
+  }
+}
+
+let dir = ''
+const services: NetworkService[] = []
+
+interface EngineHarness {
+  service: NetworkService
+  daemon: FakeProwlDaemon
+  events: NetworkEvent[]
+  app: AppSettings
+}
+
+interface EngineHarnessOptions {
+  settings?: Partial<NetworkSettings>
+  prepare?: (daemon: FakeProwlDaemon) => void
+  lostGraceMs?: number
+  engine?: boolean
+}
+
+async function engineHarness(options: EngineHarnessOptions = {}): Promise<EngineHarness> {
+  const settings: NetworkSettings = { ...DEFAULT_SETTINGS.network, enabled: true, ...options.settings }
+  const app: AppSettings = { ...DEFAULT_SETTINGS, network: settings }
+  const events: NetworkEvent[] = []
+  const daemon = new FakeProwlDaemon()
+  options.prepare?.(daemon)
+  const engine =
+    options.engine === false
+      ? undefined
+      : {
+          endpoint: 'test://daemon',
+          token: 'test-token',
+          clientVersion: '1.0.0-test',
+          dial: daemon.dial,
+          ...(options.lostGraceMs === undefined ? {} : { lostGraceMs: options.lostGraceMs })
+        }
+  const service = await NetworkService.open({
+    dataDir: join(dir, `service-${services.length}`),
+    log: silent,
+    settings: () => app,
+    emit: (event) => events.push(event),
+    platform: 'linux',
+    engine
+  })
+  services.push(service)
+  return { service, daemon, events, app }
+}
+
+/** The first diagnostic of a kind and message fragment, once it arrives. */
+async function diagnosticOf(events: NetworkEvent[], fragment: string): Promise<{ kind: string; severity: string; message: string }> {
+  let found: { kind: string; severity: string; message: string } | null = null
+  await eventually(() => {
+    for (const event of events) {
+      if (event.type === 'diagnostic' && event.diagnostic.message.includes(fragment)) {
+        found = event.diagnostic
+        return true
+      }
+    }
+    return false
+  })
+  if (!found) throw new Error(`No diagnostic matching "${fragment}" was emitted.`)
+  return found
+}
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'roar-engine-'))
+})
+
+afterEach(async () => {
+  for (const service of services.splice(0)) await service.dispose()
+  await rm(dir, { recursive: true, force: true })
+})
+
+describe('transparent mode through the daemon', () => {
+  it('starts interception on the daemon and leaves the local proxy out', async () => {
+    const { service, daemon } = await engineHarness()
+    const status = await service.start()
+    expect(status.state).toBe('running')
+    expect(status.proxy).toBeNull()
+    expect(status.engine).toMatchObject({ connected: true, active: true, state: 'running', version: '0.1.0-test' })
+    expect(status.engine?.capabilities).toContain('tun')
+    expect(daemon.requests.find((request) => request.method === 'system.start')).toMatchObject({
+      params: { transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152 }
+    })
+    expect(daemon.requests.some((request) => request.method === 'system.heartbeat')).toBe(false)
+  })
+
+  it('stops the daemon when the environment stops', async () => {
+    const { service, daemon } = await engineHarness()
+    await service.start()
+    const status = await service.stop()
+    expect(status.state).toBe('stopped')
+    expect(status.engine).toMatchObject({ active: false, state: 'idle' })
+    expect(daemon.requests.some((request) => request.method === 'system.stop')).toBe(true)
+  })
+
+  it('adopts a daemon that was already running', async () => {
+    const { service } = await engineHarness({
+      prepare: (daemon) => {
+        daemon.becomeRunning()
+      }
+    })
+    const status = await service.start()
+    expect(status.engine).toMatchObject({ active: true, state: 'running' })
+  })
+
+  it('carries the daemon diagnostics to the environment', async () => {
+    const { service, daemon, events } = await engineHarness()
+    await service.start()
+    daemon.emitEvent({ type: 'diagnostic', level: 'warning', message: 'The bypass interface moved to wlp3s0.' })
+    daemon.emitEvent({ type: 'network-changed', reason: 'link flapped' })
+    const warning = await diagnosticOf(events, 'bypass interface moved')
+    expect(warning.kind).toBe('engine')
+    expect(warning.severity).toBe('warning')
+    await diagnosticOf(events, 'link flapped')
+  })
+
+  it('reports the daemon flows count from the daemon status', async () => {
+    const { service, daemon } = await engineHarness()
+    await service.start()
+    daemon.countFlow()
+    daemon.countFlow()
+    daemon.emitEvent({ type: 'state', status: daemonStatus(daemon, 'running') })
+    await eventually(async () => (await service.status()).engine?.flows === 2)
+  })
+
+  it('does not touch the daemon in proxy mode', async () => {
+    const { service, daemon } = await engineHarness({ settings: { engineMode: 'proxy' } })
+    const status = await service.start()
+    expect(status.state).toBe('running')
+    expect(status.proxy).not.toBeNull()
+    expect(status.engine).toMatchObject({ connected: false, active: false })
+    expect(daemon.requests).toHaveLength(0)
+  })
+
+  it('reports a missing engine when none is configured', async () => {
+    const { service } = await engineHarness({ engine: false })
+    const status = await service.start()
+    expect(status.engine).toBeNull()
+    expect(status.proxy).not.toBeNull()
+  })
+})
+
+describe('the fail-open fallback', () => {
+  it('falls back to the local proxy when the daemon refuses to start in auto mode', async () => {
+    const { service, events } = await engineHarness({
+      prepare: (daemon) => {
+        daemon.handle('system.start', () => {
+          throw new ProwlError(-32000, 'The daemon runs without the privileges interception needs.', 'E_NO_PRIVILEGE', {})
+        })
+      }
+    })
+    const status = await service.start()
+    expect(status.state).toBe('running')
+    expect(status.proxy).not.toBeNull()
+    expect(status.engine).toMatchObject({ active: false })
+    const diagnostic = await diagnosticOf(events, 'Transparent interception is unavailable')
+    expect(diagnostic.severity).toBe('warning')
+  })
+
+  it('fails the environment when the daemon refuses in explicit transparent mode', async () => {
+    const { service, events } = await engineHarness({
+      settings: { engineMode: 'transparent' },
+      prepare: (daemon) => {
+        daemon.handle('system.start', () => {
+          throw new ProwlError(-32000, 'A full-tunnel VPN is present.', 'E_VPN_DETECTED', {})
+        })
+      }
+    })
+    await expect(service.start()).rejects.toThrow(/full-tunnel VPN/)
+    const status = await service.status()
+    expect(status.state).toBe('failed')
+    expect(status.proxy).toBeNull()
+    const diagnostic = await diagnosticOf(events, 'could not start')
+    expect(diagnostic.severity).toBe('error')
+  })
+
+  it('falls back when the daemon fails open while intercepting, in auto mode', async () => {
+    const { service, daemon, events } = await engineHarness()
+    await service.start()
+    expect((await service.status()).engine?.active).toBe(true)
+    daemon.failOpen()
+    await eventually(async () => (await service.status()).proxy !== null)
+    const status = await service.status()
+    expect(status.state).toBe('running')
+    expect(status.engine).toMatchObject({ active: false, state: 'idle' })
+    const diagnostic = await diagnosticOf(events, 'stopped intercepting')
+    expect(diagnostic.severity).toBe('warning')
+  })
+
+  it('fails the environment when the daemon fails open in explicit transparent mode', async () => {
+    const { service, daemon } = await engineHarness({ settings: { engineMode: 'transparent' } })
+    await service.start()
+    daemon.failOpen()
+    await eventually(async () => (await service.status()).state === 'failed')
+    expect((await service.status()).proxy).toBeNull()
+  })
+
+  it('falls back when the daemon restarts idle behind a reconnect', async () => {
+    const { service, daemon, events } = await engineHarness()
+    await service.start()
+    daemon.restart()
+    await eventually(async () => (await service.status()).proxy !== null)
+    const status = await service.status()
+    expect(status.engine).toMatchObject({ connected: true, active: false, state: 'idle' })
+    await diagnosticOf(events, 'restarted without interception')
+  })
+
+  it('falls back when the daemon never comes back', async () => {
+    const { service, daemon } = await engineHarness({ lostGraceMs: 60 })
+    await service.start()
+    daemon.crash()
+    daemon.offline = true
+    await eventually(async () => (await service.status()).proxy !== null)
+    const status = await service.status()
+    expect(status.engine).toMatchObject({ connected: false, active: false })
+    expect(status.state).toBe('running')
+  })
+})
+
+describe('switching modes while running', () => {
+  it('restarts the environment on the other capture path', async () => {
+    const { service, daemon, app } = await engineHarness()
+    await service.start()
+    expect((await service.status()).engine?.active).toBe(true)
+
+    app.network = { ...app.network, engineMode: 'proxy' }
+    service.settingsChanged(app.network)
+    await eventually(async () => (await service.status()).proxy !== null)
+    expect(daemon.requests.some((request) => request.method === 'system.stop')).toBe(true)
+    expect((await service.status()).engine?.active).toBe(false)
+
+    app.network = { ...app.network, engineMode: 'auto' }
+    service.settingsChanged(app.network)
+    await eventually(async () => {
+      const status = await service.status()
+      return status.proxy === null && status.engine?.active === true
+    })
+    expect(daemon.requests.filter((request) => request.method === 'system.start')).toHaveLength(2)
+  })
+
+  it('leaves a stopped environment alone when the mode changes', async () => {
+    const { service, daemon, app } = await engineHarness()
+    app.network = { ...app.network, engineMode: 'transparent' }
+    service.settingsChanged(app.network)
+    await pause(60)
+    expect(daemon.requests).toHaveLength(0)
+    expect((await service.status()).state).toBe('stopped')
+  })
+})
+
+/** The daemon's own status shape, as its state events carry it. */
+function daemonStatus(daemon: FakeProwlDaemon, state: string): Record<string, unknown> {
+  return {
+    state,
+    addresses: state === 'running' ? ['198.18.0.1'] : [],
+    routes: [],
+    resolvers: [],
+    flows: daemon.flowCount,
+    bytes: { in: 0, out: 0 },
+    drops: { tun: 0, queue: 0 },
+    diagnostics: [],
+    heartbeat: { lastAt: 1_700_000_000_000, lost: false }
+  }
+}

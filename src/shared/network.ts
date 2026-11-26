@@ -60,6 +60,27 @@ export interface NetworkCaptureState {
   dropped: number
 }
 
+/**
+ * The privileged daemon's side of the environment, when the service is
+ * configured to use one. Null means the service runs the local proxy only.
+ */
+export interface NetworkEngineStatus {
+  /** The control channel to the daemon is up and handshaken. */
+  connected: boolean
+  /** Interception is running through the daemon rather than the local proxy. */
+  active: boolean
+  /** The daemon's own lifecycle state, when known. */
+  state: 'idle' | 'starting' | 'running' | 'degraded' | 'stopping' | 'failed' | null
+  /** The daemon's version, from the handshake. */
+  version: string | null
+  /** What the daemon build can do; a missing entry is a boundary, not an error. */
+  capabilities: string[]
+  /** The tunnel interface, while interception is on. */
+  interface: string | null
+  /** Flows the daemon has started since it began intercepting. */
+  flows: number
+}
+
 export interface NetworkStatus {
   state: NetworkState
   proxy: { host: string; port: number } | null
@@ -76,6 +97,8 @@ export interface NetworkStatus {
   /** Whether the agent may use the network tools. */
   agent: boolean
   error: string | null
+  /** The daemon, when the service is wired to one. */
+  engine: NetworkEngineStatus | null
 }
 
 export interface NetworkSession {
@@ -503,7 +526,7 @@ export interface NetworkPacketCapture {
 
 /* ───────────── Diagnostics ───────────── */
 
-export type NetworkDiagnosticKind = 'trust' | 'pinning' | 'tls-upstream' | 'proxy' | 'system-proxy' | 'capture' | 'security'
+export type NetworkDiagnosticKind = 'trust' | 'pinning' | 'tls-upstream' | 'proxy' | 'system-proxy' | 'capture' | 'security' | 'engine'
 
 export interface NetworkDiagnostic {
   id: string
