@@ -360,6 +360,70 @@ failed the assertion — which is the check doing its job, not a defect.
 | Not run here | Where it runs |
 |---|---|
 | The macOS utun and routing tests as root | the `darwin-kernel` CI job, `sudo env ROAR_E2E_ALLOW_PRIVILEGED=1 …`, asserted not to skip |
-| linux/arm64 and darwin/amd64 execution | the `execute` CI job (arm64 container under QEMU; the Intel `macos-15-intel` runner) |
+| linux/arm64 and darwin/amd64 execution | the `execute` CI job (native `ubuntu-24.04-arm`; the Intel `macos-15-intel` runner) |
 | The integration suites on Linux and macOS | the `app.yml` `integration` job, on all three OSes |
 | A real `system.start` with the privilege to open a tunnel | still a gap: the daemon's data plane has not run under privilege on any machine (§7) |
+
+## 9. GitHub Actions, 2026-11-26 — the §5 gaps executed on real runners
+
+**Why.** §8 closed the four §5 capabilities locally but could only name the CI
+jobs that would exercise the rest. This entry is those jobs actually running,
+with the failures they found and the fixes, which is the difference between "a
+job exists" and "the capability is validated".
+
+**Runs.** Branch `worktree-native-network-env`, commit `5431523`.
+
+| Workflow | Run | Result |
+|---|---|---|
+| `prowl.yml` | [45912941891](https://github.com/roar-si/roar-desktop/actions/runs/45912941891) | **all 12 jobs pass** |
+| `app.yml` (push) | [45912941979](https://github.com/roar-si/roar-desktop/actions/runs/45912941979) | **all 4 non-release jobs pass**; `release packaging` skipped (push is not a release) |
+
+| §5 requirement | Job | Result |
+|---|---|---|
+| Execute **linux/arm64** | `run tests on linux/arm64` (`ubuntu-24.04-arm`, native) | **pass** — the full race suite on arm64, architecture asserted before running |
+| Execute **darwin/amd64** | `run tests on darwin/amd64` (`macos-15-intel`) | **pass** — the full race suite on Intel macOS |
+| macOS **utun** as root | `macos/arm64 utun and routing kernel integration (root)` | **pass** — `TestDarwinDeviceAgainstTheKernel` and both routing tests under `sudo`, asserted not to skip |
+| Linux kernel as root | `linux/amd64 kernel integration (root)` | **pass** — netlink and tunnel tests against the real kernel |
+| **Windows privileged routing** | `windows/amd64 routing kernel integration (administrator)` | **pass** — `TestWindowsSystem/Takeover/Delete` elevated against the real table |
+| **Integration / security / packaged** | `integration, security, packaged daemon` × 3 OSes | **pass** — 13 tests per OS against the real daemon |
+
+**What the runners found that Windows could not.** The first execution
+(`986c868`) failed 8 jobs, and every failure was a real platform defect rather
+than a flaky test:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `No such built-in module: node:sqlite` (17 suites) | CI pinned Node 22.12; unflagged only from 22.13 | pin `22.20` |
+| `system.hello` schema rejected on every macOS client | daemon sent `Platform=runtime.GOOS` (`darwin`); the contract's `prowlPlatformSchema` is `macos` | `ipc.PlatformName` used by `run` and `doctor` |
+| `go: cannot find main module` | the `windows-kernel` job-level `defaults.run` replaced the workflow's `working-directory` | repeat it in the job |
+| `TestWindows… did not report a pass` | PowerShell 5.1 turned `-test.run` into `-test` when launching the binary | run via `go test` |
+| `flag provided but not defined` / usage dump | same mangling | same |
+| `parseLsof` returned one row per process | only the last `n` record was kept | emit one row per socket |
+| `DATA RACE` in the sleep/wake test | the test's clock closure was mutated from the test goroutine | guard it with a mutex |
+| `checkptr: converted pointer straddles multiple allocations` | `syscall.ParseRoutingMessage` reaches the message through `unsafe.Pointer`; **reachable in the daemon's read loop**, not only the test | decode the header and `rtm_type` directly |
+| `message too long` (flow, macOS) | Darwin caps UDP at `net.inet.udp.maxdgram` (9216), so a 65507-byte loopback send is refused | size the payload from the sysctl |
+| `a main-table route event produced []` | the fixture reused `RTA_TABLE`, so it still named the daemon's table | build the event without the wide attribute |
+| `a failed route apply = <nil>` | passed on Windows only because `eth0` cannot be resolved there, so Start refused before `Apply` | make the route write itself fail and supply a dialer |
+| `operation aborted` (netstack, arm64 only) | the harness published the request before completing the handshake, so a slow runner tore the stack down mid-accept | publish after `Accept` |
+| `want ErrIdleTimeout`, got `use of closed network connection` | the relay reported whichever pump lost the close race | rank the cause; idle timeout wins |
+| `expected 'macos' to be 'darwin'` | the integration test mirrored the daemon's old assumption | assert against `prowlPlatformSchema` |
+| `cmd.exe` not found (Ubuntu) | the `powershell` shell id resolves to `pwsh` on Linux, where `cmd.exe` does not exist | pick the exit command per platform |
+
+**One job cannot pass here, by design.** `release packaging` signs installers
+with the certificates in `docs/release-secrets.md`; this repository has **no
+secrets configured**, so a dispatch of `app.yml`
+([45913501198](https://github.com/roar-si/roar-desktop/actions/runs/45913501198))
+fails all three platform jobs with exactly the intended message
+(`WINDOWS_CSC_LINK is not configured`, `MACOS_CSC_LINK …`, `GPG_PRIVATE_KEY …`).
+That is the fail-closed behaviour working, not a defect: an unsigned installer
+that could be mistaken for a release is the outcome the gate exists to prevent.
+It becomes green when the certificates are provisioned.
+
+**The signing gate's branches, checked directly** (`scripts/require-signing.mjs`):
+
+| Input | Result |
+|---|---|
+| `ROAR_RELEASE=1`, no certificate | exit 1 — *"Refusing to package a release build …"* |
+| `ROAR_RELEASE=1`, certificate, no peer-signer identity | exit 1 — *"Refusing to package a signed release …"* |
+| `ROAR_RELEASE=1`, certificate and peer-signer identity | exit 0 — both identities recorded |
+| development build, nothing set | exit 0 — warns, names what is unset, states it must not be published |

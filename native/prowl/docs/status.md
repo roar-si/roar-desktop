@@ -1131,12 +1131,16 @@ go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
 | The flow suite verbosely | this machine | 39/39 pass — lifecycle and bounds, half-close and idle timeout over real TCP, counted drops under load, the 5 s/64 KiB mechanics, loopback-bound dials on the host interface |
 | Cross build + vet + flow test-binary compile: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | this machine, `CGO_ENABLED=0` | pass |
 
-The flow tests have not yet run on a Linux or macOS runner; the `linux`,
-`native` and `cross` CI jobs will pick them up on the next push of this branch.
+The flow tests have since run on Linux and macOS runners: `prowl.yml` run
+[45912941891](https://github.com/roar-si/roar-desktop/actions/runs/45912941891)
+executes the suite under the race detector on linux/amd64, linux/arm64
+(native), darwin/arm64 and darwin/amd64 (Intel), and all four pass. The first
+attempt found two real defects this machine could not: Darwin refuses a
+65507-byte loopback datagram (`net.inet.udp.maxdgram`), and the relay reported
+whichever pump lost the close race instead of the idle timeout that caused it.
 Of the suite, only the per-platform binder tests are platform-shaped (two per
 platform; the Linux loopback-bind test is privileged-guarded like the module's
-other kernel tests), and §4 records that gap rather than implying coverage it
-does not have.
+other kernel tests). See `validation.md` §9.
 
 For the backend work specifically, executed on this machine (Windows 11,
 go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
@@ -1186,15 +1190,21 @@ records it as still missing. What the fake proves is the wire contract itself:
 framing, handshake, refusals, event sequencing, replay and the daemon's own
 state transitions are the same bytes the daemon sends.
 
-The backend, netmon and procattr tests have not yet run on a Linux or macOS
-runner, and the daemon has not yet opened a real tunnel under privilege — the
-two-stack tests prove the data plane without a kernel device, and the
-`linux`/`kernel` jobs will execute the suite on the next push. The netmon
-tests' Linux kernel case (`TestLinuxSourceAgainstTheKernel`, a dummy interface
-created and removed over netlink) is part of the privileged suite the `kernel`
-job can run once its test binary is added to that job's matrix; the privileged
-start/stop of the real daemon on a real machine is the recorded gap (§4), not
-an implied coverage.
+The backend, netmon and procattr tests have since run on Linux and macOS
+runners, and all pass (run
+[45912941891](https://github.com/roar-si/roar-desktop/actions/runs/45912941891)):
+linux/amd64 and linux/arm64 execute the whole suite, darwin/arm64 and
+darwin/amd64 execute it under the race detector, and the privileged kernel job
+runs the Linux netlink cases against a real kernel. That first execution found
+three defects this machine could not, all fixed: `parseLsof` emitted one row per
+process instead of one per socket; the sleep/wake test raced on its clock; and
+`syscall.ParseRoutingMessage`'s `unsafe.Pointer` cast tripped the race
+detector's checkptr instrument — a crash reachable in the daemon's own
+routing-socket read loop, not only in the test. The daemon has still not opened
+a real tunnel under privilege: the two-stack tests prove the data plane without
+a kernel device, and the privileged start/stop of the real daemon on a real
+machine remains the recorded gap (§4), not an implied coverage. See
+`validation.md` §9.
 
 The first execution of this tree on Linux and macOS (run `45545415122`) failed,
 and the failures were worth having: a data race between the two by-design
@@ -1354,12 +1364,12 @@ regresses.
   session.** The Windows privileged routing test ran on this machine as
   administrator; the macOS one runs as root in the `darwin-kernel` CI job, as
   does the utun device test.
-- The netstack, flow, backend, netmon and procattr tests have run only on
-  this Windows machine; the Linux and macOS CI jobs will execute them on the
-  next push (recorded in the validation tables in §4 rather than left
-  implicit). The netmon sources' own event delivery has never been exercised
-  against real kernel events outside the privileged Linux dummy-interface
-  test (§4E.1, §7's netmon limitations).
+- The netstack, flow, backend, netmon and procattr tests have run on Linux and
+  macOS runners as well as this Windows machine, and all pass (run
+  [45912941891](https://github.com/roar-si/roar-desktop/actions/runs/45912941891)).
+  The netmon sources' own event delivery has never been exercised against real
+  kernel events outside the privileged Linux dummy-interface test (§4E.1, §7's
+  netmon limitations).
 
 **Known limitations of `internal/procattr`** (design decisions, not defects)
 
