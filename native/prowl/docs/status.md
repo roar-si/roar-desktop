@@ -184,17 +184,53 @@ for `E_SEND_POLICY_REQUIRED` / denial / timeout),
 `src/renderer/src/store/network.ts`, `src/renderer/src/App.tsx`,
 `src/main/index.ts`, `package.json`, `tests/unit/network-store.test.ts`.
 
-Tests: `tests/unit/network-send-policy.test.ts` (507 lines),
-`network-send-approval.test.ts` (325), `network-send-security.test.ts` (503).
-The security file covers same-origin byte-identical replay, cross-origin refusal
-with nothing sent, omit by choice, approval then send, denial, no-window refusal,
-preserve-without-justification refusal, metadata refusal, link-local high-risk
-acknowledgement, worst-address classification, allowlist, private opt-in,
-Roar's own proxy port, redirect follow/refusal with chain recording, rule
-rewrite approval, and caller-supplied credentials.
+Tests: `tests/unit/network-send-policy.test.ts`, `network-send-approval.test.ts`,
+`network-agent-rules.test.ts`, and the security matrix in
+`tests/integration/network-send-security.test.ts` (66 cases; run by
+`npm run test:security`, or alone by `npm run test:send-security`). The matrix
+needs no daemon: it drives the real service, proxy and approval controller over
+loopback origins with no engine configured. It covers same-origin byte-identical
+replay; cross-origin preserve (approved and denied), omit and replace; the
+missing-policy refusal; URL userinfo as credentials; private, loopback,
+link-local, metadata, reserved, NAT64 and IPv4-mapped destinations, the
+allowlist and the opt-ins; DNS pinning and rebinding; per-hop redirect checks,
+including a single question per cross-origin hop; rule rewrites in sends and in
+browser traffic; credentials carried unchanged; masking as display-only; denial
+and timeout recorded on the flow; `_roar.security` in HAR; and Roar's own proxy
+port.
 
-Verified: `tsc --noEmit` clean on both projects; the three security test files
-pass.
+### 3.1 Audit fixes (commit `5afb850`)
+
+An audit against the plan found and fixed: the one-time approval token was
+minted but never verified (the service now spends it immediately before each
+hop leaves); denied and expired approvals were not recorded on the flow; a
+cross-origin redirect with `redirectCredentialPolicy: 'ask'` asked twice and
+resolved the hop twice; a redirect evaluation failure left the flow open;
+injected resolvers were consulted for IP literals; an explicit send had no
+baseline origin, so a rule moving it cross-origin with an added credential went
+out unapproved (credentials a rule adds are now recorded with source `rule`);
+replaying a flow whose request body was not yet recorded sent it without the
+body; agent-created risky rules needed no approval; browser traffic moved by a
+person's rule recorded nothing.
+
+### 3.2 Confirmed scope decisions
+
+- **Risky-rule approval covers creation and updates only.** When the agent
+  creates or updates a rule with `rewrite_url`, `redirect`, or a `set_header` of
+  a credential header, the person must approve it (refused when nobody can).
+  `enable` and `restore` ask for no approval: they bring back a rule that already
+  exists, written by the person or approved when the agent saved it, and add no
+  content of the agent's own. `tests/unit/network-agent-rules.test.ts` pins both
+  sides of this.
+- **Daemon-side approval-token verification is deferred to Phase 5.** In Phase 0
+  the TypeScript service is the executor, so it mints, binds and verifies the
+  token itself. Having `send.execute` in roar-prowl re-verify the token and plan
+  hash, and re-resolve the destination, is Phase 5 work (§6,
+  item 12); it is not a Phase 0 gap.
+
+Verified: `tsc --noEmit` clean on both projects; the unit suite and
+`npm run test:security` pass (the daemon half of `test:security` needs Go and
+runs in CI).
 
 ---
 
@@ -1318,8 +1354,10 @@ regresses.
 11. **Phase 4** — pcapng writer, TUN and socket tees, device packet source
     (WinDivert / pf / AF_PACKET), `captureStore.ts`, Capture UI, agent capture
     tools, UDP/DNS/QUIC import parsing, retention.
-12. **Phase 5** — `internal/security`, approval-token verification in the engine,
-    destination allowlist, packaged-app exfiltration test.
+12. **Phase 5** — `internal/security`, approval-token verification in the engine
+    (explicitly deferred here from Phase 0, §3.2: `send.execute` re-verifies the
+    token and plan hash and re-resolves the destination), destination allowlist,
+    packaged-app exfiltration test.
 13. **Phase 6** — per-machine installers, service units, trust installation,
     signing/notarisation, CI matrix, `electron-updater`, helper version
     negotiation. The Windows and macOS peer-signature enforcement (§4.1), once

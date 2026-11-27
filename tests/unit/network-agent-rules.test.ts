@@ -9,6 +9,8 @@ import type { NetworkService } from '../../src/main/network/service'
  * A rule the agent saves can send traffic, and its credentials, somewhere the
  * client never addressed. Such a rule needs the person's approval when the
  * agent creates or changes it; a rule that cannot move a request does not.
+ * Enabling or restoring a rule that already exists is deliberately not gated:
+ * that rule was written by the person, or approved when the agent saved it.
  * The service here is a recording stand-in: these tests are about the gate in
  * front of it, not about the rule store.
  */
@@ -16,7 +18,21 @@ import type { NetworkService } from '../../src/main/network/service'
 class RecordingRules {
   created: NetworkRuleDraft[] = []
   updated: Array<{ id: string; draft: NetworkRuleDraft }> = []
+  enabled: Array<{ id: string; enabled: boolean }> = []
+  restored: number[] = []
   private version = 1
+
+  async setRuleEnabled(id: string, enabled: boolean): Promise<NetworkRule> {
+    this.enabled.push({ id, enabled })
+    this.version += 1
+    return this.asRule(id, { ...base, actions: [{ type: 'rewrite_url', url: 'https://mirror.example/' }], enabled })
+  }
+
+  async restoreRules(version: number): Promise<NetworkRuleState> {
+    this.restored.push(version)
+    this.version += 1
+    return this.ruleState()
+  }
 
   ruleState(): NetworkRuleState {
     return { version: this.version, rules: [], history: [] } as unknown as NetworkRuleState
@@ -147,5 +163,32 @@ describe('creating and updating rules', () => {
     expect(outcome.isError).toBe(true)
     expect(gate.asks).toHaveLength(1)
     expect(rules.updated).toHaveLength(0)
+  })
+})
+
+describe('enabling and restoring existing rules', () => {
+  it('enables an existing rewrite rule without asking, because the rule already exists', async () => {
+    const { rules, network } = tools()
+    const gate = approver({ approved: false })
+    const outcome = await network.run('network_rules', { action: 'enable', rule_id: 'rule-1' }, { resultLimit: 10_000, approve: gate.approve })
+    expect(outcome.isError).toBe(false)
+    expect(gate.asks).toHaveLength(0)
+    expect(rules.enabled).toEqual([{ id: 'rule-1', enabled: true }])
+  })
+
+  it('enables an existing rule even when nobody could approve anything', async () => {
+    const { rules, network } = tools()
+    const outcome = await network.run('network_rules', { action: 'enable', rule_id: 'rule-1' }, { resultLimit: 10_000 })
+    expect(outcome.isError).toBe(false)
+    expect(rules.enabled).toHaveLength(1)
+  })
+
+  it('restores a saved version without asking', async () => {
+    const { rules, network } = tools()
+    const gate = approver({ approved: false })
+    const outcome = await network.run('network_rules', { action: 'restore', version: 3 }, { resultLimit: 10_000, approve: gate.approve })
+    expect(outcome.isError).toBe(false)
+    expect(gate.asks).toHaveLength(0)
+    expect(rules.restored).toEqual([3])
   })
 })

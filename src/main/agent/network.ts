@@ -1000,6 +1000,12 @@ export class NetworkTools {
    * Holds a rule that can redirect traffic or attach credentials until the
    * person approves it. Returns the refusal to report, or null when the rule
    * may be saved.
+   *
+   * Scope (a confirmed decision): the gate covers `create` and `update`, the
+   * only actions that write a rule's content. `enable` and `restore` do not
+   * ask: they bring back a rule that already exists — written by the person,
+   * or approved by them when the agent saved it — and add no content of the
+   * agent's own.
    */
   private async approveRule(verb: 'Create' | 'Update', draft: NetworkRuleDraft, context: NetworkToolContext): Promise<NetworkOutcome | null> {
     const risks = ruleApprovalRisks(draft)
@@ -1061,6 +1067,8 @@ export class NetworkTools {
         const rule = await this.service.updateRule(args.rule_id, draft, args.note)
         return { output: `Updated rule ${rule.id} at version ${this.service.ruleState().version}. It takes effect immediately.\n\n${formatRule(rule)}`, isError: false }
       }
+      // Enabling or restoring brings back rules that already exist; neither asks
+      // for approval (see approveRule for why).
       case 'enable':
       case 'disable': {
         if (!args.rule_id) throw new NetworkServiceError(`${args.action} needs rule_id.`)

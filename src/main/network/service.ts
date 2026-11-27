@@ -1863,7 +1863,9 @@ export class NetworkService {
 
     // The token of the hop about to run, when that hop needed an approval. It is
     // presented and spent immediately before the request leaves the process, so
-    // what is sent is exactly the plan the approval was bound to.
+    // what is sent is exactly the plan the approval was bound to. In Phase 0 the
+    // service is the executor, so it verifies the token itself; verifying it
+    // again inside the roar-prowl daemon (`send.execute`) is Phase 5 work.
     let hopToken: string | null = null
     if (plan.requiresApproval) {
       const grant = await requestApproval(plan, plan.approvalReason, false)
