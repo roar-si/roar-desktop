@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -19,6 +20,9 @@ import (
 	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/tun"
 	"roar.app/prowl/internal/wire"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 // shortFlow is the flow configuration every data-plane test uses: the plan's
@@ -782,4 +786,84 @@ func TestAZeroFlowConfigurationRelaysWithTheDefaults(t *testing.T) {
 	if _, err := io.ReadFull(conn, got); err != nil {
 		t.Fatalf("reading the echo through a zero-configured backend: %v", err)
 	}
+}
+
+// primedDevice is a tunnel that already holds datagrams when the stack opens
+// it — a busy machine at the moment interception starts. Its first reads
+// return them, one session each; afterwards it blocks until it is closed.
+type primedDevice struct {
+	*fakeDevice
+	mu      sync.Mutex
+	pending [][]byte
+}
+
+func (d *primedDevice) Read(bufs [][]byte, sizes []int) (int, error) {
+	d.mu.Lock()
+	if len(d.pending) > 0 {
+		n := 0
+		for n < len(bufs) && len(d.pending) > 0 {
+			packet := d.pending[0]
+			d.pending = d.pending[1:]
+			copy(bufs[n][tun.Headroom:], packet)
+			sizes[n] = len(packet)
+			n++
+		}
+		d.mu.Unlock()
+		return n, nil
+	}
+	d.mu.Unlock()
+	return d.fakeDevice.Read(bufs, sizes)
+}
+
+// udpDatagram builds an IPv4 UDP datagram from 192.0.2.10:sourcePort to
+// 203.0.113.7:53, with no UDP checksum (legal for IPv4).
+func udpDatagram(sourcePort uint16) []byte {
+	payload := []byte("query")
+	packet := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize+len(payload))
+	header.IPv4(packet).Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(packet)),
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4([4]byte{192, 0, 2, 10}),
+		DstAddr:     tcpip.AddrFrom4([4]byte{203, 0, 113, 7}),
+	})
+	header.IPv4(packet).SetChecksum(^header.IPv4(packet).CalculateChecksum())
+	header.UDP(packet[header.IPv4MinimumSize:]).Encode(&header.UDPFields{
+		SrcPort: sourcePort,
+		DstPort: 53,
+		Length:  uint16(header.UDPMinimumSize + len(payload)),
+	})
+	copy(packet[header.IPv4MinimumSize+header.UDPMinimumSize:], payload)
+	return packet
+}
+
+func TestTrafficWaitingAtStartDoesNotCrashTheDaemon(t *testing.T) {
+	// The stack delivers packets to the handlers the moment it opens. When
+	// the live state was published only after the stack had opened, a
+	// datagram already waiting could meet a nil flow manager and the daemon
+	// panicked — two runs in four of the privileged suite's restart, on a
+	// real machine. That window is too narrow to hit reliably in process, so
+	// this test pins the outcome rather than the race: every datagram waiting
+	// at start becomes a flow. The privileged suite is the reproducer.
+	device := &primedDevice{fakeDevice: newFakeDevice("roar-test0")}
+	const sessions = 256
+	for port := uint16(0); port < sessions; port++ {
+		device.pending = append(device.pending, udpDatagram(40_000+port))
+	}
+	events := &recordingEmitter{}
+	backend := New(Config{
+		Logger:     quietLogger(),
+		Routes:     newFakeRoutes(),
+		Dialer:     refusingDialer{},
+		Emitter:    events,
+		Flow:       shortFlow(),
+		OpenTunnel: func(tun.Config) (netstack.Device, error) { return device, nil },
+	})
+	if _, err := backend.Start(context.Background(), ipc.StartParams{Transparent: true}); err != nil {
+		t.Fatalf("starting the backend: %v", err)
+	}
+	defer backend.Stop(context.Background())
+	// Every session is reported: the waiting traffic was relayed (here,
+	// refused by the dialer), not dropped by a crashed handler.
+	events.waitForFinish(t, fmt.Sprintf("udp-%d", sessions))
 }

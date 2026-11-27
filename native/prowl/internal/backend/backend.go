@@ -284,10 +284,25 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 		go b.config.Processes.Run(runCtx)
 	}
 
+	// The handlers read the flow manager and the dialer from the live state,
+	// and the stack delivers packets to them the moment it opens — on a busy
+	// machine the first datagram is already waiting. The live state is
+	// therefore published before the stack exists; published after, a packet
+	// in between met a nil flow manager and the daemon crashed.
+	b.mu.Lock()
+	b.live = state
+	b.mu.Unlock()
+
 	stack, err := netstack.Open(netstack.Config{TCP: b.handleTCP, UDP: b.handleUDP}, device)
 	if err != nil {
 		// The stack owns the device only once Open succeeds; a failed Open
 		// leaves it open for this cleanup.
+		b.mu.Lock()
+		b.live = liveState{}
+		b.mu.Unlock()
+		if state.processesCancel != nil {
+			state.processesCancel()
+		}
 		flows.Close()
 		if restoreErr := manager.Restore(ctx); restoreErr != nil {
 			b.logger.Error("backend: restoring the routes after a failed start", "error", restoreErr)
@@ -299,7 +314,8 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 	state.addresses = stack.Addresses()
 
 	b.mu.Lock()
-	b.live = state
+	b.live.stack = stack
+	b.live.addresses = state.addresses
 	b.mu.Unlock()
 
 	b.logger.Info("backend: interception started",
@@ -536,6 +552,13 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 	b.mu.RLock()
 	flows, dialer, config := b.live.flows, b.live.dialer, b.config.Flow
 	b.mu.RUnlock()
+	if flows == nil || dialer == nil {
+		// A request the stack delivered while Stop was tearing the data plane
+		// down: there is nothing to relay it with, and the truthful answer is
+		// a reset.
+		request.Reject()
+		return
+	}
 
 	handle, err := flows.Start(flow.Key{
 		Protocol: ipc.ProtoTCP,
@@ -627,6 +650,12 @@ func (b *Backend) handleUDP(session *netstack.UDPSession) {
 	b.mu.RLock()
 	flows, dialer, config := b.live.flows, b.live.dialer, b.config.Flow
 	b.mu.RUnlock()
+	if flows == nil || dialer == nil {
+		// A session the stack delivered while Stop was tearing the data plane
+		// down: there is nothing to relay it with.
+		session.Conn.Close()
+		return
+	}
 
 	handle, err := flows.Start(flow.Key{
 		Protocol: ipc.ProtoUDP,

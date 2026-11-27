@@ -1334,6 +1334,8 @@ see. All are fixed, each with a test that fails without the fix:
 | Handshake did not count as contact | an app reconnecting after a silence was torn down at once by the watchdog | `SetAuthenticated` touches the liveness |
 | macOS bound sockets beside only an unscoped default | every upstream dial "network is unreachable" | tagged scoped companions of the machine defaults beside the splits |
 | Attribution dropped for short flows | a flow ending before the retry never got a `flow-updated` event | lookups outlive the flow; a miss asks for an immediate, coalesced snapshot, and waiters are actually woken |
+| Live state published after the stack opened | a datagram waiting at start met a nil flow manager and the daemon panicked (two privileged restarts in four) | the live state is published before the stack opens; handlers refuse when no data plane is live |
+| Attribution wake armed after the table check | a snapshot landing in between woke nobody; the lookup slept out its budget (caught by the macOS race job) | the wake channel is armed before the check |
 | Accept loop blocked on peer verification | one slow or unsigned peer held every other control connection at "pipe busy" | peer identification runs in the connection goroutine |
 
 ---
