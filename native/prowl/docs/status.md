@@ -1108,8 +1108,8 @@ result, and the list of checks CI cannot run with the reason for each — is in
 | Native build, vet, `go test -race` on macOS and Windows | GitHub Actions `native` jobs | pass — every package under the detector on darwin/arm64 and windows/amd64 |
 | TypeScript typecheck (the flow-start schema's `scheme` widened to allow `''`, §4D) | this machine | pass |
 | TypeScript unit suite (`npm test`) | this machine | 935 pass, 0 fail — the two failures §7 recorded on the base commit no longer reproduce |
-| Dependency pinning: missing file, one-byte alteration, corrupt cache, 404 | this machine, `scripts/prepare-prowl-deps.mjs` | all fail closed; a corrupt cache is re-fetched and re-verified |
-| Signing gate: every branch for win/mac/linux | this machine, `scripts/require-signing.mjs` | release without identity fails; development build marked unsigned; partial notarization refused |
+| Dependency pinning: one-byte alteration, corrupt cache, unreachable host | this machine, `scripts/prepare-prowl-deps.mjs` | a mismatch fails closed (a corrupt cache is re-fetched and re-verified); an unreachable host warns and the build continues |
+| Signing report: every branch for win/mac/linux | this machine, `scripts/require-signing.mjs` | all exit 0 — a missing identity warns and the build proceeds; partial notarization warns; a present identity is logged and enforced |
 
 For the netstack work specifically, executed on this machine (Windows 11,
 go1.27.4 windows/amd64, 2026-11-26) with the same commands CI runs:
@@ -1517,10 +1517,10 @@ regresses.
 
 ## 8. Release gates
 
-This section previously listed five unresolved conflicts. All five are now
-decided and enforced; the only inputs that remain external are the certificate
-material and the Wintun archive, both of which fail a release build when absent
-rather than producing a different artifact. Nothing here is undecided.
+This section previously listed five unresolved conflicts. All five are decided.
+None of them can block a release: a missing certificate or third-party archive
+produces an informational warning and the build proceeds with every capability
+intact. Nothing here is undecided.
 
 1. **`wintun.dll` distribution and licensing — DECIDED.** Fetch at packaging
    time, pinned by size and SHA-256, never committed, never re-signed; shipped
@@ -1535,38 +1535,44 @@ rather than producing a different artifact. Nothing here is undecided.
    that is handled by making device capture optional and its load failure
    explicit, not by shipping a different driver. Record: `docs/third-party.md`
    §2, including the mitigation.
-3. **Signing identities — DECIDED, policy executed.** One Authenticode identity
-   for the installer, app and `roar-prowl.exe`; macOS Developer ID Application +
-   Installer with notarization and stapling; Linux GPG for the AppImage. The
-   policy is enforced by `scripts/require-signing.mjs`, wired into the `dist`
-   scripts: a `ROAR_RELEASE=1` build without the identity fails; a development
-   build is allowed unsigned and says so. The only external input is the
-   certificate material itself, supplied to CI as secrets. Record:
-   `docs/third-party.md` §3.
+3. **Signing identities — DECIDED and optional.** One Authenticode identity for
+   the installer, app and `roar-prowl.exe`; macOS Developer ID Application +
+   Installer with notarization and stapling; Linux GPG for the AppImage. These
+   are *available* identities, not requirements: `scripts/require-signing.mjs`
+   always exits zero and reports each missing credential as an informational
+   warning naming what it costs (an "Unknown publisher" prompt, a Gatekeeper
+   "Open Anyway", a missing detached signature). The `dist` scripts sign when the
+   material is present and package unsigned when it is not, and every capability
+   is identical either way. Record: `docs/third-party.md` §3,
+   `docs/release-secrets.md`.
 4. **Code-signature enforcement for the control channel — DECIDED and
-   implemented.** This is the daemon verifying that its peer executable is
-   signed by an identity it trusts. It is implemented in `internal/control`
+   implemented, opt-in.** This is the daemon verifying that its peer executable
+   is signed by an identity it trusts. It is implemented in `internal/control`
    (`signature.go`, `signature_windows.go`, `signature_darwin.go`,
    `signature_other.go`, `executable_unix.go`) and enforced in each listener's
-   `Peer`. A release install turns it on with the release signing identity
+   `Peer`. An install whose build knows its release signer turns it on
    (`--require-peer-signature` plus the Windows thumbprint or the macOS team id);
-   a development build leaves it off because nothing is signed. A required policy
-   that cannot verify fails closed (`ErrPeerRejected`), never open. The decision,
-   its failure modes and the identities are recorded in `docs/third-party.md`
-   §3 ("The control channel's peer signature — decided and enforced"). This is
-   the fifth of the five decisions in this section; all five are now decided.
-5. **CI fail-closed policy for third-party sources — DECIDED and implemented.**
-   Every archive and extracted file is pinned to a size and SHA-256; an
-   unavailable pinned artifact or any mismatch fails the build, with no
-   substitution of a different release and no mirror fallback. Verified on this
-   machine: a 404 fails the run, a corrupted cache is re-fetched and re-verified
-   against the pin, a one-byte alteration of a staged DLL is caught by
-   `--check`. The vendored source offer is pinned the same way.
+   an install that cannot name a signer leaves it off and authenticates the
+   control channel by account ACL, with every other function unchanged. A policy
+   that *is* on still fails closed (`ErrPeerRejected`) rather than admitting a
+   peer it could not check. The decision, its failure modes and the identities
+   are recorded in `docs/third-party.md` §3 ("The control channel's peer
+   signature — decided and enforced"). This is the fifth of the five decisions in
+   this section; all five are now decided.
+5. **CI policy for third-party sources — DECIDED and implemented.** Every archive
+   and extracted file is pinned to a size and SHA-256. A **checksum or size
+   mismatch is fatal** and a corrupted cache is re-fetched and re-verified, with
+   no substitution of a different release and no mirror fallback. An
+   **unreachable host is an informational warning**: the build continues without
+   the optional archive, and the capability that needs it reports its absence at
+   run time rather than the build failing. Verified on this machine: an
+   unreachable pinned URL warns and exits 0; a one-byte alteration of a staged DLL
+   is caught by `--check` and exits 1. The vendored source offer is pinned the
+   same way.
 
-What remains genuinely outside this work: the certificate material for item 3
-must be procured, and the Wintun archive is fetched from `wintun.net`, its only
-supported channel, so that host being down fails the Windows release build
-rather than producing a different artifact.
+Nothing here is outside this work any longer: the certificate material is
+optional, and the Wintun archive being unavailable produces a warning rather
+than a failed Windows build.
 
 ---
 

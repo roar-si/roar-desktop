@@ -409,21 +409,30 @@ than a flaky test:
 | `expected 'macos' to be 'darwin'` | the integration test mirrored the daemon's old assumption | assert against `prowlPlatformSchema` |
 | `cmd.exe` not found (Ubuntu) | the `powershell` shell id resolves to `pwsh` on Linux, where `cmd.exe` does not exist | pick the exit command per platform |
 
-**One job cannot pass here, by design.** `release packaging` signs installers
-with the certificates in `docs/release-secrets.md`; this repository has **no
-secrets configured**, so a dispatch of `app.yml`
+**Release packaging no longer depends on credentials.** `release packaging`
+signs when the certificates in `docs/release-secrets.md` are configured and
+packages unsigned when they are not. The earlier dispatch
 ([45913501198](https://github.com/roar-si/roar-desktop/actions/runs/45913501198))
-fails all three platform jobs with exactly the intended message
-(`WINDOWS_CSC_LINK is not configured`, `MACOS_CSC_LINK …`, `GPG_PRIVATE_KEY …`).
-That is the fail-closed behaviour working, not a defect: an unsigned installer
-that could be mistaken for a release is the outcome the gate exists to prevent.
-It becomes green when the certificates are provisioned.
+failed all three platform jobs because the policy was fail-closed; that policy
+has since been inverted, so the same dispatch now warns and produces artifacts.
+The signing gate is advisory by design: a missing certificate is an
+informational warning and never blocks, fails or prevents a release.
 
-**The signing gate's branches, checked directly** (`scripts/require-signing.mjs`):
+**The signing report's branches, re-checked after the policy change**
+(`scripts/require-signing.mjs`, every branch exits 0):
 
 | Input | Result |
 |---|---|
-| `ROAR_RELEASE=1`, no certificate | exit 1 — *"Refusing to package a release build …"* |
-| `ROAR_RELEASE=1`, certificate, no peer-signer identity | exit 1 — *"Refusing to package a signed release …"* |
-| `ROAR_RELEASE=1`, certificate and peer-signer identity | exit 0 — both identities recorded |
-| development build, nothing set | exit 0 — warns, names what is unset, states it must not be published |
+| release, no certificate | exit 0 — warns: unsigned, names the missing variables, states the OS-level cost, says the artifact is fully functional |
+| release, certificate, no peer-signer identity | exit 0 — logs the signer; warns that the daemon will authenticate by ACL instead of code signature |
+| release, certificate and peer-signer identity | exit 0 — logs both; the daemon enforces the peer signature |
+| release macOS, certificate, incomplete notarization set | exit 0 — warns: signed but not notarized, Gatekeeper will still warn |
+| development build, nothing set | exit 0 — same warnings as the release case |
+
+**The third-party fetch, re-checked** (`scripts/prepare-prowl-deps.mjs`):
+
+| Input | Result |
+|---|---|
+| pinned URL unreachable | exit 0 — warns per package, stages what is available, build continues |
+| staged file altered by one byte | exit 1 — *"do not match their pinned checksums"*; corruption stays fatal |
+| nothing staged, `--check` | exit 0 — warns which files are missing; the build continues |

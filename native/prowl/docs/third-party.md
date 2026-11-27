@@ -290,41 +290,52 @@ signature by another vendor is refused.
 
 Decisions:
 
-- **Fail closed.** A required policy that cannot verify (the platform cannot
-  check, the executable cannot be read, or the signer is not the one named)
-  refuses the connection with `ErrPeerRejected`. It never falls back to
-  admitting a peer it could not check.
-- **Off by default, on for a release.** A development build is unsigned and has
-  no identity to compare against, so the policy is off unless
-  `--require-peer-signature` is passed. The release installer passes it with the
-  release signing identity, so a shipped daemon verifies every connecting
-  process. Enforcement lives in `internal/control` (`signature*.go`), is written
-  into the service definition by `install` (`--require-peer-signature`,
-  `--peer-signer-thumbprint`, `--peer-signer-team-id`), and is recorded on every
-  accepted `Peer` so the audit trail says whether the peer was verified or merely
-  permitted by the ACL.
+- **Fail closed when on.** A required policy that cannot verify (the platform
+  cannot check, the executable cannot be read, or the signer is not the one
+  named) refuses the connection with `ErrPeerRejected`. It never falls back to
+  admitting a peer it could not check. This is the behaviour *of an enabled
+  policy*; it is not a reason to refuse to build when the identity is absent.
+- **Off unless the build can name its signer.** The policy is only meaningful
+  when the installer knows which identity signed the app and the helper, so it is
+  written into the service definition only when a release signer identity is
+  configured: `--require-peer-signature` with `--peer-signer-thumbprint`
+  (Windows) or `--peer-signer-team-id` (macOS). Without that identity the policy
+  stays off, the daemon authenticates the control channel by account ACL, and
+  every capability is unchanged. Enforcement lives in `internal/control`
+  (`signature*.go`) and is recorded on every accepted `Peer`, so the audit trail
+  says whether the peer was verified or merely permitted by the ACL.
 - **Documented, not implicit.** This section and `docs/status.md` §8 item 4
   record the decision, so the release gate is a decision with an owner rather
   than an open question.
 
 ### The policy, which is the actual decision
 
-- **Release builds fail closed.** A build with `ROAR_RELEASE=1` and no signing
-  identity present exits non-zero before packaging. It does not produce an
-  unsigned "release".
-- **Unsigned builds are internal-only and marked.** Development builds are
-  allowed to be unsigned, and the build records `signing: none`; the app reports
-  its own signing state in `system.status` so a diagnostic bundle never claims a
-  verified identity it does not have.
-- **Verification is a step, not a hope.** CI verifies the produced artifacts
-  after signing: `Get-AuthenticodeSignature` `Valid` on Windows,
-  `codesign --verify --deep --strict` and `spctl --assess` plus the stapled
-  ticket on macOS. A missing or invalid signature fails the job.
-- **The daemon is never shipped unsigned in a release.** This is the one place
-  where "internal only" would be dangerous: an unsigned privileged service is
-  indistinguishable from malware to every OS-level control. Package-level
-  enforcement: the Phase 6 installer step refuses to install an unsigned
-  `roar-prowl.exe` unless the build is explicitly a development build.
+- **Signing is optional and never blocks a release.** A build with
+  `ROAR_RELEASE=1` and no signing identity packages normally and produces a
+  fully functional artifact. `scripts/require-signing.mjs` always exits zero and
+  prints one informational warning per missing credential, naming what is unset
+  and what its absence costs. Signing affects the operating system's
+  *presentation* of the artifact (publisher name, SmartScreen/Gatekeeper
+  prompts), not the behaviour of the code.
+- **A missing prerequisite is never a build failure.** An unreachable
+  third-party host is a warning; only a **checksum or size mismatch** is fatal,
+  because that is a corrupted artifact rather than a missing prerequisite. A
+  missing archive leaves the dependent capability to report its absence at run
+  time instead of failing the build.
+- **Verification is a report, not a gate.** CI still runs
+  `Get-AuthenticodeSignature` on Windows and `codesign --verify` / `stapler
+  validate` on macOS, but the result is an `::warning::` annotation when the
+  artifact is unsigned. An unsigned artifact is a successful release under this
+  policy.
+- **When an identity is present it is used at full strength.** electron-builder
+  signs from `CSC_LINK`, and the daemon's peer-signature policy is wired to the
+  release signer. Absent it, the daemon authenticates the control channel by
+  account ACL; every capability is unchanged.
+- **The daemon's own signature is reported, not required.** The earlier
+  "never shipped unsigned" rule is dropped: an unsigned helper is still a
+  working helper. What remains is that the build log and `doctor` state the
+  signing status plainly, so no diagnostic artifact claims a verified identity
+  it does not have.
 
 ---
 

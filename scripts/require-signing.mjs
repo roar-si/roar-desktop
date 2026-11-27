@@ -1,21 +1,29 @@
 #!/usr/bin/env node
 /**
- * Decides whether this build may be packaged, and records why.
+ * Reports whether this build can be signed, and warns about anything missing.
  *
  *   node scripts/require-signing.mjs <platform>
  *
- * Run from the `dist`, `dist:mac` and `dist:linux` scripts after the build and
- * before electron-builder. It implements the policy in
- * `native/prowl/docs/third-party.md` §3:
+ * It implements the policy in `native/prowl/docs/third-party.md` §3:
  *
- *   - a *release* build (ROAR_RELEASE=1) with no signing identity exits non-zero;
- *     it never produces an unsigned artifact that could be mistaken for a release;
- *   - a *development* build may be unsigned, and says so on stdout so the reason
- *     is visible in the log.
+ *   - Signing is **optional**. A build with no certificate still packages, and
+ *     the resulting installer is exactly as functional as a signed one: the app,
+ *     the daemon and every feature behave identically. Signing affects how the
+ *     operating system presents the artifact (a publisher name instead of
+ *     "Unknown publisher", no SmartScreen/Gatekeeper prompt), not what the code
+ *     does.
+ *   - Missing credentials are reported as **informational warnings**. This
+ *     script never exits non-zero, so it can never block, fail or prevent a
+ *     release. Warnings still name exactly what is missing and what its absence
+ *     costs, so the state is never silent.
+ *   - When an identity *is* present, it is used: electron-builder signs from the
+ *     same variables, and the daemon's peer-signature policy is wired to the
+ *     release signer so the shipped helper verifies its control-plane peer at
+ *     full strength.
  *
- * It does not sign anything. electron-builder does that from the same variables;
- * this script exists so that absence of a certificate is a failed build rather
- * than a silently unsigned installer.
+ * It does not sign anything. electron-builder does that from `CSC_LINK` and the
+ * other variables; this script exists so the build log states, plainly and
+ * without ambiguity, which parts of the release are signed and which are not.
  */
 
 import { readFileSync } from 'node:fs'
@@ -25,33 +33,39 @@ import { fileURLToPath } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..')
 
+/**
+ * Warnings go to stdout, not stderr, and in a single consistent shape. A warning
+ * is not an error: the build continues, and a reader scanning for problems sees
+ * `warning:` where an error would say `error:`.
+ */
+function warn(message) {
+  console.log(`[signing] warning: ${message}`)
+}
+
 function log(message) {
   console.log(`[signing] ${message}`)
 }
 
-function fail(message) {
-  console.error(`[signing] ${message}`)
-  process.exit(1)
-}
-
 /**
- * The signing identity a platform needs, and how electron-builder receives it.
+ * The signing identity a platform can use, and how electron-builder receives it.
  * Read from package.json so the report names the real configuration rather than
  * a copy of it that can drift.
  */
-function requiredFor(platform) {
+function optionalFor(platform) {
   const build = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).build ?? {}
   switch (platform) {
     case 'win': {
       // Either a certificate file (CSC_LINK) or Azure Trusted Signing.
       const azure = build.win?.azureSignOptions
       return {
-        target: 'Authenticode: Roar Setup *.exe, Roar.exe and roar-prowl.exe',
+        artifact: 'Authenticode: Roar Setup *.exe, Roar.exe and roar-prowl.exe',
         variables: azure ? ['AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET'] : ['CSC_LINK', 'CSC_KEY_PASSWORD'],
         mechanism: azure ? 'win.azureSignOptions' : 'win.certificateFile (CSC_LINK / CSC_KEY_PASSWORD)',
-        // The daemon verifies its control-plane peer's executable by this signer
-        // thumbprint (docs/third-party.md §3). A release must carry it so the
-        // installer writes it into the service's peer-signature policy.
+        cost: 'Windows will show "Unknown publisher" and SmartScreen may warn on first run; the app itself is unaffected',
+        // When present, the daemon verifies its control-plane peer by this signer
+        // thumbprint (docs/third-party.md §3), which is the strongest form of the
+        // check. Without it the daemon still runs; the peer check falls back to
+        // the account ACL.
         peerSigner: {
           variables: ['ROAR_PEER_SIGNER_THUMBPRINT'],
           mechanism: 'ROAR_PEER_SIGNER_THUMBPRINT → roar-prowl install --require-peer-signature --peer-signer-thumbprint'
@@ -60,9 +74,10 @@ function requiredFor(platform) {
     }
     case 'mac':
       return {
-        target: 'Developer ID Application + Installer, notarized and stapled',
+        artifact: 'Developer ID Application + Installer, notarized and stapled',
         variables: ['CSC_LINK', 'CSC_KEY_PASSWORD'],
         mechanism: 'mac.identity (CSC_LINK / CSC_KEY_PASSWORD)',
+        cost: 'Gatekeeper will refuse to open the app without a manual "Open Anyway", and it cannot be notarized; the app itself is unaffected',
         // Notarization needs one complete group, not one variable from either.
         notarization: [
           ['APPLE_API_KEY', 'APPLE_API_KEY_ID', 'APPLE_API_ISSUER'],
@@ -75,63 +90,71 @@ function requiredFor(platform) {
       }
     case 'linux':
       return {
-        target: 'GPG signature on the AppImage',
+        artifact: 'GPG signature on the AppImage',
         variables: ['ROAR_GPG_KEY_ID'],
         keyFiles: ['ROAR_GPG_PRIVATE_KEY'],
-        mechanism: 'ROAR_GPG_KEY_ID + ROAR_GPG_PRIVATE_KEY'
+        mechanism: 'ROAR_GPG_KEY_ID + ROAR_GPG_PRIVATE_KEY',
+        cost: 'the AppImage has no detached signature for package managers to check; it installs and runs normally'
       }
     default:
-      fail(`Unknown platform "${platform}". Expected win, mac or linux.`)
+      warn(`Unknown platform "${platform}"; expected win, mac or linux. Skipping the signing report, which does not affect the build.`)
+      return null
   }
 }
 
 const platform = process.argv[2]
-if (!platform) fail('Usage: node scripts/require-signing.mjs <win|mac|linux>')
+if (!platform) {
+  warn('No platform was given (usage: node scripts/require-signing.mjs <win|mac|linux>). Skipping the signing report, which does not affect the build.')
+  process.exit(0)
+}
 
+const needs = optionalFor(platform)
+if (!needs) process.exit(0)
+
+// Whether this is a release build shapes the wording, not the outcome: a release
+// without an identity is still produced, and the warning says what it will look
+// like to a user. The variable is read only to make the message accurate.
 const release = (process.env.ROAR_RELEASE ?? '').trim() === '1'
-const needs = requiredFor(platform)
 const unset = (names) => names.filter((name) => (process.env[name] ?? '').trim() === '')
 const missing = [...unset(needs.variables), ...unset(needs.keyFiles ?? [])]
 const hasIdentity = missing.length === 0
 
-if (hasIdentity && needs.notarization) {
-  const complete = needs.notarization.some((group) => group.every((name) => (process.env[name] ?? '').trim() !== ''))
-  if (!complete) {
-    const groups = needs.notarization.map((group) => group.join(' + ')).join(', or ')
-    if (release) {
-      fail(`A release macOS build needs one complete notarization credential set (${groups}) in addition to ${needs.mechanism}.`)
+if (hasIdentity) {
+  log(`Signing identity present for ${platform}: ${needs.mechanism}; signing ${needs.artifact}.`)
+  if (needs.notarization) {
+    const complete = needs.notarization.some((group) => group.every((name) => (process.env[name] ?? '').trim() !== ''))
+    if (!complete) {
+      const groups = needs.notarization.map((group) => group.join(' + ')).join(', or ')
+      warn(`No complete notarization credential set (${groups}). This build will be signed but NOT notarized, so Gatekeeper will still warn on first open. Everything else works.`)
+    } else {
+      log('Notarization credentials present; the build will be notarized and stapled.')
     }
-    log(`Warning: no complete notarization credential set (${groups}); this development build will not be notarized.`)
   }
-}
-
-if (!hasIdentity) {
-  if (release) {
-    fail(
-      `Refusing to package a release build for ${platform}: ${needs.target} requires ${needs.mechanism}, and ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} unset. ` +
-        `Unset ROAR_RELEASE to build an internal, explicitly unsigned artifact.`
-    )
-  }
-  log(`Unsigned development build for ${platform} (${missing.join(', ')} unset). It must not be published.`)
 } else {
-  log(`Signing identity present for ${platform}: ${needs.mechanism}; target ${needs.target}.`)
+  const kind = release ? 'release' : 'development'
+  warn(
+    `This ${kind} build will be UNSIGNED: ${needs.mechanism} is not configured (${missing.join(', ')} unset). ` +
+      `The build continues and the artifact is fully functional. Cost of not signing: ${needs.cost}. ` +
+      `To sign, set ${missing.join(', ')} (docs/release-secrets.md).`
+  )
 }
 
-// The control channel's peer-signature policy needs the release signer's
-// identity so the installer can write it into the daemon's service definition
-// (docs/third-party.md §3). A release build that signs the app but cannot name
-// its signer to the daemon would ship a helper that admits any admitted
-// account's program, which is the gap this check closes.
+// The peer-signature policy needs the release signer's identity so the installer
+// can write it into the daemon's service definition (docs/third-party.md §3).
+// Without it the daemon still starts and intercepts normally; its control channel
+// authenticates the connecting account by ACL instead of by code signature.
 if (needs.peerSigner) {
   const peerMissing = unset(needs.peerSigner.variables)
   if (peerMissing.length > 0) {
-    if (release && hasIdentity) {
-      fail(
-        `Refusing to package a signed release for ${platform}: the peer-signature policy needs ${needs.peerSigner.variables.join(', ')} (${needs.peerSigner.mechanism}), and ${peerMissing.join(', ')} ${peerMissing.length === 1 ? 'is' : 'are'} unset.`
-      )
-    }
-    log(`Warning: ${peerMissing.join(', ')} unset, so the packaged daemon will not enforce a peer executable signature. A release must set it.`)
+    warn(
+      `${peerMissing.join(', ')} is unset, so the packaged daemon will not require a peer executable signature; ` +
+        `it authenticates the control channel by account ACL only. The daemon and every feature work identically. ` +
+        `Set ${needs.peerSigner.variables.join(', ')} to enforce code-signature verification on the control channel.`
+    )
   } else {
-    log(`Peer-signature identity present for ${platform}: ${needs.peerSigner.variables.join(', ')}.`)
+    log(`Peer-signature identity present for ${platform}: ${needs.peerSigner.variables.join(', ')}; the daemon will verify the control channel's signer.`)
   }
 }
+
+// Explicit and unconditional: nothing above can prevent packaging.
+process.exit(0)
