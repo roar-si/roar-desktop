@@ -31,9 +31,9 @@
     "embeddings:check": "node scripts/prepare-embeddings.mjs --check",
     "prowl:deps": "node scripts/prepare-prowl-deps.mjs",
     "prowl:deps:check": "node scripts/prepare-prowl-deps.mjs --check",
-    "dist": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:deps && node scripts/require-signing.mjs win && electron-vite build && electron-builder --win",
-    "dist:mac": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs mac && electron-vite build && electron-builder --mac",
-    "dist:linux": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs linux && electron-vite build && electron-builder --linux",
+    "dist": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:deps && node scripts/require-signing.mjs win && electron-vite build && electron-builder --win --publish never",
+    "dist:mac": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs mac && electron-vite build && electron-builder --mac --publish never",
+    "dist:linux": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs linux && electron-vite build && electron-builder --linux --publish never",
     "icon": "electron build/make-icon.cjs"
   },
   "build": {
