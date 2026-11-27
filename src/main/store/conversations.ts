@@ -1,15 +1,18 @@
 import { mkdir, readdir, rename, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import {
   conversationSchema,
   idSchema,
   type Conversation,
   type ConversationMeta,
+  type RecoveryReason,
   type SearchHit
 } from '@shared/schemas'
+import type { DamagedSession, RecoveredSession, SessionEvent } from '@shared/ipc'
 import { lastReply, pendingReviewCount } from '@shared/review'
 import { getThread } from '@shared/tree'
 import type { Logger } from '../logger'
+import type { ConversationBackups } from './conversation-backups'
 import { newId, readJson, writeJsonAtomic } from './atomic'
 import type { AttachmentStore } from './attachments'
 
@@ -92,14 +95,29 @@ function snippetAround(text: string, index: number, length: number): string {
   return `${start > 0 ? '…' : ''}${body}${end < text.length ? '…' : ''}`
 }
 
+/** Names what is wrong with a file that could not be read. */
+function damageReason(error: unknown): RecoveryReason {
+  if (error instanceof SyntaxError) {
+    // A file cut off partway through reports itself as an unterminated value.
+    return /end of JSON input|unterminated|unexpected end/i.test(error.message) ? 'truncated' : 'malformed'
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  if (message.includes('zero bytes')) return 'zero-filled'
+  return 'unreadable'
+}
+
 /** One JSON file per conversation, mirrored in memory for listing and search. */
 export class ConversationStore {
   private readonly cache = new Map<string, Conversation>()
+  private readonly recovered: RecoveredSession[] = []
+  private readonly damaged: DamagedSession[] = []
 
   constructor(
     private readonly dir: string,
     private readonly attachments: AttachmentStore,
     private readonly log: Logger,
+    /** The automatic backups this store records to and recovers from. */
+    private readonly backups?: ConversationBackups,
     /** Removes data kept elsewhere for a conversation (the agent's saved results and file versions). */
     private readonly onRemove?: (id: string) => Promise<void>
   ) {}
@@ -111,26 +129,91 @@ export class ConversationStore {
   async load(): Promise<void> {
     await mkdir(this.dir, { recursive: true })
     const names = (await readdir(this.dir)).filter((name) => name.endsWith('.json'))
+    const present = new Set<string>()
     for (const name of names) {
       const path = join(this.dir, name)
+      const id = name.slice(0, -'.json'.length)
+      present.add(id)
       let raw: unknown
       try {
         raw = await readJson(path)
       } catch (error) {
-        // Move it aside rather than leaving a file that will fail on every launch.
-        const backup = `${path}.corrupt-${Date.now()}`
-        this.log.error(`Could not read conversation file ${name}; moving it to ${backup}`, error)
-        await rename(path, backup).catch((renameError) => this.log.error('Quarantine failed', renameError))
+        await this.recover(id, path, damageReason(error), error)
         continue
       }
       const parsed = conversationSchema.safeParse(raw)
       if (!parsed.success) {
-        this.log.warn(`Skipped unreadable conversation file ${name}`, parsed.error.message)
+        await this.recover(id, path, 'malformed', new Error(parsed.error.message))
         continue
       }
       this.cache.set(parsed.data.id, settleReviews(settleInterrupted(parsed.data)))
     }
+    // Deleting a session removes its backups first, so a backup folder without a
+    // live file means the file was lost — a crash, a failing disk, a sync client
+    // — rather than deleted, and is restored from its newest backup.
+    if (this.backups) {
+      for (const id of await this.backups.sessionIds()) {
+        if (present.has(id) || this.cache.has(id)) continue
+        await this.recover(id, this.file(id), 'missing')
+      }
+    }
     this.log.info(`Loaded ${this.cache.size} conversations`)
+  }
+
+  /**
+   * A session file that cannot be read is preserved exactly as it lies — never
+   * deleted, never overwritten — and the newest backup that passes its integrity
+   * check takes its place. What happened is recorded for the startup notice;
+   * with no usable backup, the damaged original is all that remains, still kept.
+   */
+  private async recover(id: string, path: string, reason: RecoveryReason, error?: unknown): Promise<void> {
+    let quarantined: string | undefined
+    if (reason !== 'missing') {
+      quarantined = `${path}.corrupt-${Date.now()}`
+      try {
+        await rename(path, quarantined)
+        this.log.error(`Conversation file ${basename(path)} was ${reason}; the original was kept at ${quarantined}`, error)
+      } catch (renameError) {
+        this.log.error(`Conversation file ${basename(path)} was ${reason}, and moving it aside failed; it is left untouched`, renameError)
+        this.damaged.push({ id, reason, damagedFile: path })
+        return
+      }
+    } else {
+      this.log.error(`Conversation file ${basename(path)} is missing, but a backup of it exists; it was lost rather than deleted`)
+    }
+    const restored = this.backups ? await this.backups.restore(id) : null
+    if (restored && restored.conversation.id === id) {
+      const recovered: Conversation = {
+        ...restored.conversation,
+        recovery: {
+          restoredAt: Date.now(),
+          backupAt: restored.backupAt,
+          reason,
+          ...(quarantined ? { damagedFile: quarantined } : {})
+        }
+      }
+      await writeJsonAtomic(this.file(id), recovered)
+      this.cache.set(id, settleReviews(settleInterrupted(recovered)))
+      this.log.warn(
+        `Conversation ${id} was restored from the backup made ${new Date(restored.backupAt).toISOString()}; everything after that moment is missing`
+      )
+      this.recovered.push({ id, title: recovered.title, backupAt: restored.backupAt, reason, ...(quarantined ? { damagedFile: quarantined } : {}) })
+      return
+    }
+    if (restored) {
+      this.log.warn(`The backup of conversation file ${basename(path)} holds conversation ${restored.conversation.id}, not ${id}; it was not restored`)
+    } else if (this.backups) {
+      this.log.error(`Conversation file ${basename(path)} was ${reason} and no backup could restore it; the original is kept at ${quarantined ?? path}`)
+    }
+    this.damaged.push({ id, reason, ...(quarantined ? { damagedFile: quarantined } : { damagedFile: path }) })
+  }
+
+  /** The startup recovery report: what was restored, what was damaged. Returned once. */
+  drainEvents(): SessionEvent[] {
+    const events: SessionEvent[] = []
+    if (this.recovered.length > 0) events.push({ type: 'recovered', items: this.recovered.splice(0) })
+    if (this.damaged.length > 0) events.push({ type: 'damaged', items: this.damaged.splice(0) })
+    return events
   }
 
   list(): ConversationMeta[] {
@@ -149,6 +232,7 @@ export class ConversationStore {
     const previous = this.cache.get(conversation.id)
     this.cache.set(conversation.id, conversation)
     await writeJsonAtomic(this.file(conversation.id), conversation)
+    this.backups?.record(conversation)
     if (previous) {
       // Deleting messages can orphan attachment files; reclaim them.
       const still = new Set(attachmentIds(conversation))
@@ -161,6 +245,11 @@ export class ConversationStore {
   async remove(id: string): Promise<void> {
     const existing = this.cache.get(id)
     this.cache.delete(id)
+    // The backups go first: one left behind after the file is gone would look
+    // like a lost file and be restored on the next launch.
+    if (this.backups) {
+      await this.backups.purge(id).catch((error) => this.log.warn(`Could not remove the backups of conversation ${id}`, error))
+    }
     await rm(this.file(id), { force: true })
     if (existing) await this.attachments.remove(attachmentIds(existing))
     if (this.onRemove) {
@@ -175,6 +264,7 @@ export class ConversationStore {
 
   async removeAll(): Promise<void> {
     for (const id of [...this.cache.keys()]) await this.remove(id)
+    await this.backups?.purgeAll()
   }
 
   /** Detaches every conversation from a project without deleting the conversations. */
@@ -184,7 +274,13 @@ export class ConversationStore {
       const updated = { ...conversation, projectId: null, updatedAt: conversation.updatedAt }
       this.cache.set(conversation.id, updated)
       await writeJsonAtomic(this.file(conversation.id), updated)
+      this.backups?.record(updated)
     }
+  }
+
+  /** Backs up everything changed this run now, whatever the throttle says (quit time). */
+  async flushDirty(): Promise<void> {
+    await this.backups?.flushDirty()
   }
 
   search(query: string): SearchHit[] {

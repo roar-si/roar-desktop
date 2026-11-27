@@ -20,6 +20,7 @@ import type {
   ProjectDigest,
   ProviderConfig,
   ProviderInput,
+  RecoveryReason,
   SearchHit,
   WorkspaceRoot,
   WorkspaceSearchHit
@@ -103,6 +104,8 @@ export const IPC = {
   conversationsRemove: 'conversations:remove',
   conversationsRemoveAll: 'conversations:remove-all',
   conversationsSearch: 'conversations:search',
+  conversationsRecoveryEvents: 'conversations:recovery-events',
+  conversationsBackupStatus: 'conversations:backup-status',
   conversationsExport: 'conversations:export',
   conversationsExportAll: 'conversations:export-all',
   conversationsImport: 'conversations:import',
@@ -235,6 +238,39 @@ export interface SearchTestResult {
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 
+/** One session restored from an automatic backup at startup. */
+export interface RecoveredSession {
+  id: string
+  title: string
+  /** When the backup that was restored was taken. */
+  backupAt: number
+  reason: RecoveryReason
+  /** Where the damaged original file was kept. */
+  damagedFile?: string
+}
+
+/** One session whose file was damaged and could not be restored from a backup. */
+export interface DamagedSession {
+  id: string
+  reason: RecoveryReason
+  /** Where the damaged original file was kept; never deleted. */
+  damagedFile?: string
+}
+
+/** What startup recovery found, returned once when the UI asks for it. */
+export type SessionEvent =
+  | { type: 'recovered'; items: RecoveredSession[] }
+  | { type: 'damaged'; items: DamagedSession[] }
+
+/** What the automatic session backups hold on disk. */
+export interface BackupStatus {
+  /** Sessions with at least one backup. */
+  sessions: number
+  files: number
+  bytes: number
+  lastBackupAt: number | null
+}
+
 /** The surface exposed to the renderer as `window.roar`. */
 export interface RoarApi {
   app: {
@@ -349,6 +385,10 @@ export interface RoarApi {
     remove(id: string): Promise<void>
     removeAll(): Promise<void>
     search(query: string): Promise<SearchHit[]>
+    /** Startup recovery reports, returned once: sessions restored from a backup, and damaged ones that could not be. */
+    recoveryEvents(): Promise<SessionEvent[]>
+    /** What the automatic session backups hold on disk. */
+    backupStatus(): Promise<BackupStatus>
     exportToFile(id: string, format: ExportFormat): Promise<boolean>
     exportAll(): Promise<boolean>
     importFromFile(): Promise<number>

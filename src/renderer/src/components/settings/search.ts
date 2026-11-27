@@ -122,6 +122,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { tab: 'personas', title: 'System prompt', description: 'The instructions this persona applies.', available: hasPersonaEditor },
   { tab: 'data', title: 'Export all chats', description: 'Save every chat to one JSON file.' },
   { tab: 'data', title: 'Import chats', description: 'Restore chats from a Roar export.' },
+  { tab: 'data', title: 'Session backups', description: 'Automatic, integrity-checked copies of your chats, used to restore a damaged session.' },
   { tab: 'data', title: 'Logs', description: 'Open the diagnostic log folder.' },
   { tab: 'data', title: 'Delete all chats', description: 'Permanently remove every chat and attachment.' },
   { tab: 'data', title: 'Data folder', description: 'Where Roar stores its data.' },

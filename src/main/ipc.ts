@@ -34,6 +34,7 @@ import { log } from './logger'
 import type { PreviewRegistry } from './preview'
 import { SearchServiceError } from './search/service'
 import { AttachmentError, type AttachmentStore } from './store/attachments'
+import type { ConversationBackups } from './store/conversation-backups'
 import type { ConfigStore } from './store/config'
 import type { ConversationStore } from './store/conversations'
 import { WorkspaceError, type WorkspaceManager } from './workspace'
@@ -75,6 +76,8 @@ export interface SearchDependency {
 export interface IpcDependencies {
   config: ConfigStore
   conversations: ConversationStore
+  /** The automatic session backups, for the settings screen's status line. */
+  backups?: ConversationBackups
   attachments: AttachmentStore
   chat: ChatManager
   workspace: WorkspaceManager
@@ -330,6 +333,10 @@ export function registerIpc(deps: IpcDependencies): void {
   handle(IPC.conversationsRemove, oneId, ([id]) => conversations.remove(id))
   handle(IPC.conversationsRemoveAll, none, () => conversations.removeAll())
   handle(IPC.conversationsSearch, z.tuple([z.string().max(500)]), ([query]) => conversations.search(query))
+  handle(IPC.conversationsRecoveryEvents, none, () => conversations.drainEvents())
+  handle(IPC.conversationsBackupStatus, none, () =>
+    deps.backups ? deps.backups.status() : { sessions: 0, files: 0, bytes: 0, lastBackupAt: null }
+  )
 
   const saveWithDialog = async (defaultName: string, extension: string, label: string, content: string): Promise<boolean> => {
     const window = deps.getWindow()

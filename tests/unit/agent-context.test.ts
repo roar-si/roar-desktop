@@ -611,7 +611,7 @@ describe('agent session', () => {
   })
 
   it('removes a conversation’s agent files with the conversation', async () => {
-    const store = new ConversationStore(join(dir, 'conversations'), new AttachmentStore(join(dir, 'attachments')), recording, (id) =>
+    const store = new ConversationStore(join(dir, 'conversations'), new AttachmentStore(join(dir, 'attachments')), recording, undefined, (id) =>
       removeConversationFiles(paths.outputs, id)
     )
     await store.load()

@@ -20,6 +20,7 @@ import { SearchController, SearchService, resolveBundleRoot, searchPaths } from 
 import { openSplash, type StartupSplash } from './splash'
 import { AttachmentStore } from './store/attachments'
 import { drainWrites } from './store/atomic'
+import { ConversationBackups } from './store/conversation-backups'
 import { ConfigStore, type Vault } from './store/config'
 import { ConversationStore } from './store/conversations'
 import { MIN_WINDOW_SIZE, TITLE_BAR_HEIGHT, WINDOW_BACKGROUND, WINDOW_SYMBOL, launchBounds, titleBarOptions } from './window'
@@ -44,6 +45,8 @@ let mainWindow: BrowserWindow | null = null
 let mainWindowShown: Promise<void> = Promise.resolve()
 let splash: StartupSplash | null = null
 let config: ConfigStore | null = null
+let conversations: ConversationStore | null = null
+let backups: ConversationBackups | null = null
 let chat: ChatManager | null = null
 let agent: AgentRuntime | null = null
 let search: SearchController | null = null
@@ -279,10 +282,19 @@ async function bootstrap(): Promise<void> {
     // The last check results of each project, so a later reply starting from the same state has a baseline.
     verification: join(dataDir, 'agent', 'verification')
   }
-  const conversations = new ConversationStore(join(dataDir, 'conversations'), attachments, log, (id) =>
-    removeConversationFiles(agentPaths.outputs, id)
+  // Automatic backups of the conversation files, restored from when a file is
+  // found damaged or missing on the next launch.
+  const sessionBackups = new ConversationBackups(join(dataDir, 'backups', 'conversations'), log)
+  backups = sessionBackups
+  const conversationsStore = new ConversationStore(
+    join(dataDir, 'conversations'),
+    attachments,
+    log,
+    sessionBackups,
+    (id) => removeConversationFiles(agentPaths.outputs, id)
   )
-  await conversations.load()
+  conversations = conversationsStore
+  await conversationsStore.load()
   // Closing the splash quits Roar, and cleanup runs at once: nothing may start after it.
   if (quitting) return
 
@@ -421,7 +433,8 @@ async function bootstrap(): Promise<void> {
 
   registerIpc({
     config: store,
-    conversations,
+    conversations: conversationsStore,
+    backups: sessionBackups,
     attachments,
     chat: manager,
     workspace,
@@ -488,6 +501,10 @@ if (!app.requestSingleInstanceLock()) {
       await network?.dispose()
       await browser?.dispose()
       await codebase?.dispose()
+      // One last backup of everything changed this run; a failure only means an
+      // older backup, never a broken quit.
+      await conversations?.flushDirty().catch((error) => log.warn('Final session backup failed', error))
+      backups?.dispose()
       await drainWrites()
     },
     5000,

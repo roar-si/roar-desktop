@@ -9,7 +9,7 @@ import { composerKey, useComposer } from '@/store/composer'
 import { useWorkbenchUi } from '@/store/workbench'
 import { Composer } from './Composer'
 import { MessageItem } from './MessageItem'
-import { CompactingNote, FoldBanners, SessionRecap } from './SessionContext'
+import { CompactingNote, FoldBanners, RecoveryBanner, SessionRecap } from './SessionContext'
 import { BrandSymbol, Button } from './ui'
 
 /** Starting points that reflect what Roar is for: systems, security and backend engineering. */
@@ -246,6 +246,12 @@ export function SessionView({ session, compact = false }: { session: string | nu
         data-testid="message-list"
       >
         <div className="mx-auto flex w-full max-w-[770px] flex-col gap-4 px-4 pt-6 pb-8">
+          {conversation.recovery && !conversation.recovery.acknowledged ? (
+            <RecoveryBanner
+              recovery={conversation.recovery}
+              onAcknowledge={() => useChat.getState().acknowledgeRecovery(conversation.id)}
+            />
+          ) : null}
           {folds.length > 0 ? <FoldBanners folds={folds} /> : null}
           {thread.map((message, position) => (
             <MessageItem

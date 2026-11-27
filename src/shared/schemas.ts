@@ -462,6 +462,25 @@ export const messageSchema = z.object({
 })
 export type Message = z.infer<typeof messageSchema>
 
+/** Why a session's file had to be restored from a backup. */
+export const recoveryReasonSchema = z.enum(['missing', 'unreadable', 'zero-filled', 'truncated', 'malformed'])
+export type RecoveryReason = z.infer<typeof recoveryReasonSchema>
+
+/**
+ * Recorded on a conversation that was restored from an automatic backup at
+ * startup: the session is not the original, and the banner in the transcript
+ * says so until the person acknowledges it.
+ */
+export const conversationRecoverySchema = z.object({
+  restoredAt: z.number(),
+  backupAt: z.number(),
+  reason: recoveryReasonSchema,
+  /** Where the damaged original file was kept; absent when the file went missing. */
+  damagedFile: z.string().optional(),
+  acknowledged: z.boolean().optional()
+})
+export type ConversationRecovery = z.infer<typeof conversationRecoverySchema>
+
 export const conversationSchema = z.object({
   id,
   title: z.string().max(200),
@@ -485,7 +504,9 @@ export const conversationSchema = z.object({
   /** The reply (branch tip) the recap describes, so a turn is recapped once. */
   recapLeaf: id.optional(),
   messages: z.record(id, messageSchema),
-  leafId: id.nullable()
+  leafId: id.nullable(),
+  /** Set when the session was restored from an automatic backup after its file was damaged. */
+  recovery: conversationRecoverySchema.optional()
 })
 export type Conversation = z.infer<typeof conversationSchema>
 

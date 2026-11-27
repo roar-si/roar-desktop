@@ -19,10 +19,10 @@ import {
   X
 } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import type { SearchServiceStatus } from '@shared/ipc'
+import type { BackupStatus, SearchServiceStatus } from '@shared/ipc'
 import type { Accent, Persona } from '@shared/schemas'
 import { personaSchema } from '@shared/schemas'
-import { api, cn, errorMessage, logError, uid } from '@/lib/utils'
+import { api, cn, errorMessage, formatBytes, logError, uid } from '@/lib/utils'
 import { settingsReturnFocus, useApp, type SettingsTab } from '@/store/app'
 import { useChat } from '@/store/chat'
 import { BrandSymbol, BrandWordmark, Button, Kbd, Range, Segmented, TextArea, TextInput, Toggle } from '../ui'
@@ -520,6 +520,14 @@ function DataTab() {
   const refreshList = useChat((state) => state.refreshList)
   const count = useChat((state) => state.metas.length)
   const [busy, setBusy] = useState<'export' | 'import' | null>(null)
+  const [backups, setBackups] = useState<BackupStatus | null>(null)
+
+  useEffect(() => {
+    void api.conversations
+      .backupStatus()
+      .then(setBackups)
+      .catch((error: unknown) => logError('backupStatus', error))
+  }, [])
 
   const exportAll = async (): Promise<void> => {
     setBusy('export')
@@ -562,6 +570,18 @@ function DataTab() {
             Import
           </Button>
         </SettingsRow>
+        <SettingsRow
+          title="Session backups"
+          description={
+            backups && backups.files > 0
+              ? `Roar keeps automatic, integrity-checked copies of your chats for 30 days (up to 10 per chat). ${backups.files} ${
+                  backups.files === 1 ? 'copy' : 'copies'
+                } of ${backups.sessions} ${backups.sessions === 1 ? 'chat' : 'chats'} on disk (${formatBytes(backups.bytes)}), the newest from ${new Date(
+                  backups.lastBackupAt ?? 0
+                ).toLocaleString()}. A damaged session file is restored from them on the next launch.`
+              : 'Roar keeps automatic, integrity-checked copies of your chats for 30 days (up to 10 per chat), and restores them if a session file is ever damaged. Nothing has been backed up yet.'
+          }
+        />
       </SettingsGroup>
 
       <SettingsGroup label="Diagnostics">

@@ -114,6 +114,8 @@ interface ChatStore {
   updateConfig(patch: Partial<ChatConfig>, target?: string | null): void
   rename(id: string, title: string): void
   togglePin(id: string): void
+  /** Retires the "restored from a backup" banner of a session, saved with it. */
+  acknowledgeRecovery(id: string): void
   remove(id: string): Promise<void>
   removeAll(): Promise<void>
 }
@@ -251,6 +253,39 @@ export const useChat = create<ChatStore>((set, get) => {
       if (!current) return state
       return { conversations: { ...state.conversations, [conversationId]: change(current) } }
     })
+  }
+
+  /**
+   * Startup recovery is reported once, plainly: a restored session is not the
+   * original file, and messages made after its backup may be missing. The
+   * session itself carries a banner with the details; this is the heads-up.
+   */
+  const announceRecovery = async (): Promise<void> => {
+    try {
+      for (const event of await api.conversations.recoveryEvents()) {
+        if (event.type === 'recovered') {
+          const first = event.items[0]
+          if (!first) continue
+          useApp.getState().toast(
+            'info',
+            event.items.length === 1
+              ? `"${first.title}" was restored from a backup made ${new Date(first.backupAt).toLocaleString()}. Messages made after it may be missing.`
+              : `${event.items.length} sessions were restored from backups. Messages made after each backup may be missing.`
+          )
+        } else {
+          const first = event.items[0]
+          if (!first) continue
+          useApp.getState().toast(
+            'error',
+            event.items.length === 1
+              ? `A session file was damaged and no backup could restore it. The original was kept at ${first.damagedFile ?? 'the data folder'}.`
+              : `${event.items.length} session files were damaged and no backup could restore them. The originals were kept in the data folder.`
+          )
+        }
+      }
+    } catch (error) {
+      logError('conversations.recoveryEvents', error)
+    }
   }
 
   /** Records a change to a message tree so views rebuild their thread indexes. */
@@ -804,6 +839,7 @@ export const useChat = create<ChatStore>((set, get) => {
     async init() {
       api.chat.onEvent(handleEvent)
       set({ metas: await api.conversations.list(), draft: defaultDraft() })
+      void announceRecovery()
     },
 
     flushProgress() {
@@ -1116,6 +1152,14 @@ export const useChat = create<ChatStore>((set, get) => {
           apply()
         })
       }
+    },
+
+    acknowledgeRecovery(id) {
+      if (!get().conversations[id]) return
+      mutate(id, (conversation) =>
+        conversation.recovery ? { ...conversation, recovery: { ...conversation.recovery, acknowledged: true } } : conversation
+      )
+      void persist(id)
     },
 
     async remove(id) {
