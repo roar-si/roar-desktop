@@ -16,6 +16,7 @@ import {
   type NetworkHeader,
   type NetworkProcessInfo,
   type NetworkRuleTrace,
+  type NetworkSendSecurity,
   type NetworkServerInfo,
   type NetworkTlsInfo
 } from '@shared/network'
@@ -44,6 +45,7 @@ import { BreakpointError } from './breakpoints'
 import { MessageCollector } from './messages'
 import { SseTap } from './sse'
 import { executeUpgrade, executeUpstream, type UpstreamResponse, type UpstreamTls, type UpstreamUpgrade } from './upstream'
+import { credentialHeaderNames, credentialSourceOf, resolveDestination, worstDestinationClass } from './sendPolicy'
 import { FrameTap, type TappedMessage } from './websocket'
 import type { MutableRequest, MutableResponse, RuleContext, RuleEngine, RuleResult } from './ruleEngine'
 
@@ -609,6 +611,51 @@ export function tlsFailureMessage(error: unknown): string {
   return `Roar could not verify the server's certificate: ${message}`
 }
 
+
+/**
+ * A user-authored rule that moves a captured request to another origin is the
+ * person's own decision, so the proxy does not hold it for approval. The flow
+ * still records the move — where it went, how sensitive that destination is,
+ * and which credentials travelled with it — so the UI can warn about it. Null
+ * when the request kept its origin.
+ */
+async function ruleOriginSecurity(
+  original: URL,
+  moved: URL,
+  originalHeaders: NetworkHeader[],
+  headers: NetworkHeader[],
+  server: NetworkServerInfo | null
+): Promise<NetworkSendSecurity | null> {
+  const baselineOrigin = original.origin
+  const finalOrigin = moved.origin
+  if (baselineOrigin === finalOrigin) return null
+  const credentialHeaders = credentialHeaderNames(headers)
+  if (moved.username !== '' || moved.password !== '') credentialHeaders.push('url-userinfo')
+  let addresses: string[] = []
+  if (server?.address) addresses = [server.address]
+  else {
+    // Nothing connected; classify what the name resolves to now.
+    try {
+      addresses = (await resolveDestination(moved.hostname)).map((entry) => entry.address)
+    } catch {
+      addresses = []
+    }
+  }
+  return {
+    originChanged: true,
+    baselineOrigin,
+    finalOrigin,
+    // An address that could not be determined is not known to be public.
+    destinationClass: addresses.length > 0 ? worstDestinationClass(addresses) : 'reserved',
+    credentialPolicy: credentialHeaders.length > 0 ? 'preserve' : null,
+    credentialHeaders,
+    credentialSource: credentialSourceOf({ original: originalHeaders, final: headers, explicitNames: new Set(), originalUrl: original, finalUrl: moved }),
+    approval: 'not-required',
+    redirectChain: [finalOrigin],
+    pinnedAddress: server?.address ?? null
+  }
+}
+
 export class NetworkProxy {
   private readonly server: Server
   private readonly targets = new WeakMap<Socket, ProxyTarget>()
@@ -940,6 +987,23 @@ export class NetworkProxy {
     if (ids.length > 0) this.options.emit({ type: 'flows-removed', ids })
   }
 
+  /**
+   * Warns that a rule sent a captured request to another origin. The rule is the
+   * person's decision and is applied; the warning names the credentials that
+   * went with it so the move is never silent.
+   */
+  private warnRuleMovedOrigin(original: URL, moved: URL, headers: NetworkHeader[], rules: string[]): void {
+    const credentials = credentialHeaderNames(headers)
+    if (moved.username !== '' || moved.password !== '') credentials.push('url-userinfo')
+    this.options.diagnostic({
+      kind: 'security',
+      severity: 'warning',
+      host: moved.hostname,
+      message: `A rule sent a request for ${original.origin} to ${moved.origin}${credentials.length > 0 ? `, carrying ${credentials.join(', ')}` : ''}.`,
+      detail: `${rules.length > 0 ? `Rules: ${rules.join(', ')}. ` : ''}The flow's Security section records the change. Edit or disable the rule if this is not what you meant.`
+    })
+  }
+
   private async handleExchange(input: ExchangeInput): Promise<void> {
     const settings = this.options.settings()
     const sessionId = this.options.sessionId()
@@ -998,6 +1062,7 @@ export class NetworkProxy {
     let responseBodyTruncated = false
     let processInfo: NetworkProcessInfo | null = null
     let sseTap: SseTap | null = null
+    let security: NetworkSendSecurity | null = null
 
     const responseAllowsBody = (): boolean => status !== undefined && statusHasBody(status) && input.method !== 'HEAD'
 
@@ -1024,6 +1089,7 @@ export class NetworkProxy {
         upstreamLocalPort,
         server: upstreamServer,
         process: processInfo,
+        security,
         ...patch
       }
       try {
@@ -1298,6 +1364,9 @@ export class NetworkProxy {
         : null
     const forwardPrefix = !bodyReplaced && !read.complete ? read.consumed : null
     const forwardStream = !bodyReplaced && !read.complete ? input.body : null
+    const originalUrl = new URL(input.url)
+    const ruleMovedOrigin = request.url.origin !== originalUrl.origin
+    if (ruleMovedOrigin) this.warnRuleMovedOrigin(originalUrl, request.url, forwardedHeaders, matched)
     try {
       upstream = await executeUpstream(
         {
@@ -1313,6 +1382,7 @@ export class NetworkProxy {
       )
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      if (ruleMovedOrigin) security = await ruleOriginSecurity(originalUrl, request.url, initialHeaders, forwardedHeaders, null)
       if (isTlsFailure(error)) {
         this.options.diagnostic({
           kind: 'tls-upstream',
@@ -1331,6 +1401,7 @@ export class NetworkProxy {
     upstreamTls = upstream.tls
     upstreamServer = upstream.server
     upstreamLocalPort = upstream.upstreamLocalPort
+    if (ruleMovedOrigin) security = await ruleOriginSecurity(originalUrl, request.url, initialHeaders, forwardedHeaders, upstream.server)
     status = upstream.status
     statusText = upstream.statusText
     responseHeaders = upstream.headers.map((header) => ({ ...header }))
@@ -1666,6 +1737,7 @@ export class NetworkProxy {
     let status = 101
     let statusText = 'Switching Protocols'
     let flushTimer: NodeJS.Timeout | null = null
+    let security: NetworkSendSecurity | null = null
 
     const finish = async (error: string | null): Promise<void> => {
       if (finished) return
@@ -1692,7 +1764,8 @@ export class NetworkProxy {
           pausedAt: null,
           upstreamLocalPort,
           server: upstreamServer,
-          process: processInfo
+          process: processInfo,
+          security
         })
         if (result.flow) this.emitFlow(result.flow)
         this.emitRemoved(result.removed)
@@ -1878,6 +1951,8 @@ export class NetworkProxy {
 
     const forwardedHeaders = stripRoarHeaders(request.headers).headers
     requestHeaders = forwardedHeaders
+    const ruleMovedOrigin = request.url.origin !== url.origin
+    if (ruleMovedOrigin) this.warnRuleMovedOrigin(url, request.url, forwardedHeaders, matched)
     let result
     try {
       result = await executeUpgrade(
@@ -1892,6 +1967,7 @@ export class NetworkProxy {
       )
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      if (ruleMovedOrigin) security = await ruleOriginSecurity(url, request.url, initialHeaders, forwardedHeaders, null)
       rawHttpResponse(socket, 502, 'Bad Gateway', [{ name: 'content-type', value: 'text/plain; charset=utf-8' }], Buffer.from(`Roar could not reach ${request.url.host}: ${message}`), flowId)
       status = 502
       statusText = 'Bad Gateway'
@@ -1905,6 +1981,7 @@ export class NetworkProxy {
       upstreamTls = upstreamResponse.tls
       upstreamServer = upstreamResponse.server
       upstreamLocalPort = upstreamResponse.upstreamLocalPort
+      if (ruleMovedOrigin) security = await ruleOriginSecurity(url, request.url, initialHeaders, forwardedHeaders, upstreamResponse.server)
       let read
       try {
         read = await readIncoming(upstreamResponse.stream, settings.bodyLimit, RESPONSE_BODY_TIMEOUT_MS)
@@ -2007,6 +2084,7 @@ export class NetworkProxy {
     upstreamTls = result.tls
     upstreamServer = result.server
     upstreamLocalPort = result.upstreamLocalPort
+    if (ruleMovedOrigin) security = await ruleOriginSecurity(url, request.url, initialHeaders, forwardedHeaders, result.server)
     status = result.status
     statusText = result.statusText
     const response: MutableResponse = {

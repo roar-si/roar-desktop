@@ -18,7 +18,6 @@ import {
   type NetworkBodyResult,
   type NetworkCertificateInfo,
   type NetworkCompareResult,
-  type NetworkCredentialSource,
   type NetworkDiagnostic,
   type NetworkEvent,
   type NetworkFlowDetail,
@@ -58,7 +57,9 @@ import { RuleError, RuleStore, validateDraft } from './rules'
 import {
   credentialHeaderNames,
   classifyAddress,
+  credentialSourceOf,
   evaluateSend,
+  sameCredentialHeaders,
   SendPolicyError,
   type SendPlan,
   type SendPolicyRequest
@@ -278,18 +279,11 @@ function tlsInfoOf(tls: UpstreamTls): NetworkTlsInfo {
 
 const MAX_REDIRECTS = 10
 
-/** Whether two requests carry the same credential names and values, ignoring every other header. */
-function sameCredentialHeaders(left: NetworkHeader[], right: NetworkHeader[]): boolean {
-  const names = new Set([...credentialHeaderNames(left), ...credentialHeaderNames(right)])
-  for (const name of names) {
-    const leftValues = left.filter((header) => header.name.toLowerCase() === name).map((header) => header.value)
-    const rightValues = right.filter((header) => header.name.toLowerCase() === name).map((header) => header.value)
-    if (leftValues.length !== rightValues.length) return false
-    for (let index = 0; index < leftValues.length; index += 1) {
-      if (leftValues[index] !== rightValues[index]) return false
-    }
-  }
-  return true
+/** Whether request headers announce a body: a non-zero length, or a transfer coding. */
+function declaresBody(headers: NetworkHeader[]): boolean {
+  const length = headerValue(headers, 'content-length')
+  if (length !== null && length.trim() !== '' && Number(length.trim()) !== 0) return true
+  return headerValue(headers, 'transfer-encoding') !== null
 }
 
 /** Whether the request is a redirect a client follows, and with which method and body. */
@@ -301,18 +295,6 @@ function redirectMethod(status: number, method: string): 'keep' | 'get' {
 
 function redirectStatus(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308
-}
-
-/**
- * Where the credential-shaped headers came from. A caller-supplied header is
- * explicit; anything else was carried over from the captured flow.
- */
-function credentialSourceOf(headers: NetworkHeader[], explicitNames: Set<string>, url: URL): NetworkCredentialSource {
-  const names = credentialHeaderNames(headers)
-  const urlCredentials = url.username !== '' || url.password !== ''
-  if (names.length === 0 && !urlCredentials) return 'none'
-  if (urlCredentials || names.some((name) => explicitNames.has(name))) return 'explicit'
-  return 'stored'
 }
 
 function networkEquals(left: NetworkSettings, right: NetworkSettings): boolean {
@@ -1509,6 +1491,17 @@ export class NetworkService {
     if (request.body !== undefined && request.bodyBase64 !== undefined) {
       throw new NetworkServiceError('Send either a text body or a base64 body, not both.')
     }
+    // A request body is written to the store when the exchange ends. A request
+    // that announced one but has no recorded body would otherwise be replayed
+    // without it — a silent change to what is sent. A bodiless request is fully
+    // recorded from the start, so an open stream can still be replayed.
+    if (replay && !explicitBody && !replay.bodyRecorded && declaresBody(replay.headers)) {
+      throw new NetworkServiceError(
+        replay.finished
+          ? `Flow ${request.replayOf} ended before its request body was recorded, so it cannot be replayed exactly. Send the request again with an explicit body.`
+          : `Flow ${request.replayOf} is still in progress, so its request body is not recorded yet. Replay it once it completes, or send it again with an explicit body.`
+      )
+    }
     if (replay?.bodyTruncated && !explicitBody) {
       throw new NetworkServiceError(
         `The request body of flow ${request.replayOf} was cut at the capture limit, so it cannot be replayed exactly. Send the request again with an explicit body.`
@@ -1567,6 +1560,9 @@ export class NetworkService {
     let requestText = requestCaptured !== null && !requestCaptured.binary ? textOf(requestCaptured.data, requestCaptured.charset) : null
 
     const mutable: MutableRequest = { method, url: initialUrl, headers, bodyText: requestText }
+    // Rules edit `mutable.headers` in place, and it is this same array; the
+    // credential decision compares against a copy taken before any rule ran.
+    const headersBeforeRules = headers.map((header) => ({ name: header.name, value: header.value }))
 
     const start: FlowStart = {
       sessionId,
@@ -1739,14 +1735,20 @@ export class NetworkService {
     requestHeaders = mutable.headers
 
     const policySettings = settings.sendPolicy
-    const credentialSource = credentialSourceOf(headers, explicitNames, initialUrl)
+    const credentialSource = credentialSourceOf({
+      original: headersBeforeRules,
+      final: mutable.headers,
+      explicitNames,
+      originalUrl: initialUrl,
+      finalUrl: mutable.url
+    })
     const policyRequest: SendPolicyRequest = {
       ...(request.credentialPolicy ? { credentialPolicy: request.credentialPolicy } : {}),
       ...(request.credentialJustification ? { credentialJustification: request.credentialJustification } : {}),
       ...(request.replacementHeaders ? { replacementHeaders: request.replacementHeaders } : {})
     }
     const ruleChangedUrl = mutable.url.toString() !== initialUrl.toString()
-    const ruleChangedCredentials = !sameCredentialHeaders(mutable.headers, headers)
+    const ruleChangedCredentials = !sameCredentialHeaders(mutable.headers, headersBeforeRules)
     const cause = ruleChangedUrl || ruleChangedCredentials ? 'rule' : 'send'
 
     let plan: SendPlan
@@ -1755,7 +1757,7 @@ export class NetworkService {
         method: mutable.method,
         url: mutable.url,
         headers: mutable.headers,
-        baselineUrl: replay?.url ?? null,
+        baselineUrl: replay?.url ?? initialUrl.toString(),
         request: policyRequest,
         settings: policySettings,
         credentialSource,
@@ -1789,6 +1791,28 @@ export class NetworkService {
     let chain: string[] = []
     let approvedBy: 'approved' | 'not-required' = plan.requiresApproval ? 'approved' : 'not-required'
     const approvalTimeoutMs = policySettings.approvalTimeoutSeconds * 1_000
+    /**
+     * The flow records a refused decision as faithfully as a granted one: the
+     * destination the person was asked about, the credentials it would have
+     * carried, and whether they denied it or let it expire.
+     */
+    const recordRefusal = (target: SendPlan, approval: 'denied' | 'timeout'): void => {
+      const base = security ?? target.security
+      const redirectChain = chain.length === 0 ? [target.finalOrigin] : chain.at(-1) === target.finalOrigin ? [...chain] : [...chain, target.finalOrigin]
+      security = {
+        ...base,
+        finalOrigin: target.finalOrigin,
+        originChanged: base.baselineOrigin !== target.finalOrigin,
+        destinationClass: target.destinationClass,
+        credentialPolicy: target.credentialPolicy,
+        credentialHeaders: [...new Set([...base.credentialHeaders, ...target.credentialHeaders])],
+        approval,
+        redirectChain,
+        // Nothing connected to the refused destination; a redirect keeps the
+        // address the previous hop actually reached.
+        pinnedAddress: security ? security.pinnedAddress : null
+      }
+    }
     const requestApproval = async (target: SendPlan, reason: SendPlan['approvalReason'], allowCredentialChoice: boolean): Promise<SendApprovalGrant> => {
       try {
         return await this.approvals.request({
@@ -1800,6 +1824,7 @@ export class NetworkService {
         })
       } catch (error) {
         if (!(error instanceof SendApprovalError)) throw error
+        recordRefusal(target, error.approval === 'timeout' ? 'timeout' : 'denied')
         await finish(error.message)
         this.diagnose({
           kind: 'security',
@@ -1817,18 +1842,32 @@ export class NetworkService {
       }
     }
 
-    if (plan.requiresApproval) {
-      const grant = await requestApproval(plan, plan.approvalReason, false)
+    /**
+     * Binds a grant to the plan about to run and returns the one-time token the
+     * execution must present. A plan that no longer matches what the person
+     * approved is refused and recorded as denied.
+     */
+    const authorizeHop = async (grant: SendApprovalGrant, target: SendPlan): Promise<string> => {
       try {
-        this.approvals.authorize(grant, plan)
+        return this.approvals.authorize(grant, target)
       } catch (error) {
         if (error instanceof SendApprovalError) {
+          recordRefusal(target, 'denied')
           const failure = this.refuseSend('E_APPROVAL_INVALID', error.message)
           await finish(failure.message)
           throw failure
         }
         throw error
       }
+    }
+
+    // The token of the hop about to run, when that hop needed an approval. It is
+    // presented and spent immediately before the request leaves the process, so
+    // what is sent is exactly the plan the approval was bound to.
+    let hopToken: string | null = null
+    if (plan.requiresApproval) {
+      const grant = await requestApproval(plan, plan.approvalReason, false)
+      hopToken = await authorizeHop(grant, plan)
     }
 
     chain = [plan.finalOrigin]
@@ -1849,6 +1888,16 @@ export class NetworkService {
     const sendTimeoutMs = timeoutMs
     let upstream: UpstreamResponse
     for (let hop = 0; ; hop += 1) {
+      if (hopToken !== null) {
+        const valid = this.approvals.verify(hopToken, current.plan.hash)
+        hopToken = null
+        if (!valid) {
+          recordRefusal(current.plan, 'denied')
+          const failure = this.refuseSend('E_APPROVAL_INVALID', 'The approval for this send expired or no longer matches the request. Nothing was sent.')
+          await finish(failure.message)
+          throw failure
+        }
+      }
       try {
         upstream = await executeUpstream(
           {
@@ -1930,47 +1979,70 @@ export class NetworkService {
       removeHeader(nextHeaders, 'transfer-encoding')
       replaceHostHeader(nextHeaders, nextUrl)
 
+      const refuseEvaluation = async (error: unknown): Promise<never> => {
+        if (error instanceof SendPolicyError) {
+          const failure = this.refuseSend(error.code, error.message, error.detail)
+          await finish(failure.message)
+          throw failure
+        }
+        if (error instanceof NetworkServiceError) throw error
+        const message = redactSecrets(errorMessage(error))
+        const failure = this.refuseSend('E_SEND_POLICY_REQUIRED', `The redirect could not be evaluated: ${message}`)
+        await finish(failure.message)
+        throw failure
+      }
+
+      // A same-origin hop keeps the addresses this hop is pinned to: the host is
+      // the same, so the only thing resolving it again could do is move the
+      // connection somewhere the person has not seen. A cross-origin hop is a
+      // different host and is resolved once — by the question put to the person
+      // when there is one, so the hop runs on exactly the addresses they saw.
+      let reuseAddresses: string[] | null = sameOrigin ? current.plan.addresses : null
+      // The person's answer for this hop, when they were asked to choose. It
+      // covers the hop's destination, so they are never asked twice about it.
+      let hopGrant: SendApprovalGrant | null = null
       let hopPolicy: 'preserve' | 'omit' | 'replace' = 'preserve'
       if (!sameOrigin) {
         const configured = request.redirectCredentialPolicy ?? 'ask'
         const carries = credentialHeaderNames(nextHeaders).length > 0 || nextUrl.username !== '' || nextUrl.password !== ''
         if (configured === 'ask' && carries) {
-          const provisional = await evaluateSend({
-            method: nextMethod,
-            url: nextUrl,
-            headers: nextHeaders,
-            baselineUrl: replay?.url ?? null,
-            approvalBaselineUrl: current.url.toString(),
-            request: { credentialPolicy: 'preserve' },
-            settings: policySettings,
-            credentialSource,
-            cause: 'redirect',
-            ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
-          })
+          let provisional: SendPlan
+          try {
+            provisional = await evaluateSend({
+              method: nextMethod,
+              url: nextUrl,
+              headers: nextHeaders,
+              baselineUrl: replay?.url ?? initialUrl.toString(),
+              approvalBaselineUrl: current.url.toString(),
+              request: { credentialPolicy: 'preserve' },
+              settings: policySettings,
+              credentialSource,
+              cause: 'redirect',
+              ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
+            })
+          } catch (error) {
+            return await refuseEvaluation(error)
+          }
           const provisionalBlocked = this.proxyPortRefusal(provisional)
           if (provisionalBlocked) {
             await finish(provisionalBlocked.message)
             throw provisionalBlocked
           }
-          const grant = await requestApproval(provisional, provisional.approvalReason ?? 'redirect', true)
-          hopPolicy = grant.policy ?? 'preserve'
+          hopGrant = await requestApproval(provisional, provisional.approvalReason ?? 'redirect', true)
+          hopPolicy = hopGrant.policy ?? 'preserve'
+          reuseAddresses = provisional.addresses
         } else {
           hopPolicy = configured === 'ask' ? 'preserve' : configured
         }
       }
 
       let nextPlan: SendPlan
-      // A same-origin hop keeps the addresses this hop is pinned to: the host is
-      // the same, so the only thing resolving it again could do is move the
-      // connection somewhere the person has not seen. A cross-origin hop is a
-      // different host and must be resolved.
-      const reuseAddresses = sameOrigin ? current.plan.addresses : null
       try {
         nextPlan = await evaluateSend({
           method: nextMethod,
           url: nextUrl,
           headers: nextHeaders,
-          baselineUrl: replay?.url ?? null,
+          baselineUrl: replay?.url ?? initialUrl.toString(),
           approvalBaselineUrl: current.url.toString(),
           request: {
             credentialPolicy: hopPolicy,
@@ -1983,15 +2055,7 @@ export class NetworkService {
           ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
         })
       } catch (error) {
-        if (error instanceof SendPolicyError) {
-          const failure = this.refuseSend(error.code, error.message, error.detail)
-          await finish(failure.message)
-          throw failure
-        }
-        const message = redactSecrets(errorMessage(error))
-        const failure = this.refuseSend('E_SEND_POLICY_REQUIRED', `The redirect could not be evaluated: ${message}`)
-        await finish(failure.message)
-        throw failure
+        return await refuseEvaluation(error)
       }
       // Every hop is held to the same hard blocks as the initial send: a
       // redirect must not become the way around them.
@@ -2012,27 +2076,15 @@ export class NetworkService {
         }
       }
       if (nextPlan.requiresApproval) {
-        // Every hop is decided again on its own terms, not only the ones that
-        // leave the origin. A same-origin redirect is still re-resolved by
-        // `evaluateSend` above, so its pinned addresses can move from the set a
-        // person approved at the first hop to an address they never saw — a
-        // redirect is the classic DNS-rebinding pivot. The destination key an
-        // approval covers includes the address set, so a changed plan fails
-        // `authorize` instead of sending; asking here is what lets the person
-        // see the new addresses and approve them deliberately.
-        const grant = await requestApproval(nextPlan, nextPlan.approvalReason, false)
-        try {
-          this.approvals.authorize(grant, nextPlan)
-        } catch (error) {
-          if (error instanceof SendApprovalError) {
-            const failure = this.refuseSend('E_APPROVAL_INVALID', error.message)
-            await finish(failure.message)
-            throw failure
-          }
-          throw error
-        }
-        if (security) security = { ...security, approval: 'approved' }
+        // Every hop is decided on its own terms, not only the ones that leave the
+        // origin: a hop that reaches an unsafe class needs its own approval. When
+        // the person already answered this hop's credential question, that answer
+        // covers the same destination and policy, and is bound to the hop here
+        // instead of asking again; `authorize` refuses it if the plan moved.
+        const grant = hopGrant ?? (await requestApproval(nextPlan, nextPlan.approvalReason, false))
+        hopToken = await authorizeHop(grant, nextPlan)
       }
+      if ((nextPlan.requiresApproval || hopGrant !== null) && security) security = { ...security, approval: 'approved' }
       current = { plan: nextPlan, method: nextMethod, url: nextPlan.url, headers: nextPlan.headers, body: nextBody }
     }
 

@@ -88,7 +88,11 @@ export interface SendPolicyInput {
   method: string
   url: URL
   headers: NetworkHeader[]
-  /** The stored flow's address when the send replays one; null for an explicit request. */
+  /**
+   * Where the credentials started: the stored flow's address for a replay, or
+   * the address the caller asked for, so a rule that moves the request is an
+   * origin change. Null means the final URL is its own baseline.
+   */
   baselineUrl: string | null
   /**
    * For a redirect hop, the origin the credentials were last approved for. A
@@ -161,6 +165,47 @@ export function credentialHeaderNames(headers: NetworkHeader[]): string[] {
     if (isCredentialHeader(lower) && !names.includes(lower)) names.push(lower)
   }
   return names
+}
+
+/** Whether two header lists carry the same credential headers with the same values, in order. */
+export function sameCredentialHeaders(left: NetworkHeader[], right: NetworkHeader[]): boolean {
+  const names = new Set([...credentialHeaderNames(left), ...credentialHeaderNames(right)])
+  for (const name of names) {
+    const leftValues = left.filter((header) => header.name.toLowerCase() === name).map((header) => header.value)
+    const rightValues = right.filter((header) => header.name.toLowerCase() === name).map((header) => header.value)
+    if (leftValues.length !== rightValues.length) return false
+    for (let index = 0; index < leftValues.length; index += 1) {
+      if (leftValues[index] !== rightValues[index]) return false
+    }
+  }
+  return true
+}
+
+export interface CredentialSourceInput {
+  /** The headers before any rule ran: the captured request plus the caller's own. */
+  original: NetworkHeader[]
+  /** The headers about to be sent. */
+  final: NetworkHeader[]
+  /** Lowercased names the caller supplied explicitly. */
+  explicitNames: ReadonlySet<string>
+  originalUrl: URL
+  finalUrl: URL
+}
+
+/**
+ * Where the credentials a request is about to carry came from. The caller's
+ * own credentials win, then a rule that added or changed them, then the
+ * captured request.
+ */
+export function credentialSourceOf(input: CredentialSourceInput): NetworkCredentialSource {
+  const names = credentialHeaderNames(input.final)
+  const originalUserinfo = input.originalUrl.username !== '' || input.originalUrl.password !== ''
+  const finalUserinfo = input.finalUrl.username !== '' || input.finalUrl.password !== ''
+  if (names.length === 0 && !finalUserinfo) return 'none'
+  if ((finalUserinfo && originalUserinfo) || names.some((name) => input.explicitNames.has(name))) return 'explicit'
+  const ruleUserinfo = finalUserinfo && (input.finalUrl.username !== input.originalUrl.username || input.finalUrl.password !== input.originalUrl.password)
+  if (ruleUserinfo || !sameCredentialHeaders(input.original, input.final)) return 'rule'
+  return 'stored'
 }
 
 /** `scheme://host[:port]`, lowercased, without userinfo or a default port. */
@@ -300,6 +345,11 @@ function worse(left: NetworkDestinationClass, right: NetworkDestinationClass): N
   return CLASS_RANK[right] > CLASS_RANK[left] ? right : left
 }
 
+/** The most sensitive class among a set of addresses; `public` only when every one is public. */
+export function worstDestinationClass(addresses: string[]): NetworkDestinationClass {
+  return addresses.map(classifyAddress).reduce(worse, 'public')
+}
+
 /** Resolves every A and AAAA record, in resolver order. */
 export async function resolveDestination(host: string): Promise<ResolvedAddress[]> {
   const literal = stripBrackets(host)
@@ -417,16 +467,30 @@ export async function evaluateSend(input: SendPolicyInput): Promise<SendPlan> {
   for (const name of sentCredentials) if (!credentialHeaders.includes(name)) credentialHeaders.push(name)
 
   const host = stripBrackets(url.hostname)
-  // A caller-supplied set is already the answer for this host; resolving again
-  // would reintroduce the second answer pinning exists to rule out.
-  const resolved: ResolvedAddress[] = input.addresses?.length
-    ? input.addresses.map((address) => ({ address, family: isIP(stripBrackets(address)) }))
-    : await (input.resolve ?? resolveDestination)(host)
+  const literal = isIP(host)
+  let resolved: ResolvedAddress[]
+  if (input.addresses?.length) {
+    // A caller-supplied set is already the answer for this host; resolving again
+    // would reintroduce the second answer pinning exists to rule out.
+    resolved = input.addresses.map((address) => ({ address, family: isIP(stripBrackets(address)) }))
+  } else if (literal !== 0) {
+    // An IP literal is its own answer. No resolver — the system's or an injected
+    // one — is consulted, so nothing can map it to another address.
+    resolved = [{ address: host, family: literal }]
+  } else {
+    try {
+      resolved = await (input.resolve ?? resolveDestination)(host)
+    } catch (error) {
+      if (error instanceof SendPolicyError) throw error
+      const message = error instanceof Error ? error.message : String(error)
+      throw new SendPolicyError(`The address ${host} could not be resolved: ${message}`, 'E_SEND_DNS')
+    }
+  }
   if (resolved.length === 0) {
     throw new SendPolicyError(`The address ${host} did not resolve to any IP address.`, 'E_SEND_DNS')
   }
   const addresses = resolved.map((entry) => entry.address)
-  const destinationClass = addresses.map(classifyAddress).reduce(worse, 'public')
+  const destinationClass = worstDestinationClass(addresses)
   const pinnedAddress = addresses[0] ?? null
 
   // `allowPrivate` is the person's "this machine is my test bench" switch, so it

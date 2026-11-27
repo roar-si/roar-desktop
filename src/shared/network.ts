@@ -129,8 +129,11 @@ export interface NetworkProcessInfo {
  */
 export type CredentialPolicy = 'preserve' | 'omit' | 'replace'
 
-/** Where the credential-shaped headers a send carries came from. */
-export type NetworkCredentialSource = 'none' | 'stored' | 'explicit'
+/**
+ * Where the credential-shaped headers a send carries came from: the captured
+ * request, the caller, or a network rule that added or changed them.
+ */
+export type NetworkCredentialSource = 'none' | 'stored' | 'explicit' | 'rule'
 
 /** How sensitive the resolved destination is. Only `public` is unrestricted. */
 export type NetworkDestinationClass = 'public' | 'private' | 'loopback' | 'link-local' | 'metadata' | 'reserved'
@@ -615,7 +618,7 @@ export interface NetworkSendRequest {
   credentialPolicy?: CredentialPolicy
   /** Why the credentials are needed. Required when a cross-origin send preserves them. */
   credentialJustification?: string
-  /** The credentials to send when the policy is `replace`. */
+  /** The credentials to send when `credentialPolicy` or `redirectCredentialPolicy` is `replace`. */
   replacementHeaders?: Record<string, string>
   /** Follow 3xx responses (default manual: the redirect is returned as the response). */
   redirectPolicy?: 'manual' | 'follow'
@@ -719,11 +722,16 @@ export const networkSendRequestSchema = z
     message: 'Give a method and URL, or the id of a flow to replay.'
   })
   .superRefine((value, context) => {
-    if (value.credentialPolicy === 'replace' && Object.keys(value.replacementHeaders ?? {}).length === 0) {
+    const replaces = value.credentialPolicy === 'replace' || value.redirectCredentialPolicy === 'replace'
+    if (replaces && Object.keys(value.replacementHeaders ?? {}).length === 0) {
       context.addIssue({ code: 'custom', path: ['replacementHeaders'], message: 'A replace policy needs at least one replacement header.' })
     }
-    if (value.replacementHeaders !== undefined && value.credentialPolicy !== 'replace') {
-      context.addIssue({ code: 'custom', path: ['replacementHeaders'], message: 'Replacement headers are only used with credentialPolicy "replace".' })
+    if (value.replacementHeaders !== undefined && !replaces) {
+      context.addIssue({
+        code: 'custom',
+        path: ['replacementHeaders'],
+        message: 'Replacement headers are only used with credentialPolicy or redirectCredentialPolicy "replace".'
+      })
     }
   })
 

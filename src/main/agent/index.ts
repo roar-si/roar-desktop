@@ -52,12 +52,12 @@ export interface ToolOutcome {
   images?: ToolImage[]
 }
 
-/** A command, or a browser action, held for the user's approval. */
+/** A command, a browser action, or a network rule, held for the user's approval. */
 export interface ApprovalAsk {
-  tool: 'run_command' | 'browser'
-  /** The command, or the browser action in words. */
+  tool: 'run_command' | 'browser' | 'network'
+  /** The command, the browser action in words, or the network rule as it would be saved. */
   command: string
-  /** The command's folder, or the page's address. */
+  /** The command's folder, the page's address, or the rule set it changes. */
   cwd: string
   shell?: string
   risks: string[]
@@ -939,7 +939,10 @@ export class AgentRuntime {
       case 'network_breakpoints':
       case 'network_packets': {
         if (!this.networkTools) throw new ToolError('The network environment is available in the Roar desktop app only.')
-        const outcome = await this.networkTools.run(name as NetworkToolName, input, { resultLimit: context.resultLimit ?? MAX_RESULT_CHARS })
+        const outcome = await this.networkTools.run(name as NetworkToolName, input, {
+          resultLimit: context.resultLimit ?? MAX_RESULT_CHARS,
+          ...(context.approve ? { approve: (ask) => context.approve!(ask) } : {})
+        })
         return { output: outcome.output, isError: outcome.isError }
       }
       case 'memory_status':

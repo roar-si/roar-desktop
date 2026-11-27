@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_NETWORK_SEND_POLICY, type NetworkSendPolicySettings } from '../../src/shared/schemas'
-import type { NetworkHeader } from '../../src/shared/network'
+import { networkSendRequestSchema, type NetworkHeader } from '../../src/shared/network'
 import {
   classifyAddress,
   credentialHeaderNames,
+  credentialSourceOf,
+  sameCredentialHeaders,
+  worstDestinationClass,
   destinationKeyOf,
   evaluateSend,
   isAllowlistedHost,
@@ -48,7 +51,7 @@ async function plan(overrides: {
   approvalBaselineUrl?: string | null
   request?: Parameters<typeof evaluateSend>[0]['request']
   settings?: NetworkSendPolicySettings
-  credentialSource?: 'none' | 'stored' | 'explicit'
+  credentialSource?: 'none' | 'stored' | 'explicit' | 'rule'
   cause?: 'send' | 'rule' | 'redirect'
   resolve?: ResolveDestination
 }): Promise<SendPlan> {
@@ -559,5 +562,95 @@ describe('masking is display-only', () => {
     expect(result.url.searchParams.get('token')).toBe('abc')
     // The display hides it.
     expect(maskUrl(result.url.toString())).toContain('token=hidden')
+  })
+})
+
+describe('resolution', () => {
+  it('never hands an IP literal to a resolver, so no resolver can remap it', async () => {
+    let calls = 0
+    const counting: ResolveDestination = async () => {
+      calls += 1
+      return [{ address: '10.9.9.9', family: 4 }]
+    }
+    const literal = await plan({ url: 'http://203.0.113.10/x', resolve: counting })
+    expect(literal.addresses).toEqual(['203.0.113.10'])
+    expect(literal.destinationClass).toBe('reserved')
+    const v6 = await plan({ url: 'http://[2606:4700::1111]/', resolve: counting })
+    expect(v6.addresses).toEqual(['2606:4700::1111'])
+    expect(calls).toBe(0)
+  })
+
+  it('reports any resolver failure as a DNS refusal', async () => {
+    const failing: ResolveDestination = async () => {
+      throw new Error('ENOTFOUND')
+    }
+    const error = await refusal(plan({ url: 'https://missing.test/', resolve: failing }))
+    expect(error.code).toBe('E_SEND_DNS')
+    expect(error.message).toContain('missing.test')
+  })
+
+  it('rates a set of addresses by its most sensitive member', () => {
+    expect(worstDestinationClass(['93.184.216.34'])).toBe('public')
+    expect(worstDestinationClass(['93.184.216.34', '10.0.0.1'])).toBe('private')
+    expect(worstDestinationClass(['10.0.0.1', '127.0.0.1', '169.254.169.254'])).toBe('metadata')
+    expect(worstDestinationClass([])).toBe('public')
+  })
+})
+
+describe('credential source', () => {
+  const url = new URL('https://api.example.com/')
+
+  it('says none when nothing credential-shaped travels', () => {
+    expect(credentialSourceOf({ original: headers(['accept', '*/*']), final: headers(['accept', '*/*']), explicitNames: new Set(), originalUrl: url, finalUrl: url })).toBe('none')
+  })
+
+  it('credits the captured request when nothing changed the credentials', () => {
+    const stored = headers(['authorization', 'Bearer a'])
+    expect(credentialSourceOf({ original: stored, final: headers(['authorization', 'Bearer a']), explicitNames: new Set(), originalUrl: url, finalUrl: url })).toBe('stored')
+  })
+
+  it('credits the caller for a credential it supplied, ahead of a rule', () => {
+    const final = headers(['authorization', 'Bearer mine'], ['x-api-key', 'from-rule'])
+    expect(credentialSourceOf({ original: headers(['authorization', 'Bearer mine']), final, explicitNames: new Set(['authorization']), originalUrl: url, finalUrl: url })).toBe('explicit')
+  })
+
+  it('credits a rule that added or changed a credential', () => {
+    expect(credentialSourceOf({ original: [], final: headers(['authorization', 'Bearer rule']), explicitNames: new Set(), originalUrl: url, finalUrl: url })).toBe('rule')
+    expect(
+      credentialSourceOf({ original: headers(['cookie', 'a=1']), final: headers(['cookie', 'a=2']), explicitNames: new Set(), originalUrl: url, finalUrl: url })
+    ).toBe('rule')
+    expect(credentialSourceOf({ original: [], final: [], explicitNames: new Set(), originalUrl: url, finalUrl: new URL('https://u:p@other.example.com/') })).toBe('rule')
+  })
+
+  it('treats userinfo the caller wrote as explicit', () => {
+    const withUser = new URL('https://u:p@api.example.com/')
+    expect(credentialSourceOf({ original: [], final: [], explicitNames: new Set(), originalUrl: withUser, finalUrl: withUser })).toBe('explicit')
+  })
+
+  it('compares credential headers by name, value and order, ignoring others', () => {
+    expect(sameCredentialHeaders(headers(['Authorization', 'x'], ['accept', '1']), headers(['authorization', 'x'], ['accept', '2']))).toBe(true)
+    expect(sameCredentialHeaders(headers(['cookie', 'a'], ['cookie', 'b']), headers(['cookie', 'b'], ['cookie', 'a']))).toBe(false)
+    expect(sameCredentialHeaders(headers(['cookie', 'a']), [])).toBe(false)
+  })
+})
+
+describe('the send request schema', () => {
+  it('accepts replacement headers for a replace redirect policy alone', () => {
+    const parsed = networkSendRequestSchema.safeParse({
+      replayOf: 'flow-1',
+      redirectPolicy: 'follow',
+      redirectCredentialPolicy: 'replace',
+      replacementHeaders: { authorization: 'Bearer next' }
+    })
+    expect(parsed.success).toBe(true)
+  })
+
+  it('requires replacement headers for either replace policy', () => {
+    expect(networkSendRequestSchema.safeParse({ replayOf: 'flow-1', redirectCredentialPolicy: 'replace' }).success).toBe(false)
+    expect(networkSendRequestSchema.safeParse({ replayOf: 'flow-1', credentialPolicy: 'replace' }).success).toBe(false)
+  })
+
+  it('rejects replacement headers that no policy would use', () => {
+    expect(networkSendRequestSchema.safeParse({ replayOf: 'flow-1', credentialPolicy: 'omit', replacementHeaders: { authorization: 'x' } }).success).toBe(false)
   })
 })

@@ -1,5 +1,6 @@
 import { Globe, ShieldAlert, TriangleAlert } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import type { NetworkCredentialSource } from '@shared/network'
 import { useNetwork } from '@/store/network'
 import { Button, Modal } from './ui'
 
@@ -8,10 +9,11 @@ function secondsLeft(expiresAt: number): number {
   return Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))
 }
 
-/** Whether the send's credentials came from the captured request or from the caller. */
-function sourceLabel(source: 'none' | 'stored' | 'explicit'): string {
+/** Where the send's credentials came from: the captured request, the caller, or a network rule. */
+function sourceLabel(source: NetworkCredentialSource): string {
   if (source === 'stored') return 'from the captured request'
   if (source === 'explicit') return 'supplied with this send'
+  if (source === 'rule') return 'added or changed by a network rule'
   return 'no credentials'
 }
 

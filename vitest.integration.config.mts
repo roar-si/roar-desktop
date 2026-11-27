@@ -7,6 +7,9 @@ const root = import.meta.dirname
 // named pipe or Unix socket, with the real TypeScript engine client. It is kept
 // out of `npm test` on purpose: it builds and spawns a privileged helper, which
 // a unit run must never do. Run it with `npm run test:integration`.
+// `network-send-security.test.ts` is the exception that needs no daemon: it
+// drives the real service, proxy and approval controller over loopback origins
+// (`npm run test:send-security` runs it alone).
 export default defineConfig({
   resolve: {
     alias: {

@@ -900,11 +900,11 @@ export type ChatRequest = z.infer<typeof chatRequestSchema>
 export const approvalRequestSchema = z.object({
   /** Identifies this question; the answer comes back through `chat:approve`. */
   id: z.string().min(1).max(128),
-  /** The tool that asked: a shell command, or an action in the browser. */
-  tool: z.enum(['run_command', 'browser']),
-  /** The command exactly as the model wrote it, or the browser action described in words. */
+  /** The tool that asked: a shell command, an action in the browser, or a network rule. */
+  tool: z.enum(['run_command', 'browser', 'network']),
+  /** The command exactly as the model wrote it, the browser action described in words, or the network rule. */
   command: z.string().max(20_000),
-  /** Where it would run: the command's folder, or the page's address. */
+  /** Where it would run: the command's folder, the page's address, or the rule set it changes. */
   cwd: z.string().max(4096),
   shell: z.string().max(64).optional(),
   /** Why it is held, one short phrase per matched risk. */

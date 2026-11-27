@@ -9,6 +9,7 @@ import { DEFAULT_SETTINGS, type AppSettings, type NetworkSettings } from '../../
 import type { NetworkEvent } from '../../src/shared/network'
 import { NetworkService } from '../../src/main/network/service'
 import { FakeProwlDaemon } from '../helpers/prowl-daemon'
+import { freePort } from '../helpers/free-port'
 
 /**
  * The service's engine wiring: the transparent/proxy mode switch, the fail-open
@@ -46,7 +47,7 @@ interface EngineHarnessOptions {
 }
 
 async function engineHarness(options: EngineHarnessOptions = {}): Promise<EngineHarness> {
-  const settings: NetworkSettings = { ...DEFAULT_SETTINGS.network, enabled: true, ...options.settings }
+  const settings: NetworkSettings = { ...DEFAULT_SETTINGS.network, enabled: true, port: await freePort(), ...options.settings }
   const app: AppSettings = { ...DEFAULT_SETTINGS, network: settings }
   const events: NetworkEvent[] = []
   const daemon = new FakeProwlDaemon()

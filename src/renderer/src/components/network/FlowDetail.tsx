@@ -507,6 +507,13 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
                 detail.security.finalOrigin
               )}
             </Info>
+            {detail.security.originChanged && detail.security.approval === 'not-required' && detail.security.credentialHeaders.length > 0 ? (
+              <Info label="Warning">
+                <span className="text-danger">
+                  A rule sent this request to another origin carrying {detail.security.credentialHeaders.join(', ')}. Check the rule if that was not intended.
+                </span>
+              </Info>
+            ) : null}
             <Info label="Destination">
               <span className={detail.security.destinationClass === 'public' ? undefined : 'text-danger'}>{detail.security.destinationClass}</span>
               {detail.security.pinnedAddress ? ` · ${detail.security.pinnedAddress}` : ''}
@@ -515,7 +522,15 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
               {detail.security.credentialHeaders.length === 0 ? 'none' : detail.security.credentialHeaders.join(', ')}
               {detail.security.credentialPolicy ? ` · ${detail.security.credentialPolicy}` : ''}
             </Info>
-            <Info label="Source">{detail.security.credentialSource === 'none' ? 'no credentials' : detail.security.credentialSource}</Info>
+            <Info label="Source">
+              {detail.security.credentialSource === 'none'
+                ? 'no credentials'
+                : detail.security.credentialSource === 'stored'
+                  ? 'the captured request'
+                  : detail.security.credentialSource === 'explicit'
+                    ? 'supplied with the send'
+                    : 'a network rule'}
+            </Info>
             <Info label="Approval">
               {detail.security.approval === 'approved'
                 ? 'approved by you'

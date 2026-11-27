@@ -142,6 +142,10 @@ export interface RawFlowRequest {
   bodyTruncated: boolean
   /** The stored bytes are decoded from `content-encoding`, so that header no longer describes them. */
   bodyDecoded: boolean
+  /** The exchange has ended; until then its request body is not on disk yet. */
+  finished: boolean
+  /** A request body was recorded (possibly empty); false when the exchange ended before it was stored. */
+  bodyRecorded: boolean
 }
 
 export interface HarRedaction {
@@ -719,7 +723,7 @@ export class FlowStore {
 
   /** The raw request, for replay. It is never returned to the agent or the UI. */
   async rawRequest(id: string): Promise<RawFlowRequest | null> {
-    const row = this.statement('SELECT method, url, request_headers, bodies FROM flows WHERE id = ?').get(id)
+    const row = this.statement('SELECT method, url, request_headers, bodies, ended_at FROM flows WHERE id = ?').get(id)
     if (!row) return null
     const bodies = this.parse<StoredBodies>(row['bodies'], {}, 'body index')
     const headers = this.parse<NetworkHeader[]>(row['request_headers'], [], 'request headers')
@@ -739,7 +743,9 @@ export class FlowStore {
       contentType: bodies.request?.contentType ?? headers.find((header) => header.name.toLowerCase() === 'content-type')?.value ?? null,
       bodySize: bodies.request?.size ?? 0,
       bodyTruncated: bodies.request?.truncated ?? false,
-      bodyDecoded: bodies.request?.decoded ?? false
+      bodyDecoded: bodies.request?.decoded ?? false,
+      finished: row['ended_at'] !== null && row['ended_at'] !== undefined,
+      bodyRecorded: bodies.request !== undefined
     }
   }
 

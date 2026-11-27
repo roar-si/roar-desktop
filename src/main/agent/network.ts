@@ -22,9 +22,12 @@ import type {
   NetworkSendSecurity,
   NetworkStatus
 } from '@shared/network'
+import { maskUrl } from '../browser/policy'
+import { isCredentialHeader } from '../network/sendPolicy'
 import type { NetworkService } from '../network/service'
 import { NetworkServiceError } from '../network/service'
 import type { ToolDefinition } from '../providers/types'
+import type { ApprovalAnswer, ApprovalAsk } from './index'
 import { redactSecrets, secretFileReason } from './policy'
 import { bool, int, object, str, strings } from './toolSchema'
 
@@ -46,6 +49,11 @@ export interface NetworkAccess {
 
 export interface NetworkToolContext {
   resultLimit: number
+  /**
+   * Asks the person to approve a rule that can move requests or their
+   * credentials; absent means such a rule is refused, never saved unasked.
+   */
+  approve?: (ask: ApprovalAsk) => Promise<ApprovalAnswer>
 }
 
 export interface NetworkOutcome {
@@ -301,7 +309,7 @@ export function networkDefinitions(): ToolDefinition[] {
     {
       name: 'network_rules',
       description:
-        'Manage the ordered rules that rewrite, redirect, block, mock, delay or pause traffic. list shows every rule in the order it runs, with its conditions and actions; history shows the saved versions; validate checks a draft without saving it; create and update save one (a complete draft: name, stage, match, actions); enable and disable; remove; restore replaces the whole set with a saved version. Every change is versioned and takes effect immediately. A rule with an empty match matches every exchange, so give it conditions unless that is intended. Matching sees the exchange as earlier rules left it, and the flow detail records why each rule did or did not match.',
+        'Manage the ordered rules that rewrite, redirect, block, mock, delay or pause traffic. list shows every rule in the order it runs, with its conditions and actions; history shows the saved versions; validate checks a draft without saving it; create and update save one (a complete draft: name, stage, match, actions); enable and disable; remove; restore replaces the whole set with a saved version. Every change is versioned and takes effect immediately. A rule with an empty match matches every exchange, so give it conditions unless that is intended. Matching sees the exchange as earlier rules left it, and the flow detail records why each rule did or did not match. A rule with rewrite_url, redirect, or a set_header of a credential header (Authorization, Cookie, x-api-key and similar) can send traffic or credentials somewhere the client did not address them, so create and update hold it until the person approves it; if they deny it, it is not saved and you must not recreate it another way.',
       parameters: object(
         {
           action: {
@@ -579,13 +587,14 @@ function describeMatch(match: NetworkRuleMatch): string {
 function describeAction(action: NetworkRuleAction): string {
   switch (action.type) {
     case 'set_header':
-      return `set header ${action.name}=${JSON.stringify(action.value.slice(0, 80))}`
+      // A credential value is never echoed back, not even the one the agent wrote.
+      return `set header ${action.name}=${isCredentialHeader(action.name) ? '(hidden)' : JSON.stringify(action.value.slice(0, 80))}`
     case 'remove_header':
       return `remove header ${action.name}`
     case 'rewrite_url':
-      return `rewrite the address to ${action.url}`
+      return `rewrite the address to ${maskUrl(action.url)}`
     case 'redirect':
-      return `redirect ${action.status} to ${action.to}`
+      return `redirect ${action.status} to ${maskUrl(action.to)}`
     case 'block':
       return `block${action.reason ? ` (${action.reason.slice(0, 80)})` : ''}`
     case 'abort':
@@ -599,6 +608,22 @@ function describeAction(action: NetworkRuleAction): string {
     case 'breakpoint':
       return 'pause at a breakpoint'
   }
+}
+
+/**
+ * What a rule could do that a person has to decide: send a request somewhere
+ * the client did not address it, or attach a credential to it. A rule like that
+ * is the agent choosing where traffic and its credentials go, so the agent may
+ * only save one with the person's approval. Empty when the rule is safe to save.
+ */
+export function ruleApprovalRisks(draft: NetworkRuleDraft): string[] {
+  const risks: string[] = []
+  for (const action of draft.actions) {
+    if (action.type === 'rewrite_url') risks.push(`Sends matching requests to ${maskUrl(action.url)} instead of where they were addressed, with their headers and credentials.`)
+    else if (action.type === 'redirect') risks.push(`Redirects matching requests to ${maskUrl(action.to)}, so the client follows it to that address.`)
+    else if (action.type === 'set_header' && isCredentialHeader(action.name)) risks.push(`Attaches the credential header ${action.name.toLowerCase()} to matching requests.`)
+  }
+  return [...new Set(risks)]
 }
 
 function formatRule(rule: NetworkRule): string {
@@ -648,7 +673,14 @@ function formatSendSecurity(security: NetworkSendSecurity): string[] {
     lines.push(`  Credentials: none${security.credentialPolicy ? ` (policy ${security.credentialPolicy})` : ''}`)
   } else {
     const policy = security.credentialPolicy ? ` · policy ${security.credentialPolicy}` : ''
-    const source = security.credentialSource === 'stored' ? 'from the captured request' : security.credentialSource === 'explicit' ? 'supplied with this send' : 'source unknown'
+    const source =
+      security.credentialSource === 'stored'
+        ? 'from the captured request'
+        : security.credentialSource === 'explicit'
+          ? 'supplied with this send'
+          : security.credentialSource === 'rule'
+            ? 'added or changed by a network rule'
+            : 'source unknown'
     lines.push(`  Credentials: ${security.credentialHeaders.join(', ')} · ${source}${policy}`)
   }
   lines.push(`  Approval: ${security.approval}`)
@@ -793,7 +825,7 @@ export class NetworkTools {
       case 'network_compare':
         return await this.compare(input as z.infer<typeof networkInputs.network_compare>)
       case 'network_rules':
-        return await this.rules(input as z.infer<typeof networkInputs.network_rules>)
+        return await this.rules(input as z.infer<typeof networkInputs.network_rules>, context)
       case 'network_breakpoints':
         return this.breakpoints(input as z.infer<typeof networkInputs.network_breakpoints>)
       case 'network_packets':
@@ -964,7 +996,35 @@ export class NetworkTools {
     return { output: redactSecrets(lines.join('\n')), isError: false }
   }
 
-  private async rules(args: z.infer<typeof networkInputs.network_rules>): Promise<NetworkOutcome> {
+  /**
+   * Holds a rule that can redirect traffic or attach credentials until the
+   * person approves it. Returns the refusal to report, or null when the rule
+   * may be saved.
+   */
+  private async approveRule(verb: 'Create' | 'Update', draft: NetworkRuleDraft, context: NetworkToolContext): Promise<NetworkOutcome | null> {
+    const risks = ruleApprovalRisks(draft)
+    if (risks.length === 0) return null
+    const what = verb === 'Create' ? 'created' : 'updated'
+    if (!context.approve) {
+      return {
+        output: `The rule was not ${what}: it can redirect requests or attach credentials, which needs the person's approval, and no one can approve it here. Ask the person to create it in Roar's Network rules instead.`,
+        isError: true
+      }
+    }
+    const answer = await context.approve({
+      tool: 'network',
+      command: `${verb} network rule ${formatDraft(draft)}`,
+      cwd: `Roar network rules · version ${this.service.ruleState().version}`,
+      risks
+    })
+    if (answer.approved) return null
+    return {
+      output: `The rule was not ${what}: ${answer.reason ?? 'the person did not approve it'}. Nothing changed. Do not recreate it another way; ask the person what they want.`,
+      isError: true
+    }
+  }
+
+  private async rules(args: z.infer<typeof networkInputs.network_rules>, context: NetworkToolContext): Promise<NetworkOutcome> {
     switch (args.action) {
       case 'list':
         return { output: formatRuleState(this.service.ruleState()), isError: false }
@@ -987,12 +1047,18 @@ export class NetworkTools {
           : { output: `The rule is not valid: ${validation.error}`, isError: true }
       }
       case 'create': {
-        const rule = await this.service.createRule(draftFrom(args), args.note)
+        const draft = draftFrom(args)
+        const refused = await this.approveRule('Create', draft, context)
+        if (refused) return refused
+        const rule = await this.service.createRule(draft, args.note)
         return { output: `Created rule ${rule.id} at version ${this.service.ruleState().version}. It takes effect immediately.\n\n${formatRule(rule)}`, isError: false }
       }
       case 'update': {
         if (!args.rule_id) throw new NetworkServiceError('update needs rule_id.')
-        const rule = await this.service.updateRule(args.rule_id, draftFrom(args), args.note)
+        const draft = draftFrom(args)
+        const refused = await this.approveRule('Update', draft, context)
+        if (refused) return refused
+        const rule = await this.service.updateRule(args.rule_id, draft, args.note)
         return { output: `Updated rule ${rule.id} at version ${this.service.ruleState().version}. It takes effect immediately.\n\n${formatRule(rule)}`, isError: false }
       }
       case 'enable':
