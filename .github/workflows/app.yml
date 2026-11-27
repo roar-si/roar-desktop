@@ -110,6 +110,94 @@ jobs:
           echo '  network-send-security.test.ts — the network_send credential and SSRF boundary (no daemon)'
           echo '  packaged.test.ts        — the daemon CLI contract (version, doctor --json, doctor --fix)'
 
+  # The Phase 1 data plane under real privilege: the production engine client
+  # drives the real daemon, which opens a real tunnel (Wintun, utun,
+  # /dev/net/tun), installs the real route set and relays real TCP and UDP to
+  # the internet, then fails open, restores the routing table, and recovers a
+  # crash with doctor --fix. GitHub's Windows runners run as administrator; the
+  # Linux and macOS runners need sudo, which does not pass the environment
+  # through, so PATH and the opt-in are handed over explicitly.
+  dataplane:
+    name: privileged data plane (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Install
+        run: npm ci
+
+      # The pinned, checksum-verified Wintun runtime the daemon loads from its
+      # own directory (native/prowl/docs/third-party.md §1).
+      - name: Stage the Wintun runtime
+        if: runner.os == 'Windows'
+        run: npm run prowl:deps
+
+      - name: Record the starting routing state
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) ip route show table main; ip -6 route show table main || true ;;
+            macOS) netstat -rn ;;
+            Windows) powershell -NoProfile -Command "Get-NetRoute -PolicyStore ActiveStore | Format-Table -AutoSize | Out-String -Width 200" ;;
+          esac
+
+      - name: Run the privileged data-plane suite
+        shell: bash
+        env:
+          ROAR_E2E_ALLOW_PRIVILEGED: '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/dataplane"
+          args=(npx vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts
+                --reporter=verbose --reporter=json --outputFile.json="$RUNNER_TEMP/dataplane/results.json")
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ROAR_E2E_SAVE_DIR="$RUNNER_TEMP/dataplane" "${args[@]}"
+          else
+            sudo env "PATH=$PATH" "HOME=$HOME" "ROAR_E2E_ALLOW_PRIVILEGED=1" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" "${args[@]}"
+          fi
+
+      - name: Assert the suite ran, under privilege, with nothing skipped
+        if: always()
+        shell: bash
+        run: |
+          node -e '
+            const r = require(process.argv[1]);
+            console.log(`passed ${r.numPassedTests}, failed ${r.numFailedTests}, skipped ${r.numPendingTests + r.numTodoTests}`);
+            if (r.numPassedTests === 0 || r.numFailedTests !== 0 || r.numPendingTests !== 0) process.exit(1);
+          ' "$RUNNER_TEMP/dataplane/results.json"
+
+      - name: Assert the run left no tunnel route behind
+        if: always()
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) ! ip route show table main | grep -E '^(0\.0\.0\.0|128\.0\.0\.0)/1 ' ;;
+            macOS) ! netstat -rn -f inet | grep -E '^(0|128\.0)/1 ' ;;
+            Windows) powershell -NoProfile -Command "if (Get-NetRoute -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { \$_.DestinationPrefix -in '0.0.0.0/1','128.0.0.0/1' }) { exit 1 }" ;;
+          esac
+
+      - name: Upload the daemon log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dataplane-${{ matrix.os }}
+          path: ${{ runner.temp }}/dataplane
+          if-no-files-found: warn
+
   # Release packaging. Signing is optional: the job always packages and always
   # uploads, and missing credentials produce informational warnings rather than
   # a failed build. The artifact's capabilities do not depend on signing.

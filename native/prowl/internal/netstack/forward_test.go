@@ -312,9 +312,12 @@ func TestTCPRejectResetsTheClient(t *testing.T) {
 	if err == nil {
 		t.Fatal("a rejected request dialled successfully")
 	}
+	// The handler records the request after it rejects it, and the client's
+	// dial can fail on the reset before the record lands, so the record is
+	// waited for rather than expected already present.
 	select {
 	case <-requests:
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("the handler never saw the request it was asked to reject")
 	}
 	var maybeTimeout interface{ Timeout() bool }
