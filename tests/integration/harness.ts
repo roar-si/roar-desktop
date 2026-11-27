@@ -63,7 +63,10 @@ export function freshToken(): string {
 
 /** The SID of the current Windows account, which the pipe's ACL must grant. */
 function windowsAccountSid(): string {
-  const result = spawnSync('whoami', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' })
+  // The system's whoami by full path: a shell such as Git Bash puts its own
+  // POSIX `whoami` first on PATH, and that one does not understand /user.
+  const whoami = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'whoami.exe')
+  const result = spawnSync(whoami, ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' })
   const fields = (result.stdout ?? '').trim().split(',')
   // whoami's CSV is `"DOMAIN\user","S-1-5-21-..."`. The SID is the last field.
   const sid = fields.at(-1)?.replace(/"/g, '').trim()
@@ -137,17 +140,24 @@ export async function startDaemon(options: { requirePeerSignature?: boolean } = 
   // serve, which follows reading the token and the peer policy; a slow start is
   // a slow bind, not a hung one, so this polls for a bounded time and reports
   // the child's stderr if it never came up.
+  // One answered probe is the readiness signal. A second probe would race the
+  // daemon's handling of the first — under a signature policy the probe is an
+  // unsigned peer the daemon refuses — and a busy endpoint is not a closed one.
   const deadline = Date.now() + 20_000
+  let ready = false
   while (Date.now() < deadline) {
     if (exited) break
-    if (await endpointAnswers(endpoint)) break
+    if (await endpointAnswers(endpoint)) {
+      ready = true
+      break
+    }
     await new Promise((r) => setTimeout(r, 100))
   }
   if (exited) {
     await stop()
     throw new Error(`the daemon exited before its endpoint was ready:\n${output}`)
   }
-  if (!(await endpointAnswers(endpoint))) {
+  if (!ready) {
     await stop()
     throw new Error(`the daemon did not open ${endpoint} in time:\n${output}`)
   }

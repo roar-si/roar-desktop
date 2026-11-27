@@ -60,7 +60,12 @@ type Server struct {
 
 	mu    sync.Mutex
 	conns map[*serverConn]struct{}
-	seq   atomic.Int64
+	// pending holds the connections whose peer is still being identified.
+	// They are not serving yet, but a shutdown must close them too, or a
+	// verification that finishes after it would start serving a connection
+	// nothing will ever close.
+	pending map[net.Conn]struct{}
+	seq     atomic.Int64
 
 	onAuthenticated    func(peer Peer)
 	onConnectionClosed func()
@@ -110,6 +115,7 @@ func NewServer(tokens *TokenSet, methods []Method, logger *slog.Logger) (*Server
 		events:  NewEventBuffer(),
 		logger:  logger,
 		conns:   make(map[*serverConn]struct{}),
+		pending: make(map[net.Conn]struct{}),
 	}
 	server.liveness.Store(NewLiveness(DefaultHeartbeatLost, DefaultDegradedGrace))
 	server.methods[MethodEventsSince] = Method{Name: MethodEventsSince, Handle: server.handleEventsSince}
@@ -200,19 +206,33 @@ func (s *Server) Serve(ctx context.Context, listener Listener) error {
 			conn.Close()
 			continue
 		}
-		peer, err := listener.Peer(conn)
-		if err != nil {
-			s.logger.Warn("control: refusing a peer", "error", err, "pid", peer.PID)
-			conn.Close()
-			<-slots
-			continue
-		}
-		sc := newServerConn(conn, peer, s)
-		s.track(sc, true)
+		// The peer is identified off the accept loop. On Windows that is an
+		// Authenticode verification of the peer's executable, which can take
+		// seconds when the chain is built cold, and the named-pipe listener
+		// only offers its next instance once Accept is called again: run
+		// inline, one slow or hostile peer would hold every other connection —
+		// the app's own included — at "pipe busy" for as long as it took.
+		s.mu.Lock()
+		s.pending[conn] = struct{}{}
+		s.mu.Unlock()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
+			peer, err := listener.Peer(conn)
+			if err != nil {
+				s.logger.Warn("control: refusing a peer", "error", err, "pid", peer.PID)
+				s.forgetPending(conn)
+				conn.Close()
+				return
+			}
+			sc := newServerConn(conn, peer, s)
+			if !s.promote(conn, sc) {
+				// The server shut down while the peer was being identified;
+				// the shutdown already closed the connection.
+				conn.Close()
+				return
+			}
 			sc.serve()
 			s.track(sc, false)
 			if s.onConnectionClosed != nil {
@@ -220,6 +240,27 @@ func (s *Server) Serve(ctx context.Context, listener Listener) error {
 			}
 		}()
 	}
+}
+
+// promote moves a connection from pending to serving, atomically with respect
+// to closeAll: it reports false when a shutdown has already claimed the
+// connection, so nothing starts serving after the server stopped.
+func (s *Server) promote(conn net.Conn, sc *serverConn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.pending[conn]; !ok {
+		return false
+	}
+	delete(s.pending, conn)
+	s.conns[sc] = struct{}{}
+	return true
+}
+
+// forgetPending drops a connection whose peer was refused.
+func (s *Server) forgetPending(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.pending, conn)
+	s.mu.Unlock()
 }
 
 // Close ends every connection.
@@ -245,9 +286,17 @@ func (s *Server) closeAll() {
 		conns = append(conns, conn)
 	}
 	s.conns = make(map[*serverConn]struct{})
+	pending := make([]net.Conn, 0, len(s.pending))
+	for conn := range s.pending {
+		pending = append(pending, conn)
+	}
+	s.pending = make(map[net.Conn]struct{})
 	s.mu.Unlock()
 	for _, conn := range conns {
 		conn.close()
+	}
+	for _, conn := range pending {
+		conn.Close()
 	}
 }
 

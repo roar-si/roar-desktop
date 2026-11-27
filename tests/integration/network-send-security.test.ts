@@ -48,6 +48,15 @@ interface Origin {
 const origins: Origin[] = []
 
 /**
+ * The second loopback address the pinning and rebinding tests bind a server to.
+ * It is IPv6 loopback rather than 127.0.0.2 because every supported OS has `::1`
+ * configured, while macOS answers EADDRNOTAVAIL for any 127/8 address but
+ * 127.0.0.1 unless an alias is added. Two distinct addresses on one name are
+ * what those tests need; the family does not matter to them.
+ */
+const SECOND_LOOPBACK = '::1'
+
+/**
  * A loopback origin bound to a named address and port. The pinning test needs
  * two servers on one name, so the address and the port are explicit; `origin`
  * is the convenience form that takes whatever loopback address is free.
@@ -75,7 +84,7 @@ async function originOn(
   })
   await new Promise<void>((resolve) => server.listen(port, address, () => resolve()))
   const found = { server, port: (server.address() as { port: number }).port, received, origin: '' }
-  found.origin = `http://${address}:${found.port}`
+  found.origin = `http://${address.includes(':') ? `[${address}]` : address}:${found.port}`
   origins.push(found)
   return found
 }
@@ -463,7 +472,7 @@ describe('redirects', () => {
     // origin. The first answer is approved implicitly (loopback is this suite's
     // local test server); the second answer is what a rebinding attack returns.
     // The hop must reach the first server, never the second.
-    const pivot = await originOn('127.0.0.2', 0, 'pivot')
+    const pivot = await originOn(SECOND_LOOPBACK, 0, 'pivot')
     const start = await originOn('127.0.0.1', pivot.port, 'start', (response, request) => {
       if ((request.url ?? '').startsWith('/final')) {
         response.end('done')
@@ -476,7 +485,7 @@ describe('redirects', () => {
     const { service } = await harness({
       resolve: async () => {
         answers += 1
-        return [{ address: answers === 1 ? '127.0.0.1' : '127.0.0.2', family: 4 }]
+        return [answers === 1 ? { address: '127.0.0.1', family: 4 } : { address: SECOND_LOOPBACK, family: 6 }]
       }
     })
     const result = await service.send({ method: 'GET', url: `http://rebind.test:${pivot.port}/next`, redirectPolicy: 'follow' })
@@ -875,13 +884,13 @@ describe('approval and denial are recorded', () => {
 
 describe('DNS pinning and rebinding', () => {
   it('resolves a name once and connects to that answer, never to a second one', async () => {
-    const pivot = await originOn('127.0.0.2', 0, 'pivot')
+    const pivot = await originOn(SECOND_LOOPBACK, 0, 'pivot')
     const target = await originOn('127.0.0.1', pivot.port, 'target')
     let answers = 0
     const { service } = await harness({
       resolve: async () => {
         answers += 1
-        return [{ address: answers === 1 ? '127.0.0.1' : '127.0.0.2', family: 4 }]
+        return [answers === 1 ? { address: '127.0.0.1', family: 4 } : { address: SECOND_LOOPBACK, family: 6 }]
       }
     })
     const result = await service.send({ method: 'GET', url: `http://rebind.test:${pivot.port}/x` })
@@ -939,7 +948,7 @@ describe('redirects, hop by hop', () => {
 
   it('connects the hop to the addresses the person was shown, resolving its name only once', async () => {
     const sink = await originOn('127.0.0.1', 0, 'sink')
-    const pivot = await originOn('127.0.0.2', sink.port, 'pivot')
+    const pivot = await originOn(SECOND_LOOPBACK, sink.port, 'pivot')
     const start = await origin('redirector', (response) => {
       response.writeHead(302, { location: `http://next.test:${sink.port}/landing` })
       response.end()
@@ -949,7 +958,7 @@ describe('redirects, hop by hop', () => {
       hasUi: () => true,
       resolve: async () => {
         lookups += 1
-        return [{ address: lookups === 1 ? '127.0.0.1' : '127.0.0.2', family: 4 }]
+        return [lookups === 1 ? { address: '127.0.0.1', family: 4 } : { address: SECOND_LOOPBACK, family: 6 }]
       }
     })
     await through(proxyPort, `${start.origin}/start`, { authorization: 'Bearer captured' })

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,9 @@ type memListener struct {
 	closed   chan struct{}
 	once     sync.Once
 	peer     Peer
+	// identify, when set, replaces the fixed peer: a test uses it to make
+	// identification slow or failing for particular connections.
+	identify func(net.Conn) (Peer, error)
 }
 
 func newMemListener() *memListener {
@@ -62,8 +66,13 @@ func (l *memListener) Close() error {
 	return nil
 }
 
-func (l *memListener) Peer(net.Conn) (Peer, error) { return l.peer, nil }
-func (l *memListener) Addr() string                { return "mem://control" }
+func (l *memListener) Peer(conn net.Conn) (Peer, error) {
+	if l.identify != nil {
+		return l.identify(conn)
+	}
+	return l.peer, nil
+}
+func (l *memListener) Addr() string { return "mem://control" }
 
 /* ───────────── Test client ───────────── */
 
@@ -627,6 +636,76 @@ func TestServeStopsWhenTheListenerCloses(t *testing.T) {
 	case <-h.served:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return after the listener closed")
+	}
+}
+
+func TestASlowPeerDoesNotHoldOtherConnections(t *testing.T) {
+	// The first connection's peer takes as long as the test wants to
+	// identify — the shape of a cold Authenticode verification. A second
+	// connection must be served meanwhile: on a named pipe, an accept loop
+	// that waited would leave every other client at "pipe busy".
+	release := make(chan struct{})
+	var slowConn atomic.Pointer[net.Conn]
+	h := newHarness(t, func(h *harness) []Method {
+		h.listener.identify = func(conn net.Conn) (Peer, error) {
+			if first := slowConn.Load(); first != nil && *first == conn {
+				<-release
+				return Peer{}, ErrPeerRejected
+			}
+			return h.listener.peer, nil
+		}
+		return []Method{
+			{Name: MethodHello, Handle: helloHandler(h.token, wire.ProtocolVersion)},
+			{Name: "system.status", Handle: func(context.Context, json.RawMessage) (any, *wire.Error) {
+				return ipc.StatusResult{State: ipc.StateIdle}, nil
+			}},
+		}
+	})
+	defer close(release)
+
+	// Deliver the slow connection's server half first, marked before Accept
+	// can see it.
+	slowClient, slowServer := net.Pipe()
+	defer slowClient.Close()
+	slowConn.Store(&slowServer)
+	h.listener.accepted <- slowServer
+
+	client := h.connect(t)
+	if _, rpcErr := client.call(t, "system.status", struct{}{}); rpcErr != nil {
+		t.Fatalf("status on the second connection while the first is identified: %v", rpcErr)
+	}
+}
+
+func TestShutdownClosesAConnectionStillBeingIdentified(t *testing.T) {
+	// A connection whose peer is still being identified when the server stops
+	// must not keep Serve from returning, and must not start serving after.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h := newHarness(t, func(h *harness) []Method {
+		h.listener.identify = func(net.Conn) (Peer, error) {
+			close(entered)
+			<-release
+			return h.listener.peer, nil
+		}
+		return []Method{{Name: MethodHello, Handle: helloHandler(h.token, wire.ProtocolVersion)}}
+	})
+	client := h.listener.connect()
+	defer client.Close()
+	<-entered
+
+	h.stop()
+	h.listener.Close()
+	close(release)
+	select {
+	case <-h.served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return with a connection still being identified")
+	}
+	// The connection was closed by the shutdown, never served: a read on the
+	// client's half ends.
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the connection identified after shutdown is still open")
 	}
 }
 
