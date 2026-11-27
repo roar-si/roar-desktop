@@ -452,3 +452,83 @@ identity succeeded, the rendered Windows service carried no
 `--require-peer-signature` flag, the daemon started and served on its named
 pipe, and `doctor` reported it running. The handshake's capability list is
 build-derived (`internal/engine/methods.go`), so it is identical signed or not.
+
+
+## 10. Windows (this machine) and GitHub Actions, 2026-11-27 — the data plane under real privilege
+
+**Why.** §8 left one gap: no machine had run `system.start` with the privilege
+to open a tunnel. This entry closes it, and records what the first privileged
+runs found.
+
+**Machine.** Windows 11 Pro (amd64), go1.27.4 windows/amd64 (fetched from
+go.dev and checked against its published SHA-256), node 22, an **elevated**
+shell. Wintun 0.14.1 staged by `npm run prowl:deps` (pinned size and SHA-256).
+The local MinGW gcc is 32-bit, so `-race` cannot build here; CI runs the race
+detector on every platform.
+
+**The suite.** `tests/integration/dataplane-privileged.test.ts`
+(`ROAR_E2E_ALLOW_PRIVILEGED=1 npm run test:dataplane`): the production engine
+client drives the real daemon, which opens a real tunnel, installs the real
+route set and relays the test process's own traffic to public destinations
+(1.1.1.1:80, 1.1.1.1:53 or 8.8.8.8:53, github.com:22, and TEST-NET-1 for the
+unreachable case). Thirteen cases: idle until asked; start with splits on the
+tunnel and the default route untouched; TCP relayed and attributed to the
+test's pid; UDP relayed and attributed; a 20 ms socket reported resolved or
+explicitly unresolved, never missing; an unreachable destination refused,
+never connected; an SSH banner relayed in under 4 s (the peek is 5 s); a real
+kernel route deletion seen by netmon and the split reinstalled; a silent
+control plane degraded with plain TCP still relayed, then failed open with the
+OS routing table equal to its starting state; restart and stop with an exact
+restore; `captureLan` takeovers installed and given back exactly; a SIGKILLed
+daemon's leftovers removed by `doctor --fix --json` (`staleJournal: true`, no
+failures) with the table exact and direct connectivity back; and no event
+failing the contract.
+
+**What the first runs found.** The data plane did not work. On Windows the
+tunnel's host side had no address, so the splits were never selected; the
+route rows had zero lifetimes; every TCP flow failed its peek on a raw zero
+flow configuration; the heartbeat's answer had no `result`, so the client
+dropped the channel and the daemon failed open 20 s after every start; every
+`flow-finished` event was discarded for a `null` list; stop failed on the
+vanished adapter; and a reconnecting app was torn down by the watchdog. On
+macOS every upstream dial failed ("network is unreachable") because bound
+sockets resolved against a scoped table with no default. On Linux a short flow
+lost its attribution event. The peek held every request and banner 5 s, and a
+slow control peer stalled the accept loop. Each is fixed with a test that
+fails without the fix; `docs/status.md` §4H lists them.
+
+**Commands and results on this machine.**
+
+| Check | Command | Result |
+|---|---|---|
+| Full module | `go vet ./...` and `go test -count=1 ./...` | **pass**, every package |
+| Vet on every target | `GOOS={windows,linux,darwin} GOARCH={amd64,arm64} go vet ./...` | **pass**, all six |
+| Privileged Windows routing | `ROAR_E2E_ALLOW_PRIVILEGED=1 go test -run 'Windows' ./internal/routes` | **pass**, against the real table |
+| The privileged data plane | `ROAR_E2E_ALLOW_PRIVILEGED=1 npm run test:dataplane` | **pass**, 13/13, repeated runs; the adapter and every split gone afterwards |
+| Typecheck | `npm run typecheck` | **pass** |
+| Unit suite | `npm test` | **pass**, 1029 tests |
+| Integration | `npm run test:integration` | **pass**, 80 (the 13 privileged cases skip without the opt-in) |
+
+**GitHub Actions** (commit `e09ae68`; runs
+[46058821073](https://github.com/roar-si/roar-desktop/actions/runs/46058821073)
+`app` and
+[46058821109](https://github.com/roar-si/roar-desktop/actions/runs/46058821109)
+`prowl`, both **success**):
+
+| Job | Runner | Result |
+|---|---|---|
+| privileged data plane | `ubuntu-latest`, root via sudo | **13 passed, 0 failed, 0 skipped**; no split left in the table |
+| privileged data plane | `windows-latest`, administrator | **13 passed, 0 failed, 0 skipped**; no split left |
+| privileged data plane | `macos-latest`, root via sudo | **13 passed, 0 failed, 0 skipped**; no split left |
+| integration, security, packaged | all three | **pass** |
+| unit, typecheck | `ubuntu-latest` | **pass** |
+| race tests, vet, kernel integrations, cross builds, linux/arm64 and darwin/amd64 execution | the `prowl` matrix | **pass**, every job |
+
+**What this still does not cover** — stated, not implied:
+
+| Not run | Why, and where it is covered instead |
+|---|---|
+| A real network switch, sleep/wake, or VPN coming up | a CI runner cannot change its uplink, sleep, or start a VPN. The kernel delivers the route-change notification the monitor reacts to — the route-deletion case proves that path on all three platforms — and the switch, sleep/wake and VPN decisions are covered by the netmon and backend unit tests against recorded tables |
+| ETW (Windows) and eBPF (Linux) attribution feeds | Phase 4, per the plan; Phase 1 attributes by snapshot with an on-demand refresh, and a socket gone before any snapshot is reported `unresolved`, never dropped |
+| macOS attribution through libproc | lsof is used instead; `docs/status.md` §4F records the reason (no cgo in the cross-build policy) |
+| Signed installers and the installed service starting the daemon | Phase 6 |

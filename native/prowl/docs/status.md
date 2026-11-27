@@ -1,8 +1,8 @@
 # Status: Roar native network environment
 
-As of 2026-11-26, on branch `worktree-native-network-env`, with the Task 8
-work (the TypeScript engine client) committed on top of the Phase 1
-foundation.
+As of 2026-11-27, on branch `worktree-native-network-env`: the Phase 1
+foundation, the TypeScript engine client, and the first privileged runs of the
+data plane on all three platforms, with the defects they exposed fixed (§4H).
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -19,7 +19,7 @@ Companion documents:
 - `docs/third-party.md` — the decided policy for `wintun.dll`, WinDivert, and
   the signing identities, with the licensing basis and the enforcement points.
 - The product plan, "Roar Native Network Environment — Implementation Plan"
-  (`C:\Users\Polaris\.claude\plans\pasted-content-id-5e45-take-full-foamy-biscuit.md`),
+  (`%USERPROFILE%\.claude\plans\pasted-content-id-5e45-take-full-foamy-biscuit.md`),
   which defines the eight phases referenced throughout.
 
 ---
@@ -36,11 +36,13 @@ monitor (`internal/netmon`), native process attribution (`internal/procattr`),
 and — as of this session — the TypeScript engine client
 (`src/main/network/engine/`, §4G), so `NetworkService` now connects to the
 daemon, switches between transparent and proxy modes, and falls back with a
-visible diagnostic when the daemon cannot serve it. What remains of Phase 1's
-promise on the TypeScript side is ingestion of daemon flows into the flow
-history, which belongs with FlowStore v2 (Phase 2), and the privileged run
-itself, which no machine has yet executed (§7). Phases 2 through 7 are not
-started.
+visible diagnostic when the daemon cannot serve it. The privileged run has now
+been executed (§4H): the production engine client drives the real daemon
+through a real tunnel, real routes and real internet traffic, on Windows as
+administrator and on Linux and macOS as root, and the defects that first run
+exposed are fixed. What remains of Phase 1's promise on the TypeScript side is
+ingestion of daemon flows into the flow history, which belongs with FlowStore
+v2 (Phase 2). Phases 2 through 7 are not started.
 
 | Phase | Scope | State |
 |---|---|---|
@@ -593,10 +595,12 @@ layer.
   silence rather than transfer time; and there is no silent close — the outcome
   records both byte counts and the first failure, which becomes the flow's
   finish event.
-- **The peek** (`flow.Peek`) buffers the client's first bytes for protocol
-  identification with the plan's 5 s timeout and 64 KiB cap, reading exactly
-  what the limit still allows so no byte is read and discarded. Nothing within
-  the timeout is the server-first case; a client hangup is an answer, not an
+- **The peek** (`flow.Peek`, and `flow.Identify` which the backend uses)
+  buffers the client's first bytes for protocol identification with the plan's
+  5 s timeout and 64 KiB cap, reading exactly what the limit still allows so no
+  byte is read and discarded. It ends as soon as the client has said enough (an
+  `Enough` check; `AnyBytes` in Phase 1), and `Identify` also watches the
+  upstream, so a server-first banner ends it at once instead of at the timeout; a client hangup is an answer, not an
   error; the deadline Peek arms is cleared on return, so the relay that follows
   sets its own.
 - **Upstream sockets are bound out of the tunnel's path.** `flow.Dialer` dials
@@ -681,11 +685,12 @@ assigns to the backend. What `system.start` does now:
   real connection failure for the application, and the flow's finish event
   carries the error.
 - **The peek, then passthrough.** After the upstream connection exists, the
-  client's first bytes are buffered with the plan's 5 s timeout and 64 KiB cap;
-  the peeked bytes are relayed to the upstream untouched and counted in the
-  flow's request bytes. A client that says nothing is server-first: the flow
-  becomes passthrough after the timeout and the upstream direction is not held
-  hostage — banners arrive. Phase 1 has no protocol stack above the peek, so
+  client's first bytes are buffered with the plan's 5 s timeout and 64 KiB cap
+  while the upstream is watched; whichever side speaks first ends the peek, and
+  both sides' early bytes are relayed untouched and counted. A client-first
+  request is never held for the timeout, and a server-first banner (SSH, SMTP,
+  MySQL) reaches the client the moment it arrives. (Until 2026-11-27 the peek
+  read to its timeout, which held every request and every banner 5 s; §4H.) Phase 1 has no protocol stack above the peek, so
   every flow is a blind splice recorded as `passthrough`; the peek is the seam
   Phase 2 plugs the TLS/HTTP stack into.
 - **UDP: one upstream socket per 5-tuple**, both directions through the flow
@@ -740,8 +745,9 @@ behaviour without opening real devices.
   through tunnel, backend and real upstream socket with half-close preserved
   and the finish event's byte counts and upstream local port exact; an
   unreachable upstream refusing the client's dial fast, with the error in the
-  finish event; a server-first upstream whose banner arrives after the peek's
-  timeout and whose echo still works; peeked bytes reaching the upstream (the
+  finish event; a server-first upstream whose banner arrives without waiting for
+  the peek's timeout and whose echo still works (asserted with the production
+  5 s timeout); peeked bytes reaching the upstream (the
   peek borrows, it does not swallow); the flow-table bound refusing a second
   flow with a counted drop; a teardown ending a live relay promptly instead of
   at the idle timeout; degraded mode recorded without disturbing a running
@@ -1279,10 +1285,9 @@ the work in this session; what remains is recorded honestly rather than implied.
 4. ~~**No wired data plane.**~~ **Closed.** The `Backend` wires the tunnel,
    the route set, the protocol stack and the flow layer together (§4D), and
    the two-stack tests move packets from a client application through the
-   daemon to real upstream sockets and back. What remains here is the
-   privileged run itself: the suite proves the data plane without a kernel
-   device, and no machine has yet run `system.start` with the privilege to
-   open one.
+   daemon to real upstream sockets and back. The privileged run itself was
+   executed on 2026-11-27 on all three platforms (§4H, `docs/validation.md`
+   §10).
 5. ~~**No integration/e2e/security/packaged runs.**~~ **Closed.** The scripts
    exist and run: `npm run test:integration`, `test:control-channel`,
    `test:security`, `test:packaged` (against the real `roar-prowl` binary built
@@ -1292,6 +1297,44 @@ the work in this session; what remains is recorded honestly rather than implied.
    `test:transparent`, `test:http3` and `test:live-capture` still belong to
    Phases 2–4, which are not started.
 6. **The two failing unit tests** are environmental and pre-existing (§7).
+
+---
+
+## 4H. The first privileged runs — 2026-11-27
+
+`tests/integration/dataplane-privileged.test.ts` (`npm run test:dataplane`,
+guarded by `ROAR_E2E_ALLOW_PRIVILEGED=1` and elevation) drives the real daemon
+from the production engine client with a real tunnel, real routes and real
+internet traffic. It covers: idle until asked; start installing the `/1` splits
+without replacing the default route; TCP and UDP relayed to the internet with
+flow events and native attribution to the test's own pid; a 20 ms socket
+reported resolved or explicitly unresolved, never missing; an unreachable
+destination reset (dial before handshake); an SSH banner relayed at once; a
+real kernel route deletion seen by netmon and the split reinstalled; a silent
+control plane degraded (plain TCP still relayed) and then failed open with the
+routing table restored exactly; restart and stop restoring it exactly;
+`captureLan` takeovers installed and given back exactly; a crash recovered by
+`doctor --fix`; and every event satisfying the contract. The `dataplane` job in
+`.github/workflows/app.yml` runs it on Windows (administrator), Linux and macOS
+(root), fails if anything skipped, and uploads the daemon log. Results:
+`docs/validation.md` §10.
+
+Its first runs found the data plane broken in ways no unprivileged test could
+see. All are fixed, each with a test that fails without the fix:
+
+| Defect | Effect | Fix |
+|---|---|---|
+| Tunnel host side unaddressed | Windows and macOS never selected the splits; nothing was intercepted | `routes.AssignTunnelAddresses` (iphlpapi, netlink, `SIOCAIFADDR`) gives the host the stack's peer address |
+| Windows route rows not initialised | routes created with zero lifetimes: present in the table, never selected | `InitializeIpForwardEntry` before every row |
+| Raw zero `flow.Config` in the backend | every TCP flow failed its peek ("the peek limit is 0") | `backend.New` applies `flow.Config.WithDefaults` |
+| Peek read to its timeout | every client-first request and every server-first banner held 5 s | `flow.Identify` ends on enough client bytes or the upstream's first move |
+| Heartbeat result omitted (`omitempty`) | the client rejected every heartbeat and dropped the channel; the daemon failed open 20 s after every start | `wire.Response.MarshalJSON` always carries `result` on success |
+| Nil lists encoded as `null` | every `flow-finished` event failed the contract and was discarded | daemon-to-app types encode a nil list as `[]` (`internal/ipc/encode.go`) |
+| Stop closed the tunnel before the routes | Windows restore failed on the vanished adapter; the engine ended `failed` | routes restored first; deleting a route on a vanished interface succeeds |
+| Handshake did not count as contact | an app reconnecting after a silence was torn down at once by the watchdog | `SetAuthenticated` touches the liveness |
+| macOS bound sockets beside only an unscoped default | every upstream dial "network is unreachable" | tagged scoped companions of the machine defaults beside the splits |
+| Attribution dropped for short flows | a flow ending before the retry never got a `flow-updated` event | lookups outlive the flow; a miss asks for an immediate, coalesced snapshot, and waiters are actually woken |
+| Accept loop blocked on peer verification | one slow or unsigned peer held every other control connection at "pipe busy" | peer identification runs in the connection goroutine |
 
 ---
 
@@ -1374,12 +1417,10 @@ regresses.
 
 **Broken or incomplete in this work**
 
-- The daemon's data plane has never run under privilege. The backend is
-  complete and tested (§4D), but every test avoids the kernel device: no
-  machine has yet executed `system.start` with the privilege to open a real
-  tunnel and install real routes. That run belongs with the next privileged
-  validation pass, and `docs/validation.md` records it as a gap rather than a
-  result.
+- ~~The daemon's data plane has never run under privilege.~~ **Closed
+  2026-11-27** (§4H, `docs/validation.md` §10). The first privileged run found
+  that the data plane did not work at all on Windows and macOS; the defects are
+  fixed and the run is now a CI job on all three platforms.
 - ~~The TypeScript engine client has never talked to a real daemon process.~~
   **Closed this session.** `tests/integration/control-channel.test.ts` builds the
   real `roar-prowl` binary (`scripts/build-prowl.mjs`) and drives it with the
@@ -1405,9 +1446,12 @@ regresses.
 - The netstack, flow, backend, netmon and procattr tests have run on Linux and
   macOS runners as well as this Windows machine, and all pass (run
   [45912941891](https://github.com/roar-si/roar-desktop/actions/runs/45912941891)).
-  The netmon sources' own event delivery has never been exercised against real
-  kernel events outside the privileged Linux dummy-interface test (§4E.1, §7's
-  netmon limitations).
+  The netmon sources' own event delivery is exercised against a real kernel
+  event on all three platforms by the privileged data-plane suite: a split
+  route deleted underneath the running daemon is noticed and reinstalled
+  (§4H). A real uplink switch, sleep/wake and a VPN appearing cannot be produced
+  on a CI runner; those decisions are covered by the unit tests over recorded
+  tables (§4E.1).
 
 **Known limitations of `internal/procattr`** (design decisions, not defects)
 
@@ -1435,10 +1479,12 @@ regresses.
 
 **Known limitations of `internal/tun`** (design decisions, not defects)
 
-- The tunnel is deliberately not addressed and not routed here. The protocol
-  stack assigns addresses and the route manager installs the `/1` splits; a
-  package that wrote an address onto the machine's interface would make the
-  kernel answer for prefixes the daemon is meant to relay.
+- The tunnel is not addressed or routed by this package. The backend gives its
+  host side the peer half of the protocol stack's point-to-point link
+  (`routes.AssignTunnelAddresses`, §4H) — one address per family, so the kernel
+  answers only for that address — and the route manager installs the `/1`
+  splits. (The earlier design left the host side unaddressed; Windows and macOS
+  then never selected the splits.)
 - `Write` reports only whether the batch could be handed to the device. Linux
   returns a byte total, Windows returns a packet count while silently dropping on
   a full ring, and no platform reports a trustworthy per-packet count, so a
@@ -1500,8 +1546,9 @@ regresses.
   SystemConfiguration, and detects sleep by wall-clock jump; §4E states the
   reason and the boundary. A manual wall-clock step larger than ten seconds
   reads as a wake — its reaction, a topology re-check, is harmless.
-- The platform sources' own event delivery has never been exercised against
-  real kernel events: the Windows notifications cannot be triggered without
+- The platform sources' own event delivery for interface switches, sleep/wake
+  and VPNs has not been exercised against real kernel events (a route deletion
+  has, on all three platforms — §4H): the Windows notifications cannot be triggered without
   admin rights, and no unprivileged Linux or macOS test can make an interface
   or route change. The Windows registration itself, the message parsing, and
   every monitor decision are tested; the Linux kernel test
@@ -1649,5 +1696,11 @@ than a failed Windows build.
   the CI jobs that execute linux/arm64 and darwin/amd64 and run the macOS kernel
   tests as root, and the integration/security/packaged suites that drive the
   real daemon. The five release decisions in §8 are all decided.
+- 2026-11-27 added the privileged data-plane suite and its CI job on all three
+  platforms, and fixed what its first runs found (§4H): tunnel addressing,
+  Windows route lifetimes, flow defaults, the peek, the heartbeat result, null
+  lists, stop ordering, handshake liveness, macOS scoped defaults, short-flow
+  attribution and the control accept loop. Commits 93b4910 through e09ae68;
+  CI runs 46058821073 and 46058821109 green.
 - The next task, when work resumes, is Phase 2 (item 9 of §6), unless
   instructed otherwise.
