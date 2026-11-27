@@ -284,6 +284,12 @@ func (r *Resolver) Lookup(ctx context.Context, protocol string, client netip.Add
 	}
 	deadline := r.now().Add(r.config.LookupTimeout)
 	for {
+		// The wake channel is armed before the table is checked: a snapshot
+		// that lands after the check — including the one this miss is about
+		// to ask for — then always closes the channel this lookup waits on.
+		// Armed after the check, a snapshot taken in between would wake
+		// nobody, and the lookup would sleep out its whole budget.
+		wake := r.armWake()
 		if row, ok := r.tableLookup(protocol, client); ok {
 			return r.resolve(key, row)
 		}
@@ -295,7 +301,7 @@ func (r *Resolver) Lookup(ctx context.Context, protocol string, client netip.Add
 		default:
 		}
 		remaining := deadline.Sub(r.now())
-		if remaining <= 0 || !r.waitForSnapshot(ctx, remaining) {
+		if remaining <= 0 || !waitForSnapshot(ctx, wake, remaining) {
 			return unresolved
 		}
 		if info, ok := r.cachedLookup(key); ok {
@@ -403,15 +409,7 @@ func (r *Resolver) cachedLookup(key lookupKey) (ipc.ProcessInfo, bool) {
 // waitForSnapshot waits for the next snapshot or the remaining budget,
 // whichever lands first. False means the wait is over for good: the context
 // is done or the lookup's time is spent.
-func (r *Resolver) waitForSnapshot(ctx context.Context, remaining time.Duration) bool {
-	// The waiter creates the channel the next snapshot closes; every lookup
-	// waiting at the same time shares it.
-	r.mu.Lock()
-	if r.wake == nil {
-		r.wake = make(chan struct{})
-	}
-	wake := r.wake
-	r.mu.Unlock()
+func waitForSnapshot(ctx context.Context, wake <-chan struct{}, remaining time.Duration) bool {
 	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 	select {
@@ -422,6 +420,17 @@ func (r *Resolver) waitForSnapshot(ctx context.Context, remaining time.Duration)
 	case <-wake:
 		return true
 	}
+}
+
+// armWake returns the channel the next snapshot closes, creating it if no
+// lookup is waiting yet; every lookup waiting at the same time shares it.
+func (r *Resolver) armWake() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.wake == nil {
+		r.wake = make(chan struct{})
+	}
+	return r.wake
 }
 
 // List reports the processes the current snapshot attributes sockets to, for
