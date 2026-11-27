@@ -76,11 +76,13 @@ func (s *darwinSystem) Add(ctx context.Context, entry Entry) error {
 	if err != nil {
 		return err
 	}
-	if err := roundtrip(ctx, message); err != nil {
-		if errors.Is(err, unix.EEXIST) {
-			return nil
-		}
+	if err := roundtrip(ctx, message); err != nil && !errors.Is(err, unix.EEXIST) {
 		return fmt.Errorf("darwin: adding the route %s: %w", entry, err)
+	}
+	if ipv6, ok := tunnelSplitFamily(entry.Destination); ok {
+		if err := s.scopeMachineDefaults(ctx, ipv6, entry.Interface); err != nil {
+			return fmt.Errorf("darwin: keeping the machine's own default path beside %s: %w", entry.Destination, err)
+		}
 	}
 	return nil
 }
@@ -90,6 +92,14 @@ func (s *darwinSystem) Add(ctx context.Context, entry Entry) error {
 func (s *darwinSystem) Delete(ctx context.Context, entry Entry) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// The scoped default companions go with the splits — before the split's
+	// own interface is resolved, because after a crash that interface is gone
+	// while the companions, which live on the physical interface, are not.
+	if ipv6, ok := tunnelSplitFamily(entry.Destination); ok {
+		if err := s.dropScopedDefaults(ctx, ipv6); err != nil {
+			return err
+		}
 	}
 	message, err := s.message(unix.RTM_DELETE, entry, false)
 	if err != nil {
@@ -260,6 +270,99 @@ func (s *darwinSystem) deleteScoped(ctx context.Context, entry Entry) error {
 			return nil
 		}
 		return fmt.Errorf("darwin: removing the scoped companion of %s: %w", entry.Destination, err)
+	}
+	return nil
+}
+
+// tunnelSplitFamily reports whether a destination is one of the tunnel's /1
+// splits, and its family.
+func tunnelSplitFamily(prefix netip.Prefix) (ipv6 bool, ok bool) {
+	for family, splits := range TunnelSplits {
+		for _, split := range splits {
+			if split == prefix {
+				return family, true
+			}
+		}
+	}
+	return false, false
+}
+
+// scopeMachineDefaults installs a scoped companion of each machine default
+// route of one family, tagged as this daemon's.
+//
+// The daemon's upstream sockets are bound to the physical interface with
+// IP_BOUND_IF, which makes the kernel resolve them within that interface's
+// scope. Where the machine has only an unscoped default — a single-interface
+// Mac, a virtual machine — a scoped lookup that finds no scoped route falls
+// back to the unscoped table, where the tunnel's /1 splits now beat the
+// default, and the kernel refuses the connection because that route is not on
+// the bound interface: every upstream dial fails with "network is
+// unreachable". A scoped default on the physical interface is what the bound
+// lookup resolves instead. A scoped default the machine already has is reused
+// and left alone.
+func (s *darwinSystem) scopeMachineDefaults(ctx context.Context, ipv6 bool, tunnel string) error {
+	names, err := interfaceNames()
+	if err != nil {
+		return err
+	}
+	table, err := readRouteTable(names)
+	if err != nil {
+		return err
+	}
+	table.Tunnel = tunnel
+	for _, machine := range table.Defaults {
+		if machine.Destination.Addr().Is6() != ipv6 || machine.Interface == "" || !table.MachineRoute(machine) {
+			continue
+		}
+		message, err := s.message(unix.RTM_ADD, machine, true)
+		if err != nil {
+			return err
+		}
+		message.Flags |= rtfProto
+		if err := roundtrip(ctx, message); err != nil && !errors.Is(err, unix.EEXIST) {
+			return fmt.Errorf("adding the scoped companion of %s on %s: %w", machine.Destination, machine.Interface, err)
+		}
+	}
+	return nil
+}
+
+// dropScopedDefaults removes the scoped default companions of one family that
+// carry this daemon's tag. A scoped default the operating system or another
+// product installed carries no tag and is left alone.
+func (s *darwinSystem) dropScopedDefaults(ctx context.Context, ipv6 bool) error {
+	names, err := interfaceNames()
+	if err != nil {
+		return err
+	}
+	rib, err := route.FetchRIB(syscall.AF_UNSPEC, route.RIBTypeRoute, 0)
+	if err != nil {
+		return fmt.Errorf("darwin: reading the routing table: %w", err)
+	}
+	messages, err := route.ParseRIB(route.RIBTypeRoute, rib)
+	if err != nil {
+		return fmt.Errorf("darwin: parsing the routing table: %w", err)
+	}
+	for _, raw := range messages {
+		message, ok := raw.(*route.RouteMessage)
+		if !ok || message.Flags&rtfProto == 0 || message.Flags&unix.RTF_IFSCOPE == 0 {
+			continue
+		}
+		destination, ok := darwinDestination(message)
+		if !ok || destination.Bits() != 0 || destination.Addr().Is6() != ipv6 {
+			continue
+		}
+		companion := Entry{Destination: destination, Interface: names[message.Index]}
+		if companion.Interface == "" {
+			continue
+		}
+		if len(message.Addrs) > unix.RTAX_GATEWAY && message.Addrs[unix.RTAX_GATEWAY] != nil {
+			if gateway, ok := darwinGateway(message.Addrs[unix.RTAX_GATEWAY]); ok {
+				companion.Gateway = gateway
+			}
+		}
+		if err := s.deleteScoped(ctx, companion); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -203,3 +203,30 @@ func TestAttributionStopsWithTheBackend(t *testing.T) {
 		t.Fatal("the resolver's refresh loop outlived the backend's stop")
 	}
 }
+
+func TestAFlowThatEndsBeforeItsRetryIsStillReported(t *testing.T) {
+	// The first lookup misses and the flow is over before the retry is due —
+	// a short request, closed at once. Its process must still be reported,
+	// resolved or unresolved; a flow whose attribution silently never arrives
+	// is exactly what the retry exists to prevent.
+	upstream := newUpstreamListener(t, nil)
+	events := &recordingEmitter{}
+	attributor := newFakeAttributor(
+		ipc.ProcessInfo{Source: ipc.ProcessProcfs, Status: ipc.StatusUnresolved},
+		ipc.ProcessInfo{PID: 4242, Name: "test-app", Source: ipc.ProcessProcfs, Status: ipc.StatusResolved},
+	)
+	_, bridge := dataPlaneBackend(t, Config{Emitter: events, Processes: attributor})
+	<-attributor.ran
+
+	conn := dialTCP(t, bridge, intercepted(upstream.addr))
+	_ = conn.Close()
+	events.waitForFinish(t, "tcp-1")
+
+	process := events.waitForUpdate(t, "tcp-1")
+	if process.Status != ipc.StatusResolved || process.PID != 4242 {
+		t.Fatalf("the update after the flow ended = %+v, want the retry's answer", process)
+	}
+	if attributor.callCount() != 2 {
+		t.Fatalf("the attributor was asked %d times, want the lookup and its one retry", attributor.callCount())
+	}
+}

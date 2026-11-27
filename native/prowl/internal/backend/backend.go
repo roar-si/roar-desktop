@@ -746,14 +746,22 @@ func (b *Backend) attribute(handle *flow.Handle, protocol string, client netip.A
 		return
 	}
 	go func() {
-		info := b.config.Processes.Lookup(handle.Context(), protocol, client)
+		// The lookups outlive the flow on purpose: a flow that ends before its
+		// attribution lands must still be reported, resolved or unresolved —
+		// returning early would make a short-lived flow's process silently
+		// missing, which is exactly what the retry exists to prevent. Each
+		// lookup is bounded on its own.
+		lookupCtx := context.WithoutCancel(handle.Context())
+		info := b.config.Processes.Lookup(lookupCtx, protocol, client)
 		if info.Status != ipc.StatusResolved {
+			// The retry waits for the next snapshot, or for the flow's end,
+			// whichever comes first: at the end the socket may still be in
+			// the table, and later it is gone for good.
 			select {
 			case <-handle.Context().Done():
-				return
 			case <-time.After(attributionRetryDelay):
 			}
-			info = b.config.Processes.Lookup(handle.Context(), protocol, client)
+			info = b.config.Processes.Lookup(lookupCtx, protocol, client)
 		}
 		b.emitUpdate(handle.ID, info)
 	}()

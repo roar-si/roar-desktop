@@ -143,8 +143,12 @@ interface TcpResult {
   elapsedMs: number
 }
 
-/** Opens a TCP connection, optionally writes, and reads until `until` matches or the peer closes. */
-function tcpExchange(host: string, port: number, write: string | null, until: RegExp, timeoutMs = 15_000): Promise<TcpResult> {
+/**
+ * Opens a TCP connection, optionally writes, and reads until `until` matches or
+ * the peer closes. holdMs keeps the connection open after the match, the way a
+ * keep-alive client holds it; zero closes it at once.
+ */
+function tcpExchange(host: string, port: number, write: string | null, until: RegExp, timeoutMs = 15_000, holdMs = 0): Promise<TcpResult> {
   return new Promise((resolve, reject) => {
     const started = Date.now()
     const socket = tcpConnect({ host, port })
@@ -154,10 +158,16 @@ function tcpExchange(host: string, port: number, write: string | null, until: Re
       socket.destroy()
       reject(new Error(`no answer from ${host}:${port} within ${timeoutMs} ms (got ${JSON.stringify(data)})`))
     }, timeoutMs)
+    let finished = false
     const finish = (): void => {
+      if (finished) return
+      finished = true
       clearTimeout(timer)
-      socket.destroy()
-      resolve({ localPort, data, elapsedMs: Date.now() - started })
+      const elapsedMs = Date.now() - started
+      setTimeout(() => {
+        socket.destroy()
+        resolve({ localPort, data, elapsedMs })
+      }, holdMs)
     }
     socket.once('connect', () => {
       localPort = socket.localPort ?? 0
@@ -352,7 +362,10 @@ describe.skipIf(!ALLOWED)('the data plane under real privilege', () => {
   })
 
   it('relays TCP to the internet through the tunnel and attributes it to this process', async () => {
-    const result = await tcpExchange('1.1.1.1', 80, 'HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n', /^HTTP\/1\.[01] \d{3}/)
+    // A keep-alive connection held open after its answer, as a browser holds
+    // one, so the attribution has a live socket to find. The short-lived case
+    // is the UDP test below.
+    const result = await tcpExchange('1.1.1.1', 80, 'HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: keep-alive\r\n\r\n', /^HTTP\/1\.[01] \d{3}[\s\S]*\r\n\r\n/, 15_000, 1_500)
     expect(result.data).toMatch(/^HTTP\/1\.[01] \d{3}/)
     const flow = await waitFor('the TCP flow-started event', () => flowsTo('1.1.1.1', 80, 'tcp').find((f) => f.client.port === result.localPort), 10_000)
     expect(flow).toMatchObject({ source: 'transparent', protocol: 'tcp', transport: 'tcp', inspection: 'passthrough' })
@@ -471,6 +484,30 @@ describe.skipIf(!ALLOWED)('the data plane under real privilege', () => {
     expect(status.state).toBe('running')
     tunnel = status.interface ?? ''
     await waitFor('the splits', () => splitPresent(tunnel, '128.0.0.0/1'), 10_000)
+
+    const stopped = await lifecycle.stop()
+    expect(stopped.state).toBe('idle')
+    const restored = await waitFor('the routing table restored', () => {
+      const now = diff(before, osRoutes())
+      return now.added.length === 0 && now.removed.length === 0 ? now : undefined
+    }, 10_000, 500).catch(() => diff(before, osRoutes()))
+    expect(restored).toEqual({ added: [], removed: [] })
+  })
+
+  it('takes the on-link LAN over with captureLan, the plan default, and gives it back exactly', async () => {
+    // captureLan routes the machine's own on-link prefixes through the tunnel
+    // as well, so LAN unicast and LAN resolvers are captured; stop must hand
+    // each prefix back to its interface as it was.
+    const status = await lifecycle.start({ ...START, captureLan: true })
+    expect(status.state).toBe('running')
+    tunnel = status.interface ?? ''
+    const splits = new Set(['0.0.0.0/1', '128.0.0.0/1', '::/1', '8000::/1'])
+    const takeovers = status.routes.filter((route) => !splits.has(route.network))
+    expect(takeovers.length, JSON.stringify(status.routes)).toBeGreaterThan(0)
+    await waitFor('the splits', () => splitPresent(tunnel, '0.0.0.0/1'), 10_000)
+    // The internet still relays with the LAN taken over.
+    const result = await tcpExchange('1.1.1.1', 80, 'HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n', /^HTTP\/1\.[01] \d{3}/)
+    expect(result.data).toMatch(/^HTTP/)
 
     const stopped = await lifecycle.stop()
     expect(stopped.state).toBe('idle')
