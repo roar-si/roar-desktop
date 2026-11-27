@@ -20,10 +20,12 @@
 //
 //   - The peek. After the upstream connection exists, the client's first bytes
 //     are buffered for protocol identification with the plan's 5 s timeout and
-//     64 KiB cap. A client that says nothing is server-first (SSH, SMTP,
-//     MySQL): the flow passes through, and the upstream direction relays
-//     immediately after the timeout so a banner is never blocked. Bytes that
-//     arrived are relayed first, so nothing the client said is lost to the
+//     64 KiB cap, and the peek ends as soon as the client has said enough, so
+//     a request is never held for the timeout. The upstream is watched at the
+//     same time: a server-first protocol (SSH, SMTP, MySQL) ends the peek with
+//     its banner, which is relayed to the client the moment it arrives, never
+//     blocked behind a client that is correctly waiting for it. Bytes that
+//     arrived on either side are relayed first, so nothing is lost to the
 //     peek.
 //
 //   - Passthrough while there is no protocol stack above. Phase 1 has no TLS
@@ -574,25 +576,35 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 	handle.Track(client)
 
 	// The peek: buffer just enough to identify a protocol, for just long
-	// enough. Nothing arrived is the server-first case — the flow passes
-	// through and the upstream direction is not held hostage to a client that
-	// is correctly waiting for a banner. In this phase the bytes are handed
-	// to the upstream untouched: there is no protocol stack above the peek.
-	first, err := flow.Peek(client, config.PeekLimit, config.PeekTimeout)
+	// enough, while watching the upstream. A client that speaks is relayed as
+	// soon as it has said enough — in this phase its first bytes, since no
+	// protocol stack sits above the peek — so a request is never held for the
+	// timeout. An upstream that speaks first is the server-first case (SSH,
+	// SMTP, MySQL): its banner ends the peek and reaches the client the moment
+	// it arrives. Both are handed on untouched.
+	first, err := flow.Identify(client, upstream, config.PeekLimit, config.PeekTimeout, flow.AnyBytes)
 	if err != nil {
 		record.err = err
 		b.logger.Info("backend: the peek failed", "flow", handle.ID, "error", err)
 		return
 	}
-	if len(first) > 0 {
-		if _, err := upstream.Write(first); err != nil {
+	if len(first.Upstream) > 0 {
+		if _, err := client.Write(first.Upstream); err != nil {
+			record.err = err
+			b.logger.Info("backend: relaying the upstream's first bytes failed", "flow", handle.ID, "error", err)
+			return
+		}
+		record.received += int64(len(first.Upstream))
+	}
+	if len(first.Client) > 0 {
+		if _, err := upstream.Write(first.Client); err != nil {
 			record.err = err
 			b.logger.Info("backend: relaying the peeked bytes failed", "flow", handle.ID, "error", err)
 			return
 		}
 		// The peek relayed these bytes itself; they belong to the flow's
 		// request count exactly as much as the relay's own copies do.
-		record.sent += int64(len(first))
+		record.sent += int64(len(first.Client))
 	}
 
 	outcome := flow.Relay(handle.Context(), client, upstream, config.IdleTimeout)

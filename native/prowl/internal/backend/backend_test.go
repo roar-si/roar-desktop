@@ -678,3 +678,53 @@ func (s *udpEchoServer) push(t *testing.T, to *net.UDPAddr, datagram []byte) err
 	_, err := s.conn.WriteToUDP(datagram, to)
 	return err
 }
+
+// productionPeekFlow is shortFlow with the production identification timeout,
+// which the latency tests below need: a short timeout would hide a peek that
+// waits it out.
+func productionPeekFlow() flow.Config {
+	config := shortFlow()
+	config.PeekTimeout = flow.DefaultPeekTimeout
+	config.IdleTimeout = 10 * time.Second
+	// dataPlaneBackend substitutes shortFlow for a configuration without a
+	// flow bound, which would quietly put the short peek timeout back.
+	config.MaxFlows = flow.DefaultMaxFlows
+	return config
+}
+
+func TestAClientFirstRequestIsNotHeldForThePeekTimeout(t *testing.T) {
+	upstream := newUpstreamListener(t, nil)
+	_, bridge := dataPlaneBackend(t, Config{Flow: productionPeekFlow()})
+
+	conn := dialTCP(t, bridge, intercepted(upstream.addr))
+	start := time.Now()
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatalf("writing: %v", err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("reading the echo: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("the request took %s to come back; the peek held it for its %s timeout", elapsed, flow.DefaultPeekTimeout)
+	}
+}
+
+func TestAServerFirstBannerIsNotHeldForThePeekTimeout(t *testing.T) {
+	banner := []byte("SSH-2.0-roar-test\r\n")
+	upstream := newUpstreamListener(t, banner)
+	_, bridge := dataPlaneBackend(t, Config{Flow: productionPeekFlow()})
+
+	start := time.Now()
+	conn := dialTCP(t, bridge, intercepted(upstream.addr))
+	got := make([]byte, len(banner))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("reading the banner: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("the banner took %s; it was held for the %s peek timeout", elapsed, flow.DefaultPeekTimeout)
+	}
+	if string(got) != string(banner) {
+		t.Fatalf("the banner = %q", got)
+	}
+}
