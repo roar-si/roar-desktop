@@ -159,6 +159,21 @@ describe('InstructionSet', () => {
   })
 })
 
+describe('InstructionSet under file events', () => {
+  it('survives an invalidation in the middle of a load, and the next load finds the new file', async () => {
+    const set = new InstructionSet(root, silent)
+    await set.load()
+    // A load that reuses its discovery awaits the disk for root candidates; a
+    // file event arriving then invalidates the discovery under it.
+    await put('src/web/AGENTS.md', 'Web handlers render HTML.\n')
+    const during = set.load()
+    set.invalidate()
+    await expect(during).resolves.toBeDefined()
+    // The invalidation was not overwritten by the load it overtook.
+    expect((await set.load()).map((file) => file.path)).toContain('src/web/AGENTS.md')
+  })
+})
+
 describe('records and file events', () => {
   it('keeps what a reply records within the chat file limits', async () => {
     const deep = `${'very-long-folder-name/'.repeat(60)}x`

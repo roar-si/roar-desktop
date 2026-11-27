@@ -171,6 +171,8 @@ function describeWhen(file: Pick<InstructionFile, 'activation' | 'scope' | 'glob
 export class InstructionSet {
   private discovered: string[] | null = null
   private discoveredAt = 0
+  /** Counts invalidations, so a load that an invalidation overtook does not keep its stale discovery. */
+  private generation = 0
   private readonly cache = new Map<string, InstructionFile>()
   private files: InstructionFile[] = []
   private note: string | null = null
@@ -183,6 +185,7 @@ export class InstructionSet {
   /** Marks discovery stale after a file event that may add or remove an instruction file. */
   invalidate(): void {
     this.discovered = null
+    this.generation += 1
   }
 
   /** Whether a changed workspace path can affect the instruction files. */
@@ -199,19 +202,28 @@ export class InstructionSet {
       this.discovered = null
       this.cache.clear()
     }
-    if (this.discovered === null || Date.now() - this.discoveredAt > REDISCOVER_MS) {
-      this.discovered = await this.discover()
+    // The discovery is read into a local once: a file event can invalidate it
+    // while this load awaits the disk, and reading the field again afterwards
+    // found null.
+    const generation = this.generation
+    let discovered = this.discovered
+    if (discovered === null || Date.now() - this.discoveredAt > REDISCOVER_MS) {
+      discovered = await this.discover()
       this.discoveredAt = Date.now()
     } else {
       // Files created at the root are found at once, even without file events.
-      for (const path of await this.rootCandidates()) if (!this.discovered.includes(path)) this.discovered.push(path)
+      discovered = [...discovered]
+      for (const path of await this.rootCandidates()) if (!discovered.includes(path)) discovered.push(path)
     }
     const files: InstructionFile[] = []
-    for (const path of this.discovered) {
+    for (const path of discovered) {
       const file = await this.read(path)
       if (file) files.push(file)
     }
-    this.discovered = files.map((file) => file.path)
+    // An invalidation during this load means the discovery may already miss a
+    // new file: keeping it would overwrite the invalidation, so the next load
+    // rediscovers instead.
+    if (this.generation === generation) this.discovered = files.map((file) => file.path)
     files.sort((a, b) => depth(a.scope) - depth(b.scope) || (a.kind === b.kind ? 0 : a.kind === 'agents' ? -1 : 1) || KIND_RANK[a.activation] - KIND_RANK[b.activation] || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
     files.forEach((file, index) => (file.order = index + 1))
     this.files = files
