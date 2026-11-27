@@ -442,7 +442,7 @@ describe('ConversationStore', () => {
     expect(store.list()).toHaveLength(3)
   })
 
-  it('ignores unreadable files on load', async () => {
+  it('ignores unreadable files on load and moves them aside', async () => {
     const folder = join(dir, 'conversations')
     const store = new ConversationStore(folder, new AttachmentStore(join(dir, 'attachments')), silent)
     await store.load()
@@ -450,6 +450,24 @@ describe('ConversationStore', () => {
     const reloaded = new ConversationStore(folder, new AttachmentStore(join(dir, 'attachments')), silent)
     await reloaded.load()
     expect(reloaded.list()).toEqual([])
+    // A corrupt file is quarantined, not left to fail on every launch.
+    const files = await readdir(folder)
+    expect(files.some((name) => name.startsWith('broken.json.corrupt-'))).toBe(true)
+    expect(files).not.toContain('broken.json')
+  })
+
+  it('keeps the good files when one is zero-filled by an unclean shutdown', async () => {
+    const folder = join(dir, 'conversations')
+    const attachments = new AttachmentStore(join(dir, 'attachments'))
+    const store = new ConversationStore(folder, attachments, silent)
+    await store.load()
+    await store.save(conversation('c1'))
+    await writeFile(join(folder, 'c2.json'), new Uint8Array(4096))
+
+    const reloaded = new ConversationStore(folder, attachments, silent)
+    await reloaded.load()
+    expect(reloaded.list().map((meta) => meta.id)).toEqual(['c1'])
+    expect((await readdir(folder)).some((name) => name.startsWith('c2.json.corrupt-'))).toBe(true)
   })
 })
 

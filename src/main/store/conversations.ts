@@ -1,4 +1,4 @@
-import { mkdir, readdir, rm } from 'node:fs/promises'
+import { mkdir, readdir, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   conversationSchema,
@@ -112,16 +112,23 @@ export class ConversationStore {
     await mkdir(this.dir, { recursive: true })
     const names = (await readdir(this.dir)).filter((name) => name.endsWith('.json'))
     for (const name of names) {
+      const path = join(this.dir, name)
+      let raw: unknown
       try {
-        const parsed = conversationSchema.safeParse(await readJson(join(this.dir, name)))
-        if (!parsed.success) {
-          this.log.warn(`Skipped unreadable conversation file ${name}`, parsed.error.message)
-          continue
-        }
-        this.cache.set(parsed.data.id, settleReviews(settleInterrupted(parsed.data)))
+        raw = await readJson(path)
       } catch (error) {
-        this.log.warn(`Skipped unreadable conversation file ${name}`, error)
+        // Move it aside rather than leaving a file that will fail on every launch.
+        const backup = `${path}.corrupt-${Date.now()}`
+        this.log.error(`Could not read conversation file ${name}; moving it to ${backup}`, error)
+        await rename(path, backup).catch((renameError) => this.log.error('Quarantine failed', renameError))
+        continue
       }
+      const parsed = conversationSchema.safeParse(raw)
+      if (!parsed.success) {
+        this.log.warn(`Skipped unreadable conversation file ${name}`, parsed.error.message)
+        continue
+      }
+      this.cache.set(parsed.data.id, settleReviews(settleInterrupted(parsed.data)))
     }
     this.log.info(`Loaded ${this.cache.size} conversations`)
   }

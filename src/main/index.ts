@@ -19,6 +19,7 @@ import { holdQuitForCleanup } from './shutdown'
 import { SearchController, SearchService, resolveBundleRoot, searchPaths } from './search'
 import { openSplash, type StartupSplash } from './splash'
 import { AttachmentStore } from './store/attachments'
+import { drainWrites } from './store/atomic'
 import { ConfigStore, type Vault } from './store/config'
 import { ConversationStore } from './store/conversations'
 import { MIN_WINDOW_SIZE, TITLE_BAR_HEIGHT, WINDOW_BACKGROUND, WINDOW_SYMBOL, launchBounds, titleBarOptions } from './window'
@@ -474,7 +475,9 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   // Quitting waits (at most a few seconds) for running work to stop and the
-  // codebase indexes to close: watchers end, jobs stop, databases close.
+  // codebase indexes to close: watchers end, jobs stop, databases close. Any
+  // save already queued then finishes its rename instead of being torn down
+  // with the process, which is what leaves a zero-filled file behind.
   holdQuitForCleanup(
     app,
     async () => {
@@ -485,6 +488,7 @@ if (!app.requestSingleInstanceLock()) {
       await network?.dispose()
       await browser?.dispose()
       await codebase?.dispose()
+      await drainWrites()
     },
     5000,
     (error) => log.warn('Cleanup before quitting did not finish cleanly', error)
