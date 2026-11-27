@@ -409,14 +409,23 @@ than a flaky test:
 | `expected 'macos' to be 'darwin'` | the integration test mirrored the daemon's old assumption | assert against `prowlPlatformSchema` |
 | `cmd.exe` not found (Ubuntu) | the `powershell` shell id resolves to `pwsh` on Linux, where `cmd.exe` does not exist | pick the exit command per platform |
 
-**Release packaging no longer depends on credentials.** `release packaging`
-signs when the certificates in `docs/release-secrets.md` are configured and
-packages unsigned when they are not. The earlier dispatch
-([45913501198](https://github.com/roar-si/roar-desktop/actions/runs/45913501198))
-failed all three platform jobs because the policy was fail-closed; that policy
-has since been inverted, so the same dispatch now warns and produces artifacts.
-The signing gate is advisory by design: a missing certificate is an
-informational warning and never blocks, fails or prevents a release.
+**Release packaging no longer depends on credentials — proven end to end.**
+`app.yml` dispatch
+[45925092564](https://github.com/roar-si/roar-desktop/actions/runs/45925092564)
+built all three platforms with **no signing secrets configured**, and every job
+passed:
+
+| Platform | Artifact | Size | Outcome |
+|---|---|---|---|
+| Windows | `Roar Setup 1.0.0.exe` (NSIS) | 383 MB | built, uploaded; `::warning:: … is not signed (status NotSigned)` |
+| macOS | `Roar-1.0.0-arm64.dmg` | 252 MB | built, uploaded; `::warning:: dist/mac-arm64/Roar.app is not signed` |
+| Linux | `Roar-1.0.0.AppImage` | 501 MB | built, uploaded; signing warning only |
+
+One real blocker surfaced during this and was fixed: electron-builder treats a
+CI environment as an implicit publish trigger and then failed with *"GitHub
+Personal Access Token is not set"* **after** the artifact was built, on all
+three platforms. The `dist*` scripts now pass `--publish never`, so packaging
+generates a release and nothing else can prevent release generation.
 
 **The signing report's branches, re-checked after the policy change**
 (`scripts/require-signing.mjs`, every branch exits 0):
@@ -436,3 +445,10 @@ informational warning and never blocks, fails or prevents a release.
 | pinned URL unreachable | exit 0 — warns per package, stages what is available, build continues |
 | staged file altered by one byte | exit 1 — *"do not match their pinned checksums"*; corruption stays fatal |
 | nothing staged, `--check` | exit 0 — warns which files are missing; the build continues |
+
+**Full capability without signing, checked on this machine.** An unsigned
+`roar-prowl` was installed and started: `roar-prowl install` with no signer
+identity succeeded, the rendered Windows service carried no
+`--require-peer-signature` flag, the daemon started and served on its named
+pipe, and `doctor` reported it running. The handshake's capability list is
+build-derived (`internal/engine/methods.go`), so it is identical signed or not.
