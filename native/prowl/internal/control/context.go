@@ -42,6 +42,13 @@ func SetAuthenticated(ctx context.Context) bool {
 	if conn.authed.Swap(true) {
 		return true
 	}
+	// A completed handshake is the control plane speaking, so it counts as
+	// contact. Without this, an app that reconnects after a silence and starts
+	// interception before its first heartbeat (two seconds later) is torn down
+	// at once by a watchdog still reading the previous connection's silence.
+	if liveness := conn.owner.Liveness(); liveness != nil {
+		liveness.Touch()
+	}
 	if conn.owner.onAuthenticated != nil {
 		conn.owner.onAuthenticated(conn.peer)
 	}

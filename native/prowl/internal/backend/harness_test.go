@@ -187,6 +187,10 @@ type fakeRoutes struct {
 	deleted  []routes.Entry
 	applied  []routes.Change
 	reverted []routes.Change
+
+	// onDelete, when set, runs as each route is deleted, so a test can observe
+	// what else had already happened at that moment.
+	onDelete func(routes.Entry)
 }
 
 // newFakeRoutes returns a table with one machine default route through eth0,
@@ -224,6 +228,9 @@ func (f *fakeRoutes) Delete(_ context.Context, entry routes.Entry) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, entry)
+	if f.onDelete != nil {
+		f.onDelete(entry)
+	}
 	return nil
 }
 

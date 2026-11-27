@@ -125,8 +125,10 @@ type Config struct {
 	QueueCapacity int
 }
 
-// withDefaults fills in the defaults a zero Config leaves out.
-func (c Config) withDefaults() Config {
+// WithDefaults fills in the defaults a zero Config leaves out. Every consumer
+// of a Config reads the result, never the raw value: a zero PeekLimit is "the
+// default", not "zero bytes".
+func (c Config) WithDefaults() Config {
 	if c.DialTimeout == 0 {
 		c.DialTimeout = DefaultDialTimeout
 	}
@@ -210,7 +212,7 @@ func NewManager(config Config) (*Manager, error) {
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
-	config = config.withDefaults()
+	config = config.WithDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		config: config,

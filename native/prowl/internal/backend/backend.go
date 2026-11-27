@@ -100,8 +100,9 @@ type Config struct {
 	Tunnel tun.Config
 	// Flow bounds and times the relays. Zero means the defaults.
 	Flow flow.Config
-	// OpenTunnel creates the device. Nil uses tun.Open, which needs the
-	// platform's privilege.
+	// OpenTunnel creates the device. Nil opens the platform tunnel with
+	// tun.Open and gives its host side the protocol stack's peer addresses
+	// (openAddressedTunnel), which needs the platform's privilege.
 	OpenTunnel func(tun.Config) (netstack.Device, error)
 	// Routes is the platform routing table. Nil uses routes.NewSystem().
 	Routes routes.System
@@ -177,6 +178,11 @@ func New(config Config) *Backend {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// The relay reads its bounds from this copy on every flow, so the zero
+	// values a production build passes must already mean the defaults here:
+	// a raw zero Flow made every TCP flow fail its peek ("the peek limit is
+	// 0") while the flow manager, which defaults its own copy, ran fine.
+	config.Flow = config.Flow.WithDefaults()
 	return &Backend{config: config, logger: logger, emitter: config.Emitter}
 }
 
@@ -204,7 +210,7 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 
 	openTunnel := b.config.OpenTunnel
 	if openTunnel == nil {
-		openTunnel = func(config tun.Config) (netstack.Device, error) { return tun.Open(config) }
+		openTunnel = openAddressedTunnel
 	}
 	device, err := openTunnel(b.config.Tunnel)
 	if err != nil {
@@ -308,11 +314,15 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 // fail-open teardown can run after a partial start and a user's stop can race
 // the watchdog's without harm.
 //
-// The order is the reverse of Start, and the reason for it: the stack closes
-// first, which ends every accepted flow and unblocks the read loop; the flow
-// manager closes second, which cancels every dial in progress and closes every
-// socket a relay holds; the routes go last, so the machine is never routed
-// into a tunnel that is already gone.
+// The routes go first, so the machine is never routed into a tunnel that is
+// already gone: from that moment new connections take the machine's own path.
+// It is also the only order that works on Windows and macOS, where closing the
+// tunnel removes the interface and its routes with it — a restore that ran
+// afterwards would be asked to delete routes through an interface that no
+// longer exists. The stack closes second, which ends every accepted flow and
+// unblocks the read loop; the flow manager closes last, which cancels every
+// dial in progress and closes every socket a relay holds. This is the same
+// order the failed-start path in Start already uses.
 func (b *Backend) Stop(ctx context.Context) error {
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
@@ -330,6 +340,11 @@ func (b *Backend) Stop(ctx context.Context) error {
 	if state.processesCancel != nil {
 		state.processesCancel()
 	}
+	if state.routeManager != nil {
+		if err := state.routeManager.Restore(ctx); err != nil {
+			failures = append(failures, fmt.Errorf("restoring the routing table: %w", err))
+		}
+	}
 	if state.stack != nil {
 		if err := state.stack.Close(); err != nil {
 			failures = append(failures, fmt.Errorf("closing the protocol stack: %w", err))
@@ -337,11 +352,6 @@ func (b *Backend) Stop(ctx context.Context) error {
 	}
 	if state.flows != nil {
 		state.flows.Close()
-	}
-	if state.routeManager != nil {
-		if err := state.routeManager.Restore(ctx); err != nil {
-			failures = append(failures, fmt.Errorf("restoring the routing table: %w", err))
-		}
 	}
 	if len(failures) > 0 {
 		return errors.Join(failures...)
@@ -780,6 +790,30 @@ func routeReport(plan routes.RouteSet) []ipc.Route {
 		add(change.After)
 	}
 	return out
+}
+
+// openAddressedTunnel opens the platform tunnel and gives its host side the
+// addresses the operating system needs before it will route through it: the
+// host's half of each point-to-point link whose other half the protocol stack
+// holds (198.18.0.2/30 against the stack's 198.18.0.1/30, and the IPv6
+// equivalent). Windows and macOS skip a route through an interface they cannot
+// take a source address from, so an unaddressed tunnel would leave the route
+// set steering nothing. An addressing failure closes the device and is a
+// tunnel refusal: the machine is left exactly as it was.
+func openAddressedTunnel(config tun.Config) (netstack.Device, error) {
+	device, err := tun.Open(config)
+	if err != nil {
+		return nil, err
+	}
+	hosts := []netip.Prefix{
+		routes.TunnelHostAddress(netstack.DefaultAddress),
+		routes.TunnelHostAddress(netstack.DefaultAddress6),
+	}
+	if err := routes.AssignTunnelAddresses(device.Name(), hosts); err != nil {
+		_ = device.Close()
+		return nil, fmt.Errorf("%w: addressing the tunnel: %w", tun.ErrUnavailable, err)
+	}
+	return device, nil
 }
 
 // tunnelRefusal maps the tunnel package's typed refusals onto the daemon's

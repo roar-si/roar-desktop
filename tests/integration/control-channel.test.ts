@@ -64,6 +64,24 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
     engine.close()
   })
 
+  it('keeps the channel alive across heartbeats, and the daemon records them', async () => {
+    // The heartbeat is the one method that answers with no value. The daemon
+    // must still send `"result": null` — JSON-RPC 2.0 requires the member — or
+    // the client's contract check rejects the answer and drops the channel,
+    // and a running daemon then fails open twenty seconds after every start.
+    const daemon = await startDaemon()
+    handles.push(daemon)
+    const engine = new ProwlClient({ token: daemon.token, clientVersion: '1.0.0-test', endpoint: daemon.endpoint, dial: dialReal, log: silent, reconnect: false, heartbeatMs: 100 })
+    const lifecycle = new ProwlLifecycle(engine)
+    await lifecycle.negotiate()
+    await new Promise((resolve) => setTimeout(resolve, 1_000))
+    expect(engine.connected).toBe(true)
+    const status = await lifecycle.status()
+    expect(status.heartbeat.lastAt).toBeGreaterThan(0)
+    expect(status.heartbeat.lost).toBe(false)
+    engine.close()
+  })
+
   it('refuses a wrong token with the daemon typed code', async () => {
     const daemon = await startDaemon()
     handles.push(daemon)

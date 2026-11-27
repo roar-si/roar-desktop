@@ -381,3 +381,38 @@ func waitFor(t *testing.T, condition func() bool, what string) {
 	}
 	t.Fatalf("timed out waiting for %s", what)
 }
+
+func TestAMissAsksForAFreshSnapshotInsteadOfWaitingForTheNextTick(t *testing.T) {
+	// The periodic snapshot is far away; the socket registered just after the
+	// last one. A short-lived connection would be over by the next tick, so the
+	// miss must read the table again at once — and the snapshot it asked for
+	// must wake the waiting lookup.
+	source := &fakeSource{}
+	clock := newFakeClock()
+	resolver := New(Config{Refresh: time.Hour, LookupTimeout: 2 * time.Second, CacheTTL: time.Second, Logger: discardLogger(), Now: clock.Now})
+	resolver.source = source
+	resolver.details = func(int) (string, string, string) { return "test-app", "/bin/test-app", "test-user" }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		resolver.Run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	// Let the first, pre-warming snapshot land on an empty table.
+	time.Sleep(50 * time.Millisecond)
+
+	source.set([]SocketRow{row(ipc.ProtoUDP, 7, 53_001, 4242)})
+	client := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 7}), 53_001)
+	started := time.Now()
+	info := resolver.Lookup(context.Background(), ipc.ProtoUDP, client)
+	if info.Status != ipc.StatusResolved || info.PID != 4242 {
+		t.Fatalf("the lookup resolved to %+v", info)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("the lookup took %s; it waited for its budget instead of the snapshot it asked for", elapsed)
+	}
+}

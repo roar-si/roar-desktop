@@ -78,10 +78,26 @@ export interface DaemonHandle {
   endpoint: string
   token: string
   stateDir: string
+  tokenPath: string
+  /** The executable the daemon was started from. */
+  binary: string
   /** The child's recent stderr, for a failure message. */
   log: () => string
   /** Stops the daemon and waits for it to exit. */
   stop: () => Promise<void>
+  /**
+   * Kills the daemon the way a crash does — no teardown runs — and waits for it
+   * to exit. The state directory, and the route journal in it, are kept.
+   */
+  kill: () => Promise<void>
+}
+
+export interface DaemonOptions {
+  requirePeerSignature?: boolean
+  /** Run this executable instead of the freshly built one (a copy beside its runtime DLLs). */
+  binary?: string
+  /** The daemon's log level; the default keeps the test output quiet. */
+  logLevel?: 'debug' | 'info' | 'warn' | 'error'
 }
 
 /**
@@ -93,8 +109,8 @@ export interface DaemonHandle {
  * therefore fails with a typed privilege/tunnel refusal, which is itself asserted
  * — the honest answer of a helper running without the privilege it needs.
  */
-export async function startDaemon(options: { requirePeerSignature?: boolean } = {}): Promise<DaemonHandle> {
-  buildDaemon()
+export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
+  const executable = options.binary ?? buildDaemon()
   const stateDir = await mkdtemp(join(tmpdir(), 'roar-prowl-it-'))
   const token = freshToken()
   const tokenPath = join(stateDir, 'token')
@@ -104,7 +120,7 @@ export async function startDaemon(options: { requirePeerSignature?: boolean } = 
   if (process.platform !== 'win32') await chmod(tokenPath, 0o600)
 
   const endpoint = endpointFor('main')
-  const args = ['run', '--state-dir', stateDir, '--token-file', tokenPath, '--endpoint', endpoint, '--log-level', 'error']
+  const args = ['run', '--state-dir', stateDir, '--token-file', tokenPath, '--endpoint', endpoint, '--log-level', options.logLevel ?? 'error']
   if (process.platform === 'win32') {
     args.push('--peer-account', windowsAccountSid())
   } else {
@@ -116,7 +132,7 @@ export async function startDaemon(options: { requirePeerSignature?: boolean } = 
     args.push('--require-peer-signature', '--peer-signer-thumbprint', '0000000000000000000000000000000000000000')
   }
 
-  const child: ChildProcess = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+  const child: ChildProcess = spawn(executable, args, { stdio: ['ignore', 'pipe', 'pipe'] })
   let output = ''
   child.stdout?.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')))
   child.stderr?.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')))
@@ -134,6 +150,13 @@ export async function startDaemon(options: { requirePeerSignature?: boolean } = 
     }
     await rm(stateDir, { recursive: true, force: true }).catch(() => undefined)
     if (process.platform !== 'win32') await rm(endpoint, { force: true }).catch(() => undefined)
+  }
+
+  const kill = async (): Promise<void> => {
+    if (exited) return
+    child.kill('SIGKILL')
+    for (let attempt = 0; attempt < 250 && !exited; attempt++) await new Promise((r) => setTimeout(r, 20))
+    if (!exited) throw new Error('the daemon did not exit after SIGKILL')
   }
 
   // Wait for the endpoint to accept a connection. The daemon binds it during
@@ -162,7 +185,7 @@ export async function startDaemon(options: { requirePeerSignature?: boolean } = 
     throw new Error(`the daemon did not open ${endpoint} in time:\n${output}`)
   }
 
-  return { endpoint, token, stateDir, log: () => output, stop }
+  return { endpoint, token, stateDir, tokenPath, binary: executable, log: () => output, stop, kill }
 }
 
 /** Opens one connection to the endpoint and closes it; true when something answered. */

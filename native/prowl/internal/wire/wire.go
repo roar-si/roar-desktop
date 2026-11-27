@@ -75,6 +75,27 @@ type Response struct {
 	Error   *Error           `json:"error,omitempty"`
 }
 
+// MarshalJSON encodes exactly one of the two members, as JSON-RPC 2.0 requires:
+// a success always carries "result" — null when the method has no value, such
+// as the heartbeat — and a failure carries "error" and no "result". The struct
+// tags alone cannot say that: omitempty dropped a nil result entirely, and a
+// control plane that validates the contract then saw neither member, rejected
+// the heartbeat's answer and dropped the channel.
+func (r Response) MarshalJSON() ([]byte, error) {
+	if r.Error != nil {
+		return json.Marshal(struct {
+			JSONRPC string           `json:"jsonrpc"`
+			ID      *json.RawMessage `json:"id"`
+			Error   *Error           `json:"error"`
+		}{r.JSONRPC, r.ID, r.Error})
+	}
+	return json.Marshal(struct {
+		JSONRPC string           `json:"jsonrpc"`
+		ID      *json.RawMessage `json:"id"`
+		Result  any              `json:"result"`
+	}{r.JSONRPC, r.ID, r.Result})
+}
+
 // Notification is an event the daemon pushes to the control plane.
 type Notification struct {
 	JSONRPC string `json:"jsonrpc"`

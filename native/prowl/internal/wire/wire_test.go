@@ -135,3 +135,42 @@ func TestResponseEncoding(t *testing.T) {
 		t.Fatal("Result is nil")
 	}
 }
+
+func TestASuccessWithNoValueStillCarriesResult(t *testing.T) {
+	// The heartbeat answers with no value. JSON-RPC 2.0 requires the result
+	// member on every success, and the control plane validates it as null.
+	id := json.RawMessage("7")
+	encoded, err := json.Marshal(NewResult(&id, nil))
+	if err != nil {
+		t.Fatalf("encoding: %v", err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &members); err != nil {
+		t.Fatalf("decoding %s: %v", encoded, err)
+	}
+	result, ok := members["result"]
+	if !ok || string(result) != "null" {
+		t.Fatalf("a success with no value = %s; it must carry \"result\": null", encoded)
+	}
+	if _, ok := members["error"]; ok {
+		t.Fatalf("a success carries an error member: %s", encoded)
+	}
+}
+
+func TestAFailureCarriesNoResult(t *testing.T) {
+	id := json.RawMessage("8")
+	encoded, err := json.Marshal(NewError(&id, Errorf(ErrUnavailable, "no")))
+	if err != nil {
+		t.Fatalf("encoding: %v", err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &members); err != nil {
+		t.Fatalf("decoding %s: %v", encoded, err)
+	}
+	if _, ok := members["result"]; ok {
+		t.Fatalf("a failure carries a result member: %s", encoded)
+	}
+	if _, ok := members["error"]; !ok {
+		t.Fatalf("a failure carries no error member: %s", encoded)
+	}
+}

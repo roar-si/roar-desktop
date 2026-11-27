@@ -53,6 +53,14 @@ const (
 	DefaultLookupTimeout = 250 * time.Millisecond
 	DefaultCacheTTL      = 2 * time.Second
 
+	// minDemandGap is the least time between two snapshots a lookup's miss
+	// asks for. The socket a new flow comes from is in the kernel's table from
+	// the moment its first packet left, so a fresh read on a miss finds it even
+	// when the connection is over before the next periodic snapshot; the gap
+	// bounds what a burst of new flows can cost, since every miss in the gap
+	// shares the one read that follows it.
+	minDemandGap = 25 * time.Millisecond
+
 	// maxDetails bounds the per-pid metadata cache, and maxLookups the
 	// per-5-tuple result cache. Both are evicted by dropping an arbitrary
 	// entry when full: the caches are a convenience, and a storm of pids or
@@ -141,11 +149,15 @@ type Resolver struct {
 	// processDetails, and tests replace it.
 	details func(pid int) (name, path, user string)
 
-	mu           sync.Mutex
-	table        map[socketKey]SocketRow
-	byPort       map[portKey]SocketRow
-	tableAt      time.Time
-	wake         chan struct{}
+	mu      sync.Mutex
+	table   map[socketKey]SocketRow
+	byPort  map[portKey]SocketRow
+	tableAt time.Time
+	// wake is closed by the next snapshot; a waiting lookup creates it.
+	wake chan struct{}
+	// demand asks the refresh loop for a snapshot now, on a lookup's miss.
+	// It holds one request: concurrent misses coalesce into one read.
+	demand       chan struct{}
 	failures     int
 	detailsCache map[int]detailEntry
 	lookupCache  map[lookupKey]cacheEntry
@@ -172,6 +184,7 @@ func New(config Config) *Resolver {
 		detailsCache: map[int]detailEntry{},
 		lookupCache:  map[lookupKey]cacheEntry{},
 		sourceName:   sourceName,
+		demand:       make(chan struct{}, 1),
 	}
 	if config.Refresh <= 0 {
 		r.config.Refresh = DefaultRefresh
@@ -200,15 +213,29 @@ func (r *Resolver) Run(ctx context.Context) {
 		return
 	}
 	r.refresh(ctx)
+	last := time.Now()
 	ticker := time.NewTicker(r.config.Refresh)
 	defer ticker.Stop()
+	// held is armed when a miss asked for a snapshot inside the demand gap:
+	// the read happens once the gap has passed, for every miss that asked.
+	var held <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			r.refresh(ctx)
+		case <-r.demand:
+			if wait := minDemandGap - time.Since(last); wait > 0 {
+				if held == nil {
+					held = time.After(wait)
+				}
+				continue
+			}
+		case <-held:
 		}
+		held = nil
+		r.refresh(ctx)
+		last = time.Now()
 	}
 }
 
@@ -259,6 +286,13 @@ func (r *Resolver) Lookup(ctx context.Context, protocol string, client netip.Add
 	for {
 		if row, ok := r.tableLookup(protocol, client); ok {
 			return r.resolve(key, row)
+		}
+		// A miss asks for a fresh snapshot rather than waiting out the
+		// interval: a short connection can open and close between two
+		// periodic reads, and its socket is in the table right now.
+		select {
+		case r.demand <- struct{}{}:
+		default:
 		}
 		remaining := deadline.Sub(r.now())
 		if remaining <= 0 || !r.waitForSnapshot(ctx, remaining) {
@@ -370,19 +404,16 @@ func (r *Resolver) cachedLookup(key lookupKey) (ipc.ProcessInfo, bool) {
 // whichever lands first. False means the wait is over for good: the context
 // is done or the lookup's time is spent.
 func (r *Resolver) waitForSnapshot(ctx context.Context, remaining time.Duration) bool {
+	// The waiter creates the channel the next snapshot closes; every lookup
+	// waiting at the same time shares it.
 	r.mu.Lock()
+	if r.wake == nil {
+		r.wake = make(chan struct{})
+	}
 	wake := r.wake
 	r.mu.Unlock()
 	timer := time.NewTimer(remaining)
 	defer timer.Stop()
-	if wake == nil {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-timer.C:
-			return true
-		}
-	}
 	select {
 	case <-ctx.Done():
 		return false

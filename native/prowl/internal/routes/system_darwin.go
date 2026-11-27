@@ -93,6 +93,11 @@ func (s *darwinSystem) Delete(ctx context.Context, entry Entry) error {
 	}
 	message, err := s.message(unix.RTM_DELETE, entry, false)
 	if err != nil {
+		// macOS removes an interface's routes with the interface: a route
+		// whose interface is gone is already deleted.
+		if errors.Is(err, ErrNoInterface) {
+			return nil
+		}
 		return err
 	}
 	if err := roundtrip(ctx, message); err != nil {
@@ -420,7 +425,7 @@ func interfaceByName(name string) (int, string, error) {
 	}
 	iface, err := net.InterfaceByName(name)
 	if err != nil {
-		return 0, "", fmt.Errorf("darwin: no network interface is named %q: %w", name, err)
+		return 0, "", fmt.Errorf("darwin: no network interface is named %q: %w: %w", name, ErrNoInterface, err)
 	}
 	return iface.Index, iface.Name, nil
 }

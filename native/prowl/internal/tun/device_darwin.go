@@ -35,9 +35,11 @@ func validateName(name string) error {
 //
 // A utun is created administratively up, but the library neither configures it
 // nor assigns it an address, and macOS drops traffic for an unconfigured utun.
-// The address a utun carries is assigned by the daemon's own network stack, not
-// here; what this function guarantees is that the interface exists, is up, and
-// carries the MTU the caller asked for.
+// The address is assigned by the backend once the device exists
+// (routes.AssignTunnelAddresses: the host's half of the point-to-point link
+// whose other half the protocol stack holds), not here; what this function
+// guarantees is that the interface exists, is up, and carries the MTU the
+// caller asked for.
 func newDevice(config Config) (device, error) {
 	dev, err := wgtun.CreateTUN(config.Name, config.MTU)
 	if err != nil {

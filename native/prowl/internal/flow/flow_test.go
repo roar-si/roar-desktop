@@ -240,7 +240,7 @@ func TestHandleContextFollowsTheManager(t *testing.T) {
 }
 
 func TestConfigFillsDefaultsAndRefusesNegatives(t *testing.T) {
-	filled := Config{}.withDefaults()
+	filled := Config{}.WithDefaults()
 	if filled.DialTimeout != DefaultDialTimeout ||
 		filled.PeekTimeout != DefaultPeekTimeout ||
 		filled.PeekLimit != DefaultPeekLimit ||
@@ -251,7 +251,7 @@ func TestConfigFillsDefaultsAndRefusesNegatives(t *testing.T) {
 		t.Fatalf("a zero config did not take the defaults: %+v", filled)
 	}
 
-	explicit := Config{DialTimeout: time.Second, MaxFlows: 7}.withDefaults()
+	explicit := Config{DialTimeout: time.Second, MaxFlows: 7}.WithDefaults()
 	if explicit.DialTimeout != time.Second || explicit.MaxFlows != 7 {
 		t.Fatalf("an explicit setting was overwritten: %+v", explicit)
 	}

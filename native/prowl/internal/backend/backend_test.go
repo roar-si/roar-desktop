@@ -16,6 +16,7 @@ import (
 	"roar.app/prowl/internal/flow"
 	"roar.app/prowl/internal/ipc"
 	"roar.app/prowl/internal/netstack"
+	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/tun"
 	"roar.app/prowl/internal/wire"
 )
@@ -726,5 +727,59 @@ func TestAServerFirstBannerIsNotHeldForThePeekTimeout(t *testing.T) {
 	}
 	if string(got) != string(banner) {
 		t.Fatalf("the banner = %q", got)
+	}
+}
+
+func TestStopRemovesTheRoutesBeforeTheTunnelCloses(t *testing.T) {
+	// On Windows and macOS closing the tunnel removes the interface and its
+	// routes with it, so a restore that ran afterwards would be asked to delete
+	// routes through an interface that no longer exists — and until it ran, the
+	// machine would be routed into a closed tunnel. Every route must come out
+	// while the device is still open.
+	backend, device, fake := startedBackend(t, Config{})
+	var deletedAfterClose []routes.Entry
+	fake.onDelete = func(entry routes.Entry) {
+		if device.wasClosed() {
+			deletedAfterClose = append(deletedAfterClose, entry)
+		}
+	}
+	if err := backend.Stop(context.Background()); err != nil {
+		t.Fatalf("stopping: %v", err)
+	}
+	if _, deleted := fake.snapshot(); len(deleted) == 0 {
+		t.Fatal("stop deleted no routes")
+	}
+	if len(deletedAfterClose) != 0 {
+		t.Fatalf("these routes were deleted after the tunnel closed: %v", deletedAfterClose)
+	}
+	if !device.wasClosed() {
+		t.Fatal("stop left the tunnel open")
+	}
+}
+
+func TestAZeroFlowConfigurationRelaysWithTheDefaults(t *testing.T) {
+	// The production daemon builds its backend with a zero flow.Config. Every
+	// bound the relay reads must then be the default, not zero — a zero peek
+	// limit fails every TCP flow before a byte moves.
+	upstream := newUpstreamListener(t, nil)
+	bridge := newClientBridge(t)
+	backend := New(Config{
+		OpenTunnel: func(tun.Config) (netstack.Device, error) { return bridge, nil },
+		Routes:     newFakeRoutes(),
+		Logger:     quietLogger(),
+		Dialer:     loopbackDialer{inner: &flow.Dialer{Timeout: 5 * time.Second}},
+	})
+	if _, err := backend.Start(context.Background(), ipc.StartParams{Transparent: true}); err != nil {
+		t.Fatalf("starting the backend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Stop(context.Background()) })
+
+	conn := dialTCP(t, bridge, intercepted(upstream.addr))
+	if _, err := conn.Write([]byte("zero config")); err != nil {
+		t.Fatalf("writing: %v", err)
+	}
+	got := make([]byte, len("zero config"))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("reading the echo through a zero-configured backend: %v", err)
 	}
 }

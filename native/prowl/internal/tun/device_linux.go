@@ -44,11 +44,11 @@ func validateName(name string) error {
 // while a link is down, so bring-up is part of creating the device rather than
 // something a caller may forget.
 //
-// Nothing else is configured, deliberately. No address and no route are set
-// here: the daemon steers traffic into the interface with the /1 splits
-// (internal/routes), and the protocol stack assigns the addresses it will use.
-// Writing an address onto the machine's interface would make the kernel answer
-// for prefixes the daemon is meant to relay.
+// Nothing else is configured here. The backend gives the interface the host's
+// half of the point-to-point link whose other half the protocol stack holds
+// (routes.AssignTunnelAddresses) — one address, so the kernel answers only for
+// that address and every other destination it routes into the tunnel stays
+// the stack's to terminate — and steers traffic into it with the /1 splits.
 func newDevice(config Config) (device, error) {
 	name := config.Name
 	// The library reports a missing multiplexer as a plain message rather than

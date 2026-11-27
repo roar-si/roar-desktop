@@ -709,4 +709,19 @@ func TestShutdownClosesAConnectionStillBeingIdentified(t *testing.T) {
 	}
 }
 
+func TestAHandshakeCountsAsContact(t *testing.T) {
+	// A reconnecting app must not inherit the previous connection's silence:
+	// the handshake itself is the control plane speaking.
+	h := newHarness(t, func(h *harness) []Method {
+		return []Method{{Name: MethodHello, Handle: helloHandler(h.token, wire.ProtocolVersion)}}
+	})
+	if _, ok := h.server.Liveness().Last(); ok {
+		t.Fatal("the liveness reports contact before any peer spoke")
+	}
+	h.connect(t)
+	if _, ok := h.server.Liveness().Last(); !ok {
+		t.Fatal("a completed handshake did not count as contact")
+	}
+}
+
 var _ = errors.Is
