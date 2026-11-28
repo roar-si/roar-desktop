@@ -242,7 +242,20 @@ func (e *Engine) HasRules(stage string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	for _, rule := range e.rules {
-		if rule.Stage == stage && rule.IsEnabled() {
+		if rule.Stage == stage && rule.IsEnabled() && !IsConnectionRule(rule.protocols) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasConnectionRules reports whether any enabled connection rule names the
+// protocol, so the data plane evaluates only when one could decide.
+func (e *Engine) HasConnectionRules(protocol string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, rule := range e.rules {
+		if rule.IsEnabled() && IsConnectionRule(rule.protocols) && containsString(rule.protocols, protocol) {
 			return true
 		}
 	}
@@ -265,7 +278,8 @@ func (e *Engine) Run(ctx context.Context, exchange *Context) (Result, error) {
 
 	result := Result{Trace: []ipc.RuleTraceEntry{}, Matched: []string{}}
 	for _, rule := range snapshot {
-		if rule.Stage != exchange.Stage {
+		if rule.Stage != exchange.Stage || IsConnectionRule(rule.protocols) {
+			// A connection rule decides connections, never exchanges.
 			continue
 		}
 		entry := ipc.RuleTraceEntry{RuleID: rule.ID, Name: rule.Name, Reasons: []string{}, Actions: []string{}}

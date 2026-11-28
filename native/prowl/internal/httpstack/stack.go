@@ -93,6 +93,9 @@ type Stack struct {
 	cancel   context.CancelFunc
 	diagnose diagnosticLimiter
 	altSvc   altSvcCache
+
+	clientCertMu    sync.Mutex
+	clientCertHosts map[string]time.Time
 }
 
 // New builds a stack.
@@ -223,8 +226,28 @@ func (s *Stack) diagnostic(level, kind, host, message string) {
 	if !s.diagnose.allow(kind+"\x00"+host, s.now()) {
 		return
 	}
-	s.emit(ipc.Event{Type: ipc.EventDiagnostic, Level: level, Message: message})
+	event := ipc.Event{Type: ipc.EventDiagnostic, Level: level, Message: message, Kind: diagnosticKinds[kind]}
+	if event.Kind != "" && event.Kind != ipc.DiagnosticRuleOrigin {
+		event.Host = strings.SplitN(host, "|", 2)[0]
+	}
+	s.emit(event)
 }
+
+// diagnosticKinds maps the stack's diagnostic reasons onto the wire's kinds.
+var diagnosticKinds = map[string]string{
+	"pinning":      ipc.DiagnosticPinning,
+	"tls-upstream": ipc.DiagnosticTLSUpstream,
+	"leaf":         ipc.DiagnosticLeaf,
+	"rule-origin":  ipc.DiagnosticRuleOrigin,
+	"mtls":         ipc.DiagnosticMTLS,
+	"ech":          ipc.DiagnosticECH,
+	"quic":         ipc.DiagnosticQUIC,
+	"capture":      "capture",
+}
+
+// Diagnostic reports a condition on behalf of another layer (the QUIC path),
+// under the same once-a-minute limit.
+func (s *Stack) Diagnostic(level, kind, host, message string) { s.diagnostic(level, kind, host, message) }
 
 type diagnosticLimiter struct {
 	mu   sync.Mutex
@@ -276,6 +299,12 @@ type Outcome struct {
 	Host string
 	// Reason says why the connection was relayed blind.
 	Reason string
+	// Inspection is metadata-only when the connection's encryption cannot be
+	// opened at all (Encrypted Client Hello); empty means passthrough.
+	Inspection string
+	// Rules names the connection rule that chose passthrough, with its trace.
+	Rules []string
+	Trace []ipc.RuleTraceEntry
 }
 
 func (c Connection) authority(host string) string {

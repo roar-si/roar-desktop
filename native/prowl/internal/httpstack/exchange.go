@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"roar.app/prowl/internal/dns"
 	"roar.app/prowl/internal/ipc"
 	"roar.app/prowl/internal/rules"
 )
@@ -417,7 +418,11 @@ func (s *session) exchange(w http.ResponseWriter, r *http.Request, method string
 	}
 	if err != nil {
 		host := request.URL.Host()
-		if isTLSFailure(err) {
+		if isClientCertRefusal(err) || (request.URL.Scheme() == "https" && stack.askedClientCert(request.URL.HostnameBare())) {
+			message := fmt.Sprintf("%s requires a client certificate (mutual TLS). Roar cannot present the application's certificate without its private key, so it cannot decrypt this connection. Pass the host through to let the application authenticate directly.", request.URL.HostnameBare())
+			stack.diagnostic(ipc.LevelError, "mtls", request.URL.HostnameBare(), message)
+			fail(http.StatusBadGateway, message, err.Error())
+		} else if isTLSFailure(err) {
 			stack.diagnostic(ipc.LevelError, "tls-upstream", request.URL.HostnameBare(), tlsFailureMessage(err)+" Roar verifies server certificates. It does not disable verification to make an intercepted connection succeed.")
 			fail(http.StatusBadGateway, tlsFailureMessage(err), err.Error())
 		} else if isTimeout(err) {
@@ -893,6 +898,10 @@ func (s *session) finish(state *exchangeState, start *ipc.FlowStart, errText str
 	}
 	finish.Bodies.Request = s.describeBody(state.flowID, PartRequest, state.requestBody)
 	finish.Bodies.Response = s.describeBody(state.flowID, PartResponse, state.responseBody)
+	finish.DNS = dnsOverHTTPS(state.responseBody)
+	if s.h3 != nil {
+		finish.QUIC = s.h3.conn.QUIC()
+	}
 	s.stack.emit(ipc.Event{Type: ipc.EventFlowFinished, Finish: &finish})
 }
 
@@ -1161,4 +1170,21 @@ func (s *session) tooEarly(w http.ResponseWriter, state *exchangeState, method s
 	state.mu.Unlock()
 	sendPlain(w, status, message, state.flowID)
 	finish("")
+}
+
+// dnsOverHTTPS reads a DNS-over-HTTPS answer (RFC 8484), so the exchange
+// reports its question and answer like a plain DNS flow.
+func dnsOverHTTPS(body *capturedBody) *ipc.DNSInfo {
+	if body == nil || body.replaced || body.truncated || body.contentEncoding != "" {
+		return nil
+	}
+	if !strings.EqualFold(mediaType(body.contentType), "application/dns-message") {
+		return nil
+	}
+	info := dns.DescribeMessage(body.data)
+	if info == nil {
+		return nil
+	}
+	info.DoH = true
+	return info
 }

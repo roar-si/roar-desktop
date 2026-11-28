@@ -221,10 +221,18 @@ func (u *upstream) dialTCP(ctx context.Context, address string) (net.Conn, error
 // its certificate against the system's roots. Verification is never disabled
 // to make an intercepted connection succeed.
 func (s *Stack) upstreamTLS(ctx context.Context, raw net.Conn, serverName string, alpn []string) (*tls.Conn, error) {
+	asked := false
 	config := &tls.Config{
 		RootCAs:    s.config.RootCAs,
 		NextProtos: alpn,
 		MinVersion: tls.VersionTLS12,
+		// A server that asks for a client certificate gets none (Roar holds
+		// no application's key) and the request is remembered, so a refusal
+		// is diagnosed as mutual TLS rather than as an opaque alert.
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			asked = true
+			return &tls.Certificate{}, nil
+		},
 	}
 	name := strings.TrimSuffix(strings.TrimPrefix(serverName, "["), "]")
 	if ip := net.ParseIP(name); ip == nil && name != "" {
@@ -236,11 +244,37 @@ func (s *Stack) upstreamTLS(ctx context.Context, raw net.Conn, serverName string
 	conn := tls.Client(raw, config)
 	handshakeCtx, cancel := context.WithTimeout(ctx, upstreamTLSHandshakeTimeout)
 	defer cancel()
-	if err := conn.HandshakeContext(handshakeCtx); err != nil {
+	err := conn.HandshakeContext(handshakeCtx)
+	if asked {
+		s.noteClientCertRequest(name)
+	}
+	if err != nil {
+		if asked {
+			return nil, fmt.Errorf("%w: %w", errClientCertificate, err)
+		}
 		return nil, err
+	}
+	if asked && conn.ConnectionState().NegotiatedProtocol != "h2" {
+		// A TLS 1.3 server refuses a missing certificate only after the
+		// handshake, with an alert the first read reports. An HTTP/1.1
+		// server sends nothing before a request, so a short read either
+		// times out (the server accepted no certificate) or reports the
+		// refusal; a read timeout leaves a TLS connection usable. An HTTP/2
+		// server speaks first (SETTINGS), so its refusal is recognised when
+		// the request fails instead (isClientCertRefusal).
+		_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		var probe [1]byte
+		_, err := conn.Read(probe[:])
+		_ = conn.SetReadDeadline(time.Time{})
+		if err != nil && !isTimeout(err) {
+			return nil, fmt.Errorf("%w: %w", errClientCertificate, err)
+		}
 	}
 	return conn, nil
 }
+
+// errClientCertificate marks a server that required a client certificate.
+var errClientCertificate = errors.New("the server requires a client certificate")
 
 // upstreamResult is the server's response and what the exchange learned about
 // the connection that carried it.
@@ -384,4 +418,39 @@ func isTimeout(err error) bool {
 // tlsFailureMessage is the reference's wording for an untrusted server.
 func tlsFailureMessage(err error) string {
 	return "Roar could not verify the server's certificate: " + err.Error()
+}
+
+// noteClientCertRequest remembers that a host asked for a client
+// certificate. A TLS 1.3 server refuses the missing certificate after the
+// handshake, and on some platforms its alert is lost to the reset that
+// follows; a request to the host that then fails is diagnosed as mutual TLS.
+func (s *Stack) noteClientCertRequest(host string) {
+	s.clientCertMu.Lock()
+	defer s.clientCertMu.Unlock()
+	if s.clientCertHosts == nil || len(s.clientCertHosts) > 4096 {
+		s.clientCertHosts = map[string]time.Time{}
+	}
+	s.clientCertHosts[strings.ToLower(host)] = s.now()
+}
+
+// askedClientCert reports a host that asked for a client certificate in the
+// last ten minutes.
+func (s *Stack) askedClientCert(host string) bool {
+	s.clientCertMu.Lock()
+	defer s.clientCertMu.Unlock()
+	at, ok := s.clientCertHosts[strings.ToLower(host)]
+	return ok && s.now().Sub(at) < 10*time.Minute
+}
+
+// isClientCertRefusal reports a server's refusal of a missing client
+// certificate: TLS 1.3's certificate_required alert (116).
+func isClientCertRefusal(err error) bool {
+	if errors.Is(err, errClientCertificate) {
+		return true
+	}
+	var alert tls.AlertError
+	if errors.As(err, &alert) && alert == 116 {
+		return true
+	}
+	return err != nil && strings.Contains(err.Error(), "certificate required")
 }

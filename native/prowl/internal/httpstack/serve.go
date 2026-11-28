@@ -19,6 +19,7 @@ import (
 
 	"roar.app/prowl/internal/certs"
 	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/rules"
 )
 
 // clientHandshakeTimeout bounds the client's TLS handshake with Roar's leaf.
@@ -60,6 +61,29 @@ func (s *Stack) serveTLS(ctx context.Context, conn net.Conn, peek []byte, connec
 	outcome := Outcome{Scheme: "https", Host: host}
 	if !s.Settings().Decrypt {
 		outcome.Reason = "HTTPS decryption is off."
+		return outcome, ErrPassthrough
+	}
+	if verdict := s.connectionVerdict(rules.ConnTCP, host, connection); verdict.Action == rules.VerdictPassthrough {
+		outcome.Reason = "A network rule passes this host through without decryption."
+		outcome.Rules, outcome.Trace = verdict.Matched, verdict.Trace
+		return outcome, ErrPassthrough
+	}
+	if hello.ECH {
+		// The real server name is encrypted to the server's ECH key; only the
+		// outer, public name is visible. Terminating would present a leaf for
+		// the public name, which the client treats as an ECH rejection, so the
+		// connection is relayed blind and reported as what it is.
+		outcome.Reason = "The client used Encrypted Client Hello; the real server name is encrypted, so the connection was relayed blind."
+		outcome.Inspection = ipc.InspectionMetadataOnly
+		s.diagnostic(ipc.LevelInfo, "ech", host, fmt.Sprintf("A connection to %s used Encrypted Client Hello. Roar cannot recover the inner server name, so it relayed the connection with its metadata only. ECH configuration in DNS is left untouched.", describeHost(host, connection)))
+		return outcome, ErrPassthrough
+	}
+	if len(hello.ALPN) > 0 && !contains(hello.ALPN, "h2") && !contains(hello.ALPN, "http/1.1") {
+		outcome.Reason = fmt.Sprintf("The TLS client asked for %s, not HTTP, so the connection was relayed without decryption.", strings.Join(hello.ALPN, ", "))
+		return outcome, ErrPassthrough
+	}
+	if len(hello.ALPN) == 0 && connection.Source == ipc.SourceTransparent && !httpsPort(connection.Destination.Port()) {
+		outcome.Reason = fmt.Sprintf("The TLS client offered no application protocol on port %d, so it is not known to be HTTPS; the connection was relayed without decryption.", connection.Destination.Port())
 		return outcome, ErrPassthrough
 	}
 	if s.config.Certs == nil {
@@ -156,7 +180,10 @@ func (s *Stack) serveTLS(ctx context.Context, conn net.Conn, peek []byte, connec
 		// the server spoke.
 		upstreamErr: upstreamErr,
 	}
-	if upstreamErr != nil && isTLSFailure(upstreamErr) {
+	switch {
+	case upstreamErr != nil && isClientCertRefusal(upstreamErr):
+		s.diagnostic(ipc.LevelError, "mtls", authorityHost, fmt.Sprintf("%s requires a client certificate (mutual TLS). Roar cannot present the application's certificate without its private key, so it cannot decrypt this connection. Pass the host through to let the application authenticate directly.", authorityHost))
+	case upstreamErr != nil && isTLSFailure(upstreamErr):
 		s.diagnostic(ipc.LevelError, "tls-upstream", authorityHost, tlsFailureMessage(upstreamErr)+" Roar verifies server certificates. It does not disable verification to make an intercepted connection succeed.")
 	}
 	defer session.upstream.close()
@@ -341,4 +368,26 @@ func contains(values []string, value string) bool {
 		}
 	}
 	return false
+}
+
+// httpsPort lists the ports a TLS client without ALPN is assumed to speak
+// HTTPS on.
+func httpsPort(port uint16) bool { return port == 443 || port == 8443 }
+
+// connectionVerdict asks the connection rules about a connection, when any
+// could decide it.
+func (s *Stack) connectionVerdict(protocol, host string, connection Connection) rules.ConnectionVerdict {
+	if s.config.Rules == nil || !s.config.Rules.HasConnectionRules(protocol) {
+		return rules.ConnectionVerdict{}
+	}
+	destination := connection.Destination
+	if !destination.IsValid() && connection.Port > 0 {
+		destination = netip.AddrPortFrom(netip.IPv4Unspecified(), uint16(connection.Port))
+	}
+	return s.config.Rules.Connection(rules.ConnectionQuery{Protocol: protocol, Host: host, Destination: destination})
+}
+
+// ConnectionVerdict exposes the connection rules to the data plane.
+func (s *Stack) ConnectionVerdict(protocol, host string, destination netip.AddrPort) rules.ConnectionVerdict {
+	return s.connectionVerdict(protocol, host, Connection{Destination: destination})
 }

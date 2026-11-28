@@ -22,7 +22,7 @@ var requestOnly = map[string]bool{"rewrite_url": true, "redirect": true, "block"
 
 var knownActions = map[string]bool{
 	"set_header": true, "remove_header": true, "rewrite_url": true, "redirect": true, "block": true,
-	"abort": true, "mock": true, "delay": true, "set_body": true, "breakpoint": true,
+	"abort": true, "mock": true, "delay": true, "set_body": true, "breakpoint": true, "passthrough": true,
 }
 
 // RuleError is a rule the engine refuses.
@@ -38,6 +38,23 @@ func ruleErrorf(format string, args ...any) error {
 func Check(rule ipc.Rule) error {
 	if rule.Stage != StageRequest && rule.Stage != StageResponse {
 		return ruleErrorf("Rule %s has the stage %q, which is neither request nor response.", rule.ID, rule.Stage)
+	}
+	if err := checkProtocols(rule.Match.Protocols); err != nil {
+		return err
+	}
+	if IsConnectionRule(rule.Match.Protocols) {
+		if err := checkConnectionRule(rule); err != nil {
+			return err
+		}
+		for _, host := range rule.Match.Hosts {
+			if err := checkPattern(host); err != nil {
+				return err
+			}
+		}
+		if rule.Match.URL != "" {
+			return checkPattern(rule.Match.URL)
+		}
+		return nil
 	}
 	match := rule.Match
 	if rule.Stage == StageRequest && len(match.Status) > 0 {
@@ -100,6 +117,9 @@ func checkHeaderValue(value, where string) error {
 func checkAction(action *ipc.RuleAction, stage string) error {
 	if !knownActions[action.Type] {
 		return ruleErrorf("%q is not a rule action.", action.Type)
+	}
+	if action.Type == "passthrough" {
+		return ruleErrorf("Passthrough applies to connections before any HTTP exists; set the rule's protocols to tcp or quic.")
 	}
 	if stage == StageResponse && requestOnly[action.Type] {
 		return ruleErrorf("A %s action belongs to the request stage.", strings.Replace(action.Type, "_", " ", 1))
