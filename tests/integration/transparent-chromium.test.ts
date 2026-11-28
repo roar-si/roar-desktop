@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { chromium, type Browser } from 'playwright-core'
+import { chromium, type Browser, type BrowserServer } from 'playwright-core'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { DEFAULT_SETTINGS, type AppSettings, type NetworkSettings } from '../../src/shared/schemas'
@@ -69,6 +69,7 @@ describe.skipIf(!ALLOWED)('real Chromium through transparent mode', () => {
   let daemon: DaemonHandle
   let service: NetworkService
   let browser: Browser
+  let browserServer: BrowserServer | undefined
   let dir = ''
   const events: NetworkEvent[] = []
 
@@ -104,7 +105,7 @@ describe.skipIf(!ALLOWED)('real Chromium through transparent mode', () => {
     // Transparent mode needs no proxy: none is offered to the browser.
     expect(status.proxy).toBeNull()
 
-    browser = await chromium.launch({
+    browserServer = await chromium.launchServer({
       executablePath: chromiumExecutable(),
       headless: true,
       args: [
@@ -116,10 +117,14 @@ describe.skipIf(!ALLOWED)('real Chromium through transparent mode', () => {
         '--no-proxy-server'
       ]
     })
+    browser = await chromium.connect(browserServer.wsEndpoint())
   }, 240_000)
 
   afterAll(async () => {
-    await browser?.close().catch(() => undefined)
+    // A browser that does not close in time is killed: a lingering Chrome
+    // would keep the test process, and the CI job, alive indefinitely.
+    await Promise.race([browser?.close().catch(() => undefined), pause(15_000)])
+    await Promise.race([browserServer?.kill().catch(() => undefined), pause(15_000)])
     await service?.dispose()
     const log = daemon?.log() ?? ''
     if (log) console.log(`[chromium] daemon log tail:\n${log.slice(-4_000)}`)

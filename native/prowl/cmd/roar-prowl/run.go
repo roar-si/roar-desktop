@@ -267,6 +267,9 @@ func serveWithBuild(ctx context.Context, config runConfig, logger *slog.Logger, 
 			}
 			return ""
 		},
+		OwnTunnel: func(name string) bool {
+			return available.backend != nil && available.backend.OwnTunnel(name)
+		},
 		Reactor: reactor,
 		Logger:  logger,
 	})

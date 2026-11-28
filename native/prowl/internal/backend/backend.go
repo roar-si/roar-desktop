@@ -168,6 +168,51 @@ type Backend struct {
 	live liveState
 
 	degraded bool
+
+	// tunnels names the tunnels this backend opened: zero time while open,
+	// the close time after. The network monitor never classifies one of them
+	// as a VPN while it is open or within ownTunnelGrace of closing.
+	tunnelsMu sync.Mutex
+	tunnels   map[string]time.Time
+}
+
+// ownTunnelGrace is how long a closed tunnel's name stays the daemon's own.
+// The operating system withdraws a closed tunnel's routes within moments; past
+// this window the name may belong to someone else's tunnel (a VPN client can be
+// handed the same utun number), and that one must be detected.
+const ownTunnelGrace = 30 * time.Second
+
+// OwnTunnel reports whether an interface is a tunnel this backend opened and
+// still owns or closed within the grace window.
+func (b *Backend) OwnTunnel(name string) bool {
+	if name == "" {
+		return false
+	}
+	b.tunnelsMu.Lock()
+	defer b.tunnelsMu.Unlock()
+	closed, ok := b.tunnels[name]
+	return ok && (closed.IsZero() || time.Since(closed) < ownTunnelGrace)
+}
+
+func (b *Backend) recordTunnel(name string, closed bool) {
+	if name == "" {
+		return
+	}
+	b.tunnelsMu.Lock()
+	defer b.tunnelsMu.Unlock()
+	if b.tunnels == nil {
+		b.tunnels = map[string]time.Time{}
+	}
+	if closed {
+		b.tunnels[name] = time.Now()
+	} else {
+		b.tunnels[name] = time.Time{}
+	}
+	for tunnel, at := range b.tunnels {
+		if !at.IsZero() && time.Since(at) >= ownTunnelGrace {
+			delete(b.tunnels, tunnel)
+		}
+	}
 }
 
 // liveState is the running data plane. It is replaced wholesale by Start and
@@ -253,6 +298,13 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 	if err != nil {
 		return engine.BackendStatus{}, tunnelRefusal(err)
 	}
+	b.recordTunnel(device.Name(), false)
+	defer func() {
+		// A start that did not complete closed the tunnel again.
+		if b.TunnelName() != device.Name() {
+			b.recordTunnel(device.Name(), true)
+		}
+	}()
 
 	system := b.config.Routes
 	if system == nil {
@@ -407,6 +459,7 @@ func (b *Backend) stopLocked(ctx context.Context) error {
 	if state.stack == nil && state.flows == nil && state.routeManager == nil && state.http == nil && state.proxy == nil {
 		return nil
 	}
+	defer b.recordTunnel(state.interfaceName, true)
 
 	var failures []error
 	if state.processesCancel != nil {

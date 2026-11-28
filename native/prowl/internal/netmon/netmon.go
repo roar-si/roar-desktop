@@ -82,6 +82,10 @@ type Config struct {
 	// empty when interception is off. Nil means always off: the monitor
 	// watches and classifies but never drives a reinstall.
 	Tunnel func() string
+	// OwnTunnel reports an interface the daemon itself opened — the live
+	// tunnel or one closed moments ago — which is never classified as a VPN.
+	// Nil excludes only the live tunnel.
+	OwnTunnel func(name string) bool
 	// Reactor acts on the classified changes. Required.
 	Reactor Reactor
 	// Logger receives the monitor's own decisions. Nil means the default.
@@ -241,7 +245,7 @@ func (m *Monitor) classify(ctx context.Context, reason string) {
 	tunnel := m.tunnelName()
 	table.Tunnel = tunnel
 
-	detection, detected := DetectVPN(table, tunnel)
+	detection, detected := DetectVPNExcluding(table, tunnel, m.config.OwnTunnel)
 	m.mu.Lock()
 	previous, hadPrevious := m.detection, m.detected
 	m.detection, m.detected = detection, detected

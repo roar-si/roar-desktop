@@ -169,6 +169,9 @@ jobs:
 
       - name: Run the privileged data-plane suite
         shell: bash
+        # Bounded on its own so a hang still leaves time to upload the daemon
+        # log and the results, which a cancelled job never does.
+        timeout-minutes: 15
         env:
           ROAR_E2E_ALLOW_PRIVILEGED: '1'
         run: |

@@ -227,3 +227,28 @@ func TestBypassInterfacePrefersIPv4AndTheLowestMetric(t *testing.T) {
 		t.Fatal("a table with no defaults produced a bypass")
 	}
 }
+
+func TestDetectVPNNeverMistakesTheDaemonsOwnDepartingTunnel(t *testing.T) {
+	// The daemon's tunnel just closed: interception is off (no live tunnel
+	// name), but the operating system still lists the /1 splits through it.
+	// That is the daemon's own tunnel, not a full-tunnel VPN, and it must not
+	// veto the next start.
+	table := tableWith("", entry("0.0.0.0/0", "en0", 100))
+	table.Existing = append(table.Existing,
+		entry("0.0.0.0/1", "utun4", 1),
+		entry("128.0.0.0/1", "utun4", 1),
+	)
+	if _, detected := DetectVPNExcluding(table, "", func(name string) bool { return name == "utun4" }); detected {
+		t.Fatal("the daemon's own departing tunnel was classified as a VPN")
+	}
+	// Without the exclusion the same table is the classic signature — which
+	// is why the exclusion has to be bounded to tunnels the daemon opened.
+	if detection, detected := DetectVPN(table, ""); !detected || detection.Kind != VPNFullTunnel {
+		t.Fatalf("a foreign utun carrying the splits must still be detected, got %+v %v", detection, detected)
+	}
+	// A real VPN beside the departing tunnel is still found.
+	table.Existing = append(table.Existing, entry("0.0.0.0/1", "utun7", 1))
+	if detection, detected := DetectVPNExcluding(table, "", func(name string) bool { return name == "utun4" }); !detected || detection.Interface != "utun7" {
+		t.Fatalf("a VPN beside the departing tunnel was missed: %+v %v", detection, detected)
+	}
+}

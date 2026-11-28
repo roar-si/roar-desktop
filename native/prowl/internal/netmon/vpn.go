@@ -109,6 +109,15 @@ func vpnLike(name string) bool {
 // routes through it, and the daemon's private-table routes, are never
 // considered. The result is deterministic: ties are broken by interface name.
 func DetectVPN(table routes.Table, tunnel string) (Detection, bool) {
+	return DetectVPNExcluding(table, tunnel, nil)
+}
+
+// DetectVPNExcluding is DetectVPN with one more exclusion: own reports
+// interfaces the daemon itself opened. A tunnel that was just closed can still
+// carry its routes for a moment while the operating system withdraws them —
+// macOS does — and the daemon must never read its own departing tunnel as a
+// full-tunnel VPN and refuse its next start because of it.
+func DetectVPNExcluding(table routes.Table, tunnel string, own func(string) bool) (Detection, bool) {
 	claimed := map[string][]netip.Prefix{}
 	collect := func(entries []routes.Entry) {
 		for _, entry := range entries {
@@ -116,6 +125,9 @@ func DetectVPN(table routes.Table, tunnel string) (Detection, bool) {
 				continue
 			}
 			if entry.Interface == "" || entry.Interface == tunnel {
+				continue
+			}
+			if own != nil && own(entry.Interface) {
 				continue
 			}
 			// Link-local, loopback and multicast prefixes through a virtual
