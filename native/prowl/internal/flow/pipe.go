@@ -21,6 +21,9 @@ type Outcome struct {
 	// timeout is reported as ErrIdleTimeout; a teardown from outside as
 	// ErrClosed.
 	Err error
+	// Datagrams counts a datagram relay's datagrams in each direction and
+	// the ones its bounded queues dropped; zero for a stream relay.
+	DatagramsSent, DatagramsReceived, DatagramsDropped int64
 }
 
 // halfCloser is the half-close a relay applies: an EOF in one direction is

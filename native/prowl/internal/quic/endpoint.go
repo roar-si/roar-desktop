@@ -198,6 +198,20 @@ func (e *Endpoint) connContext(ctx context.Context, conn *quicgo.Conn) context.C
 	})
 	e.conns.Add(1)
 	go func() {
+		// A client that refuses the leaf ends the connection before its
+		// handshake completes; that is a pinning refusal, reported and
+		// remembered so the client's next connection is relayed blind.
+		select {
+		case <-conn.HandshakeComplete():
+		case <-conn.Context().Done():
+			cause := context.Cause(conn.Context())
+			host := conn.ConnectionState().TLS.ServerName
+			if e.mux.config.OnRejected != nil {
+				e.mux.config.OnRejected(hello, host, cause)
+			}
+		}
+	}()
+	go func() {
 		// Migration is observed while the connection lives; quic-go switches
 		// the remote address only after validating the new path.
 		ticker := time.NewTicker(250 * time.Millisecond)

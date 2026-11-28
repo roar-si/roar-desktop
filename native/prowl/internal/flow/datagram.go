@@ -33,10 +33,27 @@ import (
 // datagram — and the first failure, or ErrIdleTimeout when the tuple went
 // quiet and was reclaimed by its idle timeout.
 func (m *Manager) RelayDatagrams(ctx context.Context, client, upstream net.Conn, idle time.Duration) Outcome {
+	return m.RelayDatagramsWith(ctx, client, upstream, idle, DatagramOptions{})
+}
+
+// DatagramOptions extend a datagram relay.
+type DatagramOptions struct {
+	// Prefix holds client datagrams already read — by a protocol sniffer —
+	// which are sent upstream first, in order.
+	Prefix [][]byte
+	// Observe sees every datagram as it is read, before it is queued:
+	// fromClient reports its direction. It must not retain or modify the
+	// slice, and must be quick: it runs on the reader.
+	Observe func(fromClient bool, datagram []byte)
+}
+
+// RelayDatagramsWith is RelayDatagrams with a prefix and an observer.
+func (m *Manager) RelayDatagramsWith(ctx context.Context, client, upstream net.Conn, idle time.Duration, options DatagramOptions) Outcome {
 	toUpstream := m.newQueue()
 	toClient := m.newQueue()
 
 	var sent, received atomic.Int64
+	var sentCount, receivedCount, dropped atomic.Int64
 
 	var (
 		stopOnce sync.Once
@@ -66,7 +83,7 @@ func (m *Manager) RelayDatagrams(ctx context.Context, client, upstream net.Conn,
 	}
 
 	// reader moves one direction into its queue.
-	reader := func(queue *Queue, src net.Conn, total *atomic.Int64) {
+	reader := func(queue *Queue, src net.Conn, total, count *atomic.Int64, fromClient bool) {
 		defer func() {
 			stop()
 			queue.Close()
@@ -80,10 +97,15 @@ func (m *Manager) RelayDatagrams(ctx context.Context, client, upstream net.Conn,
 			buf := pool.Get().([]byte)
 			n, err := src.Read(buf)
 			if n > 0 {
+				if options.Observe != nil {
+					options.Observe(fromClient, buf[:n])
+				}
 				if queue.Push(buf[:n]) {
 					total.Add(int64(n))
+					count.Add(1)
 				} else {
 					// Dropped: the buffer is nobody's business but the pool's.
+					dropped.Add(1)
 					pool.Put(buf)
 				}
 			} else {
@@ -143,11 +165,27 @@ func (m *Manager) RelayDatagrams(ctx context.Context, client, upstream net.Conn,
 		}()
 	}
 
+	// The sniffed datagrams go first, through the same queue and counters.
+	for _, datagram := range options.Prefix {
+		if options.Observe != nil {
+			options.Observe(true, datagram)
+		}
+		buf := pool.Get().([]byte)
+		n := copy(buf, datagram)
+		if toUpstream.Push(buf[:n]) {
+			sent.Add(int64(n))
+			sentCount.Add(1)
+		} else {
+			dropped.Add(1)
+			pool.Put(buf)
+		}
+	}
+
 	wg.Add(4)
 	go func() { defer wg.Done(); writer(toUpstream, upstream) }()
 	go func() { defer wg.Done(); writer(toClient, client) }()
-	go func() { defer wg.Done(); reader(toUpstream, client, &sent) }()
-	go func() { defer wg.Done(); reader(toClient, upstream, &received) }()
+	go func() { defer wg.Done(); reader(toUpstream, client, &sent, &sentCount, true) }()
+	go func() { defer wg.Done(); reader(toClient, upstream, &received, &receivedCount, false) }()
 
 	// Every goroutine exits because stop ran — a reader times out or fails,
 	// or a writer fails, and stop closes both sockets and both queues — so
@@ -156,9 +194,12 @@ func (m *Manager) RelayDatagrams(ctx context.Context, client, upstream net.Conn,
 	close(finished)
 
 	out := Outcome{
-		Sent:     sent.Load(),
-		Received: received.Load(),
-		Err:      firstErr,
+		Sent:              sent.Load(),
+		Received:          received.Load(),
+		Err:               firstErr,
+		DatagramsSent:     sentCount.Load(),
+		DatagramsReceived: receivedCount.Load(),
+		DatagramsDropped:  dropped.Load(),
 	}
 	if ctx != nil && ctx.Err() != nil {
 		out.Err = ErrClosed

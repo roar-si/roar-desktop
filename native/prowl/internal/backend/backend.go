@@ -59,12 +59,14 @@ import (
 	"time"
 
 	"roar.app/prowl/internal/certs"
+	"roar.app/prowl/internal/dns"
 	"roar.app/prowl/internal/engine"
 	"roar.app/prowl/internal/flow"
 	"roar.app/prowl/internal/httpstack"
 	"roar.app/prowl/internal/ipc"
 	"roar.app/prowl/internal/netmon"
 	"roar.app/prowl/internal/netstack"
+	"roar.app/prowl/internal/quic"
 	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/rules"
 	"roar.app/prowl/internal/tun"
@@ -169,6 +171,9 @@ type Backend struct {
 
 	degraded bool
 
+	// trust is the set of client processes whose QUIC may be terminated.
+	trust quicTrust
+
 	// tunnels names the tunnels this backend opened: zero time while open,
 	// the close time after. The network monitor never classifies one of them
 	// as a VPN while it is open or within ownTunnelGrace of closing.
@@ -243,6 +248,15 @@ type liveState struct {
 	// listener when proxy mode was asked for.
 	http  *httpstack.Stack
 	proxy *httpstack.ProxyListener
+	// params are the start's choices: decryption, QUIC and DNS
+	// interception, the upstream HTTP/3 mode.
+	params ipc.StartParams
+	// quic terminates trusted clients' QUIC, dns serves intercepted DNS, and
+	// router correlates QUIC connection IDs across tuples; quic and dns are
+	// nil when their interception is off.
+	quic   *quic.Mux
+	dns    *dns.Server
+	router *quic.Router
 }
 
 // ErrNoBypass reports that the machine no longer has a default route to bind
@@ -362,8 +376,11 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 		routeSet:      routeReport(plan),
 		captureLan:    params.CaptureLan,
 		active:        true,
+		params:        params,
+		router:        quic.NewRouter(),
 	}
 	state.http = b.newStack(params)
+	state.quic, state.dns = b.newUDPServices(params, state.http, state.router)
 
 	// Process attribution runs for exactly as long as interception does: the
 	// snapshots are warm from the first flow, and a stopped daemon reads no
@@ -395,6 +412,9 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 			state.processesCancel()
 		}
 		state.http.Close()
+		if state.quic != nil {
+			state.quic.Close()
+		}
 		flows.Close()
 		if restoreErr := manager.Restore(ctx); restoreErr != nil {
 			b.logger.Error("backend: restoring the routes after a failed start", "error", restoreErr)
@@ -456,7 +476,7 @@ func (b *Backend) stopLocked(ctx context.Context) error {
 	b.live = liveState{}
 	b.mu.Unlock()
 
-	if state.stack == nil && state.flows == nil && state.routeManager == nil && state.http == nil && state.proxy == nil {
+	if state.stack == nil && state.flows == nil && state.routeManager == nil && state.http == nil && state.proxy == nil && state.quic == nil {
 		return nil
 	}
 	defer b.recordTunnel(state.interfaceName, true)
@@ -476,6 +496,9 @@ func (b *Backend) stopLocked(ctx context.Context) error {
 	}
 	if b.config.HTTP.Breakpoints != nil {
 		_, _ = b.config.HTTP.Breakpoints.Clear(ctx)
+	}
+	if state.quic != nil {
+		state.quic.Close()
 	}
 	if state.http != nil {
 		state.http.Close()
@@ -609,6 +632,10 @@ func (b *Backend) reinstall(ctx context.Context, state liveState) error {
 	live.routeSet = routeReport(plan)
 	b.live = live
 	b.mu.Unlock()
+	// A new path invalidates what the old one learned about HTTP/3.
+	if live.http != nil {
+		live.http.FlushDiscovery()
+	}
 	b.logger.Info("backend: interception reinstalled",
 		"bypass", bypass, "routes", len(live.routeSet))
 	return nil
@@ -675,6 +702,9 @@ type flowRecord struct {
 	sent         int64
 	received     int64
 	upstreamPort *int
+	// rules and trace name the connection rule that decided the flow.
+	rules []string
+	trace []ipc.RuleTraceEntry
 }
 
 // handleTCP runs one intercepted connection attempt: dial upstream first,
@@ -767,6 +797,14 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 		b.logger.Info("backend: the peek failed", "flow", handle.ID, "error", err)
 		return
 	}
+	// DNS over TCP goes to the DNS subsystem, which reports each query.
+	if dnsServer := b.liveDNS(); dnsServer != nil && request.Destination.Port() == 53 && len(first.Upstream) == 0 && len(first.Client) > 2 {
+		if dns.DescribeMessage(first.Client[2:]) != nil || len(first.Client) < 14 {
+			_ = upstream.Close()
+			dnsServer.ServeTCP(handle.Context(), request.Source, request.Destination, client, first.Client)
+			return
+		}
+	}
 	// A client that spoke first, in TLS or HTTP, goes to the protocol stack
 	// with its upstream already connected. The stack declines what it does
 	// not terminate, and the relay below carries it blind.
@@ -783,6 +821,7 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 			return
 		}
 		outcome = served
+		record.rules, record.trace = served.Rules, served.Trace
 	}
 	begin(outcome)
 	if len(first.Upstream) > 0 {
@@ -806,52 +845,6 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 
 	relayed := flow.Relay(handle.Context(), client, upstream, config.IdleTimeout)
 	record.end(relayed, upstreamLocalPort(upstream))
-}
-
-// handleUDP runs one datagram session: an upstream socket per 5-tuple, both
-// directions through bounded queues, an idle timeout to reclaim the tuple.
-func (b *Backend) handleUDP(session *netstack.UDPSession) {
-	b.mu.RLock()
-	flows, dialer, config := b.live.flows, b.live.dialer, b.config.Flow
-	b.mu.RUnlock()
-	if flows == nil || dialer == nil {
-		// A session the stack delivered while Stop was tearing the data plane
-		// down: there is nothing to relay it with.
-		session.Conn.Close()
-		return
-	}
-
-	handle, err := flows.Start(flow.Key{
-		Protocol: ipc.ProtoUDP,
-		Client:   session.Source,
-		Server:   session.Destination,
-	})
-	if err != nil {
-		// The table is bound or closing. The session is closed, and the
-		// refusal is counted by the manager.
-		session.Conn.Close()
-		return
-	}
-	record := &flowRecord{}
-	b.emitStart(handle, ipc.ProtoUDP, ipc.TransportUDP, session.Destination)
-	defer func() {
-		flows.Finish(handle)
-		b.emitFinish(handle, record)
-	}()
-	b.attribute(handle, ipc.ProtoUDP, session.Source)
-
-	upstream, err := dialer.DialDatagram(handle.Context(), session.Destination)
-	if err != nil {
-		record.err = err
-		b.logger.Info("backend: the upstream datagram socket failed",
-			"flow", handle.ID, "destination", session.Destination, "error", err)
-		return
-	}
-	handle.Track(upstream)
-	handle.Track(session.Conn)
-
-	outcome := flows.RelayDatagrams(handle.Context(), session.Conn, upstream, config.UDPIdleTimeout)
-	record.end(outcome, upstreamLocalPort(upstream))
 }
 
 // end records the relay's result, on top of whatever earlier steps already
@@ -885,6 +878,14 @@ func (b *Backend) emitStartFor(handle *flow.Handle, protocol, transport string, 
 	if outcome.Host != "" {
 		host = outcome.Host
 	}
+	inspection := ipc.InspectionPassthrough
+	if outcome.Inspection != "" {
+		inspection = outcome.Inspection
+	}
+	// DNS over TLS (port 853) is relayed blind; it is still DNS.
+	if protocol == ipc.ProtoTCP && destination.Port() == 853 && outcome.Scheme == "https" {
+		protocol = ipc.ProtoDNS
+	}
 	b.emitter.Emit(ipc.Event{
 		Type: ipc.EventFlowStarted,
 		Flow: &ipc.FlowStart{
@@ -904,7 +905,7 @@ func (b *Backend) emitStartFor(handle *flow.Handle, protocol, transport string, 
 				Port:    int(destination.Port()),
 			},
 			StartedAt:  handle.StartedAt().UnixMilli(),
-			Inspection: ipc.InspectionPassthrough,
+			Inspection: inspection,
 		},
 	})
 }
@@ -920,8 +921,8 @@ func (b *Backend) emitFinish(handle *flow.Handle, record *flowRecord) {
 		EndedAt:       time.Now().UnixMilli(),
 		RequestBytes:  record.sent,
 		ResponseBytes: record.received,
-		Rules:         []string{},
-		RuleTrace:     []ipc.RuleTraceEntry{},
+		Rules:         nonNil(record.rules),
+		RuleTrace:     nonNilTrace(record.trace),
 	}
 	if record.upstreamPort != nil {
 		finish.UpstreamLocalPort = record.upstreamPort
@@ -973,17 +974,29 @@ func (b *Backend) newStack(params ipc.StartParams) *httpstack.Stack {
 		}
 		return dialer.Dial(ctx, destination)
 	}
+	dialDatagram := func(ctx context.Context, destination netip.AddrPort) (net.Conn, error) {
+		b.mu.RLock()
+		dialer := b.live.dialer
+		b.mu.RUnlock()
+		if dialer == nil {
+			var direct net.Dialer
+			direct.Timeout = 10 * time.Second
+			return direct.DialContext(ctx, "udp", destination.String())
+		}
+		return dialer.DialDatagram(ctx, destination)
+	}
 	return httpstack.New(httpstack.Config{
-		Logger:      b.logger,
-		Emitter:     b.emitter,
-		Rules:       config.Rules,
-		Certs:       config.Certs,
-		Breakpoints: config.Breakpoints,
-		Bodies:      config.Bodies,
-		Dial:        dial,
-		Attribute:   b.attributeExchange,
-		RootCAs:     config.RootCAs,
-	}, httpstack.Settings{BodyLimit: params.BodyLimit, Decrypt: params.Decrypt && config.Certs != nil})
+		Logger:       b.logger,
+		Emitter:      b.emitter,
+		Rules:        config.Rules,
+		Certs:        config.Certs,
+		Breakpoints:  config.Breakpoints,
+		Bodies:       config.Bodies,
+		Dial:         dial,
+		DialDatagram: dialDatagram,
+		Attribute:    b.attributeExchange,
+		RootCAs:      config.RootCAs,
+	}, httpstack.Settings{BodyLimit: params.BodyLimit, Decrypt: params.Decrypt && config.Certs != nil, UpstreamHTTP3: params.UpstreamHTTP3})
 }
 
 // startProxyOnly runs the explicit proxy listener without the tunnel: proxy
@@ -1138,4 +1151,85 @@ func upstreamLocalPort(conn net.Conn) *int {
 	default:
 		return nil
 	}
+}
+
+// newUDPServices builds the run's QUIC and DNS layers, each only when its
+// interception is on. QUIC termination also needs a certificate source; the
+// router exists either way, since blind QUIC is correlated through it too.
+func (b *Backend) newUDPServices(params ipc.StartParams, stack *httpstack.Stack, router *quic.Router) (*quic.Mux, *dns.Server) {
+	if len(params.QUICTrust) > 0 {
+		b.SetQUICTrust(params.QUICTrust)
+	}
+	var mux *quic.Mux
+	if params.QUIC && b.config.HTTP.Certs != nil {
+		mux = quic.NewMux(quic.Config{
+			Logger: b.logger,
+			Stack:  stack,
+			Certs:  b.config.HTTP.Certs,
+			Router: router,
+			OnRejected: func(hello *quic.Hello, host string, cause error) {
+				if hello == nil {
+					return
+				}
+				b.trust.noteRejected(hello.OwnerPID, host)
+				stack.Diagnostic(ipc.LevelWarning, "pinning", host, fmt.Sprintf("A QUIC client did not accept Roar's certificate for %s (%v). Its next connections to the host are relayed with their metadata only; Roar does not bypass the pin.", host, cause))
+			},
+		})
+	}
+	var server *dns.Server
+	if params.DNS {
+		dial := func(ctx context.Context, destination netip.AddrPort) (net.Conn, error) {
+			b.mu.RLock()
+			dialer := b.live.dialer
+			b.mu.RUnlock()
+			if dialer == nil {
+				return nil, errors.New("backend: the data plane is not running")
+			}
+			return dialer.Dial(ctx, destination)
+		}
+		dialDatagram := func(ctx context.Context, destination netip.AddrPort) (net.Conn, error) {
+			b.mu.RLock()
+			dialer := b.live.dialer
+			b.mu.RUnlock()
+			if dialer == nil {
+				return nil, errors.New("backend: the data plane is not running")
+			}
+			return dialer.DialDatagram(ctx, destination)
+		}
+		server = dns.New(dns.Config{
+			Logger:       b.logger,
+			Emitter:      b.emitter,
+			Rules:        b.config.HTTP.Rules,
+			Dial:         dial,
+			DialDatagram: dialDatagram,
+			Discovery:    stack.NoteHTTPSRecord,
+			Attribute: func(id string, client netip.AddrPort) {
+				b.attributeDatagram(id, client)
+			},
+		})
+	}
+	return mux, server
+}
+
+// liveDNS is the running DNS subsystem, or nil.
+func (b *Backend) liveDNS() *dns.Server {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.live.dns
+}
+
+// attributeDatagram names the process behind a DNS query's flow.
+func (b *Backend) attributeDatagram(id string, client netip.AddrPort) {
+	if b.config.Processes == nil || b.emitter == nil {
+		return
+	}
+	go func() {
+		ctx := context.Background()
+		info := b.config.Processes.Lookup(ctx, ipc.ProtoUDP, client)
+		if info.Status != ipc.StatusResolved {
+			time.Sleep(attributionRetryDelay)
+			info = b.config.Processes.Lookup(ctx, ipc.ProtoUDP, client)
+		}
+		b.emitUpdate(id, info)
+	}()
 }

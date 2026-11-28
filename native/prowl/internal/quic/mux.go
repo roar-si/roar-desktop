@@ -24,6 +24,10 @@ type Config struct {
 	Router *Router
 	// IdleTimeout bounds a silent tuple and a silent connection.
 	IdleTimeout time.Duration
+	// OnRejected is told when a client the data plane chose to terminate
+	// refused Roar's leaf during the handshake: its next connections to the
+	// host must be relayed blind rather than fail again.
+	OnRejected func(hello *Hello, host string, cause error)
 }
 
 // DefaultIdleTimeout is QUIC's usual idle bound (RFC 9000 §10.1 leaves it to
@@ -165,6 +169,9 @@ type BlindConn struct {
 	OnMigrate func(client netip.AddrPort, info *ipc.QUICInfo)
 	OnEnd     func(totals BlindTotals)
 
+	destination netip.AddrPort
+	client      netip.Addr
+
 	mu         sync.Mutex
 	ids        [][]byte
 	tuples     int
@@ -181,10 +188,26 @@ type BlindTotals struct {
 	Err                              error
 }
 
-// NewBlindConn tracks a blind connection whose first tuple is client.
-func NewBlindConn(router *Router, hello *Hello, client netip.AddrPort) *BlindConn {
-	b := &BlindConn{router: router, hello: hello, clients: map[netip.AddrPort]bool{unmap(client): true}, tuples: 1}
+// NewBlindConn tracks a blind connection whose first tuple is client,
+// toward destination.
+func NewBlindConn(router *Router, hello *Hello, client, destination netip.AddrPort) *BlindConn {
+	b := &BlindConn{router: router, hello: hello, clients: map[netip.AddrPort]bool{unmap(client): true}, tuples: 1, destination: destination, client: unmap(client).Addr()}
+	router.trackBlind(b, b.client, destination, true)
 	return b
+}
+
+// plausibleShortHeader reports a short-header datagram from a new tuple of
+// the same client address that fits this connection: its destination ID is
+// as long as the server's chosen IDs, and it is not from a tuple already
+// known.
+func (b *BlindConn) plausibleShortHeader(datagram []byte, client netip.AddrPort) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.clients[unmap(client)] || len(b.ids) == 0 {
+		return false
+	}
+	length := len(b.ids[0])
+	return len(datagram) >= 1+length+16 // the ID, a packet number and an AEAD tag at least
 }
 
 // Info is the connection's QUIC facts as a metadata-only flow reports them.
@@ -308,6 +331,7 @@ func (b *BlindConn) Leave(totals BlindTotals) {
 	for _, id := range ids {
 		b.router.Unregister(id)
 	}
+	b.router.trackBlind(b, b.client, b.destination, false)
 	if b.OnEnd != nil {
 		b.OnEnd(final)
 	}

@@ -2,6 +2,7 @@ package quic
 
 import (
 	"crypto/rand"
+	"net/netip"
 	"sync"
 
 	quicgo "github.com/quic-go/quic-go"
@@ -23,6 +24,14 @@ type Router struct {
 	mu      sync.Mutex
 	routes  map[string]*Route
 	lengths map[int]int
+	// blind indexes live blind connections by client address and server,
+	// for the migrations connection IDs cannot reveal (Correlate).
+	blind map[blindKey]map[*BlindConn]struct{}
+}
+
+type blindKey struct {
+	client      netip.Addr
+	destination netip.AddrPort
 }
 
 // Route is where a connection ID leads.
@@ -39,7 +48,7 @@ const maxRoutes = 1 << 17
 
 // NewRouter builds an empty router.
 func NewRouter() *Router {
-	return &Router{routes: map[string]*Route{}, lengths: map[int]int{}}
+	return &Router{routes: map[string]*Route{}, lengths: map[int]int{}, blind: map[blindKey]map[*BlindConn]struct{}{}}
 }
 
 // Register records that id leads to route.
@@ -97,6 +106,52 @@ func (r *Router) Lookup(datagram []byte) *Route {
 		}
 	}
 	return nil
+}
+
+// trackBlind indexes a live blind connection.
+func (r *Router) trackBlind(b *BlindConn, client netip.Addr, destination netip.AddrPort, live bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := blindKey{client: client.Unmap(), destination: destination}
+	if live {
+		if r.blind[key] == nil {
+			r.blind[key] = map[*BlindConn]struct{}{}
+		}
+		r.blind[key][b] = struct{}{}
+		return
+	}
+	delete(r.blind[key], b)
+	if len(r.blind[key]) == 0 {
+		delete(r.blind, key)
+	}
+}
+
+// Correlate finds the blind connection a new tuple most plausibly continues
+// when its connection ID is unknown. A migrating client switches to a
+// connection ID the server issued inside the encrypted connection, which no
+// observer can see — by design. What remains observable is the time window:
+// a short-header packet from the same client address to the same server,
+// carrying a destination ID of the server's chosen length, while exactly one
+// blind connection to that server is live. Ambiguity (two candidates) is
+// never guessed: the tuple is then its own flow.
+func (r *Router) Correlate(client netip.AddrPort, destination netip.AddrPort, datagram []byte) *BlindConn {
+	if len(datagram) == 0 || datagram[0]&0x80 != 0 || datagram[0]&0x40 == 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	candidates := r.blind[blindKey{client: client.Addr().Unmap(), destination: destination}]
+	var found *BlindConn
+	for b := range candidates {
+		if !b.plausibleShortHeader(datagram, client) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = b
+	}
+	return found
 }
 
 // Len reports how many IDs are registered.

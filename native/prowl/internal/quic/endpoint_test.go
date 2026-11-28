@@ -781,7 +781,7 @@ func TestHTTP3WebSocketOverExtendedConnect(t *testing.T) {
 
 func TestRouterTracesShortHeadersToTheirConnection(t *testing.T) {
 	router := NewRouter()
-	blind := NewBlindConn(router, &Hello{Version: Version1, DCID: []byte{9, 9, 9, 9, 9, 9, 9, 9}}, netip.MustParseAddrPort("10.0.0.2:5000"))
+	blind := NewBlindConn(router, &Hello{Version: Version1, DCID: []byte{9, 9, 9, 9, 9, 9, 9, 9}}, netip.MustParseAddrPort("10.0.0.2:5000"), netip.MustParseAddrPort("203.0.113.1:443"))
 	// A server Initial choosing the 8-byte ID 0xa1..a8.
 	serverInitial := []byte{0xc0, 0, 0, 0, 1, 4, 1, 2, 3, 4, 8, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0, 1, 0}
 	blind.ObserveServer(serverInitial)
@@ -813,5 +813,34 @@ func TestRouterTracesShortHeadersToTheirConnection(t *testing.T) {
 	}
 	if router.Lookup(short) != nil {
 		t.Fatal("the ended connection's IDs are still routed")
+	}
+}
+
+func TestCorrelationNeverGuessesBetweenTwoConnections(t *testing.T) {
+	router := NewRouter()
+	server := netip.MustParseAddrPort("203.0.113.1:443")
+	serverInitial := func(id byte) []byte {
+		return []byte{0xc0, 0, 0, 0, 1, 4, 1, 2, 3, 4, 8, id, id, id, id, id, id, id, id, 0, 1, 0}
+	}
+	first := NewBlindConn(router, &Hello{Version: Version1}, netip.MustParseAddrPort("10.0.0.2:5000"), server)
+	first.ObserveServer(serverInitial(0xa1))
+	short := append([]byte{0x40}, make([]byte, 40)...)
+	if router.Correlate(netip.MustParseAddrPort("10.0.0.2:6000"), server, short) != first {
+		t.Fatal("the only live connection was not correlated")
+	}
+	if router.Correlate(netip.MustParseAddrPort("10.0.0.3:6000"), server, short) != nil {
+		t.Fatal("another client address was correlated")
+	}
+	if router.Correlate(netip.MustParseAddrPort("10.0.0.2:6000"), netip.MustParseAddrPort("203.0.113.2:443"), short) != nil {
+		t.Fatal("another server was correlated")
+	}
+	second := NewBlindConn(router, &Hello{Version: Version1}, netip.MustParseAddrPort("10.0.0.2:5001"), server)
+	second.ObserveServer(serverInitial(0xb1))
+	if router.Correlate(netip.MustParseAddrPort("10.0.0.2:6000"), server, short) != nil {
+		t.Fatal("an ambiguous tuple was guessed")
+	}
+	second.Leave(BlindTotals{})
+	if router.Correlate(netip.MustParseAddrPort("10.0.0.2:6000"), server, short) != first {
+		t.Fatal("the ended connection still made the tuple ambiguous")
 	}
 }

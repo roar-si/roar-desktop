@@ -22,6 +22,9 @@ type Hello struct {
 	ECH bool
 	// ZeroRTT reports a 0-RTT packet coalesced with or following the Initial.
 	ZeroRTT bool
+	// OwnerPID is the client process, when the data plane attributed it; a
+	// refused leaf is remembered against it.
+	OwnerPID int
 }
 
 // Sniffer reads a client's first datagrams until its ClientHello is complete.
