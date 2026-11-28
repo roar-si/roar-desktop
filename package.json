@@ -20,6 +20,7 @@
     "test:workbench": "electron-vite build && node tests/e2e/workbench.mjs",
     "test:browser": "electron-vite build && node tests/e2e/browser.mjs",
     "test:network": "electron-vite build && node tests/e2e/network.mjs",
+    "test:http3": "electron-vite build && node tests/e2e/http3.mjs",
     "test:integration": "vitest run --config vitest.integration.config.mts",
     "test:control-channel": "vitest run --config vitest.integration.config.mts tests/integration/control-channel.test.ts",
     "test:security": "vitest run --config vitest.integration.config.mts tests/integration/security.test.ts tests/integration/network-send-security.test.ts",

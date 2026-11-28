@@ -13,6 +13,7 @@ import { CodebaseService, embeddingBundleRoot } from './codebase/service'
 import { openExternalSafely, registerIpc } from './ipc'
 import { log } from './logger'
 import { runNetworkProxySelfCheck } from './network/selfcheck'
+import { http3Origin, prepareHttp3SelfCheck, runHttp3SelfCheck } from './network/http3check'
 import { NetworkService } from './network/service'
 import { leafSpkiSync, SPKI_SWITCH } from './network/quicPin'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
@@ -32,6 +33,8 @@ const isDev = !app.isPackaged && process.env['ELECTRON_RENDERER_URL'] !== undefi
 const NETWORK_SELFCHECK = process.env['ROAR_NETWORK_SELFCHECK'] === '1'
 /** Test-only entry point: exercise Roar's proxy through real Chromium traffic. */
 const NETWORK_PROXY_SELFCHECK = process.env['ROAR_NETWORK_PROXY_SELFCHECK'] === '1'
+/** Test-only entry point: HTTP/3, QUIC and DNS end to end through the privileged daemon (`prepare`, then `check`). */
+const NETWORK_HTTP3_SELFCHECK = process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] === 'prepare' || process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] === 'check' ? process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] : null
 
 // Lets the data directory be relocated (portable installs, isolated test runs).
 const customDataDir = process.env['ROAR_USER_DATA']
@@ -41,6 +44,9 @@ if (customDataDir) app.setPath('userData', customDataDir)
 // on the command line, which must happen before the app is ready (quicPin.ts).
 const embeddedQuicPin = leafSpkiSync(app.getPath('userData'))
 if (embeddedQuicPin) app.commandLine.appendSwitch(SPKI_SWITCH, embeddedQuicPin)
+// The HTTP/3 self-check sends its first request over QUIC rather than waiting
+// for Alt-Svc discovery, with the switch Chromium's own QUIC tests use.
+if (NETWORK_HTTP3_SELFCHECK === 'check') app.commandLine.appendSwitch('origin-to-force-quic-on', `${http3Origin()}:443`)
 
 protocol.registerSchemesAsPrivileged([
   { scheme: PREVIEW_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: false } }
@@ -262,6 +268,18 @@ async function bootstrap(): Promise<void> {
     // Chromium session routed through it. The service owns its temporary data.
     const report = await runNetworkProxySelfCheck(log)
     const line = `ROAR-NETWORK-PROXY-REPORT ${JSON.stringify(report)}\n`
+    await new Promise<void>((resolve) => process.stdout.write(line, () => resolve()))
+    await log.flush()
+    app.exit(report.ok ? 0 : 1)
+    return
+  }
+
+  if (NETWORK_HTTP3_SELFCHECK) {
+    // `npm run test:http3`: the real daemon, real Chrome and Roar's own browser
+    // over HTTP/3. The prepare run creates the leaf key the check run's pin needs.
+    const report = NETWORK_HTTP3_SELFCHECK === 'prepare' ? await prepareHttp3SelfCheck(log) : await runHttp3SelfCheck(log)
+    const line = `ROAR-NETWORK-HTTP3-REPORT ${JSON.stringify(report)}
+`
     await new Promise<void>((resolve) => process.stdout.write(line, () => resolve()))
     await log.flush()
     app.exit(report.ok ? 0 : 1)

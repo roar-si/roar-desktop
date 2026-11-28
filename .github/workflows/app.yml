@@ -194,6 +194,23 @@ jobs:
             if (r.numPassedTests === 0 || r.numFailedTests !== 0 || r.numPendingTests !== 0) process.exit(1);
           ' "$RUNNER_TEMP/dataplane/results.json"
 
+      # HTTP/3, QUIC and DNS end to end (tests/e2e/http3.mjs): the built app
+      # drives the real daemon, the Chrome its browser manager starts, its own
+      # browser and an unmanaged Chrome to a public HTTP/3 origin. Electron
+      # needs a display on Linux even with no window, so it runs under Xvfb.
+      - name: Build the app for the HTTP/3 check
+        run: npx electron-vite build
+
+      - name: Run the HTTP/3 end-to-end check
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          case "$RUNNER_OS" in
+            Windows) ROAR_E2E_SAVE_DIR="$RUNNER_TEMP/dataplane" node tests/e2e/http3.mjs ;;
+            Linux) sudo env "PATH=$PATH" "HOME=$HOME" "CHROME_PATH=$CHROME_PATH" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" xvfb-run -a node tests/e2e/http3.mjs ;;
+            macOS) sudo env "PATH=$PATH" "HOME=$HOME" "CHROME_PATH=$CHROME_PATH" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" node tests/e2e/http3.mjs ;;
+          esac
+
       - name: Assert the run left no tunnel route behind
         if: always()
         shell: bash
