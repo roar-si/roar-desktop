@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { MAX_RESULT_CHARS } from './output'
-import { secretPathReason } from './policy'
+import { secretFileReason, secretPathReason } from './policy'
 
 /** A failure the model should see as the tool's result. */
 export class ToolError extends Error {
@@ -78,9 +78,9 @@ export function formatSize(bytes: number): string {
 
 /* ───────────── read_file ───────────── */
 
-/** Refuses a credential file before it is opened. */
-function assertNotSecret(path: string): void {
-  const reason = secretPathReason(path)
+/** Refuses a credential file before it is opened, following symbolic links to its real target. */
+async function assertNotSecret(path: string): Promise<void> {
+  const reason = await secretFileReason(path)
   if (reason) {
     throw new ToolError(
       `${path} is not available to the agent: ${reason}. Credential files are protected. If the user wants you to work with a value in it, ask them to describe what it holds, or read a template such as .env.example instead.`
@@ -94,7 +94,7 @@ function assertNotSecret(path: string): void {
  * goes into; the result says where to continue.
  */
 export async function readFileTool(path: string, offset: number | undefined, limit: number | undefined, maxChars = MAX_RESULT_CHARS): Promise<string> {
-  assertNotSecret(path)
+  await assertNotSecret(path)
   let info
   try {
     info = await stat(path)
@@ -187,7 +187,7 @@ export interface FileWriteResult {
 }
 
 export async function writeFileTool(path: string, content: string, backupDir?: string): Promise<FileWriteResult> {
-  assertNotSecret(path)
+  await assertNotSecret(path)
   let existed = false
   try {
     const info = await stat(path)
@@ -266,7 +266,7 @@ export function snippetAround(content: string, index: number, length: number): s
 }
 
 export async function editFileTool(path: string, oldString: string, newString: string, replaceAll: boolean, backupDir?: string): Promise<FileWriteResult> {
-  assertNotSecret(path)
+  await assertNotSecret(path)
   let content: string
   try {
     content = await readFile(path, 'utf8')
@@ -420,7 +420,7 @@ function globMatches(file: string, root: string, pattern: string): boolean {
 }
 
 export async function grepTool(options: GrepOptions, signal: AbortSignal): Promise<string> {
-  assertNotSecret(options.path)
+  await assertNotSecret(options.path)
   let regex: RegExp
   try {
     regex = new RegExp(options.pattern, `${options.caseInsensitive ? 'i' : ''}${options.multiline ? 'gms' : ''}`)

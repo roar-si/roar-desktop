@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, extname } from 'node:path'
 import { isInside, pathKey } from './verify/paths'
@@ -76,6 +77,42 @@ async function realExistingAncestor(path: string): Promise<string> {
       current = parent
     }
   }
+}
+
+/** The synchronous form of `realExistingAncestor`, for callers that cannot await. */
+function realExistingAncestorSync(path: string): string {
+  let current = path
+  for (;;) {
+    try {
+      return realpathSync(current)
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return pathKey(path)
+      current = parent
+    }
+  }
+}
+
+/**
+ * Why the real target of `path` holds credentials, or null. A symbolic link —
+ * including a folder link on the way to the file — is followed before the
+ * credential rules are applied, so a link with an innocent name cannot reach
+ * a file the rules refuse. The deepest existing folder is used for a path that
+ * does not exist yet.
+ */
+export async function secretFileReason(path: string): Promise<string | null> {
+  const literal = secretPathReason(path)
+  if (literal) return literal
+  const resolved = await realExistingAncestor(path)
+  return resolved === path ? null : secretPathReason(resolved)
+}
+
+/** The synchronous form of `secretFileReason`, for callers that cannot await. */
+export function secretFileReasonSync(path: string): string | null {
+  const literal = secretPathReason(path)
+  if (literal) return literal
+  const resolved = realExistingAncestorSync(path)
+  return resolved === path ? null : secretPathReason(resolved)
 }
 
 /**

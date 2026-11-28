@@ -1,7 +1,7 @@
 import { readFile, stat } from 'node:fs/promises'
 import { relative, sep } from 'node:path'
 import { ToolError, walk } from './files'
-import { secretPathReason } from './policy'
+import { secretFileReason, secretPathReason } from './policy'
 
 const MAX_FILES = 20_000
 const MAX_BYTES = 96 * 1024 * 1024
@@ -105,6 +105,10 @@ export async function searchRepoTool(options: RepoSearchOptions, signal: AbortSi
     throw new ToolError(`${options.root} does not exist.`)
   }
   if (!rootInfo.isDirectory()) throw new ToolError(`${options.root} is not a directory.`)
+  // A folder link can lead into a credential folder; the walk itself does not
+  // follow links, so checking the root is enough here.
+  const rootSecret = await secretFileReason(options.root)
+  if (rootSecret) throw new ToolError(`${options.root} is not available to the agent: ${rootSecret}. Credential files are protected in every mode.`)
 
   const pattern = options.glob ? globToRegExp(options.glob) : undefined
   const limit = options.limit ?? DEFAULT_LIMIT

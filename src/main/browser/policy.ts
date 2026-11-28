@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url'
-import { redactCredentialValues, redactSecrets, secretPathReason } from '../agent/policy'
+import { redactCredentialValues, redactSecrets, secretFileReasonSync } from '../agent/policy'
 import { isLoopbackHost } from './cdp'
 
 /**
@@ -42,7 +42,7 @@ export function agentUrl(raw: string): UrlDecision {
     } catch {
       return { ok: false, reason: `${raw} is not a valid file address` }
     }
-    const secret = secretPathReason(path)
+    const secret = secretFileReasonSync(path)
     if (secret) return { ok: false, reason: `${path} is not available to the agent: ${secret}` }
     return { ok: true, url: url.toString() }
   }
@@ -65,7 +65,7 @@ export function secretPage(url: string): string | null {
   try {
     const parsed = new URL(url)
     if (parsed.protocol !== 'file:') return null
-    const reason = secretPathReason(fileURLToPath(parsed))
+    const reason = secretFileReasonSync(fileURLToPath(parsed))
     return reason ? `${fileURLToPath(parsed)} is not available: ${reason}` : null
   } catch {
     return null

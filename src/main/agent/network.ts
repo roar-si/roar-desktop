@@ -24,7 +24,7 @@ import type {
 import type { NetworkService } from '../network/service'
 import { NetworkServiceError } from '../network/service'
 import type { ToolDefinition } from '../providers/types'
-import { redactSecrets, secretPathReason } from './policy'
+import { redactSecrets, secretFileReason } from './policy'
 import { bool, int, object, str, strings } from './toolSchema'
 
 /**
@@ -992,7 +992,7 @@ export class NetworkTools {
       }
       case 'import': {
         if (!args.path) throw new NetworkServiceError('import needs path: the .pcap or .pcapng file to read.')
-        const secret = secretPathReason(args.path)
+        const secret = await secretFileReason(args.path)
         if (secret) throw new NetworkServiceError(`${args.path} is not available to the agent: ${secret}. Credential files are protected in every mode.`)
         const capture = await this.service.importPackets({ path: args.path })
         return {

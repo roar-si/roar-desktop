@@ -18,7 +18,7 @@ import { executeFoldTool, foldDefinitions, foldInputs, type FoldArchive, type Fo
 import { MEMORY_INDEX, MemoryTools, memoryCallReadsOnly, memoryDefinitions, memoryInputs, type MemoryScope, type MemoryToolName } from './memory'
 import { NetworkTools, networkCallReadsOnly, networkDefinitions, networkInputs, type NetworkAccess, type NetworkToolName } from './network'
 import { MAX_RESULT_CHARS, conversationDir, previewOutput, privateDir, saveToolOutput } from './output'
-import { commandRisks, redactSecrets, secretPathReason, workspaceViolation, type AgentScope } from './policy'
+import { commandRisks, redactSecrets, secretFileReason, workspaceViolation, type AgentScope } from './policy'
 import { BackgroundRegistry, runProcess, type BackgroundSnapshot, type ProcessOutcome } from './process'
 import { ReviewJournal, type ToolChange } from './review'
 import { searchRepoTool } from './search'
@@ -900,7 +900,7 @@ export class AgentRuntime {
         // the model defines are held to the run_command rules by the session
         // itself, once it has resolved each command's absolute folder, so the
         // directory that is approved is exactly the directory that runs.
-        this.refuseSecretProbes(args)
+        await this.refuseSecretProbes(args)
         // A call outside the chat loop (no reply to track) still verifies, without the gate.
         let verification = context.verification
         if (!verification) {
@@ -996,7 +996,7 @@ export class AgentRuntime {
    * file tools the whole app data folder.
    */
   private async assertWritable(path: string, context: ToolContext): Promise<void> {
-    const secret = secretPathReason(path)
+    const secret = await secretFileReason(path)
     if (secret) throw new ToolError(`${path} is not available to the agent: ${secret}. Credential files are protected in every mode.`)
     if (context.memory && isInside(path, context.memory.root)) {
       throw new ToolError(
@@ -1055,8 +1055,8 @@ export class AgentRuntime {
     await this.confirmCommand(check.command, shell ?? { id: check.shell ?? 'default' }, check.cwd, context)
   }
 
-  /** Refuses a `file:` probe that would read a credential file. */
-  private refuseSecretProbes(args: z.infer<typeof inputs.verify>): void {
+  /** Refuses a `file:` probe that would read a credential file, including through a symbolic link. */
+  private async refuseSecretProbes(args: z.infer<typeof inputs.verify>): Promise<void> {
     if (args.plan_only) return
     for (const probe of args.probes ?? []) {
       let path: string
@@ -1065,7 +1065,7 @@ export class AgentRuntime {
       } catch {
         continue // An http(s) URL is not a local file.
       }
-      const secret = secretPathReason(path)
+      const secret = await secretFileReason(path)
       if (secret) throw new ToolError(`The probe ${probe.name ?? probe.url} cannot read ${path}: ${secret}. Credential files are protected in every mode.`)
     }
   }
