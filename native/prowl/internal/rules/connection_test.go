@@ -84,7 +84,7 @@ func mustURL(t *testing.T, raw string) *URL {
 
 func TestConnectionRuleChecks(t *testing.T) {
 	cases := map[string]ipc.Rule{
-		"mixed protocols": {ID: "x", Stage: StageRequest, Match: ipc.RuleMatch{Protocols: []string{"tcp", "http/2"}}, Actions: []ipc.RuleAction{{Type: "block"}}},
+		"mixed protocols":  {ID: "x", Stage: StageRequest, Match: ipc.RuleMatch{Protocols: []string{"tcp", "http/2"}}, Actions: []ipc.RuleAction{{Type: "block"}}},
 		"unknown protocol": {ID: "x", Stage: StageRequest, Match: ipc.RuleMatch{Protocols: []string{"gopher"}}, Actions: []ipc.RuleAction{{Type: "block"}}},
 		"response stage":   {ID: "x", Stage: StageResponse, Match: ipc.RuleMatch{Protocols: []string{"udp"}}, Actions: []ipc.RuleAction{{Type: "block"}}},
 		"http action":      {ID: "x", Stage: StageRequest, Match: ipc.RuleMatch{Protocols: []string{"tcp"}}, Actions: []ipc.RuleAction{{Type: "set_header", Name: "a", Value: "b"}}},

@@ -247,7 +247,9 @@ var diagnosticKinds = map[string]string{
 
 // Diagnostic reports a condition on behalf of another layer (the QUIC path),
 // under the same once-a-minute limit.
-func (s *Stack) Diagnostic(level, kind, host, message string) { s.diagnostic(level, kind, host, message) }
+func (s *Stack) Diagnostic(level, kind, host, message string) {
+	s.diagnostic(level, kind, host, message)
+}
 
 type diagnosticLimiter struct {
 	mu   sync.Mutex
