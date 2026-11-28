@@ -101,6 +101,11 @@ export function chromeCandidates(platform = process.platform, env: NodeJS.Proces
 }
 
 export class BrowserManager {
+  /** The daemon terminates QUIC for trusted browsers (see setQuicTermination). */
+  private quicTermination = false
+  /** The running Chrome was launched with QUIC forced. */
+  private chromeForcedQuic = false
+
   private readonly entries = new Map<string, TabEntry>()
   private order: string[] = []
   private active: string | null = null
@@ -288,14 +293,23 @@ export class BrowserManager {
     } catch (error) {
       this.options.log.warn('The certificate pin for the managed Chrome is unavailable', error)
     }
-    const trust = pin ? [`--ignore-certificate-errors-spki-list=${pin}`, '--enable-quic'] : ['--enable-quic']
+    // Chromium accepts a certificate that is not from a public root over QUIC
+    // only for origins forced onto QUIC; the pin alone is honoured for TLS
+    // over TCP. While the daemon terminates QUIC, every QUIC connection this
+    // Chrome makes lands on Roar's HTTP/3 server — which reaches the origin
+    // over HTTP/3, HTTP/2 or HTTP/1.1 — so QUIC is forced for all origins
+    // then, and this Chrome is the client the daemon may terminate. Otherwise
+    // it runs QUIC like any browser and the daemon relays it untouched.
+    const forced = Boolean(pin) && this.quicTermination
+    const trust = [...(pin ? [`--ignore-certificate-errors-spki-list=${pin}`] : []), '--enable-quic', ...(forced ? ['--origin-to-force-quic-on=*'] : [])]
     const child = spawn(program, ['--remote-debugging-port=0', `--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', ...trust, ...extra, 'about:blank'], { stdio: 'ignore', detached: false })
     this.chrome = child
     this.chromeGeneration = this.generation
-    if (pin && child.pid) this.options.onManagedChrome?.({ pid: child.pid, path: program })
+    this.chromeForcedQuic = forced
+    if (forced && child.pid) this.options.onManagedChrome?.({ pid: child.pid, path: program })
     child.once('exit', () => {
       if (this.chrome === child) this.chrome = null
-      if (pin) this.options.onManagedChrome?.(null)
+      if (forced) this.options.onManagedChrome?.(null)
     })
     const deadline = Date.now() + 20_000
     while (Date.now() < deadline) {
@@ -398,6 +412,20 @@ export class BrowserManager {
       // certificate Roar did not issue is judged as it normally would be.
       callback(request.certificate && accepts(request.hostname, request.certificate.data) ? 0 : -3)
     })
+  }
+
+  /**
+   * Follows the daemon's QUIC termination. A running Chrome launched for the
+   * other state is closed, so the next use relaunches it with the right
+   * flags: forced QUIC without termination would send QUIC to origins that do
+   * not speak it, and termination without forced QUIC would fail its handshakes.
+   */
+  setQuicTermination(active: boolean): void {
+    if (this.quicTermination === active) return
+    this.quicTermination = active
+    if (this.chrome && this.chromeForcedQuic !== active) {
+      void this.reset().catch((error) => this.options.log.warn('The managed Chrome could not be restarted for the QUIC change', error))
+    }
   }
 
   /** Disconnects, so the next use connects in the profile now configured. */

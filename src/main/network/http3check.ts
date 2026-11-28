@@ -9,7 +9,6 @@ import { DEFAULT_NETWORK_SETTINGS, DEFAULT_SETTINGS, type AppSettings } from '..
 import type { NetworkFlowSummary } from '../../shared/network'
 import type { Logger } from '../logger'
 import { BrowserManager } from '../browser/manager'
-import { leafSpkiSync } from './quicPin'
 import { NetworkService, type NetworkBrowserIntegration } from './service'
 
 /**
@@ -25,8 +24,9 @@ import { NetworkService, type NetworkBrowserIntegration } from './service'
  *   - the Chrome the browser manager starts (Roar's profile, Roar's pin) loads
  *     a public HTTP/3 origin, and the daemon terminates its QUIC: an http/3
  *     flow, decrypted, negotiated as h3 with the browser;
- *   - Roar's own browser (an Electron session with the pin) fetches the same
- *     origin over HTTP/3, decrypted;
+ *   - Roar's own browser decrypts HTTPS through the tunnel, and its QUIC —
+ *     which Chromium would refuse to accept Roar's leaf for — is relayed
+ *     untouched with its metadata;
  *   - an unmanaged Chrome — no pin, its own profile — loads the origin over
  *     QUIC, and the daemon records its connection as metadata only while the
  *     page still loads: never blocked, never forced to fall back;
@@ -46,6 +46,16 @@ export interface Http3Check {
 export interface Http3Report {
   ok: boolean
   checks: Http3Check[]
+}
+
+/** The public HTTP/3 origin the managed Chrome loads: one without Encrypted Client Hello, which is relayed blind by design. */
+export function http3ManagedOrigin(): string {
+  return (process.env['ROAR_E2E_H3_MANAGED_ORIGIN'] ?? 'www.google.com').trim()
+}
+
+/** The public resolver DNS queries are sent to through the tunnel. */
+function dnsServer(): string {
+  return (process.env['ROAR_E2E_DNS_SERVER'] ?? '8.8.8.8').trim()
 }
 
 /** The public HTTP/3 origin the check loads; overridable for a network that cannot reach it. */
@@ -225,6 +235,9 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
       async setNetworkProxy(proxy) {
         await manager.setNetworkProxy(proxy)
       },
+      setQuicTermination(active) {
+        manager.setQuicTermination(active)
+      },
       setCertificateTrust(accepts) {
         manager.setCertificateTrust(accepts)
         if (!accepts) {
@@ -263,29 +276,42 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
     })
 
     if (started) {
-      const pin = await service.leafSpki()
-      const pinned = leafSpkiSync(dataDir) === pin && app.commandLine.getSwitchValue('ignore-certificate-errors-spki-list') === pin
-      if (pinned) await service.setQuicTrust('roar', { pid: process.pid, path: process.execPath })
-
+      const managedOrigin = http3ManagedOrigin()
       await record("Roar's managed Chrome loads an HTTP/3 origin, and its QUIC is decrypted", async () => {
-        await manager.newTab(`https://${origin}/`)
-        const flow = await eventually(() => hostFlows((f) => f.protocol === 'http/3' && f.inspection === 'decrypted' && f.status !== undefined), 45_000, `a decrypted http/3 flow for ${origin}`)
+        await manager.newTab(`https://${managedOrigin}/`)
+        const flow = await eventually(
+          () => flows().find((f) => (f.host === managedOrigin || f.host.endsWith(`.${managedOrigin}`)) && f.protocol === 'http/3' && f.inspection === 'decrypted' && f.status !== undefined),
+          45_000,
+          `a decrypted http/3 flow for ${managedOrigin}`
+        )
         const detail = service.detail(flow.id)
         if (detail?.tls?.alpn !== 'h3') throw new Error(`The browser negotiated ${detail?.tls?.alpn ?? 'nothing'}, not h3.`)
-        return `${flow.method} ${flow.url} ${flow.status} · upstream ${detail.tls.upstreamProtocol ?? 'unknown'} · process ${flow.process?.name ?? 'unresolved'}`
+        if (!flow.process) throw new Error('The decrypted HTTP/3 exchange is not attributed to a process.')
+        return `${flow.method} ${flow.url} ${flow.status} · upstream ${detail.tls.upstreamProtocol ?? 'unknown'} · ${flow.process.name} (${flow.process.pid})`
       })
 
-      await record("Roar's own browser fetches over HTTP/3, decrypted", async () => {
-        if (!pinned) throw new Error("This launch does not carry the leaf pin on its command line, so Roar's browser cannot accept Roar's leaves over QUIC.")
+      await record("Roar's own browser decrypts HTTPS through the tunnel and its QUIC is relayed untouched", async () => {
+        // TLS over TCP: decrypted with the session's trust of Roar's leaves.
         const before = new Set(flows().map((flow) => flow.id))
-        const response = await sessionFetch(embedded, `https://${origin}/?roar-embedded=1`)
-        if (response.status >= 500) throw new Error(`The embedded browser got HTTP ${response.status}.`)
-        const flow = await eventually(
-          () => flows().find((f) => !before.has(f.id) && f.url.includes('roar-embedded=1') && f.protocol === 'http/3' && f.inspection === 'decrypted'),
+        const tcp = await sessionFetch(embedded, 'https://example.com/?roar-embedded-tls=1')
+        if (tcp.status !== 200) throw new Error(`Roar's browser got HTTP ${tcp.status} from example.com.`)
+        const decrypted = await eventually(
+          () => flows().find((f) => !before.has(f.id) && f.url.includes('roar-embedded-tls=1') && f.inspection === 'decrypted'),
           30_000,
-          "a decrypted http/3 flow from Roar's browser"
+          "a decrypted exchange from Roar's browser"
         )
-        return `${flow.url} ${flow.status ?? 'pending'}`
+        // QUIC: this launch forces the origin onto QUIC, and since Chromium
+        // will not accept Roar's leaf over QUIC without that, the daemon
+        // never terminates Roar's browser's QUIC: it is relayed with its
+        // metadata, and the request still succeeds.
+        const quicResponse = await sessionFetch(embedded, `https://${origin}/?roar-embedded=1`)
+        if (quicResponse.status >= 500) throw new Error(`Roar's browser got HTTP ${quicResponse.status} over QUIC.`)
+        const relayed = await eventually(
+          () => flows().find((f) => !before.has(f.id) && (f.host === origin || f.host.endsWith(`.${origin}`)) && f.transport === 'quic' && f.inspection === 'metadata-only'),
+          30_000,
+          `a metadata-only QUIC flow from Roar's browser to ${origin}`
+        )
+        return `${decrypted.protocol} ${decrypted.status ?? 'pending'} decrypted · QUIC ${quicResponse.status} relayed with dcid ${relayed.quic?.dcid.slice(0, 16) ?? '?'}`
       })
 
       await record("an unmanaged Chrome's QUIC is recorded as metadata only and still loads", async () => {
@@ -301,16 +327,27 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
         return `page ${page.length} bytes · QUIC v${flow.quic.version} dcid ${flow.quic.dcid.slice(0, 16)} · ${flow.host}`
       })
 
-      await record('DNS queries are recorded with their answers', async () => {
-        const flow = await eventually(() => flows().find((f) => f.protocol === 'dns' && f.dns && f.dns.qname.length > 0 && f.dns.rcode !== ''), 30_000, 'a recorded DNS exchange')
-        return `${flow.dns!.qname} ${flow.dns!.qtype} → ${flow.dns!.rcode} ${flow.dns!.answers.slice(0, 2).join('; ')}`
+      // DNS through the tunnel. A public resolver is reached by the tunnel's
+      // routes on every machine; the system's own resolver may be the router,
+      // which no route can take into the tunnel without taking the router too.
+      const resolver = new Resolver({ timeout: 5_000, tries: 2 })
+      resolver.setServers([dnsServer()])
+
+      await record('DNS queries through the tunnel are recorded with their answers', async () => {
+        const answers = await resolver.resolve4(managedOrigin)
+        const flow = await eventually(
+          () => flows().find((f) => f.protocol === 'dns' && f.dns?.qname === managedOrigin && f.dns.rcode !== ''),
+          15_000,
+          `a recorded DNS exchange for ${managedOrigin}`
+        )
+        return `${flow.dns!.qname} ${flow.dns!.qtype} → ${flow.dns!.rcode} ${flow.dns!.answers.slice(0, 2).join('; ')} (resolver gave ${answers.length})`
       })
 
       await record('a DNS rule answers a name', async () => {
         const name = `roar-e2e-${Date.now().toString(36)}.example.com`
         await service.createRule({ name: 'e2e DNS answer', stage: 'request', match: { hosts: [name], protocols: ['dns'] }, actions: [{ type: 'mock', status: 200, body: '192.0.2.123' }] })
         await pause(500)
-        const answers = await new Resolver({ timeout: 5_000, tries: 2 }).resolve4(name)
+        const answers = await resolver.resolve4(name)
         if (!answers.includes('192.0.2.123')) throw new Error(`The resolver answered ${answers.join(', ')}.`)
         return `${name} → ${answers.join(', ')}`
       })

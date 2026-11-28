@@ -13,7 +13,17 @@ import (
 var (
 	procInitializeUnicastIpAddressEntry = iphlpapi.NewProc("InitializeUnicastIpAddressEntry")
 	procCreateUnicastIpAddressEntry     = iphlpapi.NewProc("CreateUnicastIpAddressEntry")
+	procSetIpInterfaceEntry             = iphlpapi.NewProc("SetIpInterfaceEntry")
 )
+
+// TunnelInterfaceMetric is the tunnel interface's metric. Windows decides
+// between two routes of the same prefix by route metric plus interface
+// metric, and a takeover keeps the machine's own route beside the tunnel's
+// (a LAN prefix, a resolver's host route); with Windows' automatic metric for
+// the tunnel the machine's route kept winning. A fixed metric of 1 makes the
+// tunnel's route the one Windows applies. The tunnel is removed at stop, so
+// there is nothing to restore.
+const TunnelInterfaceMetric = 1
 
 const (
 	// ipDadStatePreferred is IpDadStatePreferred. The tunnel is a
@@ -48,6 +58,40 @@ func AssignTunnelAddresses(name string, prefixes []netip.Prefix) error {
 		if status != 0 && !errors.Is(syscall.Errno(status), errorObjectAlreadyExists) {
 			return fmt.Errorf("windows: adding %s to %q: %w", prefix, name, syscall.Errno(status))
 		}
+	}
+	families := map[uint16]bool{}
+	for _, prefix := range prefixes {
+		if prefix.Addr().Is4() {
+			families[windows.AF_INET] = true
+		} else {
+			families[windows.AF_INET6] = true
+		}
+	}
+	for family := range families {
+		if err := setInterfaceMetric(adapter, family, TunnelInterfaceMetric); err != nil {
+			return fmt.Errorf("windows: setting the metric of %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// setInterfaceMetric turns off the automatic metric for one family of an
+// interface and sets a fixed one.
+func setInterfaceMetric(adapter adapterInfo, family uint16, metric uint32) error {
+	row := windows.MibIpInterfaceRow{Family: family, InterfaceLuid: adapter.Luid, InterfaceIndex: adapter.IfIndex}
+	if err := windows.GetIpInterfaceEntry(&row); err != nil {
+		return err
+	}
+	row.UseAutomaticMetric = 0
+	row.Metric = metric
+	if family == windows.AF_INET {
+		// SetIpInterfaceEntry refuses an IPv4 row whose site prefix length is
+		// set; the field only has meaning for IPv6.
+		row.SitePrefixLength = 0
+	}
+	status, _, _ := procSetIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&row)))
+	if status != 0 {
+		return syscall.Errno(status)
 	}
 	return nil
 }

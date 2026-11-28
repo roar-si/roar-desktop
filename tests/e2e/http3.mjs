@@ -144,7 +144,9 @@ async function main() {
   const saveDir = process.env.ROAR_E2E_SAVE_DIR
   const daemon = await startDaemon(binary, saveDir ? join(saveDir, 'roar-prowl-http3.log') : null)
   const userData = await mkdtemp(join(tmpdir(), 'roar-http3-'))
-  const chromeArgs = ['--headless=new', `--origin-to-force-quic-on=${(process.env.ROAR_E2E_H3_ORIGIN ?? 'cloudflare-quic.com').trim()}:443`]
+  // QUIC for the managed Chrome is forced by Roar itself while the daemon
+  // terminates QUIC; the check adds only headless mode.
+  const chromeArgs = ['--headless=new']
   if (typeof process.getuid === 'function' && process.getuid() === 0) chromeArgs.push('--no-sandbox')
   const env = {
     ROAR_USER_DATA: userData,

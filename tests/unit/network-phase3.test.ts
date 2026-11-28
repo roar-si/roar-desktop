@@ -8,7 +8,6 @@ import { DEFAULT_SETTINGS, type AppSettings, type NetworkSettings } from '../../
 import type { NetworkEvent } from '../../src/shared/network'
 import { NetworkService } from '../../src/main/network/service'
 import { RuleError, connectionTarget, validateDraft } from '../../src/main/network/rules'
-import { leafSpkiSync } from '../../src/main/network/quicPin'
 import { FakeProwlDaemon } from '../helpers/prowl-daemon'
 import { freePort } from '../helpers/free-port'
 
@@ -178,11 +177,37 @@ describe('QUIC trust', () => {
     expect(started?.params).toMatchObject({ quic: false, dns: false, upstreamHttp3: 'never' })
   })
 
-  it('pins the embedded browser with the same SPKI every Roar leaf carries', async () => {
-    const { service, dataDir } = await harness()
-    const spki = await service.leafSpki()
-    expect(leafSpkiSync(dataDir)).toBe(spki)
-    expect(leafSpkiSync(join(dir, 'nowhere'))).toBeNull()
+  it('tells the browser when QUIC is terminated and trusts Roar leaves for it in transparent mode', async () => {
+    const calls: string[] = []
+    const network: NetworkSettings = { ...DEFAULT_SETTINGS.network, enabled: true, port: await freePort() }
+    const app: AppSettings = { ...DEFAULT_SETTINGS, network }
+    const daemon = new FakeProwlDaemon()
+    const service = await NetworkService.open({
+      dataDir: join(dir, 'browser-quic'),
+      log: silent,
+      settings: () => app,
+      emit: () => {},
+      platform: 'linux',
+      browser: {
+        async setNetworkProxy(proxy) {
+          calls.push(`proxy ${proxy ? `${proxy.host}:${proxy.port}` : 'none'}`)
+        },
+        setCertificateTrust(accepts) {
+          calls.push(`trust ${accepts ? 'roar' : 'none'}`)
+        },
+        setQuicTermination(active) {
+          calls.push(`quic ${active}`)
+        }
+      },
+      engine: { endpoint: 'test://daemon', token: 'test-token', clientVersion: '1.0.0-test', dial: daemon.dial }
+    })
+    services.push(service)
+    await service.start()
+    // Transparent: no proxy for the browser, Roar's leaves trusted, QUIC terminated.
+    expect(calls).toEqual(expect.arrayContaining(['quic true', 'proxy none', 'trust roar']))
+    calls.length = 0
+    await service.stop()
+    expect(calls).toEqual(expect.arrayContaining(['quic false', 'trust none']))
   })
 })
 

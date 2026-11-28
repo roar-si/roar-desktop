@@ -115,6 +115,14 @@ export interface NetworkBrowserIntegration {
   setNetworkProxy(proxy: { host: string; port: number } | null): Promise<void>
   /** Trusts only the leaves this authority issued, or restores Chromium's own verification. */
   setCertificateTrust(accepts: ((host: string, pem: string) => boolean) | null): void
+  /**
+   * Whether the daemon is terminating QUIC for trusted browsers. Chromium
+   * accepts a certificate that is not from a public root over QUIC only for
+   * origins forced onto QUIC, so the Chrome Roar starts is launched with QUIC
+   * forced — and trusted — only while this is true, and relaunched when it
+   * changes.
+   */
+  setQuicTermination?(active: boolean): void
 }
 
 export interface NetworkEngineOptions {
@@ -1062,8 +1070,9 @@ export class NetworkService {
             if (await this.startEngine(true)) {
               // Transparent interception is the daemon's: the OS proxy is left
               // alone so QUIC is not disabled by an explicit proxy, and the
-              // browser needs no proxy setting to be captured.
-              await this.releaseBrowser()
+              // browser needs no proxy setting to be captured — only Roar's
+              // leaves trusted, and the managed Chrome told QUIC is terminated.
+              await this.applyBrowserProxy()
               const proxyState = await this.systemProxy.disable()
               if (proxyState.error) this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be reset for transparent mode.', detail: proxyState.error })
               this.state = 'running'
@@ -1293,10 +1302,29 @@ export class NetworkService {
     }
   }
 
+  /** Whether the daemon terminates QUIC right now: transparent interception with QUIC and HTTPS decryption on. */
+  private quicTerminating(): boolean {
+    const settings = this.currentSettings()
+    return this.engineActive && !this.engineProxyMode && settings.quicIntercept && settings.captureHttps
+  }
+
   private async applyBrowserProxy(): Promise<void> {
     const browser = this.options.browser
     this.browserProxied = false
     if (!browser) return
+    browser.setQuicTermination?.(this.quicTerminating())
+    if (this.engineActive && !this.engineProxyMode) {
+      // Transparent interception needs no proxy: the tunnel carries the
+      // browser's traffic, and Roar's leaves are trusted for it all the same.
+      try {
+        await browser.setNetworkProxy(null)
+      } catch (error) {
+        this.options.log.warn('The browser proxy could not be cleared', error)
+      }
+      if (this.currentSettings().captureHttps) browser.setCertificateTrust((host, pem) => this.certificates.acceptsCertificate(host, pem))
+      else browser.setCertificateTrust(null)
+      return
+    }
     if (!this.currentSettings().browserProxy) {
       try {
         await browser.setNetworkProxy(null)
@@ -1329,6 +1357,7 @@ export class NetworkService {
     this.browserProxied = false
     const browser = this.options.browser
     if (!browser) return
+    browser.setQuicTermination?.(false)
     try {
       await browser.setNetworkProxy(null)
     } catch (error) {

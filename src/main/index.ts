@@ -15,7 +15,6 @@ import { log } from './logger'
 import { runNetworkProxySelfCheck } from './network/selfcheck'
 import { http3Origin, prepareHttp3SelfCheck, runHttp3SelfCheck } from './network/http3check'
 import { NetworkService } from './network/service'
-import { leafSpkiSync, SPKI_SWITCH } from './network/quicPin'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
 import { holdQuitForCleanup } from './shutdown'
 import { SearchController, SearchService, resolveBundleRoot, searchPaths } from './search'
@@ -40,10 +39,6 @@ const NETWORK_HTTP3_SELFCHECK = process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] === 
 const customDataDir = process.env['ROAR_USER_DATA']
 if (customDataDir) app.setPath('userData', customDataDir)
 
-// Roar's own browser accepts Roar's leaves over QUIC only when they are pinned
-// on the command line, which must happen before the app is ready (quicPin.ts).
-const embeddedQuicPin = leafSpkiSync(app.getPath('userData'))
-if (embeddedQuicPin) app.commandLine.appendSwitch(SPKI_SWITCH, embeddedQuicPin)
 // The HTTP/3 self-check sends its first request over QUIC rather than waiting
 // for Alt-Svc discovery, with the switch Chromium's own QUIC tests use.
 if (NETWORK_HTTP3_SELFCHECK === 'check') app.commandLine.appendSwitch('origin-to-force-quic-on', `${http3Origin()}:443`)
@@ -425,16 +420,6 @@ async function bootstrap(): Promise<void> {
     }
   })
   network = networkService
-  // The pin on this process's command line covers Roar's own browser only if
-  // it is still the current leaf key's; a replaced key leaves it stale, and
-  // the browser's QUIC is then relayed with its metadata instead.
-  void networkService
-    .leafSpki()
-    .then((current) => {
-      if (embeddedQuicPin && current === embeddedQuicPin) return networkService.setQuicTrust('roar', { pid: process.pid, path: process.execPath })
-      return undefined
-    })
-    .catch((error) => log.warn("Roar's browser could not be trusted for QUIC", error))
 
   const runtime = new AgentRuntime(
     log,

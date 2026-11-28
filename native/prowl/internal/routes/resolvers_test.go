@@ -83,3 +83,29 @@ func TestSystemResolversAnswers(t *testing.T) {
 	}
 	t.Logf("resolvers: %v", servers)
 }
+
+func TestPlanNeverRoutesAResolverThatIsTheGateway(t *testing.T) {
+	table := defaultTable()
+	var gateway netip.Addr
+	for _, entry := range table.Defaults {
+		if entry.Gateway.Is4() {
+			gateway = entry.Gateway
+		}
+	}
+	if !gateway.IsValid() {
+		t.Fatal("the fixture has no IPv4 gateway")
+	}
+	plan, err := Plan(table, Options{Tunnel: "RoarTun", Resolvers: []netip.Addr{gateway}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := netip.PrefixFrom(gateway, 32).String()
+	if contains(plan.Add, host) {
+		t.Fatalf("the default gateway was routed into the tunnel: %v", destinations(plan.Add))
+	}
+	for _, change := range plan.Takeovers {
+		if change.After.Destination.String() == host {
+			t.Fatal("the default gateway was taken over")
+		}
+	}
+}

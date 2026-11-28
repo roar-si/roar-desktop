@@ -263,6 +263,13 @@ func Plan(table Table, options Options) (RouteSet, error) {
 		if !hasFamily[resolver.Is6()] {
 			continue
 		}
+		if isGateway(resolver, table) {
+			// The resolver is the machine's own router (a home router or a
+			// VM host often is): routing it into the tunnel would take the
+			// default route's next hop with it. It stays direct, and its
+			// queries are a reported boundary.
+			continue
+		}
 		host := netip.PrefixFrom(resolver, resolver.BitLen())
 		after := Entry{Destination: host, Interface: options.Tunnel, Metric: metric}
 		if existing, ok := existingRoute(host, table); ok {
@@ -649,4 +656,17 @@ func (m *Manager) rollback(ctx context.Context, installed []Entry, held []Change
 		}
 	}
 	return failures
+}
+
+// isGateway reports an address that is the next hop of one of the machine's
+// own routes.
+func isGateway(address netip.Addr, table Table) bool {
+	for _, group := range [][]Entry{table.Defaults, table.Existing} {
+		for _, entry := range group {
+			if entry.Gateway.IsValid() && entry.Gateway.Unmap() == address && table.MachineRoute(entry) {
+				return true
+			}
+		}
+	}
+	return false
 }
