@@ -26,6 +26,8 @@
     "test:send-security": "vitest run --config vitest.integration.config.mts tests/integration/network-send-security.test.ts",
     "test:packaged": "vitest run --config vitest.integration.config.mts tests/integration/packaged.test.ts",
     "test:dataplane": "vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts",
+    "test:transparent": "vitest run --config vitest.integration.config.mts tests/integration/transparent-chromium.test.ts",
+    "test:daemon-proxy": "vitest run --config vitest.integration.config.mts tests/integration/daemon-proxy.test.ts",
     "prowl:build": "node scripts/build-prowl.mjs",
     "search:prepare": "node scripts/prepare-search.mjs",
     "search:check": "node scripts/prepare-search.mjs --check",

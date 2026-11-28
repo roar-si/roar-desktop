@@ -8,7 +8,17 @@ import {
   type ProwlDoctorResult,
   type ProwlHelloResult,
   type ProwlStartParams,
-  type ProwlStatusResult
+  type ProwlStatusResult,
+  PROWL_BODY_READ,
+  prowlBreakpointResumeParamsSchema,
+  prowlBreakpointsResultSchema,
+  prowlFlowBodyResultSchema,
+  prowlRulesUpdateParamsSchema,
+  prowlRulesUpdateResultSchema,
+  type ProwlBreakpointResumeParams,
+  type ProwlBreakpointsResult,
+  type ProwlRulesUpdateParams,
+  type ProwlRulesUpdateResult
 } from '../../../shared/prowl'
 import type { ProwlClient } from './client'
 
@@ -100,6 +110,10 @@ export interface ProwlStartChoices {
   quic: boolean
   dns: boolean
   bodyLimit: number
+  /** Terminate TLS with leaves from the control plane's authority. */
+  decrypt: boolean
+  /** Run the daemon's explicit proxy listener on this loopback address. */
+  proxy?: { host: '127.0.0.1' | '::1'; port: number } | null
 }
 
 /** The daemon's timeouts for the methods that do privileged work. */
@@ -139,9 +153,45 @@ export class ProwlLifecycle {
       quic: choices.quic,
       dns: choices.dns,
       bodyLimit: choices.bodyLimit,
+      decrypt: choices.decrypt,
+      ...(choices.proxy ? { proxy: choices.proxy } : {}),
       ...(choices.captureDir !== undefined ? { captureDir: choices.captureDir } : {})
     }
     return this.client.request('system.start', params, prowlStatusResultSchema, timeoutMs)
+  }
+
+  /** Replaces the daemon's rule snapshot. */
+  async updateRules(params: ProwlRulesUpdateParams, timeoutMs?: number): Promise<ProwlRulesUpdateResult> {
+    return this.client.request('rules.update', prowlRulesUpdateParamsSchema.parse(params), prowlRulesUpdateResultSchema, timeoutMs)
+  }
+
+  /** Releases a held exchange with the control plane's decision. */
+  async resumeBreakpoint(params: ProwlBreakpointResumeParams, timeoutMs?: number): Promise<ProwlBreakpointsResult> {
+    return this.client.request('breakpoints.resume', prowlBreakpointResumeParamsSchema.parse(params), prowlBreakpointsResultSchema, timeoutMs)
+  }
+
+  /** Releases every held exchange as expired. */
+  async clearBreakpoints(timeoutMs?: number): Promise<ProwlBreakpointsResult> {
+    return this.client.request('breakpoints.clear', undefined, prowlBreakpointsResultSchema, timeoutMs)
+  }
+
+  /**
+   * Reads a finished flow's body from the daemon in chunks, at most `limit`
+   * bytes. The daemon releases a body once its last chunk is read.
+   */
+  async readBody(id: string, part: 'request' | 'response', total: number, limit: number): Promise<Buffer> {
+    const chunks: Buffer[] = []
+    let offset = 0
+    const wanted = Math.min(total, limit)
+    while (offset < wanted) {
+      const length = Math.min(PROWL_BODY_READ, wanted - offset)
+      const result = await this.client.request('flows.body', { id, part, offset, length }, prowlFlowBodyResultSchema)
+      const chunk = Buffer.from(result.data, 'base64')
+      chunks.push(chunk)
+      offset += chunk.length
+      if (result.done || chunk.length === 0) break
+    }
+    return Buffer.concat(chunks)
   }
 
   /** Turns interception off. Idempotent on the daemon side. */

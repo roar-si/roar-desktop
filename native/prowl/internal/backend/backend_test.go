@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -456,21 +455,23 @@ func TestServerFirstProtocolsGetTheirBanner(t *testing.T) {
 }
 
 func TestPeekedBytesReachTheUpstream(t *testing.T) {
-	// A client that speaks first has its first bytes relayed — the peek
-	// borrows them, it does not swallow them.
+	// A client-first protocol the stack does not terminate has its first
+	// bytes relayed: the peek borrows them, it does not swallow them. (HTTP
+	// and TLS are served by the protocol stack; httpstack_test.go covers them.)
+	greeting := []byte{0x00, 0x01, 'r', 'o', 'a', 'r', '-', 'b', 'i', 'n', 'a', 'r', 'y', '\r', '\n'}
 	upstream := newUpstreamListener(t, nil)
 	_, bridge := dataPlaneBackend(t, Config{})
 
 	conn := dialTCP(t, bridge, intercepted(upstream.addr))
-	if _, err := conn.Write([]byte("GET /health HTTP/1.1\r\nHost: example.test\r\n\r\n")); err != nil {
+	if _, err := conn.Write(greeting); err != nil {
 		t.Fatalf("writing: %v", err)
 	}
-	got := make([]byte, len("GET /health HTTP/1.1\r\nHost: example.test\r\n\r\n"))
+	got := make([]byte, len(greeting))
 	if _, err := io.ReadFull(conn, got); err != nil {
 		t.Fatalf("reading the echo: %v", err)
 	}
-	if !strings.HasPrefix(string(got), "GET /health") {
-		t.Fatalf("the echoed bytes = %q; the peek ate the request's head", got)
+	if string(got) != string(greeting) {
+		t.Fatalf("the echoed bytes = %q; the peek ate the client's first bytes", got)
 	}
 }
 

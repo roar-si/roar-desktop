@@ -156,18 +156,29 @@ jobs:
             Windows) powershell -NoProfile -Command "Get-NetRoute -PolicyStore ActiveStore | Format-Table -AutoSize | Out-String -Width 200" ;;
           esac
 
+      # Real Chrome through transparent mode needs a Chromium-based browser;
+      # the hosted images ship Google Chrome, and CHROME_PATH names it.
+      - name: Locate Chrome
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) echo "CHROME_PATH=$(command -v google-chrome || command -v google-chrome-stable)" >> "$GITHUB_ENV" ;;
+            macOS) echo "CHROME_PATH=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV" ;;
+            Windows) ;; # the test finds Chrome under Program Files itself
+          esac
+
       - name: Run the privileged data-plane suite
         shell: bash
         env:
           ROAR_E2E_ALLOW_PRIVILEGED: '1'
         run: |
           mkdir -p "$RUNNER_TEMP/dataplane"
-          args=(npx vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts
+          args=(npx vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts tests/integration/transparent-chromium.test.ts
                 --reporter=verbose --reporter=json --outputFile.json="$RUNNER_TEMP/dataplane/results.json")
           if [ "$RUNNER_OS" = "Windows" ]; then
             ROAR_E2E_SAVE_DIR="$RUNNER_TEMP/dataplane" "${args[@]}"
           else
-            sudo env "PATH=$PATH" "HOME=$HOME" "ROAR_E2E_ALLOW_PRIVILEGED=1" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" "${args[@]}"
+            sudo env "PATH=$PATH" "HOME=$HOME" "CHROME_PATH=$CHROME_PATH" "ROAR_E2E_ALLOW_PRIVILEGED=1" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" "${args[@]}"
           fi
 
       - name: Assert the suite ran, under privilege, with nothing skipped

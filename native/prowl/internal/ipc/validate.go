@@ -36,6 +36,19 @@ func (p StartParams) Validate() error {
 			return err
 		}
 	}
+	if p.Proxy != nil {
+		switch p.Proxy.Host {
+		case "127.0.0.1", "::1":
+		default:
+			return fmt.Errorf("the proxy listener may only listen on loopback, not %q", p.Proxy.Host)
+		}
+		if p.Proxy.Port < 0 || p.Proxy.Port > 65_535 {
+			return fmt.Errorf("the proxy port %d is not a TCP port", p.Proxy.Port)
+		}
+	}
+	if !p.Transparent && p.Proxy == nil {
+		return errors.New("start needs the tunnel, the proxy listener, or both")
+	}
 	return nil
 }
 
@@ -61,19 +74,20 @@ func (p TrustParams) Validate() error {
 
 // Rules limits, matching prowlRulesUpdateParamsSchema.
 const (
-	MaxRules               = 500
-	MaxRuleIDRunes         = 64
-	MaxRuleNameRunes       = 200
-	MaxRuleActions         = 32
-	MaxRuleHosts           = 64
-	MaxRuleMethods         = 32
-	MaxRuleProtocols       = 16
-	MaxRuleStatuses        = 64
-	MaxRuleURNRunes        = 8_192
-	MaxRuleURLRunes        = 2_000
-	MaxRuleBodyRunes       = 2_000_000
-	MaxRuleHeaderNameRunes = 200
-	MaxRuleHeaderValue     = 20_000
+	MaxRules                 = 500
+	MaxRuleIDRunes           = 64
+	MaxRuleNameRunes         = 200
+	MaxRuleActions           = 32
+	MaxRuleHosts             = 64
+	MaxRuleMethods           = 32
+	MaxRuleProtocols         = 16
+	MaxRuleStatuses          = 64
+	MaxRuleURNRunes          = 8_192
+	MaxRuleURLRunes          = 2_000
+	MaxRuleBodyRunes         = 2_000_000
+	MaxRuleHeaderNameRunes   = 200
+	MaxRuleHeaderValue       = 20_000
+	MaxRuleBodyContainsRunes = 10_000
 )
 
 // Validate checks a rule snapshot.
@@ -133,7 +147,7 @@ func (m RuleMatch) validate() error {
 		}
 	}
 	if m.URL != "" {
-		if err := maxRunes("url", m.URL, MaxRuleURLRunes); err != nil {
+		if err := maxRunes("url", m.URL, MaxRuleURNRunes); err != nil {
 			return err
 		}
 	}
@@ -156,8 +170,8 @@ func (m RuleMatch) validate() error {
 	if len(m.Status) > MaxRuleStatuses {
 		return fmt.Errorf("at most %d statuses are allowed", MaxRuleStatuses)
 	}
-	if m.BodyContains != "" {
-		if err := maxRunes("bodyContains", m.BodyContains, MaxRuleURLRunes); err != nil {
+	if m.BodyContains != nil {
+		if err := maxRunes("bodyContains", *m.BodyContains, MaxRuleBodyContainsRunes); err != nil {
 			return err
 		}
 	}
@@ -192,27 +206,33 @@ func (a RuleAction) validate() error {
 			return err
 		}
 	}
-	for name, value := range a.Headers {
-		if err := requireRunes("header name", name, 1, MaxRuleHeaderNameRunes); err != nil {
+	for _, header := range a.Headers {
+		if err := requireRunes("header name", header.Name, 1, MaxRuleHeaderNameRunes); err != nil {
 			return err
 		}
-		if err := maxRunes("header value", value, MaxRuleHeaderValue); err != nil {
+		if err := maxRunes("header value", header.Value, MaxRuleHeaderValue); err != nil {
 			return err
 		}
 	}
-	if err := maxRunes("body", a.Body, MaxRuleBodyRunes); err != nil {
-		return err
+	if a.Body != nil {
+		if err := maxRunes("body", *a.Body, MaxRuleBodyRunes); err != nil {
+			return err
+		}
 	}
 	if err := maxRunes("mimeType", a.MimeType, 200); err != nil {
 		return err
 	}
-	if err := maxRunes("reason", a.Reason, MaxRuleURLRunes); err != nil {
-		return err
+	if a.Reason != nil {
+		if err := maxRunes("reason", *a.Reason, MaxRuleURLRunes); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// Validate checks a breakpoint release.
+// Validate checks a breakpoint release. The control plane validated the
+// decision against its own rules first; this is the privileged side's check
+// that the message is one it can apply safely.
 func (p BreakpointResumeParams) Validate() error {
 	if err := requireRunes("id", p.ID, 1, MaxRuleIDRunes); err != nil {
 		return err
@@ -222,14 +242,27 @@ func (p BreakpointResumeParams) Validate() error {
 	default:
 		return fmt.Errorf("stage %q must be request or response", p.Stage)
 	}
+	if p.URL != nil {
+		if p.Stage != "request" {
+			return errors.New("only a request breakpoint can change the address")
+		}
+		if err := requireRunes("url", *p.URL, 1, MaxRuleURNRunes); err != nil {
+			return err
+		}
+	}
 	if len(p.Headers) > MaxRules { // the same 500-header ceiling the schema uses
 		return fmt.Errorf("at most %d headers are allowed", MaxRules)
 	}
 	for _, header := range p.Headers {
-		if err := requireRunes("header name", header.Name, 1, MaxRuleHeaderNameRunes); err != nil {
+		if err := checkHeaderField(header.Name, header.Value); err != nil {
 			return err
 		}
-		if err := maxRunes("header value", header.Value, MaxRuleHeaderValue); err != nil {
+	}
+	if len(p.RemoveHeaders) > MaxRules {
+		return fmt.Errorf("at most %d header removals are allowed", MaxRules)
+	}
+	for _, name := range p.RemoveHeaders {
+		if err := checkHeaderField(name, ""); err != nil {
 			return err
 		}
 	}
@@ -238,15 +271,18 @@ func (p BreakpointResumeParams) Validate() error {
 			return err
 		}
 	}
+	if p.Reject != nil {
+		if err := requireRunes("reject", *p.Reject, 1, MaxRuleURLRunes); err != nil {
+			return err
+		}
+	}
+	edits := p.URL != nil || p.Headers != nil || p.RemoveHeaders != nil || p.Body != nil
 	if p.Mock != nil {
 		if p.Mock.Status < 100 || p.Mock.Status > 599 {
 			return fmt.Errorf("mock status %d is not an HTTP status", p.Mock.Status)
 		}
-		for name, value := range p.Mock.Headers {
-			if err := requireRunes("header name", name, 1, MaxRuleHeaderNameRunes); err != nil {
-				return err
-			}
-			if err := maxRunes("header value", value, MaxRuleHeaderValue); err != nil {
+		for _, header := range p.Mock.Headers {
+			if err := checkHeaderField(header.Name, header.Value); err != nil {
 				return err
 			}
 		}
@@ -255,9 +291,76 @@ func (p BreakpointResumeParams) Validate() error {
 				return err
 			}
 		}
+		if strings.ContainsAny(p.Mock.MimeType, "\r\n") {
+			return errors.New("the mock content type contains a line break")
+		}
+		if edits {
+			return errors.New("a mock already supplies the response; do not combine it with header, address or body changes")
+		}
 	}
-	if p.Abort && p.Mock != nil {
-		return errors.New("a breakpoint cannot both abort the exchange and answer it")
+	outcomes := 0
+	for _, set := range []bool{p.Mock != nil, p.Drop, p.Expired, p.Reject != nil} {
+		if set {
+			outcomes++
+		}
+	}
+	if outcomes > 1 {
+		return errors.New("a breakpoint release names more than one outcome")
+	}
+	if (p.Drop || p.Expired || p.Reject != nil) && edits {
+		return errors.New("drop the exchange or change it, not both")
+	}
+	return nil
+}
+
+// headerName is the RFC 9110 token a header name must be.
+func isHeaderToken(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// checkHeaderField refuses a header the wire could not carry: a name that is
+// not a token, or a value with a line break that would split the message.
+func checkHeaderField(name, value string) error {
+	if utf8.RuneCountInString(name) > MaxRuleHeaderNameRunes || !isHeaderToken(name) {
+		return fmt.Errorf("%q is not a valid header name", name)
+	}
+	if utf8.RuneCountInString(value) > MaxRuleHeaderValue {
+		return fmt.Errorf("the value for %s must be at most %d characters", name, MaxRuleHeaderValue)
+	}
+	if strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("the value for %s contains a line break, which a header value cannot hold", name)
+	}
+	return nil
+}
+
+// MaxBodyChunk is the largest chunk one flows.body read returns.
+const MaxBodyChunk = 256 << 10
+
+// Validate checks a body read.
+func (p FlowBodyParams) Validate() error {
+	if err := requireRunes("id", p.ID, 1, MaxRuleIDRunes); err != nil {
+		return err
+	}
+	if p.Part != "request" && p.Part != "response" {
+		return fmt.Errorf("part %q must be request or response", p.Part)
+	}
+	if p.Offset < 0 {
+		return errors.New("offset cannot be negative")
+	}
+	if p.Length < 1 || p.Length > MaxBodyChunk {
+		return fmt.Errorf("length must be between 1 and %d", MaxBodyChunk)
 	}
 	return nil
 }

@@ -1,23 +1,8 @@
 import { readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
-import type {
-  NetworkBodyInfo,
-  NetworkBodyRequest,
-  NetworkBodyResult,
-  NetworkFlowDetail,
-  NetworkFlowPage,
-  NetworkFlowQuery,
-  NetworkFlowSummary,
-  NetworkHeader,
-  NetworkMessage,
-  NetworkProcessInfo,
-  NetworkRuleTrace,
-  NetworkSendSecurity,
-  NetworkServerInfo,
-  NetworkSession,
-  NetworkTlsInfo
-} from '@shared/network'
+import type { NetworkBodyInfo, NetworkBodyRequest, NetworkBodyResult, NetworkFlowDetail, NetworkFlowPage, NetworkFlowQuery, NetworkFlowSummary, NetworkHeader, NetworkMessage, NetworkProcessInfo, NetworkRuleTrace, NetworkSendSecurity, NetworkServerInfo, NetworkSession, NetworkTlsInfo, NetworkProtocol, NetworkTransport, NetworkFlowSource, NetworkInspection } from '@shared/network'
+import { NETWORK_PROTOCOLS } from '@shared/network'
 import { privateDir } from '../agent/output'
 import type { Logger } from '../logger'
 import { newId } from '../store/atomic'
@@ -35,7 +20,7 @@ import { textOf, type CapturedBody } from './body'
  * agent, and uses the raw request for replay.
  */
 
-const SCHEMA_VERSION = '2'
+const SCHEMA_VERSION = '3'
 const DEFAULT_BODY_CHUNK = 64_000
 const MAX_BODY_CHUNK = 1_000_000
 const MAX_MESSAGES = 5000
@@ -68,8 +53,16 @@ export interface FlowStoreOptions {
 
 export interface FlowStart {
   sessionId: string
-  protocol: 'http/1.1' | 'http/2'
-  scheme: 'http' | 'https'
+  protocol: NetworkProtocol
+  scheme: 'http' | 'https' | ''
+  /** Defaults to tcp, the proxy's only transport. */
+  transport?: NetworkTransport
+  /** Defaults to proxy: the flows the legacy loopback proxy records. */
+  source?: NetworkFlowSource
+  /** Defaults to decrypted. */
+  inspection?: NetworkInspection
+  /** The process, when it was known at the start. */
+  process?: NetworkProcessInfo | null
   method: string
   /** The raw address; callers mask it before showing it. */
   url: string
@@ -109,6 +102,10 @@ export interface FlowFinish {
   process?: NetworkProcessInfo | null
   /** Where a sent exchange went and what it did with credentials. */
   security?: NetworkSendSecurity | null
+  /** The protocol the exchange ended up speaking, when it changed. */
+  protocol?: NetworkProtocol
+  /** What Roar ended up able to see, when it changed. */
+  inspection?: NetworkInspection
 }
 
 export interface FlowInsertResult {
@@ -215,7 +212,14 @@ CREATE TABLE IF NOT EXISTS flows (
   paused_at TEXT,
   rewritten INTEGER NOT NULL DEFAULT 0,
   changed INTEGER NOT NULL DEFAULT 0,
-  security TEXT
+  security TEXT,
+  transport TEXT NOT NULL DEFAULT 'tcp',
+  source TEXT NOT NULL DEFAULT 'proxy',
+  inspection TEXT NOT NULL DEFAULT 'decrypted',
+  process_path TEXT,
+  process_user TEXT,
+  process_source TEXT,
+  process_status TEXT
 );
 CREATE INDEX IF NOT EXISTS flows_seq ON flows(seq);
 CREATE INDEX IF NOT EXISTS flows_session ON flows(session_id, seq);
@@ -226,9 +230,31 @@ CREATE INDEX IF NOT EXISTS flows_changed ON flows(changed);
 CREATE INDEX IF NOT EXISTS flows_upstream ON flows(upstream_local_port, server_port);
 `
 
+/** Indexes over columns that an older history gains by migration, created after it. */
+const MIGRATED_INDEXES = `
+CREATE INDEX IF NOT EXISTS flows_pid ON flows(pid);
+CREATE INDEX IF NOT EXISTS flows_protocol ON flows(protocol);
+`
+
 const SUMMARY_COLUMNS = `id, seq, session_id, started_at, ended_at, duration_ms, protocol, scheme, method, url, host, port,
   status, status_text, request_bytes, response_bytes, mime_type, tab_id, pid, process_name, rules, error,
-  mocked, websocket, sse, replay_of, security`
+  mocked, websocket, sse, replay_of, security, transport, source, inspection, process_path, process_user,
+  process_source, process_status`
+
+const PROTOCOLS = new Set<string>(NETWORK_PROTOCOLS)
+const TRANSPORTS = new Set<string>(['tcp', 'udp', 'quic', 'icmp'])
+const SOURCES = new Set<string>(['proxy', 'transparent', 'device'])
+const INSPECTIONS = new Set<string>(['decrypted', 'metadata-only', 'passthrough'])
+const PROCESS_SOURCES = new Set<string>(['ip-helper', 'etw', 'libproc', 'procfs', 'lsof', 'ebpf', 'unresolved', 'proxy'])
+
+/** A stored protocol, validated: a value this build does not know reads as HTTP/1.1, never as an unchecked cast. */
+function protocolOf(value: unknown): NetworkProtocol {
+  return typeof value === 'string' && PROTOCOLS.has(value) ? (value as NetworkProtocol) : 'http/1.1'
+}
+
+function oneOf<T extends string>(value: unknown, allowed: Set<string>, fallback: T): T {
+  return typeof value === 'string' && allowed.has(value) ? (value as T) : fallback
+}
 
 const num = (value: unknown): number => (typeof value === 'number' ? value : typeof value === 'bigint' ? Number(value) : 0)
 const text = (value: unknown): string | null => (typeof value === 'string' ? value : null)
@@ -390,12 +416,20 @@ export class FlowStore {
       ['rule_trace', "TEXT NOT NULL DEFAULT '[]'"],
       ['rewritten', 'INTEGER NOT NULL DEFAULT 0'],
       ['changed', 'INTEGER NOT NULL DEFAULT 0'],
-      ['security', 'TEXT']
+      ['security', 'TEXT'],
+      ['transport', "TEXT NOT NULL DEFAULT 'tcp'"],
+      ['source', "TEXT NOT NULL DEFAULT 'proxy'"],
+      ['inspection', "TEXT NOT NULL DEFAULT 'decrypted'"],
+      ['process_path', 'TEXT'],
+      ['process_user', 'TEXT'],
+      ['process_source', 'TEXT'],
+      ['process_status', 'TEXT']
     ]
     for (const [name, type] of expected) {
       if (existing.has(name)) continue
       this.db.exec(`ALTER TABLE flows ADD COLUMN ${name} ${type}`)
     }
+    this.db.exec(MIGRATED_INDEXES)
   }
 
   private statement(sql: string): StatementSync {
@@ -535,8 +569,9 @@ export class FlowStore {
       this.setMeta('seq', String(seq))
       this.statement(
         `INSERT INTO flows (id, seq, session_id, started_at, protocol, scheme, method, url, host, port,
-          request_headers, client_address, client_port, server_address, server_port, tab_id, replay_of)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          request_headers, client_address, client_port, server_address, server_port, tab_id, replay_of,
+          transport, source, inspection, pid, process_name, process_path, process_user, process_source, process_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         id,
         seq,
@@ -554,7 +589,16 @@ export class FlowStore {
         start.serverAddress,
         start.serverPort,
         start.tabId ?? null,
-        start.replayOf ?? null
+        start.replayOf ?? null,
+        start.transport ?? 'tcp',
+        start.source ?? 'proxy',
+        start.inspection ?? 'decrypted',
+        start.process?.pid ?? null,
+        start.process?.name ?? null,
+        start.process?.path ?? null,
+        start.process?.user ?? null,
+        start.process?.source ?? null,
+        start.process?.status ?? null
       )
     })
     return { flow: this.summary(id)!, removed }
@@ -581,7 +625,7 @@ export class FlowStore {
         error = ?, mocked = ?, websocket = ?, sse = ?, rewritten = ?, paused_at = ?, upstream_local_port = ?,
         server_address = COALESCE(?, server_address), server_port = COALESCE(?, server_port),
         tls = ?, bodies = ?, messages = ?, pid = COALESCE(?, pid), process_name = COALESCE(?, process_name),
-        security = COALESCE(?, security), changed = ?
+        security = COALESCE(?, security), changed = ?, protocol = COALESCE(?, protocol), inspection = COALESCE(?, inspection)
        WHERE id = ?`
     ).run(
       endedAt,
@@ -612,6 +656,8 @@ export class FlowStore {
       finish.process?.name ?? null,
       finish.security ? JSON.stringify(finish.security) : null,
       rules.length > 0 || finish.mocked || finish.rewritten ? 1 : 0,
+      finish.protocol ?? null,
+      finish.inspection ?? null,
       id
     )
     const removed = this.pruneBytes()
@@ -662,7 +708,17 @@ export class FlowStore {
   private toSummary(row: Record<string, unknown>): NetworkFlowSummary {
     const status = row['status'] === null ? undefined : num(row['status'])
     const duration = row['duration_ms'] === null ? undefined : num(row['duration_ms'])
-    const process = row['pid'] === null ? undefined : { pid: num(row['pid']), name: text(row['process_name']) ?? '' }
+    const process: NetworkProcessInfo | undefined =
+      row['pid'] === null
+        ? undefined
+        : {
+            pid: num(row['pid']),
+            name: text(row['process_name']) ?? '',
+            ...(text(row['process_path']) ? { path: text(row['process_path'])! } : {}),
+            ...(text(row['process_user']) ? { user: text(row['process_user'])! } : {}),
+            ...(text(row['process_source']) && PROCESS_SOURCES.has(text(row['process_source'])!) ? { source: text(row['process_source']) as NonNullable<NetworkProcessInfo['source']> } : {}),
+            ...(text(row['process_status']) === 'resolved' || text(row['process_status']) === 'unresolved' ? { status: text(row['process_status']) as 'resolved' | 'unresolved' } : {})
+          }
     const security = this.parse<NetworkSendSecurity | null>(row['security'], null, 'send security')
     return {
       id: text(row['id']) ?? '',
@@ -670,8 +726,11 @@ export class FlowStore {
       sessionId: text(row['session_id']) ?? '',
       startedAt: num(row['started_at']),
       ...(duration === undefined ? {} : { durationMs: duration }),
-      protocol: (text(row['protocol']) ?? 'http/1.1') as 'http/1.1' | 'http/2',
-      scheme: (text(row['scheme']) ?? 'https') as 'http' | 'https',
+      protocol: protocolOf(row['protocol']),
+      scheme: oneOf<'http' | 'https' | ''>(row['scheme'] ?? 'https', new Set(['http', 'https', '']), 'https'),
+      transport: oneOf<NetworkTransport>(row['transport'], TRANSPORTS, 'tcp'),
+      source: oneOf<NetworkFlowSource>(row['source'], SOURCES, 'proxy'),
+      inspection: oneOf<NetworkInspection>(row['inspection'], INSPECTIONS, 'decrypted'),
       method: text(row['method']) ?? '',
       url: text(row['url']) ?? '',
       host: text(row['host']) ?? '',
@@ -853,7 +912,15 @@ export class FlowStore {
   /** Updates live fields of a flow without ending it, such as a resolved process or a breakpoint hold. */
   updateLive(id: string, patch: { process?: NetworkProcessInfo | null; pausedAt?: 'request' | 'response' | null; messages?: NetworkMessage[] }): NetworkFlowSummary | null {
     if (patch.process !== undefined) {
-      this.statement('UPDATE flows SET pid = ?, process_name = ? WHERE id = ?').run(patch.process?.pid ?? null, patch.process?.name ?? null, id)
+      this.statement('UPDATE flows SET pid = ?, process_name = ?, process_path = ?, process_user = ?, process_source = ?, process_status = ? WHERE id = ?').run(
+        patch.process?.pid ?? null,
+        patch.process?.name ?? null,
+        patch.process?.path ?? null,
+        patch.process?.user ?? null,
+        patch.process?.source ?? null,
+        patch.process?.status ?? null,
+        id
+      )
     }
     if (patch.pausedAt !== undefined) {
       this.statement('UPDATE flows SET paused_at = ? WHERE id = ?').run(patch.pausedAt, id)

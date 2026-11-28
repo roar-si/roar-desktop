@@ -60,6 +60,8 @@ type BackendStatus struct {
 	Bytes           ipc.ByteCounts
 	Drops           ipc.DropCounts
 	Flows           int64
+	// Proxy is where the explicit proxy listener accepts, when it runs.
+	Proxy *ipc.ProxyParams
 }
 
 // TrustManager installs the authority into the system store. Absent on a build
@@ -88,6 +90,18 @@ type CaptureSink interface {
 	List(ctx context.Context) (ipc.CapturesResult, error)
 }
 
+// BodyReader serves the bodies of finished flows, which wait in the daemon
+// until the control plane reads them in chunks.
+type BodyReader interface {
+	Read(flowID, part string, offset, length int) ([]byte, int, error)
+}
+
+// RuleResetter forgets the installed rules between interception runs, so a
+// control plane whose rule history restarted is not refused as stale.
+type RuleResetter interface {
+	Reset()
+}
+
 // ProcessLister lists the processes the daemon can attribute traffic to.
 type ProcessLister interface {
 	List(ctx context.Context) (ipc.ProcessesResult, error)
@@ -113,6 +127,7 @@ type Components struct {
 	Captures    CaptureSink
 	Processes   ProcessLister
 	Netmon      NetworkWatcher
+	Bodies      BodyReader
 }
 
 // Config is what the engine needs to describe itself.
@@ -236,6 +251,7 @@ func (e *Engine) Status() ipc.StatusResult {
 		status.Bytes = backend.Bytes
 		status.Drops = backend.Drops
 		status.Flows = backend.Flows
+		status.Proxy = backend.Proxy
 	}
 	if e.liveness != nil {
 		if last, ok := e.liveness.Last(); ok {
@@ -341,6 +357,11 @@ func (e *Engine) stopLocked(ctx context.Context, reason string) (ipc.StatusResul
 	e.params = ipc.StartParams{}
 	e.startedAt = time.Time{}
 	e.mu.Unlock()
+	// The next run's control plane sends its rules again; the snapshot and
+	// its version belong to the run that installed them.
+	if resetter, ok := e.components.Rules.(RuleResetter); ok {
+		resetter.Reset()
+	}
 	if reason != "" {
 		e.diag.set("fail-open", reason)
 	}

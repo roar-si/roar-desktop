@@ -50,13 +50,13 @@ describe('engine lifecycle', () => {
     )
     const lifecycle = new ProwlLifecycle(client)
     const hello = await lifecycle.negotiate()
-    expect(hello.protocol).toBe(1)
+    expect(hello.protocol).toBe(2)
     expect(lifecycle.checkProtocol(hello)).toBe(hello)
 
-    const started = await lifecycle.start({ transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152 })
+    const started = await lifecycle.start({ transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152 , decrypt: false})
     expect(started.state).toBe('running')
     expect(daemon.requests.find((request) => request.method === 'system.start')).toMatchObject({
-      params: { transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152 }
+      params: { transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152 , decrypt: false}
     })
 
     const status = await lifecycle.status()
@@ -77,7 +77,7 @@ describe('engine lifecycle', () => {
     const failure = await lifecycle.negotiate().catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(ProwlProtocolMismatchError)
     const mismatch = failure as ProwlProtocolMismatchError
-    expect(mismatch.clientProtocol).toBe(1)
+    expect(mismatch.clientProtocol).toBe(2)
     expect(mismatch.daemonProtocol).toBe(99)
     expect(mismatch.message).toMatch(/Update Roar or the Roar network service/)
   })
@@ -108,7 +108,7 @@ describe('engine lifecycle', () => {
     const lifecycle = new ProwlLifecycle(client)
     await lifecycle.negotiate()
     const failure = await lifecycle
-      .start({ transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152 })
+      .start({ transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152 , decrypt: false})
       .catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(ProwlError)
     expect((failure as ProwlError).type).toBe('E_VPN_DETECTED')

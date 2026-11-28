@@ -532,3 +532,36 @@ fails without the fix; `docs/status.md` §4H lists them.
 | ETW (Windows) and eBPF (Linux) attribution feeds | Phase 4, per the plan; Phase 1 attributes by snapshot with an on-demand refresh, and a socket gone before any snapshot is reported `unresolved`, never dropped |
 | macOS attribution through libproc | lsof is used instead; `docs/status.md` §4F records the reason (no cgo in the cross-build policy) |
 | Signed installers and the installed service starting the daemon | Phase 6 |
+
+---
+
+## 11. Windows, this machine, 2026-11-28 — Phase 2: TLS, HTTP/1.1, HTTP/2, rules, breakpoints, the proxy listener
+
+Executed here (Windows 11, go1.27.4 windows/amd64, node 22, an unelevated
+shell — see the last table for what that leaves to CI):
+
+| Check | Command | Result |
+|---|---|---|
+| Go build, vet, every test | `go build ./...`, `go vet ./...`, `go test -count=1 ./...` | **pass**, every package — `internal/rules`, `internal/certs`, `internal/httpstack` and the control channel's daemon-to-app calls included |
+| Cross build and test-binary compile | `GOOS/GOARCH ∈ {linux,darwin}×{amd64,arm64}, CGO_ENABLED=0 go build ./... && go test -exec true ./...` | **pass**, all four (windows/amd64 runs natively) |
+| Rule conformance with the TypeScript engine | `go test -run Conformance ./internal/rules`; `npx vitest run tests/unit/network-rule-conformance.test.ts` | **80/80** cases identical (trace, matched rules, terminal outcome, request and response); the TypeScript test regenerates the corpus and fails if the stored expectations drift; a one-string mutation of the Go engine fails 5 cases |
+| The reference proxy's own tests, ported to the daemon | `go test -run TestProxy ./internal/httpstack` | **12/12**, case for case with `tests/unit/network-proxy.test.ts` |
+| Repeatability | `go test -count=5 ./internal/httpstack ./internal/rules ./internal/certs ./internal/control` | **pass**, five runs |
+| Typecheck | `tsc --noEmit` (node and web projects) | **pass** |
+| Unit suite | `npm test` | **pass**, 1046 tests |
+| Integration against the real daemon | `npm run test:integration` (control channel, security, packaged, send security, daemon proxy) | **pass**, 93 tests; the privileged files skip without the opt-in |
+| The daemon proxy end to end | `npm run test:daemon-proxy` | **13/13**: the production `NetworkService` in proxy mode drives the real `roar-prowl` proxy listener — capture with bodies, request/response rules, breakpoint mock and patch (masked view), mock, block, self-loop 508, CONNECT passthrough, non-TLS CONNECT, untrusted upstream answered 502 inside a decrypted tunnel, body limit, a 700 KB body read from the daemon in chunks, and a public HTTPS origin decrypted over HTTP/2 and over HTTP/1.1 with leaves the service issued |
+
+Defects the new levels found, each fixed with a test that fails without the fix:
+
+| Defect | Effect | Fix |
+|---|---|---|
+| A hijacked (WebSocket) connection ended its HTTP session | the tunnel's connection was closed under a live WebSocket; `wss://` through a decrypted tunnel failed | the session waits for its upgraded connections (`TestSecureWebSocketThroughADecryptedTunnel`) |
+| A fresh app instance ingested the daemon's replayed buffer | after an app restart, flows and breakpoints a previous instance already recorded or held would have become rows and pauses again | daemon flow and breakpoint events are accepted only for interception this instance started (opened just before `system.start`); stale holds are cleared at start (`network-engine-ingest.test.ts`, mutation-checked) |
+
+**Not run here, and why:**
+
+| Not run | Why, and where it runs |
+|---|---|
+| The privileged data plane with the protocol stack in it (`npm run test:dataplane`) | this shell is not elevated (`net session` fails); the suite refuses to run rather than half-run. The `dataplane` job in `.github/workflows/app.yml` runs it as administrator/root on Windows, Linux and macOS and fails on any skip |
+| Real Chromium through transparent mode (`npm run test:transparent`) | needs the same privilege; the `dataplane` job runs it beside the data-plane suite, with Google Chrome from the hosted images |

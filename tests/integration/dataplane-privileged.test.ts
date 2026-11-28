@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { createSocket } from 'node:dgram'
 import { lookup } from 'node:dns/promises'
-import { copyFileSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { writeFileSync } from 'node:fs'
 import { connect as tcpConnect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { ProwlClient } from '../../src/main/network/engine/client'
 import { ProwlLifecycle } from '../../src/main/network/engine/lifecycle'
 import type { ProwlEvent, ProwlStatusResult } from '../../src/shared/prowl'
-import { buildDaemon, haveGo, root, startDaemon, type DaemonHandle } from './harness'
+import { daemonBesideItsRuntime, haveGo, startDaemon, type DaemonHandle } from './harness'
 
 /**
  * The Phase 1 data plane under real privilege: the production engine client
@@ -260,21 +260,8 @@ async function waitFor<T>(what: string, probe: () => T | undefined | Promise<T |
   }
 }
 
-/** A copy of the daemon beside the runtime it loads (wintun.dll on Windows). */
-function daemonBesideItsRuntime(): string {
-  const built = buildDaemon()
-  if (!WINDOWS) return built
-  const wintun = join(root, 'resources', 'prowl', 'win', 'wintun.dll')
-  if (!existsSync(wintun)) throw new Error(`${wintun} is missing; run \`npm run prowl:deps\` to stage the pinned Wintun runtime.`)
-  const dir = mkdtempSync(join(tmpdir(), 'roar-prowl-priv-'))
-  const binary = join(dir, 'roar-prowl.exe')
-  copyFileSync(built, binary)
-  copyFileSync(wintun, join(dir, 'wintun.dll'))
-  return binary
-}
-
 const EXPECTED_ATTRIBUTION = WINDOWS ? 'ip-helper' : process.platform === 'linux' ? 'procfs' : 'lsof'
-const START = { transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 0 }
+const START = { transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 0 , decrypt: false}
 
 describe.skipIf(!ALLOWED)('the data plane under real privilege', () => {
   let daemon: DaemonHandle
@@ -361,19 +348,45 @@ describe.skipIf(!ALLOWED)('the data plane under real privilege', () => {
     expect(defaults(osRoutes())).toEqual(expect.arrayContaining(defaults(before)))
   })
 
-  it('relays TCP to the internet through the tunnel and attributes it to this process', async () => {
+  it('serves plain HTTP through the tunnel as an exchange and attributes it to this process', async () => {
     // A keep-alive connection held open after its answer, as a browser holds
     // one, so the attribution has a live socket to find. The short-lived case
-    // is the UDP test below.
-    const result = await tcpExchange('1.1.1.1', 80, 'HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: keep-alive\r\n\r\n', /^HTTP\/1\.[01] \d{3}[\s\S]*\r\n\r\n/, 15_000, 1_500)
+    // is the UDP test below. Plain HTTP is served by the protocol stack, so the
+    // flow is the exchange itself, with its method, address and status.
+    const result = await tcpExchange('1.1.1.1', 80, 'GET / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: keep-alive\r\n\r\n', /^HTTP\/1\.[01] \d{3}[\s\S]*\r\n\r\n/, 15_000, 1_500)
     expect(result.data).toMatch(/^HTTP\/1\.[01] \d{3}/)
-    const flow = await waitFor('the TCP flow-started event', () => flowsTo('1.1.1.1', 80, 'tcp').find((f) => f.client.port === result.localPort), 10_000)
-    expect(flow).toMatchObject({ source: 'transparent', protocol: 'tcp', transport: 'tcp', inspection: 'passthrough' })
-    const finish = await waitFor('the TCP flow-finished event', () => finishOf(flow.id), 15_000)
+    expect(result.data.toLowerCase()).toContain('x-roar-flow:')
+    const flow = await waitFor('the HTTP flow-started event', () => flowsTo('1.1.1.1', 80, 'tcp').find((f) => f.client.port === result.localPort), 10_000)
+    expect(flow).toMatchObject({ source: 'transparent', protocol: 'http/1.1', transport: 'tcp', inspection: 'decrypted', scheme: 'http', method: 'GET', url: 'http://one.one.one.one/' })
+    const finish = await waitFor('the HTTP flow-finished event', () => finishOf(flow.id), 15_000)
+    expect(finish.status).toBeGreaterThanOrEqual(200)
+    expect(finish.responseBytes).toBeGreaterThan(0)
+    const update = await waitFor('the HTTP attribution', () => updateOf(flow.id), 10_000)
+    expect(update.process).toMatchObject({ pid: process.pid, status: 'resolved', source: EXPECTED_ATTRIBUTION })
+  })
+
+  it('relays TLS it was not asked to decrypt as a blind TCP flow that names its server', async () => {
+    // This suite starts with decryption off, so a TLS connection is relayed
+    // untouched: the client sees the origin's own certificate, and the flow
+    // records the server name from the ClientHello and nothing it cannot see.
+    const { connect: tlsConnect } = await import('node:tls')
+    const localPort = await new Promise<number>((resolve, reject) => {
+      const socket = tlsConnect({ host: '1.1.1.1', port: 443, servername: 'one.one.one.one', timeout: 15_000 })
+      socket.once('secureConnect', () => {
+        // The real origin's certificate, verified by Node's own roots.
+        if (!socket.authorized) reject(new Error(`the relayed handshake was not authorized: ${String(socket.authorizationError)}`))
+        const port = socket.localPort ?? 0
+        socket.end()
+        resolve(port)
+      })
+      socket.once('error', reject)
+      socket.once('timeout', () => reject(new Error('the TLS handshake through the tunnel timed out')))
+    })
+    const flow = await waitFor('the TLS flow-started event', () => flowsTo('1.1.1.1', 443, 'tcp').find((f) => f.client.port === localPort), 10_000)
+    expect(flow).toMatchObject({ source: 'transparent', protocol: 'tcp', scheme: 'https', host: 'one.one.one.one', inspection: 'passthrough' })
+    const finish = await waitFor('the TLS flow-finished event', () => finishOf(flow.id), 15_000)
     expect(finish.requestBytes).toBeGreaterThan(0)
     expect(finish.responseBytes).toBeGreaterThan(0)
-    const update = await waitFor('the TCP attribution', () => updateOf(flow.id), 10_000)
-    expect(update.process).toMatchObject({ pid: process.pid, status: 'resolved', source: EXPECTED_ATTRIBUTION })
   })
 
   it('relays UDP to the internet through the tunnel and attributes it to this process', async () => {

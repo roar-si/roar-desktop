@@ -14,12 +14,15 @@ import (
 	"sync/atomic"
 
 	"roar.app/prowl/internal/backend"
+	"roar.app/prowl/internal/certs"
 	"roar.app/prowl/internal/control"
 	"roar.app/prowl/internal/engine"
+	"roar.app/prowl/internal/httpstack"
 	"roar.app/prowl/internal/ipc"
 	"roar.app/prowl/internal/netmon"
 	"roar.app/prowl/internal/procattr"
 	"roar.app/prowl/internal/routes"
+	"roar.app/prowl/internal/rules"
 	"roar.app/prowl/internal/tun"
 )
 
@@ -370,18 +373,34 @@ type daemonBuild struct {
 // warm exactly while interception is on. The network monitor is constructed
 // where the engine is, because it needs the engine for its fail-open
 // teardown; the capabilities here say this build watches and attributes.
-func thisBuild(emit backend.Emitter, journalPath string) daemonBuild {
+func thisBuild(sink *eventSink, journalPath string) daemonBuild {
 	processes := procattr.New(procattr.Config{})
+	// The protocol stack's shared state outlives an interception run: the
+	// engine's method table reaches the rules, the breakpoints and the bodies
+	// between runs, and a leaf cached in one run still serves the next.
+	ruleEngine := rules.New()
+	bodies := httpstack.NewBodyStore(0, 0, nil)
+	leaves := certs.New(certs.IssuerFunc(sink.leaf), certs.Config{})
+	breakpoints := httpstack.NewBreakpoints(sink, sink.hasControlPlane, 0)
 	backendInstance := backend.New(backend.Config{
 		Tunnel:      tun.Config{},
-		Emitter:     emit,
+		Emitter:     sink,
 		Processes:   processes,
 		JournalPath: journalPath,
+		HTTP: backend.HTTPConfig{
+			Rules:       ruleEngine,
+			Certs:       leaves,
+			Breakpoints: breakpoints,
+			Bodies:      bodies,
+		},
 	})
 	return daemonBuild{
 		components: engine.Components{
-			Backend:   backendInstance,
-			Processes: processes,
+			Backend:     backendInstance,
+			Processes:   processes,
+			Rules:       ruleEngine,
+			Breakpoints: breakpoints,
+			Bodies:      bodies,
 		},
 		capabilities: []string{
 			ipc.CapTun,
@@ -390,6 +409,10 @@ func thisBuild(emit backend.Emitter, journalPath string) daemonBuild {
 			ipc.CapUDP,
 			ipc.CapProcesses,
 			ipc.CapNetmon,
+			ipc.CapTLS,
+			ipc.CapHTTP1,
+			ipc.CapHTTP2,
+			ipc.CapProxy,
 		},
 		backend: backendInstance,
 	}
@@ -418,6 +441,28 @@ func (s *eventSink) Emit(event ipc.Event) {
 
 // attach makes the server the event destination and reports how many events
 // arrived before it could.
+// leaf asks the control plane for a certificate over the authenticated
+// channel. The authority's private key never leaves the control plane; with no
+// control plane connected there is no leaf, and the flow is relayed blind.
+func (s *eventSink) leaf(ctx context.Context, request ipc.LeafRequest) (ipc.LeafResult, error) {
+	server := s.server.Load()
+	if server == nil {
+		return ipc.LeafResult{}, control.ErrNoControlPlane
+	}
+	var result ipc.LeafResult
+	if err := server.Call(ctx, control.MethodLeaf, request, &result); err != nil {
+		return ipc.LeafResult{}, err
+	}
+	return result, nil
+}
+
+// hasControlPlane reports whether an authenticated control plane is connected
+// to answer a breakpoint.
+func (s *eventSink) hasControlPlane() bool {
+	server := s.server.Load()
+	return server != nil && server.HasControlPlane()
+}
+
 func (s *eventSink) attach(server *control.Server) int64 {
 	s.server.Store(server)
 	return s.early.Load()

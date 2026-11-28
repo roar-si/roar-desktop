@@ -51,13 +51,13 @@ describe('engine client', () => {
     const { daemon, client } = harness()
     await eventually(() => client.connected)
     expect(client.handshake).toMatchObject({
-      protocol: 1,
+      protocol: 2,
       version: '0.1.0-test',
       capabilities: expect.arrayContaining(['tun', 'netstack', 'processes'])
     })
     expect(daemon.requests[0]).toMatchObject({
       method: 'system.hello',
-      params: { protocol: 1, clientVersion: '1.0.0-test', token: 'test-token' }
+      params: { protocol: 2, clientVersion: '1.0.0-test', token: 'test-token' }
     })
     client.close()
   })
@@ -78,13 +78,13 @@ describe('engine client', () => {
   })
 
   it('surfaces a protocol mismatch as E_PROTOCOL with both versions', async () => {
-    const daemon = new FakeProwlDaemon({ protocol: 2 })
+    const daemon = new FakeProwlDaemon({ protocol: 3 })
     const client = new ProwlClient({ ...CLIENT, dial: daemon.dial, reconnect: false }, {})
     const failure = await client.connect().catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(ProwlError)
     const prowl = failure as ProwlError
     expect(prowl.type).toBe('E_PROTOCOL')
-    expect(prowl.detail).toEqual({ client: 1, daemon: 2 })
+    expect(prowl.detail).toEqual({ client: 2, daemon: 3 })
   })
 
   it('keeps the heartbeat cadence once connected', async () => {

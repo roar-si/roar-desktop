@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -49,7 +50,33 @@ func (e *Engine) Methods(tokens *control.TokenSet) []control.Method {
 	if e.components.Processes != nil {
 		methods = append(methods, control.Method{Name: "processes.list", Handle: e.handleProcesses})
 	}
+	if e.components.Bodies != nil {
+		methods = append(methods, control.Method{Name: "flows.body", Handle: e.handleFlowBody})
+	}
 	return methods
+}
+
+// handleFlowBody returns one chunk of a finished flow's body. Bodies never
+// travel inside an event; the control plane reads them here, at most 256 KiB
+// at a time, while it ingests the flow.
+func (e *Engine) handleFlowBody(_ context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.FlowBodyParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The body parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	data, total, err := e.components.Bodies.Read(request.ID, request.Part, request.Offset, request.Length)
+	if err != nil {
+		return nil, wire.Errorf(wire.ErrNotFound, "%s", err.Error())
+	}
+	return ipc.FlowBodyResult{
+		Data:   base64.StdEncoding.EncodeToString(data),
+		Offset: request.Offset,
+		Total:  total,
+		Done:   request.Offset+len(data) >= total,
+	}, nil
 }
 
 // helloHandler answers the handshake. It is the only method a connection may

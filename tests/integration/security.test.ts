@@ -126,6 +126,6 @@ describe.skipIf(!GO)('signed release binaries', () => {
     })
     expect(result.status).toBe(0)
     expect(result.stdout).toMatch(/roar-prowl \d|roar-prowl dev/)
-    expect(result.stdout).toContain('control protocol 1')
+    expect(result.stdout).toContain(`control protocol ${PROWL_PROTOCOL_VERSION}`)
   })
 })

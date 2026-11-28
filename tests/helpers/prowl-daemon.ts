@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { Duplex } from 'node:stream'
 
-import { ProwlError } from '../../src/shared/prowl'
+import { PROWL_PROTOCOL_VERSION, ProwlError } from '../../src/shared/prowl'
 import { encodeFrame, FrameDecoder } from '../../src/main/network/engine/rpc'
 
 /**
@@ -11,9 +11,12 @@ import { encodeFrame, FrameDecoder } from '../../src/main/network/engine/rpc'
  * buffer, sequence numbers — survives a `crash()`, so a reconnecting client
  * meets the same daemon a service definition would restart, idle at first.
  *
- * It implements the Phase 1 method table — hello, status, start, stop, doctor,
- * heartbeat, events.since — with the daemon's real refusal codes, and can
- * emit events, drop the connection, or override any handler for a scenario.
+ * It implements the protocol-2 method table — hello, status, start (tunnel,
+ * proxy listener, or both), stop, doctor, heartbeat, events.since, rules.update,
+ * breakpoints.resume/clear and flows.body — with the daemon's real refusal
+ * codes, sends requests to the client the way the daemon asks for a leaf
+ * (`ca.leaf`), and can emit events, drop the connection, or override any
+ * handler for a scenario.
  */
 
 export interface FakeDaemonOptions {
@@ -77,6 +80,17 @@ export class FakeProwlDaemon {
   private nextSeq = 0
   private state = 'idle'
   private startedFlows = 0
+  private transparent = true
+  private proxyPort: number | null = null
+  private nextRequest = 0
+  private readonly answers = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
+  private readonly bodies = new Map<string, Buffer>()
+  /** The last start parameters a client sent. */
+  lastStart: any = null
+  /** The rule snapshots the daemon received, in order. */
+  readonly ruleUpdates: Array<{ version: number; rules: any[] }> = []
+  /** The breakpoint decisions the daemon received, in order. */
+  readonly resumes: any[] = []
   /** When set, dials fail the way an absent daemon's endpoint does. */
   offline = false
 
@@ -88,11 +102,50 @@ export class FakeProwlDaemon {
     }
     this.handlers.set('system.hello', (params) => this.hello(params))
     this.handlers.set('system.status', () => this.status())
-    this.handlers.set('system.start', () => this.start())
+    this.handlers.set('system.start', (params) => this.start(params))
     this.handlers.set('system.stop', () => this.stop())
     this.handlers.set('system.doctor', () => this.doctor())
     this.handlers.set('system.heartbeat', () => null)
     this.handlers.set('events.since', (params) => this.since(params))
+    this.handlers.set('rules.update', (params) => {
+      const last = this.ruleUpdates.at(-1)
+      if (last && params.version < last.version) throw new ProwlError(-32000, 'The snapshot is older than the one installed.', 'E_INVALID_ARGUMENT', {})
+      this.ruleUpdates.push({ version: params.version, rules: params.rules })
+      return { version: params.version, accepted: params.rules.length }
+    })
+    this.handlers.set('breakpoints.resume', (params) => {
+      this.resumes.push(params)
+      return { breakpoints: [] }
+    })
+    this.handlers.set('breakpoints.clear', () => ({ breakpoints: [] }))
+    this.handlers.set('flows.body', (params) => {
+      const body = this.bodies.get(`${params.id}/${params.part}`)
+      if (!body) throw new ProwlError(-32000, 'The body is no longer held.', 'E_NOT_FOUND', {})
+      const chunk = body.subarray(params.offset, params.offset + params.length)
+      const done = params.offset + chunk.length >= body.length
+      if (done) this.bodies.delete(`${params.id}/${params.part}`)
+      return { data: chunk.toString('base64'), offset: params.offset, total: body.length, done }
+    })
+  }
+
+  /** Holds a finished flow's body for the client to read with flows.body. */
+  holdBody(id: string, part: 'request' | 'response', body: Buffer): void {
+    this.bodies.set(`${id}/${part}`, body)
+  }
+
+  /**
+   * Sends a request to the newest connected client and resolves with its
+   * answer, the way the daemon asks the control plane for a leaf.
+   */
+  request(method: string, params: unknown): Promise<unknown> {
+    const connection = [...this.connections].reverse().find((candidate) => !candidate.closed)
+    if (!connection) return Promise.reject(new Error('No client is connected.'))
+    this.nextRequest += 1
+    const id = `d${this.nextRequest}`
+    return new Promise((resolve, reject) => {
+      this.answers.set(id, { resolve, reject })
+      connection.daemonEnd.write(encodeFrame(JSON.stringify({ jsonrpc: '2.0', id, method, params })))
+    })
   }
 
   private open(): Duplex {
@@ -149,6 +202,8 @@ export class FakeProwlDaemon {
 
   /** Turns interception on without a client asking, as a previous app session would have. */
   becomeRunning(): void {
+    this.transparent = true
+    this.proxyPort = null
     this.transition('starting')
     this.transition('running')
   }
@@ -173,7 +228,21 @@ export class FakeProwlDaemon {
     } catch {
       return
     }
-    if (message.method === undefined) return
+    if (message.method === undefined) {
+      // An answer to one of the daemon's own requests.
+      const answer = typeof message.id === 'string' ? this.answers.get(message.id) : undefined
+      if (!answer) return
+      this.answers.delete(message.id as unknown as string)
+      const reply = message as { result?: unknown; error?: { message?: string; data?: { code?: string } } }
+      if (reply.error) {
+        const failure = new Error(reply.error.message ?? 'refused') as Error & { prowlCode?: string }
+        failure.prowlCode = reply.error.data?.code
+        answer.reject(failure)
+      } else {
+        answer.resolve(reply.result)
+      }
+      return
+    }
     const id = message.id
     this.requests.push({ method: message.method, params: message.params })
     if (id === undefined) return
@@ -200,7 +269,7 @@ export class FakeProwlDaemon {
 
   private hello(params: any): unknown {
     const token = this.options.token ?? 'test-token'
-    const protocol = this.options.protocol ?? 1
+    const protocol = this.options.protocol ?? PROWL_PROTOCOL_VERSION
     if (params?.['token'] !== token) {
       throw new ProwlError(-32000, 'The install token does not match.', 'E_PIPE_AUTH', {})
     }
@@ -213,7 +282,7 @@ export class FakeProwlDaemon {
       platform: this.options.platform ?? 'linux',
       arch: 'amd64',
       host: 'test-host',
-      capabilities: ['tun', 'routes', 'netstack', 'udp', 'processes', 'netmon'],
+      capabilities: ['tun', 'routes', 'netstack', 'udp', 'processes', 'netmon', 'tls', 'http1', 'http2', 'proxy'],
       privilege: { elevated: true, user: 'SYSTEM' },
       executable: '/usr/lib/roar/roar-prowl',
       startedAt: this.options.startedAt ?? 1_700_000_000_000
@@ -221,9 +290,12 @@ export class FakeProwlDaemon {
   }
 
   private status(): unknown {
+    const running = this.state === 'running' || this.state === 'degraded'
     return {
       state: this.state,
-      addresses: this.state === 'running' ? ['198.18.0.1'] : [],
+      ...(running && this.transparent ? { interface: 'roar0' } : {}),
+      ...(running && this.proxyPort !== null ? { proxy: { host: '127.0.0.1', port: this.proxyPort } } : {}),
+      addresses: running && this.transparent ? ['198.18.0.1'] : [],
       routes: [],
       resolvers: [],
       flows: this.startedFlows,
@@ -234,8 +306,11 @@ export class FakeProwlDaemon {
     }
   }
 
-  private start(): unknown {
+  private start(params: any = {}): unknown {
     if (this.state === 'running') throw new ProwlError(-32000, 'Interception is already on.', 'E_ALREADY_RUNNING', {})
+    this.lastStart = params
+    this.transparent = params?.transparent !== false
+    this.proxyPort = params?.proxy ? (params.proxy.port || 18_080) : null
     this.transition('starting')
     this.transition('running')
     return this.status()
@@ -243,6 +318,8 @@ export class FakeProwlDaemon {
 
   private stop(): unknown {
     this.transition('stopping')
+    this.proxyPort = null
+    this.ruleUpdates.length = 0
     this.transition('idle')
     return this.status()
   }

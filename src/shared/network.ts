@@ -118,7 +118,29 @@ export interface NetworkHeader {
 export interface NetworkProcessInfo {
   pid: number
   name: string
+  /** The executable, when the attribution source reports it. */
+  path?: string
+  /** The account the process runs as. */
+  user?: string
+  /** How the process was found: the daemon's native source, or the proxy's own lookup. */
+  source?: 'ip-helper' | 'etw' | 'libproc' | 'procfs' | 'lsof' | 'ebpf' | 'unresolved' | 'proxy'
+  /** Whether attribution found the process; an unresolved flow still records that it tried. */
+  status?: 'resolved' | 'unresolved'
 }
+
+/** The application protocol a flow carried. */
+export type NetworkProtocol = 'http/1.1' | 'http/2' | 'http/3' | 'websocket' | 'sse' | 'tcp' | 'udp' | 'dns' | 'icmp'
+
+export const NETWORK_PROTOCOLS: readonly NetworkProtocol[] = ['http/1.1', 'http/2', 'http/3', 'websocket', 'sse', 'tcp', 'udp', 'dns', 'icmp']
+
+/** The transport under the protocol. */
+export type NetworkTransport = 'tcp' | 'udp' | 'quic' | 'icmp'
+
+/** How a flow reached Roar: through the explicit proxy, or intercepted transparently by the daemon. */
+export type NetworkFlowSource = 'proxy' | 'transparent' | 'device'
+
+/** What Roar could see of a flow: everything, connection facts only, or nothing but bytes. */
+export type NetworkInspection = 'decrypted' | 'metadata-only' | 'passthrough'
 
 /* ───────────── Sending safely ───────────── */
 
@@ -203,8 +225,12 @@ export interface NetworkFlowSummary {
   startedAt: number
   /** From the first byte of the request to the last byte of the response. */
   durationMs?: number
-  protocol: 'http/1.1' | 'http/2'
-  scheme: 'http' | 'https'
+  protocol: NetworkProtocol
+  /** The request's scheme; empty for a raw relay with no application protocol. */
+  scheme: 'http' | 'https' | ''
+  transport: NetworkTransport
+  source: NetworkFlowSource
+  inspection: NetworkInspection
   method: string
   /** The address, with credential-shaped query values hidden. */
   url: string
@@ -272,8 +298,8 @@ export interface NetworkTlsInfo {
   cipher: string | null
   /** The protocol negotiated with the client: h2 or http/1.1. */
   alpn: string | null
-  /** The protocol used to the server; Roar's upstream connections are HTTP/1.1. */
-  upstreamProtocol: 'http/1.1' | null
+  /** The protocol used to the server. */
+  upstreamProtocol: 'http/1.1' | 'http/2' | 'http/3' | null
   /** The upstream connection was reused rather than opened for this flow. */
   upstreamReused: boolean
   /** The server certificate's subject, when the handshake completed. */

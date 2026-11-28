@@ -20,7 +20,7 @@ import (
 // ProtocolVersion is bumped whenever a message's meaning changes in a way an
 // older peer would misread. Peers negotiate it in system.hello and refuse to
 // run a capture they do not both understand.
-const ProtocolVersion = 1
+const ProtocolVersion = 2
 
 // MaxFrame bounds one message. Bodies travel in chunks of at most
 // BodyChunkBytes, so this is far above any single legitimate message and low

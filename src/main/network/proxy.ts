@@ -619,7 +619,7 @@ export function tlsFailureMessage(error: unknown): string {
  * and which credentials travelled with it — so the UI can warn about it. Null
  * when the request kept its origin.
  */
-async function ruleOriginSecurity(
+export async function ruleOriginSecurity(
   original: URL,
   moved: URL,
   originalHeaders: NetworkHeader[],

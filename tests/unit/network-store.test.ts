@@ -590,13 +590,18 @@ describe('schema history', () => {
       responseBytes: 42,
       process: { pid: 4_242, name: 'roar' }
     })
+    // A row from before the daemon reads as what it was: a TCP exchange the
+    // proxy decrypted.
+    expect(detail).toMatchObject({ transport: 'tcp', source: 'proxy', inspection: 'decrypted', protocol: 'http/1.1' })
     // The row predates the security record; nothing is invented for it.
     expect(detail?.security).toBeUndefined()
     expect(store.summary(V1_FLOW_ID)?.security).toBeUndefined()
     // And the file now says it is current, so the migration does not run again.
     const db = new DatabaseSync(join(dir, 'flows.db'))
     try {
-      expect((db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string }).value).toBe('2')
+      expect((db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string }).value).toBe('3')
+      const indexes = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'flows'").all() as Array<{ name: string }>).map((row) => row.name)
+      expect(indexes).toEqual(expect.arrayContaining(['flows_pid', 'flows_protocol']))
     } finally {
       db.close()
     }
@@ -643,10 +648,43 @@ describe('schema history', () => {
     expect(detail?.ruleTrace).toEqual([])
   })
 
+  it('records a daemon flow with its transport, source, inspection and native process', async () => {
+    const store = await flowStore()
+    const session = store.startSession('Transparent')
+    const { flow } = store.insert({
+      ...flowStart(session.id, { url: 'tcp://203.0.113.7:22', host: '203.0.113.7', port: 22 }),
+      protocol: 'tcp',
+      scheme: '',
+      transport: 'tcp',
+      source: 'transparent',
+      inspection: 'passthrough',
+      process: { pid: 77, name: 'ssh', path: '/usr/bin/ssh', user: 'dev', source: 'procfs', status: 'resolved' }
+    })
+    expect(flow).toMatchObject({ protocol: 'tcp', scheme: '', transport: 'tcp', source: 'transparent', inspection: 'passthrough' })
+    expect(flow.process).toEqual({ pid: 77, name: 'ssh', path: '/usr/bin/ssh', user: 'dev', source: 'procfs', status: 'resolved' })
+    store.updateLive(flow.id, { process: { pid: 78, name: 'scp', source: 'procfs', status: 'resolved' } })
+    await store.finish(flow.id, { protocol: 'tcp', inspection: 'passthrough', error: 'connection reset' })
+    const detail = store.detail(flow.id)
+    expect(detail).toMatchObject({ protocol: 'tcp', inspection: 'passthrough', error: 'connection reset', process: { pid: 78, name: 'scp' } })
+  })
+
+  it('reads a protocol it does not know as HTTP/1.1 rather than casting it', async () => {
+    const store = await flowStore()
+    const session = store.startSession('Odd')
+    const { flow } = store.insert(flowStart(session.id))
+    const db = new DatabaseSync(join(dir, 'flows.db'))
+    try {
+      db.prepare("UPDATE flows SET protocol = 'gopher', transport = 'carrier-pigeon' WHERE id = ?").run(flow.id)
+    } finally {
+      db.close()
+    }
+    expect(store.summary(flow.id)).toMatchObject({ protocol: 'http/1.1', transport: 'tcp' })
+  })
+
   it('refuses a history from a newer version and leaves the file in place', async () => {
-    writeHistory('3')
+    writeHistory('4')
     await expect(flowStore()).rejects.toBeInstanceOf(FlowStoreError)
-    await expect(flowStore()).rejects.toThrow(/schema 3.*schema 2/s)
+    await expect(flowStore()).rejects.toThrow(/schema 4.*schema 3/s)
     // Refusing must not be mistaken for corruption: the history is evidence.
     expect((await readdir(dir)).some((name) => name.includes('.corrupt-'))).toBe(false)
   })

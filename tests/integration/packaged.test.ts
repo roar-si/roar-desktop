@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { PROWL_PROTOCOL_VERSION } from '../../src/shared/prowl'
 import { binaryExists, buildDaemon, endpointFor, freshToken, haveGo } from './harness'
 
 /**
@@ -42,7 +43,7 @@ describe.skipIf(!GO)('the packaged daemon binary', () => {
     const { status, stdout } = run(['version'])
     expect(status).toBe(0)
     expect(stdout).toMatch(/roar-prowl /)
-    expect(stdout).toContain('control protocol 1')
+    expect(stdout).toContain(`control protocol ${PROWL_PROTOCOL_VERSION}`)
   })
 
   it('treats an unknown subcommand as a usage error, not a failure', () => {

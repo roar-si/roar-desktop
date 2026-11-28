@@ -3,7 +3,7 @@ import type { Duplex } from 'node:stream'
 
 import { type ZodType } from 'zod'
 
-import { PROWL_MAX_FRAME, ProwlError, prowlErrorSchema } from '../../../shared/prowl'
+import { PROWL_MAX_FRAME, ProwlError, prowlErrorSchema, PROWL_CLIENT_METHODS, type ProwlClientMethod } from '../../../shared/prowl'
 
 /**
  * The client half of the daemon's wire protocol: length-prefixed JSON-RPC 2.0
@@ -83,7 +83,31 @@ interface RpcMessage {
 }
 
 /** The hooks a connection's owner needs to hear about. */
+/**
+ * A refusal the control plane sends back for one of the daemon's requests,
+ * with the contract's typed code so the daemon reports it as it reports its
+ * own refusals.
+ */
+export class ProwlRequestRefusal extends Error {
+  constructor(
+    readonly prowlCode: string,
+    message: string,
+    readonly code = -32000
+  ) {
+    super(message)
+    this.name = 'ProwlRequestRefusal'
+  }
+}
+
+/** Answers one request the daemon sent. The method is already known to be on PROWL_CLIENT_METHODS. */
+export type ProwlRequestHandler = (method: ProwlClientMethod, params: unknown) => Promise<unknown>
+
 export interface ProwlRpcHooks {
+  /**
+   * Answers the daemon's requests (JSON-RPC is symmetric). Absent, every
+   * request is refused as an unknown method.
+   */
+  onRequest?: ProwlRequestHandler
   /** A notification the daemon pushed. Params is the raw JSON value. */
   onNotification(method: string, params: unknown): void
   /** The connection ended. Calls are cancelled before this runs. */
@@ -211,12 +235,20 @@ export class ProwlRpc {
       this.socket.destroy()
       return
     }
-    // A notification has no id. Everything else must match a pending call; an
-    // answer to an id this side never sent is a protocol breach, and so is an
-    // id of the wrong shape.
+    // A notification has no id; a request from the daemon has a method and an
+    // id. Everything else must match a pending call; an answer to an id this
+    // side never sent is a protocol breach, and so is an id of the wrong shape.
     if (message.method !== undefined) {
       if (typeof message.method !== 'string') {
         this.socket.destroy()
+        return
+      }
+      if (message.id !== undefined && message.id !== null) {
+        if (typeof message.id !== 'string' && typeof message.id !== 'number') {
+          this.socket.destroy()
+          return
+        }
+        void this.answer(message.id, message.method, message.params)
         return
       }
       this.hooks.onNotification(message.method, message.params)
@@ -238,6 +270,36 @@ export class ProwlRpc {
       return
     }
     call.resolve(message.result)
+  }
+
+  /**
+   * Answers one of the daemon's requests. Only the methods the contract lists
+   * for the control plane are served; anything else is refused the way the
+   * daemon refuses a method outside its own table.
+   */
+  private async answer(id: string | number, method: string, params: unknown): Promise<void> {
+    let reply: Record<string, unknown>
+    const handler = this.hooks.onRequest
+    if (!handler || !(PROWL_CLIENT_METHODS as readonly string[]).includes(method)) {
+      reply = { jsonrpc: '2.0', id, error: { code: -32601, message: 'The control plane does not offer that method.', data: { code: 'E_INVALID_ARGUMENT', detail: { method } } } }
+    } else {
+      try {
+        const result = await handler(method as ProwlClientMethod, params)
+        reply = { jsonrpc: '2.0', id, result: result ?? null }
+      } catch (error) {
+        const refusal =
+          error instanceof ProwlRequestRefusal
+            ? error
+            : new ProwlRequestRefusal('E_UNAVAILABLE', error instanceof Error ? error.message : String(error))
+        reply = { jsonrpc: '2.0', id, error: { code: refusal.code, message: refusal.message, data: { code: refusal.prowlCode } } }
+      }
+    }
+    if (this.closed) return
+    try {
+      this.socket.write(encodeFrame(JSON.stringify(reply)))
+    } catch {
+      // The connection closed while the answer was being prepared.
+    }
   }
 
   /** Turns a JSON-RPC error object into the typed error the contract defines. */

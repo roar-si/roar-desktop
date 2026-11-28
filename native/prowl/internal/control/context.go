@@ -42,6 +42,7 @@ func SetAuthenticated(ctx context.Context) bool {
 	if conn.authed.Swap(true) {
 		return true
 	}
+	conn.authedOrder.Store(conn.owner.authSeq.Add(1))
 	// A completed handshake is the control plane speaking, so it counts as
 	// contact. Without this, an app that reconnects after a silence and starts
 	// interception before its first heartbeat (two seconds later) is torn down

@@ -108,7 +108,7 @@ describe('transparent mode through the daemon', () => {
     expect(status.engine).toMatchObject({ connected: true, active: true, state: 'running', version: '0.1.0-test' })
     expect(status.engine?.capabilities).toContain('tun')
     expect(daemon.requests.find((request) => request.method === 'system.start')).toMatchObject({
-      params: { transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152 }
+      params: { transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152, decrypt: true }
     })
     expect(daemon.requests.some((request) => request.method === 'system.heartbeat')).toBe(false)
   })
@@ -152,13 +152,33 @@ describe('transparent mode through the daemon', () => {
     await eventually(async () => (await service.status()).engine?.flows === 2)
   })
 
-  it('does not touch the daemon in proxy mode', async () => {
-    const { service, daemon } = await engineHarness({ settings: { engineMode: 'proxy' } })
+  it("serves proxy mode through the daemon's proxy listener", async () => {
+    const { service, daemon, app } = await engineHarness({ settings: { engineMode: 'proxy' } })
+    const status = await service.start()
+    expect(status.state).toBe('running')
+    expect(status.proxy).toEqual({ host: '127.0.0.1', port: app.network.port })
+    expect(status.engine).toMatchObject({ connected: true, active: true })
+    expect(daemon.lastStart).toMatchObject({ transparent: false, decrypt: true, proxy: { host: '127.0.0.1', port: app.network.port } })
+    // The daemon runs the person's rules for the traffic it proxies.
+    expect(daemon.ruleUpdates).toHaveLength(1)
+  })
+
+  it("uses the legacy proxy when the daemon cannot serve proxy mode", async () => {
+    const { service, daemon, events } = await engineHarness({
+      settings: { engineMode: 'proxy' },
+      prepare: (daemon) => {
+        daemon.handle('system.start', () => {
+          throw new ProwlError(-32000, 'The proxy could not listen.', 'E_UNAVAILABLE', {})
+        })
+      }
+    })
     const status = await service.start()
     expect(status.state).toBe('running')
     expect(status.proxy).not.toBeNull()
-    expect(status.engine).toMatchObject({ connected: false, active: false })
-    expect(daemon.requests).toHaveLength(0)
+    expect(status.engine).toMatchObject({ active: false })
+    expect(daemon.requests.some((request) => request.method === 'system.start')).toBe(true)
+    const diagnostic = await diagnosticOf(events, "daemon's proxy is unavailable")
+    expect(diagnostic.severity).toBe('warning')
   })
 
   it('reports a missing engine when none is configured', async () => {
@@ -256,7 +276,9 @@ describe('switching modes while running', () => {
     service.settingsChanged(app.network)
     await eventually(async () => (await service.status()).proxy !== null)
     expect(daemon.requests.some((request) => request.method === 'system.stop')).toBe(true)
-    expect((await service.status()).engine?.active).toBe(false)
+    // Proxy mode runs on the daemon's listener, not the tunnel.
+    expect((await service.status()).engine?.active).toBe(true)
+    expect(daemon.lastStart).toMatchObject({ transparent: false })
 
     app.network = { ...app.network, engineMode: 'auto' }
     service.settingsChanged(app.network)
@@ -264,7 +286,8 @@ describe('switching modes while running', () => {
       const status = await service.status()
       return status.proxy === null && status.engine?.active === true
     })
-    expect(daemon.requests.filter((request) => request.method === 'system.start')).toHaveLength(2)
+    expect(daemon.lastStart).toMatchObject({ transparent: true })
+    expect(daemon.requests.filter((request) => request.method === 'system.start')).toHaveLength(3)
   })
 
   it('leaves a stopped environment alone when the mode changes', async () => {

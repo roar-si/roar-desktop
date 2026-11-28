@@ -218,8 +218,10 @@ type StatusResult struct {
 	Bytes           ByteCounts `json:"bytes"`
 	Drops           DropCounts `json:"drops"`
 	CA              *CAInfo    `json:"ca,omitempty"`
-	Diagnostics     []string   `json:"diagnostics"`
-	Heartbeat       Heartbeat  `json:"heartbeat"`
+	// Proxy is where the explicit proxy listener is accepting, when it runs.
+	Proxy       *ProxyParams `json:"proxy,omitempty"`
+	Diagnostics []string     `json:"diagnostics"`
+	Heartbeat   Heartbeat    `json:"heartbeat"`
 }
 
 /* ───────────── Certificate leaves ───────────── */
@@ -251,40 +253,55 @@ type HeaderMatch struct {
 
 // RuleMatch is the compiled predicate a rule runs.
 type RuleMatch struct {
-	Methods      []string     `json:"methods"`
-	URL          string       `json:"url,omitempty"`
-	Hosts        []string     `json:"hosts"`
-	Header       *HeaderMatch `json:"header,omitempty"`
-	Status       []int        `json:"status"`
-	BodyContains string       `json:"bodyContains,omitempty"`
-	Protocols    []string     `json:"protocols"`
+	Methods []string     `json:"methods"`
+	URL     string       `json:"url,omitempty"`
+	Hosts   []string     `json:"hosts"`
+	Header  *HeaderMatch `json:"header,omitempty"`
+	Status  []int        `json:"status"`
+	// BodyContains is a pointer because the empty string is a condition of its
+	// own in the reference engine: it matches every text body and fails every
+	// binary one, which an absent condition does not do.
+	BodyContains *string  `json:"bodyContains,omitempty"`
+	Protocols    []string `json:"protocols"`
 }
 
 // RuleAction is one compiled step a rule takes.
 type RuleAction struct {
-	Type     string            `json:"type"`
-	Name     string            `json:"name,omitempty"`
-	Value    string            `json:"value,omitempty"`
-	URL      string            `json:"url,omitempty"`
-	To       string            `json:"to,omitempty"`
-	Status   *int              `json:"status,omitempty"`
-	Headers  map[string]string `json:"headers,omitempty"`
-	Body     string            `json:"body,omitempty"`
-	MimeType string            `json:"mimeType,omitempty"`
-	MS       *int              `json:"ms,omitempty"`
-	Reason   string            `json:"reason,omitempty"`
+	Type   string `json:"type"`
+	Name   string `json:"name,omitempty"`
+	Value  string `json:"value,omitempty"`
+	URL    string `json:"url,omitempty"`
+	To     string `json:"to,omitempty"`
+	Status *int   `json:"status,omitempty"`
+	// Headers keeps the order the author wrote them in, which is the order a
+	// mock response sends them: a map would reorder them on every run.
+	Headers  HeaderMap `json:"headers,omitempty"`
+	Body     *string   `json:"body,omitempty"`
+	MimeType string    `json:"mimeType,omitempty"`
+	MS       *int      `json:"ms,omitempty"`
+	Reason   *string   `json:"reason,omitempty"`
 }
 
 // Rule is one rule in the snapshot the daemon runs.
 type Rule struct {
-	ID      string       `json:"id"`
-	Name    string       `json:"name"`
-	Order   int          `json:"order"`
-	Stage   string       `json:"stage"`
-	Match   RuleMatch    `json:"match"`
-	Actions []RuleAction `json:"actions"`
-	Stop    bool         `json:"stop"`
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Order int    `json:"order"`
+	// Enabled is a pointer so an older snapshot without it reads as enabled. A
+	// disabled rule stays in the snapshot: the trace explains it as disabled,
+	// exactly as the reference engine does.
+	Enabled *bool `json:"enabled,omitempty"`
+	// CreatedAt breaks ties between rules of equal order, as the reference
+	// engine's sort does.
+	CreatedAt int64        `json:"createdAt"`
+	Stage     string       `json:"stage"`
+	Match     RuleMatch    `json:"match"`
+	Actions   []RuleAction `json:"actions"`
+	Stop      bool         `json:"stop"`
 }
+
+// IsEnabled reports whether the rule runs.
+func (r Rule) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
 
 // RulesUpdateParams replaces the daemon's whole rule set atomically. A version
 // older than the one already installed is refused so a reconnecting control
@@ -361,6 +378,13 @@ type FlowStart struct {
 	Process    *ProcessInfo `json:"process,omitempty"`
 	QUIC       *QUICInfo    `json:"quic,omitempty"`
 	DNS        *DNSInfo     `json:"dns,omitempty"`
+	// RequestHeaders are the headers the client sent, with Roar's own tab and
+	// flow headers removed, so the history shows the request while it is in
+	// flight — paused at a breakpoint, or waiting for a slow server.
+	RequestHeaders []Header `json:"requestHeaders,omitempty"`
+	// TabID names the Roar browser tab that sent the request, read from the
+	// tab header the daemon strips before forwarding.
+	TabID *string `json:"tabId,omitempty"`
 }
 
 // Header is one header field, in order and with duplicates preserved.
@@ -393,12 +417,50 @@ type RuleTraceEntry struct {
 
 // BodyChunk is a bounded copy of a request or response body. Bodies never
 // travel by reference: the daemon has no path parameter to name one.
+//
+// The bytes are as they travelled — still compressed when the message was —
+// and the control plane decodes them for reading, the same way it decodes a
+// body its own proxy captured, so a history row looks the same whichever path
+// recorded it. Replaced marks a body a rule or a breakpoint wrote: it is UTF-8
+// text, never compressed, whatever the headers claim.
 type BodyChunk struct {
 	Data      string `json:"data"`
 	Encoding  string `json:"encoding"`
 	Size      int64  `json:"size"`
 	Truncated bool   `json:"truncated"`
+	// ContentType and ContentEncoding are the message's own, so decoding does
+	// not depend on which header list the control plane looks them up in.
+	ContentType     *string `json:"contentType,omitempty"`
+	ContentEncoding *string `json:"contentEncoding,omitempty"`
+	Replaced        bool    `json:"replaced"`
+	// Stored is how many bytes the daemon holds for the control plane to read
+	// with flows.body, when the body was too large to travel inline in Data.
+	Stored int64 `json:"stored"`
 }
+
+// Message is one WebSocket message or Server-Sent Event the daemon tapped.
+type Message struct {
+	Seq       int    `json:"seq"`
+	At        int64  `json:"at"`
+	Direction string `json:"direction"`
+	Kind      string `json:"kind"`
+	Text      string `json:"text"`
+	Bytes     int64  `json:"bytes"`
+	Truncated bool   `json:"truncated"`
+}
+
+// Message directions and kinds, matching NetworkMessage.
+const (
+	DirectionUp   = "up"
+	DirectionDown = "down"
+
+	MessageText   = "text"
+	MessageBinary = "binary"
+	MessageEvent  = "event"
+	MessageOpen   = "open"
+	MessageClose  = "close"
+	MessageNotice = "notice"
+)
 
 // Bodies is the pair kept for one flow.
 type Bodies struct {
@@ -428,6 +490,40 @@ type FlowFinish struct {
 	SSE               bool             `json:"sse"`
 	Rewritten         bool             `json:"rewritten"`
 	Bodies            Bodies           `json:"bodies"`
+	// Messages are the WebSocket messages or SSE events, bounded.
+	Messages []Message `json:"messages"`
+	// FinalURL is where the request was actually sent, when a rule or a
+	// breakpoint moved it. The control plane records the move and its
+	// credential consequences; the daemon only reports it.
+	FinalURL *string `json:"finalUrl,omitempty"`
+	// Inspection is what the daemon ended up able to see, when it differs
+	// from what it reported at the start — a TLS flow whose client refused
+	// the leaf ends as passthrough.
+	Inspection *string `json:"inspection,omitempty"`
+	// Protocol is the application protocol the exchange ended up speaking,
+	// when it differs from the start: a TLS flow is reported as http/1.1 until
+	// ALPN says h2.
+	Protocol *string `json:"protocol,omitempty"`
+}
+
+// BreakpointDetail is what a held exchange looks like, so the person or the
+// agent can decide what it should carry from here. Values are unmasked: the
+// control plane masks them for display.
+type BreakpointDetail struct {
+	FlowID        string   `json:"flowId"`
+	Method        string   `json:"method"`
+	URL           string   `json:"url"`
+	Status        *int     `json:"status,omitempty"`
+	Headers       []Header `json:"headers"`
+	Body          *string  `json:"body"`
+	BodyTruncated bool     `json:"bodyTruncated"`
+	Reason        string   `json:"reason"`
+	ExpiresAt     int64    `json:"expiresAt"`
+}
+
+func (d BreakpointDetail) MarshalJSON() ([]byte, error) {
+	type plain BreakpointDetail
+	return json.Marshal(plain(withEmptySlices(d)))
 }
 
 /* ───────────── Events ───────────── */
@@ -448,6 +544,11 @@ type Event struct {
 	Stage   string        `json:"stage,omitempty"`
 	State   string        `json:"state,omitempty"`
 	Path    *string       `json:"path,omitempty"`
+	// Breakpoint describes a held exchange, for a breakpoint event.
+	Breakpoint *BreakpointDetail `json:"breakpoint,omitempty"`
+	// Messages are a flow's WebSocket messages so far, for a flow-updated
+	// event while the socket is open.
+	Messages []Message `json:"messages,omitempty"`
 }
 
 // MarshalJSON folds the finish payload into the wire's single `flow` field for
@@ -455,31 +556,35 @@ type Event struct {
 // control plane seeing a field its schema does not declare.
 func (e Event) MarshalJSON() ([]byte, error) {
 	type alias struct {
-		Type    string        `json:"type"`
-		Seq     int64         `json:"seq"`
-		Flow    any           `json:"flow,omitempty"`
-		ID      string        `json:"id,omitempty"`
-		Process *ProcessInfo  `json:"process,omitempty"`
-		Status  *StatusResult `json:"status,omitempty"`
-		Level   string        `json:"level,omitempty"`
-		Message string        `json:"message,omitempty"`
-		Reason  string        `json:"reason,omitempty"`
-		Stage   string        `json:"stage,omitempty"`
-		State   string        `json:"state,omitempty"`
-		Path    *string       `json:"path,omitempty"`
+		Type       string            `json:"type"`
+		Seq        int64             `json:"seq"`
+		Flow       any               `json:"flow,omitempty"`
+		ID         string            `json:"id,omitempty"`
+		Process    *ProcessInfo      `json:"process,omitempty"`
+		Status     *StatusResult     `json:"status,omitempty"`
+		Level      string            `json:"level,omitempty"`
+		Message    string            `json:"message,omitempty"`
+		Reason     string            `json:"reason,omitempty"`
+		Stage      string            `json:"stage,omitempty"`
+		State      string            `json:"state,omitempty"`
+		Path       *string           `json:"path,omitempty"`
+		Breakpoint *BreakpointDetail `json:"breakpoint,omitempty"`
+		Messages   []Message         `json:"messages,omitempty"`
 	}
 	out := alias{
-		Type:    e.Type,
-		Seq:     e.Seq,
-		ID:      e.ID,
-		Process: e.Process,
-		Status:  e.Status,
-		Level:   e.Level,
-		Message: e.Message,
-		Reason:  e.Reason,
-		Stage:   e.Stage,
-		State:   e.State,
-		Path:    e.Path,
+		Breakpoint: e.Breakpoint,
+		Messages:   e.Messages,
+		Type:       e.Type,
+		Seq:        e.Seq,
+		ID:         e.ID,
+		Process:    e.Process,
+		Status:     e.Status,
+		Level:      e.Level,
+		Message:    e.Message,
+		Reason:     e.Reason,
+		Stage:      e.Stage,
+		State:      e.State,
+		Path:       e.Path,
 	}
 	if e.Type == EventFlowFinished && e.Finish != nil {
 		out.Flow = e.Finish
@@ -499,7 +604,11 @@ const (
 	EventRoutesChanged  = "routes-changed"
 	EventNetworkChanged = "network-changed"
 	EventBreakpoint     = "breakpoint"
-	EventCapture        = "capture"
+	// EventBreakpointReleased reports that a held exchange stopped waiting
+	// without the control plane's decision: its client went away, it timed
+	// out, or interception stopped.
+	EventBreakpointReleased = "breakpoint-released"
+	EventCapture            = "capture"
 )
 
 /* ───────────── Event replay ───────────── */
@@ -532,6 +641,22 @@ type StartParams struct {
 	QUIC        bool    `json:"quic"`
 	DNS         bool    `json:"dns"`
 	BodyLimit   int     `json:"bodyLimit"`
+	// Decrypt terminates TLS with leaves from the control plane's authority.
+	// Off, every TLS connection is relayed blind and recorded as passthrough —
+	// the person chose not to decrypt HTTPS.
+	Decrypt bool `json:"decrypt"`
+	// Proxy runs the explicit HTTP proxy listener, for proxy mode or beside
+	// the tunnel. Nil runs none.
+	Proxy *ProxyParams `json:"proxy,omitempty"`
+}
+
+// ProxyParams places the explicit proxy listener. It only ever listens on
+// loopback: a proxy on a reachable address would be an open relay with the
+// daemon's privileges.
+type ProxyParams struct {
+	Host string `json:"host"`
+	// Port 0 asks the operating system for a free port; the status reports it.
+	Port int `json:"port"`
 }
 
 // TrustParams installs or removes the authority in the OS trust store. The
@@ -550,20 +675,34 @@ type TrustResult struct {
 
 // BreakpointResumeParams releases a held exchange with whatever the person or
 // the agent decided.
+//
+// It mirrors the control plane's breakpoint decision: a patch, not a
+// replacement, so a masked header shown to the person never overwrites the
+// value it hid. Exactly one outcome applies — continue with the patch, answer
+// with a mock, drop the exchange, or end it because the hold expired or was
+// refused (Expired, Reject).
 type BreakpointResumeParams struct {
-	ID      string          `json:"id"`
-	Stage   string          `json:"stage"`
-	Headers []Header        `json:"headers,omitempty"`
-	Body    *string         `json:"body,omitempty"`
-	Mock    *BreakpointMock `json:"mock,omitempty"`
-	Abort   bool            `json:"abort"`
+	ID            string          `json:"id"`
+	Stage         string          `json:"stage"`
+	URL           *string         `json:"url,omitempty"`
+	Headers       []Header        `json:"headers,omitempty"`
+	RemoveHeaders []string        `json:"removeHeaders,omitempty"`
+	Body          *string         `json:"body,omitempty"`
+	Mock          *BreakpointMock `json:"mock,omitempty"`
+	Drop          bool            `json:"drop"`
+	// Expired ends the exchange the way an unanswered breakpoint does.
+	Expired bool `json:"expired"`
+	// Reject answers the exchange with a 503 carrying this message: the control
+	// plane could not hold it (too many paused flows).
+	Reject *string `json:"reject,omitempty"`
 }
 
 // BreakpointMock answers a held exchange instead of forwarding it.
 type BreakpointMock struct {
-	Status  int               `json:"status"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Body    *string           `json:"body,omitempty"`
+	Status   int       `json:"status"`
+	Headers  HeaderMap `json:"headers,omitempty"`
+	Body     *string   `json:"body,omitempty"`
+	MimeType string    `json:"mimeType,omitempty"`
 }
 
 // BreakpointInfo is a flow currently held at a breakpoint.
@@ -576,6 +715,25 @@ type BreakpointInfo struct {
 // BreakpointsResult lists what is held.
 type BreakpointsResult struct {
 	Breakpoints []BreakpointInfo `json:"breakpoints"`
+}
+
+/* ───────────── Flow bodies ───────────── */
+
+// FlowBodyParams reads one chunk of a finished flow's body.
+type FlowBodyParams struct {
+	ID     string `json:"id"`
+	Part   string `json:"part"`
+	Offset int    `json:"offset"`
+	Length int    `json:"length"`
+}
+
+// FlowBodyResult is one chunk, base64. Done means the chunk ends the body, and
+// the daemon has released it.
+type FlowBodyResult struct {
+	Data   string `json:"data"`
+	Offset int    `json:"offset"`
+	Total  int    `json:"total"`
+	Done   bool   `json:"done"`
 }
 
 /* ───────────── Capture ───────────── */

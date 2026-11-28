@@ -19,8 +19,13 @@ import { z } from 'zod'
 
 /* ───────────── Protocol ───────────── */
 
-/** Bumped when a message's meaning changes in a way an older peer would misread. */
-export const PROWL_PROTOCOL_VERSION = 1
+/**
+ * Bumped when a message's meaning changes in a way an older peer would misread.
+ * Version 2 is the protocol stack: the daemon terminates TLS with leaves it asks
+ * the control plane for (`ca.leaf`, a request the daemon sends), runs rules and
+ * breakpoints, serves the explicit proxy listener, and reports full HTTP flows.
+ */
+export const PROWL_PROTOCOL_VERSION = 2
 
 /** One message's maximum size, matching the daemon's frame limit. */
 export const PROWL_MAX_FRAME = 8 * 1024 * 1024
@@ -183,7 +188,9 @@ export const prowlStatusResultSchema = z.object({
   /** Why the engine is not running at full strength, one message per cause. */
   diagnostics: z.array(z.string().max(2_000)).max(64).default([]),
   /** How long the control plane has been silent; the daemon fails open on its own. */
-  heartbeat: z.object({ lastAt: z.number().int().nullish(), lost: z.boolean() })
+  heartbeat: z.object({ lastAt: z.number().int().nullish(), lost: z.boolean() }),
+  /** Where the explicit proxy listener accepts, when it runs. */
+  proxy: z.object({ host: z.string().max(64), port: z.number().int().min(1).max(65_535) }).nullish()
 })
 export type ProwlStatusResult = z.infer<typeof prowlStatusResultSchema>
 
@@ -228,14 +235,18 @@ export const prowlRuleSchema = z.object({
   id: z.string().max(64),
   name: z.string().max(200),
   order: z.number().int(),
+  /** A disabled rule stays in the snapshot so the trace can say it was disabled. */
+  enabled: z.boolean().default(true),
+  /** Breaks ties between rules of equal order, as the reference engine's sort does. */
+  createdAt: z.number().int().default(0),
   stage: z.enum(['request', 'response']),
   match: z.object({
     methods: z.array(z.string().max(20)).max(32).default([]),
-    url: z.string().max(2_000).optional(),
+    url: z.string().max(8_192).optional(),
     hosts: z.array(z.string().max(300)).max(64).default([]),
-    header: z.object({ name: z.string().max(200), value: z.string().max(2_000).optional() }).optional(),
+    header: z.object({ name: z.string().max(200), value: z.string().max(20_000).optional() }).optional(),
     status: z.array(z.number().int()).max(64).default([]),
-    bodyContains: z.string().max(2_000).optional(),
+    bodyContains: z.string().max(10_000).optional(),
     protocols: z.array(z.string().max(20)).max(16).default([])
   }),
   actions: z
@@ -247,6 +258,7 @@ export const prowlRuleSchema = z.object({
         url: z.string().max(8_192).optional(),
         to: z.string().max(8_192).optional(),
         status: z.number().int().optional(),
+        /** Sent as a JSON object; the daemon keeps JavaScript's property order. */
         headers: z.record(z.string(), z.string()).optional(),
         body: z.string().max(2_000_000).optional(),
         mimeType: z.string().max(200).optional(),
@@ -254,8 +266,7 @@ export const prowlRuleSchema = z.object({
         reason: z.string().max(2_000).optional()
       })
     )
-    .max(32)
-  ,
+    .max(32),
   stop: z.boolean().default(false)
 })
 export type ProwlRule = z.infer<typeof prowlRuleSchema>
@@ -328,7 +339,11 @@ export const prowlFlowStartSchema = z.object({
       doh: z.boolean(),
       echPresent: z.boolean()
     })
-    .optional()
+    .optional(),
+  /** The request headers as the client sent them, with Roar's own tab and flow headers removed. */
+  requestHeaders: z.array(z.object({ name: z.string().max(200), value: z.string().max(20_000) })).max(500).default([]),
+  /** The Roar browser tab that sent the request, read from the tab header the daemon strips. */
+  tabId: z.string().max(200).optional()
 })
 export type ProwlFlowStart = z.infer<typeof prowlFlowStartSchema>
 
@@ -337,6 +352,45 @@ export type ProwlFlowStart = z.infer<typeof prowlFlowStartSchema>
  * request and response travel here rather than being read by the daemon from a
  * file the control plane names.
  */
+const prowlBodySchema = z.object({
+  data: z.string().max(24_000_000),
+  encoding: z.enum(['utf8', 'base64']),
+  size: z.number().int().min(0),
+  truncated: z.boolean(),
+  contentType: z.string().max(2_000).nullish(),
+  contentEncoding: z.string().max(200).nullish(),
+  replaced: z.boolean().default(false),
+  /** Bytes the daemon holds for `flows.body`, when the body was too large to travel inline in `data`. */
+  stored: z.number().int().min(0).default(0)
+})
+export type ProwlBody = z.infer<typeof prowlBodySchema>
+
+/** One WebSocket message or SSE event the daemon tapped. */
+export const prowlMessageSchema = z.object({
+  seq: z.number().int().min(0),
+  at: z.number().int(),
+  direction: z.enum(['up', 'down']),
+  kind: z.enum(['text', 'binary', 'event', 'open', 'close', 'notice']),
+  text: z.string().max(70_000),
+  bytes: z.number().int().min(0),
+  truncated: z.boolean()
+})
+export type ProwlMessage = z.infer<typeof prowlMessageSchema>
+
+/** A held exchange, so the person or the agent can decide what it carries from here. Values are unmasked; the control plane masks them. */
+export const prowlBreakpointDetailSchema = z.object({
+  flowId: flowId,
+  method: z.string().max(20),
+  url: z.string().max(8_192),
+  status: z.number().int().nullish(),
+  headers: z.array(z.object({ name: z.string().max(200), value: z.string().max(20_000) })).max(500),
+  body: z.string().max(16_777_216).nullable(),
+  bodyTruncated: z.boolean(),
+  reason: z.string().max(2_000),
+  expiresAt: z.number().int()
+})
+export type ProwlBreakpointDetail = z.infer<typeof prowlBreakpointDetailSchema>
+
 export const prowlFlowFinishSchema = z.object({
   id: flowId,
   endedAt: z.number().int(),
@@ -381,13 +435,27 @@ export const prowlFlowFinishSchema = z.object({
   websocket: z.boolean().default(false),
   sse: z.boolean().default(false),
   rewritten: z.boolean().default(false),
-  /** The request and response bodies, each at most the capture limit. */
+  /**
+   * The request and response bodies, each at most the capture limit. The bytes
+   * are as they travelled — still compressed when the message was — and the
+   * control plane decodes them for reading exactly as it decodes a body its own
+   * proxy captured. `replaced` marks a body a rule or breakpoint wrote: UTF-8
+   * text, never compressed.
+   */
   bodies: z
     .object({
-      request: z.object({ data: z.string().max(4_000_000), encoding: z.enum(['utf8', 'base64']), size: z.number().int().min(0), truncated: z.boolean() }).nullish(),
-      response: z.object({ data: z.string().max(4_000_000), encoding: z.enum(['utf8', 'base64']), size: z.number().int().min(0), truncated: z.boolean() }).nullish()
+      request: prowlBodySchema.nullish(),
+      response: prowlBodySchema.nullish()
     })
-    .default({})
+    .default({}),
+  /** WebSocket messages and Server-Sent Events, bounded. */
+  messages: z.array(prowlMessageSchema).max(5_000).default([]),
+  /** Where the request was actually sent, when a rule or a breakpoint moved it. */
+  finalUrl: z.string().max(8_192).nullish(),
+  /** What the daemon ended up able to see, when it differs from the start. */
+  inspection: z.enum(['decrypted', 'metadata-only', 'passthrough']).nullish(),
+  /** The application protocol the exchange ended up speaking, when it differs from the start. */
+  protocol: z.enum(['http/1.1', 'http/2', 'http/3', 'websocket', 'sse', 'tcp', 'udp', 'dns', 'icmp']).nullish()
 })
 export type ProwlFlowFinish = z.infer<typeof prowlFlowFinishSchema>
 
@@ -401,12 +469,21 @@ export type ProwlFlowFinish = z.infer<typeof prowlFlowFinishSchema>
 export const prowlEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('flow-started'), seq: z.number().int(), flow: prowlFlowStartSchema }),
   z.object({ type: z.literal('flow-finished'), seq: z.number().int(), flow: prowlFlowFinishSchema }),
-  z.object({ type: z.literal('flow-updated'), seq: z.number().int(), id: flowId, process: prowlFlowStartSchema.shape.process }),
+  z.object({
+    type: z.literal('flow-updated'),
+    seq: z.number().int(),
+    id: flowId,
+    process: prowlFlowStartSchema.shape.process,
+    /** A WebSocket's messages so far, while the socket is open. */
+    messages: z.array(prowlMessageSchema).max(5_000).optional()
+  }),
   z.object({ type: z.literal('state'), seq: z.number().int(), status: prowlStatusResultSchema }),
   z.object({ type: z.literal('diagnostic'), seq: z.number().int(), level: z.enum(['info', 'warning', 'error']), message: z.string().max(4_000) }),
   z.object({ type: z.literal('routes-changed'), seq: z.number().int(), status: prowlStatusResultSchema }),
   z.object({ type: z.literal('network-changed'), seq: z.number().int(), reason: z.string().max(200) }),
-  z.object({ type: z.literal('breakpoint'), seq: z.number().int(), id: flowId, stage: z.enum(['request', 'response']) }),
+  z.object({ type: z.literal('breakpoint'), seq: z.number().int(), id: flowId, stage: z.enum(['request', 'response']), breakpoint: prowlBreakpointDetailSchema }),
+  /** A held exchange stopped waiting without the control plane's decision: its client left, it timed out, or interception stopped. */
+  z.object({ type: z.literal('breakpoint-released'), seq: z.number().int(), id: flowId }),
   z.object({ type: z.literal('capture'), seq: z.number().int(), id: z.string().max(64), state: z.enum(['started', 'stopped']), path: z.string().max(4_096).nullish() })
 ])
 export type ProwlEvent = z.infer<typeof prowlEventSchema>
@@ -437,7 +514,11 @@ export const prowlStartParamsSchema = z.object({
   /** Intercept DNS on port 53. */
   dns: z.boolean(),
   /** The largest body kept per exchange. */
-  bodyLimit: z.number().int().min(1_024).max(16_777_216)
+  bodyLimit: z.number().int().min(1_024).max(16_777_216),
+  /** Terminate TLS with leaves from the control plane's authority; off relays every TLS connection blind. */
+  decrypt: z.boolean(),
+  /** Run the explicit HTTP proxy listener, on loopback only. Null runs none. */
+  proxy: z.object({ host: z.enum(['127.0.0.1', '::1']), port: z.number().int().min(0).max(65_535) }).nullish()
 })
 export type ProwlStartParams = z.infer<typeof prowlStartParamsSchema>
 
@@ -473,18 +554,35 @@ export const prowlEventsSinceParamsSchema = z.object({
 })
 export type ProwlEventsSinceParams = z.infer<typeof prowlEventsSinceParamsSchema>
 
+/**
+ * Releases a held exchange with the control plane's decision. It is a patch,
+ * not a replacement — the same shape as the UI's breakpoint decision — so a
+ * masked header shown to the person never overwrites the value it hid.
+ */
 export const prowlBreakpointResumeParamsSchema = z.object({
   id: flowId,
   stage: z.enum(['request', 'response']),
-  /** The headers and body the request or response should carry from here. */
+  /** A new address; request stage only. */
+  url: z.string().max(8_192).optional(),
+  /** Headers to set, replacing every value of each name. */
   headers: z.array(z.object({ name: z.string().max(200), value: z.string().max(20_000) })).max(500).optional(),
+  removeHeaders: z.array(z.string().max(200)).max(500).optional(),
   body: z.string().max(2_000_000).optional(),
   /** Answer the held exchange with a rule-like response instead of forwarding. */
   mock: z
-    .object({ status: z.number().int(), headers: z.record(z.string(), z.string()).optional(), body: z.string().max(2_000_000).optional() })
+    .object({
+      status: z.number().int(),
+      headers: z.record(z.string(), z.string()).optional(),
+      body: z.string().max(2_000_000).optional(),
+      mimeType: z.string().max(200).optional()
+    })
     .optional(),
   /** Drop the connection instead of continuing it. */
-  abort: z.boolean().default(false)
+  drop: z.boolean().default(false),
+  /** End the exchange the way an unanswered breakpoint does. */
+  expired: z.boolean().default(false),
+  /** Answer 503 with this message: the control plane could not hold the exchange. */
+  reject: z.string().max(2_000).optional()
 })
 export type ProwlBreakpointResumeParams = z.infer<typeof prowlBreakpointResumeParamsSchema>
 
@@ -577,6 +675,32 @@ export const prowlProcessesResultSchema = z.object({
 })
 export type ProwlProcessesResult = z.infer<typeof prowlProcessesResultSchema>
 
+/* ───────────── Flow bodies ───────────── */
+
+/** The largest chunk one `flows.body` read returns. */
+export const PROWL_BODY_READ = 256 * 1024
+
+/**
+ * Reads one chunk of a finished flow's body. Bodies never travel inside an
+ * event: the finish event describes them, and the control plane reads them here
+ * while it ingests the flow. Reading the last chunk releases the body.
+ */
+export const prowlFlowBodyParamsSchema = z.object({
+  id: flowId,
+  part: z.enum(['request', 'response']),
+  offset: z.number().int().min(0),
+  length: z.number().int().min(1).max(PROWL_BODY_READ)
+})
+export type ProwlFlowBodyParams = z.infer<typeof prowlFlowBodyParamsSchema>
+
+export const prowlFlowBodyResultSchema = z.object({
+  data: z.string().max(400_000),
+  offset: z.number().int().min(0),
+  total: z.number().int().min(0),
+  done: z.boolean()
+})
+export type ProwlFlowBodyResult = z.infer<typeof prowlFlowBodyResultSchema>
+
 /* ───────────── The method table ───────────── */
 
 /**
@@ -592,7 +716,6 @@ export const PROWL_METHODS = [
   'system.doctor',
   'system.heartbeat',
   'events.since',
-  'ca.leaf',
   'ca.installTrust',
   'ca.uninstallTrust',
   'rules.update',
@@ -601,6 +724,16 @@ export const PROWL_METHODS = [
   'capture.start',
   'capture.stop',
   'capture.list',
-  'processes.list'
+  'processes.list',
+  'flows.body'
 ] as const
 export type ProwlMethod = (typeof PROWL_METHODS)[number]
+
+/**
+ * Every method the daemon calls on the control plane over the same channel.
+ * `ca.leaf` is how the daemon obtains a certificate for a host: the authority's
+ * private key never leaves the control plane. The client answers nothing else,
+ * so this enumeration is its whole surface toward the daemon.
+ */
+export const PROWL_CLIENT_METHODS = ['ca.leaf'] as const
+export type ProwlClientMethod = (typeof PROWL_CLIENT_METHODS)[number]

@@ -28,10 +28,17 @@
 //     arrived on either side are relayed first, so nothing is lost to the
 //     peek.
 //
-//   - Passthrough while there is no protocol stack above. Phase 1 has no TLS
-//     and no HTTP handling: every flow is a blind splice recorded as
-//     `passthrough`, and the peeked bytes are handed to the upstream socket
-//     untouched. The peek is the seam the later phases plug their stack into.
+//   - The protocol stack above the peek. A connection whose first bytes are a
+//     TLS ClientHello or an HTTP request is handed to internal/httpstack with
+//     its upstream already dialed; the stack terminates TLS with a leaf from
+//     the control plane, applies the rules and breakpoints, and reports one
+//     flow per exchange. Everything else — a server-first protocol, an unknown
+//     one, TLS the person chose not to decrypt or for which no leaf exists —
+//     is a blind splice recorded as `passthrough`, with the peeked bytes handed
+//     to the upstream socket untouched.
+//
+//   - The explicit proxy listener. Proxy mode runs the same stack behind a
+//     loopback HTTP proxy, with or without the tunnel.
 //
 //   - Fail-open teardown. Every step of Start that can fail after an earlier
 //     step succeeded undoes the earlier step before reporting the failure; and
@@ -42,6 +49,7 @@ package backend
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -50,15 +58,31 @@ import (
 	"sync"
 	"time"
 
+	"roar.app/prowl/internal/certs"
 	"roar.app/prowl/internal/engine"
 	"roar.app/prowl/internal/flow"
+	"roar.app/prowl/internal/httpstack"
 	"roar.app/prowl/internal/ipc"
 	"roar.app/prowl/internal/netmon"
 	"roar.app/prowl/internal/netstack"
 	"roar.app/prowl/internal/routes"
+	"roar.app/prowl/internal/rules"
 	"roar.app/prowl/internal/tun"
 	"roar.app/prowl/internal/wire"
 )
+
+// HTTPConfig is the protocol stack's shared state. The rule engine, the
+// breakpoints, the leaf cache and the body store outlive an interception run:
+// the engine's method table reaches them between runs, and a leaf cached in
+// one run still serves the next. A nil Certs runs no TLS interception.
+type HTTPConfig struct {
+	Rules       *rules.Engine
+	Certs       *certs.Cache
+	Breakpoints *httpstack.Breakpoints
+	Bodies      *httpstack.BodyStore
+	// RootCAs verifies upstream servers. Nil is the system pool.
+	RootCAs *x509.CertPool
+}
 
 // Emitter pushes events to the control plane. It is satisfied by the engine's
 // emitter and by the control server; a nil emitter means the backend runs
@@ -123,6 +147,8 @@ type Config struct {
 	// recovered by `doctor --fix`. Empty disables the record, which is what a
 	// test wants; the daemon always names the file in its state directory.
 	JournalPath string
+	// HTTP is the protocol stack's shared state.
+	HTTP HTTPConfig
 }
 
 // Backend is the daemon's data plane. It is constructed once and driven by the
@@ -164,6 +190,14 @@ type liveState struct {
 	// processesCancel ends it with Stop.
 	processesCtx    context.Context
 	processesCancel context.CancelFunc
+
+	// active marks a running data plane in either mode; stack is nil in
+	// proxy-only mode, which has no tunnel.
+	active bool
+	// http is the protocol stack for this run, and proxy its explicit
+	// listener when proxy mode was asked for.
+	http  *httpstack.Stack
+	proxy *httpstack.ProxyListener
 }
 
 // ErrNoBypass reports that the machine no longer has a default route to bind
@@ -198,14 +232,17 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 	defer b.opMu.Unlock()
 
 	b.mu.RLock()
-	running := b.live.stack != nil
+	running := b.live.active
 	b.mu.RUnlock()
 	if running {
 		return b.Snapshot(), engine.Refuse(wire.ErrAlreadyRunning, "Interception is already on.")
 	}
-	if !params.Transparent {
+	if !params.Transparent && params.Proxy == nil {
 		return b.Snapshot(), engine.Refuse(wire.ErrInvalidArgument,
-			"This build intercepts through the tunnel, and transparent mode was not requested.")
+			"Start needs the tunnel, the proxy listener, or both.")
+	}
+	if !params.Transparent {
+		return b.startProxyOnly(ctx, params)
 	}
 
 	openTunnel := b.config.OpenTunnel
@@ -272,7 +309,9 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 		bypass:        bypass,
 		routeSet:      routeReport(plan),
 		captureLan:    params.CaptureLan,
+		active:        true,
 	}
+	state.http = b.newStack(params)
 
 	// Process attribution runs for exactly as long as interception does: the
 	// snapshots are warm from the first flow, and a stopped daemon reads no
@@ -303,6 +342,7 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 		if state.processesCancel != nil {
 			state.processesCancel()
 		}
+		state.http.Close()
 		flows.Close()
 		if restoreErr := manager.Restore(ctx); restoreErr != nil {
 			b.logger.Error("backend: restoring the routes after a failed start", "error", restoreErr)
@@ -317,6 +357,18 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 	b.live.stack = stack
 	b.live.addresses = state.addresses
 	b.mu.Unlock()
+
+	if params.Proxy != nil {
+		proxy, err := state.http.ListenProxy(params.Proxy.Host, params.Proxy.Port)
+		if err != nil {
+			// The whole start is undone: the person asked for both paths.
+			_ = b.stopLocked(ctx)
+			return engine.BackendStatus{}, engine.Refuse(wire.ErrUnavailable, "%s", err)
+		}
+		b.mu.Lock()
+		b.live.proxy = proxy
+		b.mu.Unlock()
+	}
 
 	b.logger.Info("backend: interception started",
 		"interface", state.interfaceName,
@@ -342,19 +394,38 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 func (b *Backend) Stop(ctx context.Context) error {
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
+	return b.stopLocked(ctx)
+}
 
+// stopLocked is Stop under the operation lock.
+func (b *Backend) stopLocked(ctx context.Context) error {
 	b.mu.Lock()
 	state := b.live
 	b.live = liveState{}
 	b.mu.Unlock()
 
-	if state.stack == nil && state.flows == nil && state.routeManager == nil {
+	if state.stack == nil && state.flows == nil && state.routeManager == nil && state.http == nil && state.proxy == nil {
 		return nil
 	}
 
 	var failures []error
 	if state.processesCancel != nil {
 		state.processesCancel()
+	}
+	// The proxy listener and the protocol stack go first: they hold client
+	// connections the routes are about to stop delivering, and a held
+	// breakpoint must be released rather than left waiting for a stack that
+	// is gone.
+	if state.proxy != nil {
+		if err := state.proxy.Close(); err != nil {
+			b.logger.Warn("backend: closing the proxy listener", "error", err)
+		}
+	}
+	if b.config.HTTP.Breakpoints != nil {
+		_, _ = b.config.HTTP.Breakpoints.Clear(ctx)
+	}
+	if state.http != nil {
+		state.http.Close()
 	}
 	if state.routeManager != nil {
 		if err := state.routeManager.Restore(ctx); err != nil {
@@ -498,6 +569,9 @@ func (b *Backend) Snapshot() engine.BackendStatus {
 	b.mu.RUnlock()
 
 	status := engine.BackendStatus{}
+	if state.proxy != nil {
+		status.Proxy = &ipc.ProxyParams{Host: state.proxy.Host(), Port: state.proxy.Port()}
+	}
 	if state.stack == nil {
 		return status
 	}
@@ -516,17 +590,18 @@ func (b *Backend) Snapshot() engine.BackendStatus {
 	return status
 }
 
-// SetDegraded records that the control plane has gone quiet.
-//
-// In this phase it changes nothing about the data plane, deliberately: every
-// flow is a blind splice that depends on no certificate and no rule, so there
-// is nothing to restrict and nothing to fall back to. The flag is kept for the
-// phases that terminate TLS — that is where degraded must mean "only flows
-// whose leaves are cached continue".
+// SetDegraded records that the control plane has gone quiet. Plaintext HTTP
+// and TLS flows whose leaves are cached continue; a new TLS host is relayed
+// blind, never blackholed and never held for an app that is not there.
 func (b *Backend) SetDegraded(degraded bool) {
 	b.mu.Lock()
 	b.degraded = degraded
 	b.mu.Unlock()
+	// Degraded means only flows whose leaves are cached are decrypted; a new
+	// TLS host is relayed blind until the control plane returns.
+	if b.config.HTTP.Certs != nil {
+		b.config.HTTP.Certs.SetDegraded(degraded)
+	}
 }
 
 // Degraded reports whether the control plane is currently considered silent.
@@ -540,6 +615,9 @@ func (b *Backend) Degraded() bool {
 // goroutine fills it as the flow proceeds; the deferred emit reads it once the
 // flow has ended, on every return path.
 type flowRecord struct {
+	// started records that the flow-started event went out, so the finish
+	// event is published exactly when a start was.
+	started      bool
 	err          error
 	sent         int64
 	received     int64
@@ -550,7 +628,7 @@ type flowRecord struct {
 // complete the client's handshake second, peek third, relay last.
 func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 	b.mu.RLock()
-	flows, dialer, config := b.live.flows, b.live.dialer, b.config.Flow
+	flows, dialer, config, stack := b.live.flows, b.live.dialer, b.config.Flow, b.live.http
 	b.mu.RUnlock()
 	if flows == nil || dialer == nil {
 		// A request the stack delivered while Stop was tearing the data plane
@@ -573,14 +651,26 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 		return
 	}
 	record := &flowRecord{}
-	b.emitStart(handle, ipc.ProtoTCP, ipc.TransportTCP, request.Destination)
+	// The connection's own flow is published only when the connection is
+	// relayed blind or fails before identification: a connection the
+	// protocol stack serves is reported as its exchanges instead, one flow
+	// each, and a connection-level row beside them would count it twice.
 	defer func() {
 		// The flow leaves the table before its finish event is published, so
 		// a status read after the event sees the slot free.
 		flows.Finish(handle)
-		b.emitFinish(handle, record)
+		if record.started {
+			b.emitFinish(handle, record)
+		}
 	}()
-	b.attribute(handle, ipc.ProtoTCP, request.Source)
+	begin := func(outcome httpstack.Outcome) {
+		if record.started {
+			return
+		}
+		record.started = true
+		b.emitStartFor(handle, ipc.ProtoTCP, ipc.TransportTCP, request.Destination, outcome)
+		b.attribute(handle, ipc.ProtoTCP, request.Source)
+	}
 
 	// Dial before handshake: the upstream dial carries the client's SYN
 	// retransmissions on its back. A dial that fails resets the client, so an
@@ -590,6 +680,7 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 	// connection the daemon cannot carry.
 	upstream, err := dialer.Dial(handle.Context(), request.Destination)
 	if err != nil {
+		begin(httpstack.Outcome{})
 		record.err = err
 		request.Reject()
 		b.logger.Info("backend: the upstream dial failed",
@@ -602,6 +693,7 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 	if err != nil {
 		// The client is gone before its handshake completed; the upstream
 		// socket is tracked and closes with the flow.
+		begin(httpstack.Outcome{})
 		record.err = err
 		b.logger.Info("backend: the client's handshake failed", "flow", handle.ID, "error", err)
 		return
@@ -615,12 +707,31 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 	// timeout. An upstream that speaks first is the server-first case (SSH,
 	// SMTP, MySQL): its banner ends the peek and reaches the client the moment
 	// it arrives. Both are handed on untouched.
-	first, err := flow.Identify(client, upstream, config.PeekLimit, config.PeekTimeout, flow.AnyBytes)
+	first, err := flow.Identify(client, upstream, config.PeekLimit, config.PeekTimeout, httpstack.Enough)
 	if err != nil {
+		begin(httpstack.Outcome{})
 		record.err = err
 		b.logger.Info("backend: the peek failed", "flow", handle.ID, "error", err)
 		return
 	}
+	// A client that spoke first, in TLS or HTTP, goes to the protocol stack
+	// with its upstream already connected. The stack declines what it does
+	// not terminate, and the relay below carries it blind.
+	var outcome httpstack.Outcome
+	if stack != nil && len(first.Upstream) == 0 && (httpstack.IsTLSClientHello(first.Client) || httpstack.IsHTTPRequest(first.Client)) {
+		connection := httpstack.Connection{
+			Source:      ipc.SourceTransparent,
+			Client:      request.Source,
+			Destination: request.Destination,
+			Upstream:    upstream,
+		}
+		served, err := stack.ServeIdentified(handle.Context(), httpstack.WithPrefix(client, first.Client), first.Client, connection)
+		if !errors.Is(err, httpstack.ErrPassthrough) {
+			return
+		}
+		outcome = served
+	}
+	begin(outcome)
 	if len(first.Upstream) > 0 {
 		if _, err := client.Write(first.Upstream); err != nil {
 			record.err = err
@@ -640,8 +751,8 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 		record.sent += int64(len(first.Client))
 	}
 
-	outcome := flow.Relay(handle.Context(), client, upstream, config.IdleTimeout)
-	record.end(outcome, upstreamLocalPort(upstream))
+	relayed := flow.Relay(handle.Context(), client, upstream, config.IdleTimeout)
+	record.end(relayed, upstreamLocalPort(upstream))
 }
 
 // handleUDP runs one datagram session: an upstream socket per 5-tuple, both
@@ -704,12 +815,22 @@ func (r *flowRecord) end(outcome flow.Outcome, upstreamPort *int) {
 	}
 }
 
-// emitStart publishes a flow-started event. The scheme stays empty: in this
-// phase no application protocol has been identified, and an event that
-// pretends otherwise would be a small lie the UI would have to unwind later.
+// emitStart publishes a flow-started event for a relay with no application
+// protocol identified.
 func (b *Backend) emitStart(handle *flow.Handle, protocol, transport string, destination netip.AddrPort) {
+	b.emitStartFor(handle, protocol, transport, destination, httpstack.Outcome{})
+}
+
+// emitStartFor publishes a flow-started event for a relayed connection. A TLS
+// connection relayed blind names its server and its scheme, which is all a
+// passthrough flow can honestly say; anything else keeps an empty scheme.
+func (b *Backend) emitStartFor(handle *flow.Handle, protocol, transport string, destination netip.AddrPort, outcome httpstack.Outcome) {
 	if b.emitter == nil {
 		return
+	}
+	host := destination.Addr().String()
+	if outcome.Host != "" {
+		host = outcome.Host
 	}
 	b.emitter.Emit(ipc.Event{
 		Type: ipc.EventFlowStarted,
@@ -718,7 +839,8 @@ func (b *Backend) emitStart(handle *flow.Handle, protocol, transport string, des
 			Source:    ipc.SourceTransparent,
 			Protocol:  protocol,
 			Transport: transport,
-			Host:      destination.Addr().String(),
+			Scheme:    outcome.Scheme,
+			Host:      host,
 			Port:      int(destination.Port()),
 			Client: ipc.Endpoint{
 				Address: handle.Key.Client.Addr().String(),
@@ -763,6 +885,86 @@ func (b *Backend) emitFinish(handle *flow.Handle, record *flowRecord) {
 // registers the connection — a short-lived process's socket is in the table
 // by then or it is gone for good.
 const attributionRetryDelay = 600 * time.Millisecond
+
+// attributeExchange names the process behind one of the protocol stack's
+// exchange flows. The exchange's context is not the connection's, so the
+// lookup is bounded on its own and outlives the exchange like any other.
+func (b *Backend) attributeExchange(id string, client netip.AddrPort) {
+	if b.config.Processes == nil || b.emitter == nil {
+		return
+	}
+	go func() {
+		ctx := context.Background()
+		info := b.config.Processes.Lookup(ctx, ipc.ProtoTCP, client)
+		if info.Status != ipc.StatusResolved {
+			time.Sleep(attributionRetryDelay)
+			info = b.config.Processes.Lookup(ctx, ipc.ProtoTCP, client)
+		}
+		b.emitUpdate(id, info)
+	}()
+}
+
+// newStack builds the protocol stack for a run. The upstream dialer is read
+// from the live state on every dial, so a network change that rebinds it
+// reaches the stack's next connection.
+func (b *Backend) newStack(params ipc.StartParams) *httpstack.Stack {
+	config := b.config.HTTP
+	dial := func(ctx context.Context, destination netip.AddrPort) (net.Conn, error) {
+		b.mu.RLock()
+		dialer := b.live.dialer
+		b.mu.RUnlock()
+		if dialer == nil {
+			var direct net.Dialer
+			direct.Timeout = 10 * time.Second
+			return direct.DialContext(ctx, "tcp", destination.String())
+		}
+		return dialer.Dial(ctx, destination)
+	}
+	return httpstack.New(httpstack.Config{
+		Logger:      b.logger,
+		Emitter:     b.emitter,
+		Rules:       config.Rules,
+		Certs:       config.Certs,
+		Breakpoints: config.Breakpoints,
+		Bodies:      config.Bodies,
+		Dial:        dial,
+		Attribute:   b.attributeExchange,
+		RootCAs:     config.RootCAs,
+	}, httpstack.Settings{BodyLimit: params.BodyLimit, Decrypt: params.Decrypt && config.Certs != nil})
+}
+
+// startProxyOnly runs the explicit proxy listener without the tunnel: proxy
+// mode, which needs no privilege beyond a loopback port.
+func (b *Backend) startProxyOnly(ctx context.Context, params ipc.StartParams) (engine.BackendStatus, error) {
+	state := liveState{active: true}
+	if b.config.Processes != nil {
+		runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		state.processesCtx = runCtx
+		state.processesCancel = cancel
+		go b.config.Processes.Run(runCtx)
+	}
+	b.mu.Lock()
+	b.live = state
+	b.mu.Unlock()
+	stack := b.newStack(params)
+	proxy, err := stack.ListenProxy(params.Proxy.Host, params.Proxy.Port)
+	if err != nil {
+		stack.Close()
+		if state.processesCancel != nil {
+			state.processesCancel()
+		}
+		b.mu.Lock()
+		b.live = liveState{}
+		b.mu.Unlock()
+		return engine.BackendStatus{}, engine.Refuse(wire.ErrUnavailable, "%s", err)
+	}
+	b.mu.Lock()
+	b.live.http = stack
+	b.live.proxy = proxy
+	b.mu.Unlock()
+	b.logger.Info("backend: proxy mode started", "proxy", fmt.Sprintf("%s:%d", proxy.Host(), proxy.Port()))
+	return b.Snapshot(), nil
+}
 
 // attribute names a flow's process and reports it as a flow-updated event.
 // It runs beside the relay, never in it: the lookup is bounded on its own,

@@ -45,7 +45,7 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
     // The real binary's own answers, not a fake's constants. The daemon reports
     // the contract's platform name, not its GOOS: macOS is "macos", not
     // "darwin". Asserting against prowlPlatformSchema is what pins that.
-    expect(hello.protocol).toBe(1)
+    expect(hello.protocol).toBe(2)
     expect(prowlPlatformSchema.options).toContain(hello.platform)
     const expectedPlatform =
       process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform
@@ -102,7 +102,7 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
     await lifecycle.negotiate()
     // An unprivileged test process cannot open a tunnel; the honest answer is a
     // typed refusal, not a crash, and the daemon stays idle afterwards.
-    const refusal = await lifecycle.start({ transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 0 }).catch((error: unknown) => error)
+    const refusal = await lifecycle.start({ transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 0 , decrypt: false}).catch((error: unknown) => error)
     if (refusal instanceof ProwlError) {
       expect(['E_NO_PRIVILEGE', 'E_TUN']).toContain(refusal.prowlCode)
     }
@@ -117,7 +117,7 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
     const engine = new ProwlClient({ token: first.token, clientVersion: '1.0.0-test', endpoint: first.endpoint, dial: dialReal, log: silent, reconnect: true })
     const lifecycle = new ProwlLifecycle(engine)
     const hello = await lifecycle.negotiate()
-    expect(hello.protocol).toBe(1)
+    expect(hello.protocol).toBe(2)
     engine.close()
     await first.stop()
     handles.length = 0

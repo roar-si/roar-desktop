@@ -1,8 +1,10 @@
 # Status: Roar native network environment
 
-As of 2026-11-27, on branch `worktree-native-network-env`: the Phase 1
-foundation, the TypeScript engine client, and the first privileged runs of the
-data plane on all three platforms, with the defects they exposed fixed (§4H).
+As of 2026-11-28, on branch `worktree-native-network-env`: the Phase 1
+foundation, the TypeScript engine client, the first privileged runs of the data
+plane on all three platforms (§4H), and Phase 2 — TLS interception, HTTP/1.1 and
+HTTP/2, rules, breakpoints, the explicit proxy listener and the control plane's
+ingestion of daemon flows (§4I).
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -42,13 +44,16 @@ through a real tunnel, real routes and real internet traffic, on Windows as
 administrator and on Linux and macOS as root, and the defects that first run
 exposed are fixed. What remains of Phase 1's promise on the TypeScript side is
 ingestion of daemon flows into the flow history, which belongs with FlowStore
-v2 (Phase 2). Phases 2 through 7 are not started.
+v2 (Phase 2). **Phase 2 is implemented** (§4I): every check that runs without
+privilege passes on this machine, and the two privileged levels — the data
+plane with the protocol stack in it, and real Chrome through transparent mode —
+run in the `dataplane` CI job. Phases 3 through 7 are not started.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
 | 1 | Native Go foundation | **Complete** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend`, `internal/netmon`, `internal/procattr` and the TypeScript engine client are done (§4, §4A–§4G) |
-| 2 | TLS, h1/h2, rules, breakpoints, parity | Not started |
+| 2 | TLS, h1/h2, rules, breakpoints, parity | **Implemented** — `internal/rules`, `internal/certs`, `internal/httpstack`, daemon-to-app RPC, flow ingestion, FlowStore schema 3, the stable leaf key; unprivileged checks pass locally, privileged ones run in CI (§4I) |
 | 3 | QUIC/HTTP-3, DNS, UDP | Not started |
 | 4 | Live capture and visibility | Not started |
 | 5 | Security enforcement in the engine | Not started |
@@ -141,14 +146,16 @@ Go-module layout and carries the same code with a small dependency footprint.
 `quic-go`, `gopacket` and `x/crypto` are not in the graph at all until their
 phases add an import.
 
-**Absent from the module** (the phases that remain): `internal/httpstack`,
-`internal/quic`, `internal/dns`, `internal/capture`, `internal/rules`,
-`internal/security`, and `internal/certs`. The `Backend`
+**Present since Phase 2:** `internal/rules` (the rule engine, conformance-held
+to the TypeScript reference), `internal/certs` (the leaf cache) and
+`internal/httpstack` (TLS, HTTP/1.1, HTTP/2, WebSocket, SSE, breakpoints, the
+proxy listener) — §4I. **Absent from the module** (the phases that remain):
+`internal/quic`, `internal/dns`, `internal/capture` and `internal/security`. The `Backend`
 exists now (§4D): the engine drives it, and `system.start` opens the tunnel,
 installs the route set and relays flows, while `internal/netmon` (§4E) keeps
 that setup aligned with the machine and `internal/procattr` (§4F) names the
-processes behind its flows. Nothing above the peek classifies traffic yet —
-that is Phase 2.
+processes behind its flows. Above the peek, `internal/httpstack` serves
+every connection that begins with a TLS ClientHello or an HTTP request (§4I).
 
 ---
 
@@ -1340,6 +1347,109 @@ see. All are fixed, each with a test that fails without the fix:
 
 ---
 
+## 4I. Phase 2 — TLS, HTTP/1.1, HTTP/2, rules, breakpoints, parity
+
+What the daemon gained:
+
+- **`internal/rules`** — a port of `src/main/network/ruleEngine.ts`: the same
+  conditions, actions, ordering (order, creation time, id), stop and terminal
+  semantics, and the same trace sentences word for word. Patterns are compiled
+  as ECMAScript (`dlclark/regexp2`) and addresses are parsed and serialized by
+  the WHATWG URL standard (`nationallibraryofnorway/whatwg-url`), because a rule
+  is a JavaScript regular expression matched against a WHATWG-serialized
+  address. Mock headers keep JavaScript's property order (`ipc.HeaderMap`).
+  **Conformance:** `testdata/conformance.json` holds 80 cases generated from the
+  TypeScript engine by `tests/unit/network-rule-conformance.test.ts` (which
+  fails if the file drifts); the Go test requires identical output for all of
+  them. A rule that cannot compile refuses the whole snapshot; a stale snapshot
+  version is refused; the snapshot resets with each interception run.
+- **Daemon-to-app requests on the control channel** (`internal/control/calls.go`)
+  — JSON-RPC is symmetric; the daemon sends `ca.leaf` to the newest
+  authenticated connection with string ids (`d1`, `d2`, …) that cannot collide
+  with the app's numeric ones. The app answers only `PROWL_CLIENT_METHODS`.
+- **`internal/certs`** — the leaf cache: an LRU of 2,000, concurrent handshakes
+  for one host share one request, a request is bounded (10 s), an empty SNI gets
+  an IP leaf, and while degraded only cached leaves are used — an uncached TLS
+  host is relayed blind, never blocked or held.
+- **`internal/httpstack`** — the protocol stack, a port of `proxy.ts`'s exchange
+  handling held to its tests (the reference proxy's twelve tests are ported
+  case for case and pass):
+  - TLS: the ClientHello is read by the standard library's own parser over the
+    peek; the leaf comes from the control plane; the upstream TLS handshake runs
+    on the connection dialed before the client's handshake, offering the
+    client's own HTTP protocols and verifying against the system roots; the
+    client's handshake then completes offering exactly the protocol the server
+    chose, so both sides speak h2 or both speak HTTP/1.1. An untrusted or
+    unreachable upstream answers every request in the tunnel 502 with the
+    reason and a `tls-upstream` diagnostic — the client is never told the server
+    spoke. A client that refuses the leaf is a `pinning` diagnostic and a
+    recorded failure; the pin is never bypassed.
+  - HTTP/1.1 and HTTP/2 servers (`net/http`, `x/net/http2`), HTTP/1.1 and HTTP/2
+    upstreams (one transport per downstream connection, the original
+    destination pinned, no added compression or User-Agent).
+  - Request and response rules and breakpoints at the exchange boundaries; mock,
+    block, redirect, abort, delay, rewrite (with a rule-origin warning naming the
+    credentials that travelled), body rewrites; the body text a rule sees is
+    decoded as `body.ts` decodes it (gzip, deflate, brotli, charset).
+  - WebSocket (HTTP/1.1 upgrade, both directions tapped, live messages every
+    250 ms) and Server-Sent Events (streamed and tapped), ported taps.
+  - Breakpoints (`Breakpoints`): a `breakpoint` event carries the held
+    exchange; the app answers `breakpoints.resume` with the same patch shape
+    the UI uses (or `expired`/`reject`); a hold ends on its own at 130 s, when
+    its client leaves, or at stop, with a `breakpoint-released` event.
+  - Bodies never travel in events: small ones inline, larger ones wait in a
+    bounded store (256 MiB, 10 min) and the app reads them in 256 KiB chunks with
+    `flows.body`.
+  - The explicit proxy listener (loopback only): absolute-form requests, CONNECT
+    tunnels intercepted like transparent TLS, blind tunnels recorded as
+    passthrough flows, the self-loop refused 508.
+- **Backend** — a connection whose peek is a TLS ClientHello or an HTTP request
+  goes to the stack with its upstream already connected; the stack declines
+  what it does not terminate (decryption off, no leaf, not TLS/HTTP) and the
+  relay carries it blind, recorded with its SNI and `https` scheme. A served
+  connection is reported as its exchanges, not also as a raw relay. Proxy-only
+  mode (`transparent: false` with `proxy`) runs without a tunnel. Capabilities
+  now include `tls`, `http1`, `http2` and `proxy`; the protocol is version 2.
+
+What the control plane gained:
+
+- `engine/ingest.ts` turns daemon events into history rows (a finish waits for
+  its own start), reads bodies, decodes them exactly as for the legacy proxy's
+  captures, records the security section when a rule moved a request to
+  another origin, and bridges breakpoints through the real
+  `BreakpointController` (masked view, validated decision).
+- `engine/rules.ts` builds the snapshot; every saved rule version is pushed.
+- `certificates.ts` keeps one stable leaf key (`leaf-key.pem`, owner-only,
+  replaced with the authority) and `leafSpki()`; every leaf shares one SPKI pin.
+- FlowStore schema 3: `transport`, `source`, `inspection` and the process
+  path/user/source/status columns, indexes on `pid` and `protocol`, a validated
+  protocol parser; a v1 or v2 history migrates in place and old rows read as
+  TCP exchanges the proxy decrypted.
+- `NetworkService`: `transparent` uses the daemon's tunnel with decryption per
+  `captureHttps`; `proxy` uses the daemon's proxy listener; `auto` tries the
+  tunnel, then the daemon's proxy, then the legacy loopback proxy — each step a
+  visible warning. Browser and system proxy settings follow whichever proxy is
+  live. Daemon flow events are accepted only for interception this app instance
+  started, so a restarted app does not re-ingest its predecessor's buffer.
+
+### 4I.1 Phase 2 tests
+
+| Level | Where | What |
+|---|---|---|
+| Rule conformance | `internal/rules`, `network-rule-conformance.test.ts` | 80 cases, both engines |
+| Leaf cache | `internal/certs` (9) | issuance, shared SPKI, IP leaves, request sharing, degraded, failure, bound, LRU, refusal of unusable answers |
+| Daemon-to-app calls | `internal/control/calls_test.go` (7) | answer, refusal, no control plane, abandoned connection, deadline, newest connection, stray answers |
+| Ported proxy tests | `internal/httpstack/proxy_test.go` (12) | `network-proxy.test.ts`, case for case |
+| Stack | `internal/httpstack/stack_test.go` (25) | h2 and h1 tunnels, rules in tunnels, SSE streaming, ws and wss, 502/204/HEAD, rewrite, abort, expired and refused breakpoints, the body store, body decoding, transparent TLS and HTTP with pinning, passthrough cases, ClientHello identification, taps, concurrency |
+| Backend | `internal/backend/httpstack_test.go` (5) | HTTP and TLS-to-h2 through the real gVisor tunnel, passthrough with SNI, degraded, proxy-only mode |
+| Control plane | `network-engine-ingest.test.ts` (11), updated service/store tests | leaves, ingestion, security section, live messages, breakpoints, rule pushes, the replay gate |
+| End to end, real daemon | `tests/integration/daemon-proxy.test.ts` (13) | the reference proxy's scenarios through the real binary, plus a public origin over h2 and h1 |
+| Privileged | `dataplane-privileged.test.ts` (now 15), `transparent-chromium.test.ts` (3) | HTTP served as an exchange through the tunnel and attributed; TLS passthrough naming its SNI; real Chrome pinned to Roar's SPKI loading a public HTTPS page decrypted, with a rule-tagged response and a rule mock — CI `dataplane` job |
+
+Results: `docs/validation.md` §11.
+
+---
+
 ## 6. Remaining work
 
 Ordered so each item is independently testable and the security posture never
@@ -1390,9 +1500,13 @@ regresses.
    `engineMode` setting, and the auto-mode fail-open fallback with a visible
    diagnostic. Ingesting the daemon's flow events into the flow history is
    FlowStore v2 work and stays with Phase 2.
-9. **Phase 2** — TLS interception, h1/h2, explicit proxy listener, upstream
-   h1/h2, WebSocket/SSE, ported rules/breakpoints, conformance corpus, then
-   removal of `proxy.ts` / `upstream.ts` / `ruleEngine.ts` from the runtime path.
+9. ~~**Phase 2**~~ — **implemented** (§4I). The privileged levels (the data
+   plane with the stack in it, real Chrome through transparent mode) run in the
+   `dataplane` CI job; their first results belong in `validation.md`. Removing
+   `proxy.ts` / `upstream.ts` / `ruleEngine.ts` from the runtime path is the
+   plan's Phase 7 item: the legacy proxy remains only as the fallback when no
+   daemon can serve, and `network_send` still uses the TypeScript engine until
+   Phase 5 moves sends into the daemon.
 10. **Phase 3** — QUIC/HTTP-3 both directions, `internal/quic`, `internal/dns`,
     UDP relay, raw TCP passthrough, pinning/ECH/mTLS diagnostics, managed Chrome
     SPKI, unmanaged-Chrome metadata-only.
@@ -1454,6 +1568,25 @@ regresses.
   (§4H). A real uplink switch, sleep/wake and a VPN appearing cannot be produced
   on a CI runner; those decisions are covered by the unit tests over recorded
   tables (§4E.1).
+
+**Known limitations of the Phase 2 stack** (design decisions, not defects)
+
+- Header order on the wire is normalized: Go's HTTP server reads headers into a
+  map, so a recorded request lists them lowercased and sorted, with `host`
+  first — the reference proxy lowercases too (Node does), but keeps wire order.
+  Repeated values of one header keep their order, which is what rules see.
+- An HTTP/1.1 mock's reason phrase on the wire is the standard one; the
+  recorded `statusText` is the rule's (`Mocked by Roar`), as in the reference.
+- QUIC is relayed blind and ECH is not unwrapped: both are Phase 3. A browser
+  that uses QUIC or ECH to a host reaches it as metadata/passthrough, never
+  blocked; the Chromium test turns both off to exercise exactly Phase 2.
+- WebSocket over HTTP/2 (RFC 8441) is refused 501, as the reference refuses it;
+  WebSocket over HTTP/3 is Phase 3.
+- A rule's regular expression is bounded (250 ms per match), which JavaScript is
+  not: the daemon is privileged and the input is attacker-shaped.
+- The first connection of a fresh app instance does not ingest the daemon's
+  buffered flow events (they belong to the instance that asked for them); a
+  reconnect within one app run replays and reports gaps as before.
 
 **Known limitations of `internal/procattr`** (design decisions, not defects)
 
@@ -1571,15 +1704,13 @@ regresses.
 
 **Known limitations of `internal/backend`** (design decisions, not defects)
 
-- Nothing above the peek classifies traffic: Phase 1 has no TLS, no HTTP, no
-  DNS and no QUIC, so every flow is a blind splice recorded as `passthrough`
-  and the peek's bytes are relayed untouched. The peek is the seam the later
-  phases plug their stack into, and `scheme: ''` on the wire says honestly
-  that no application protocol was identified.
-- `SetDegraded` records the control plane's silence and does nothing else in
-  this phase, because a blind splice depends on no certificate; the flag is
-  load-bearing from Phase 2, where degraded must mean "only flows whose leaves
-  are cached continue".
+- Above the peek, only TLS and HTTP/1.x are classified (Phase 2, §4I); DNS,
+  QUIC and other UDP are Phase 3, so they remain blind relays recorded as
+  `passthrough`, and `scheme: ''` on the wire says honestly that no
+  application protocol was identified for them.
+- `SetDegraded` puts the leaf cache in cached-only mode: plaintext HTTP and TLS
+  hosts whose leaves are cached continue decrypted, and a new TLS host is
+  relayed blind until the control plane returns.
 - The bypass interface was chosen once at start from the routing table; since
   `internal/netmon` (§4E) a classified network change re-chooses it and
   rebinds the upstream dialer. What a change does *not* do is migrate a
@@ -1704,5 +1835,8 @@ than a failed Windows build.
   lists, stop ordering, handshake liveness, macOS scoped defaults, short-flow
   attribution and the control accept loop. Commits 93b4910 through e09ae68;
   CI runs 46058821073 and 46058821109 green.
-- The next task, when work resumes, is Phase 2 (item 9 of §6), unless
-  instructed otherwise.
+- 2026-11-28 added Phase 2 (§4I): `internal/rules`, `internal/certs`,
+  `internal/httpstack`, daemon-to-app RPC, flow ingestion, FlowStore schema 3,
+  the stable leaf key, the daemon proxy mode, and the tests in §4I.1.
+- The next task, when work resumes, is the first CI results of the privileged
+  Phase 2 levels, then Phase 3 (item 10 of §6), unless instructed otherwise.

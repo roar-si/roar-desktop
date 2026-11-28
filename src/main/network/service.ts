@@ -72,9 +72,12 @@ import {
 import { SystemProxyController } from './systemProxy'
 import { closeUpstreamAgents, executeUpstream, type UpstreamResponse, type UpstreamTls } from './upstream'
 import { ProwlClient, type ProwlDial } from './engine/client'
+import { DaemonIngest } from './engine/ingest'
 import { loadToken, ProwlLifecycle, resolveEndpoint } from './engine/lifecycle'
-import { ProwlError } from '../../shared/prowl'
-import type { ProwlEvent, ProwlHelloResult, ProwlStatusResult } from '../../shared/prowl'
+import { ProwlRequestRefusal } from './engine/rpc'
+import { toProwlRules } from './engine/rules'
+import { ProwlError, prowlLeafRequestSchema } from '../../shared/prowl'
+import type { ProwlClientMethod, ProwlEvent, ProwlHelloResult, ProwlLeafResult, ProwlStatusResult } from '../../shared/prowl'
 
 /**
  * The network environment's main-process service: it owns the proxy, the
@@ -440,6 +443,21 @@ export class NetworkService {
   private engineStatus: ProwlStatusResult | null = null
   private engineDisconnectTimer: NodeJS.Timeout | null = null
   private engineLostGraceMs = ENGINE_LOST_GRACE_MS
+  /** The daemon is serving proxy mode through its explicit listener, not the tunnel. */
+  private engineProxyMode = false
+  /** Where the daemon's proxy listener accepts, while it serves proxy mode. */
+  private daemonProxyPort: number | null = null
+  /** The daemon run the ingest's mappings belong to. */
+  private daemonRun: number | null = null
+  /**
+   * Whether the daemon's flow and breakpoint events belong to interception
+   * this app instance started. It opens just before `system.start`, so flows
+   * from the first moment are kept, and stays closed during the handshake's
+   * replay of the daemon's buffer — that history belongs to whichever app
+   * instance asked for it, which already recorded it.
+   */
+  private acceptDaemonFlows = false
+  private readonly ingest: DaemonIngest
 
   private readonly diagnosticLog: NetworkDiagnostic[] = []
   private readonly recentDiagnostics = new Map<string, number>()
@@ -484,6 +502,76 @@ export class NetworkService {
       now: this.now
     })
     this.applied = options.settings().network
+    this.ingest = new DaemonIngest({
+      store,
+      lifecycle: () => this.engineLifecycle,
+      sessionId: () => this.sessionId,
+      bodyLimit: () => this.currentSettings().bodyLimit,
+      breakpoints: this.breakpointController,
+      emitFlow: (flow) => this.emitFlow(flow),
+      emitRemoved: (ids) => {
+        if (ids.length > 0) this.emitEvent({ type: 'flows-removed', ids })
+      },
+      warnRuleMoved: (original, moved, headers, rules) => this.warnRuleMoved(original, moved, headers, rules),
+      log: options.log
+    })
+  }
+
+  /**
+   * Answers the daemon's requests. `ca.leaf` is the only one: the daemon
+   * terminates TLS with a leaf the authority issues here, because the
+   * authority's private key never leaves the control plane.
+   */
+  private async answerDaemon(method: ProwlClientMethod, params: unknown): Promise<ProwlLeafResult> {
+    if (method !== 'ca.leaf') throw new ProwlRequestRefusal('E_INVALID_ARGUMENT', `The control plane does not answer ${method}.`)
+    const parsed = prowlLeafRequestSchema.safeParse(params)
+    if (!parsed.success) throw new ProwlRequestRefusal('E_INVALID_ARGUMENT', 'The leaf request is not valid.')
+    const host = parsed.data.host || parsed.data.address || ''
+    if (!host) throw new ProwlRequestRefusal('E_INVALID_ARGUMENT', 'A leaf needs a host name or an address.')
+    try {
+      await this.certificates.ensure()
+      const leaf = await this.certificates.leafFor(host)
+      return { certificate: leaf.certPem, key: leaf.keyPem, spki: leaf.spki, expiresAt: leaf.notAfter, serial: leaf.serial.slice(0, 128) }
+    } catch (error) {
+      this.diagnose({ kind: 'engine', severity: 'warning', message: 'The certificate authority could not issue a leaf for the network daemon.', detail: errorMessage(error) })
+      throw new ProwlRequestRefusal('E_CA_UNAVAILABLE', `The certificate authority could not issue a leaf: ${errorMessage(error)}`)
+    }
+  }
+
+  /** Warns that a rule sent a captured request to another origin, naming what travelled with it. */
+  private warnRuleMoved(original: URL, moved: URL, headers: NetworkHeader[], rules: string[]): void {
+    const credentials = credentialHeaderNames(headers)
+    if (moved.username !== '' || moved.password !== '') credentials.push('url-userinfo')
+    this.diagnose({
+      kind: 'security',
+      severity: 'warning',
+      host: moved.hostname,
+      message: `A rule sent a request for ${original.origin} to ${moved.origin}${credentials.length > 0 ? `, carrying ${credentials.join(', ')}` : ''}.`,
+      detail: `${rules.length > 0 ? `Rules: ${rules.join(', ')}. ` : ''}The flow's Security section records the change. Edit or disable the rule if this is not what you meant.`
+    })
+  }
+
+  /** The port browsers and the system proxy point at: the daemon's listener in proxy mode, or the legacy proxy's. */
+  private activeProxyPort(): number | null {
+    if (this.engineActive && this.engineProxyMode) return this.daemonProxyPort
+    return this.proxy ? this.proxyPort : null
+  }
+
+  /** Sends the rule snapshot to the daemon; a refusal is reported, never silent. */
+  private async pushRules(): Promise<void> {
+    const lifecycle = this.engineLifecycle
+    if (!lifecycle || !this.engineActive) return
+    try {
+      await lifecycle.updateRules(toProwlRules(this.rules.state().version, this.rules.rules()))
+    } catch (error) {
+      this.options.log.error('The network daemon refused the rules', error)
+      this.diagnose({
+        kind: 'engine',
+        severity: 'error',
+        message: 'The network daemon could not apply the current rules.',
+        detail: redactSecrets(errorMessage(error))
+      })
+    }
   }
 
   /**
@@ -499,6 +587,7 @@ export class NetworkService {
         clientVersion: options.clientVersion ?? 'Roar',
         endpoint: resolveEndpoint(options.endpoint, this.options.platform),
         dial: options.dial,
+        onRequest: (method, params) => this.answerDaemon(method, params),
         log: this.options.log
       },
       {
@@ -524,6 +613,11 @@ export class NetworkService {
   private onEngineConnect(hello: ProwlHelloResult): void {
     if (this.disposed) return
     this.engineHello = hello
+    if (this.daemonRun !== hello.startedAt) {
+      // A different daemon run numbers its flows afresh.
+      this.daemonRun = hello.startedAt
+      this.ingest.reset()
+    }
     if (this.engineDisconnectTimer) {
       clearTimeout(this.engineDisconnectTimer)
       this.engineDisconnectTimer = null
@@ -544,6 +638,7 @@ export class NetworkService {
           await this.engineLost('The daemon restarted without interception, so system-wide capture stopped.', 'Enable the network environment again to start it.')
           return
         }
+        await this.pushRules()
         await this.emitStatus()
       } catch (error) {
         this.options.log.warn('The daemon state could not be read after a reconnect', error)
@@ -594,15 +689,40 @@ export class NetworkService {
         this.diagnose({ kind: 'engine', severity: 'info', message: `The network changed (${event.reason}); the daemon re-checked interception.` })
         return
       case 'flow-started':
-      case 'flow-finished':
       case 'flow-updated':
-        // Phase 1 surfaces daemon activity through its status, which the state
-        // events above carry; storing daemon flows in the history arrives with
-        // the FlowStore v2 work.
-        this.options.log.debug(`Daemon flow event: ${event.type}`, event.type === 'flow-updated' ? event.id : event.flow?.id)
+      case 'flow-finished':
+      case 'breakpoint':
+      case 'breakpoint-released':
+        if (!this.acceptDaemonFlows) return
+        this.onDaemonFlowEvent(event)
         return
       default:
         this.options.log.debug(`Daemon event: ${event.type}`)
+    }
+  }
+
+  /** A flow or breakpoint event from interception this app instance started. */
+  private onDaemonFlowEvent(event: ProwlEvent): void {
+    switch (event.type) {
+      case 'flow-started':
+        this.ingest.started(event.flow)
+        return
+      case 'flow-updated':
+        this.ingest.updated(event.id, event.process, event.messages)
+        return
+      case 'flow-finished':
+        void this.ingest.finished(event.flow)
+        return
+      case 'breakpoint':
+        void this.ingest.breakpoint(event.id, event.stage, event.breakpoint).then(() => this.emitStatus())
+        void this.emitStatus()
+        return
+      case 'breakpoint-released':
+        this.ingest.released(event.id)
+        void this.emitStatus()
+        return
+      default:
+        return
     }
   }
 
@@ -615,6 +735,9 @@ export class NetworkService {
   private async engineLost(message: string, detail?: string): Promise<void> {
     if (!this.engineActive || this.disposed) return
     this.engineActive = false
+    this.engineProxyMode = false
+    this.daemonProxyPort = null
+    this.acceptDaemonFlows = false
     this.diagnose({ kind: 'engine', severity: 'warning', message, ...(detail ? { detail } : {}) })
     const mode = this.currentSettings().engineMode
     if (mode !== 'transparent' && this.state === 'running') {
@@ -640,29 +763,56 @@ export class NetworkService {
    * running — the restart race, where the app returns before the daemon's
    * watchdog has failed open — is adopted rather than fought.
    */
-  private async startEngine(): Promise<boolean> {
+  private async startEngine(transparent = true): Promise<boolean> {
     const lifecycle = this.engineLifecycle
     if (!lifecycle) return false
     await lifecycle.negotiate()
     this.engineHello = this.engineClient?.handshake ?? null
     const settings = this.currentSettings()
+    // Exchanges an earlier app instance left paused have nobody to answer
+    // them; they are released rather than held to their timeout.
     try {
-      const status = await lifecycle.start({
-        transparent: true,
+      await lifecycle.clearBreakpoints()
+    } catch (error) {
+      this.options.log.debug('The daemon breakpoints could not be cleared before start', error)
+    }
+    let status: ProwlStatusResult
+    this.acceptDaemonFlows = true
+    try {
+      status = await lifecycle.start({
+        transparent,
         capture: false,
         captureLan: false,
         quic: false,
         dns: false,
-        bodyLimit: settings.bodyLimit
+        bodyLimit: settings.bodyLimit,
+        decrypt: settings.captureHttps,
+        proxy: transparent ? null : { host: NETWORK_PROXY_HOST as '127.0.0.1', port: settings.port }
       })
-      this.engineStatus = status
     } catch (error) {
-      if (!(error instanceof ProwlError && error.prowlCode === 'E_ALREADY_RUNNING')) throw error
+      if (!(error instanceof ProwlError && error.prowlCode === 'E_ALREADY_RUNNING')) {
+        this.acceptDaemonFlows = false
+        throw error
+      }
       const current = await lifecycle.status()
-      if (current.state !== 'running' && current.state !== 'degraded' && current.state !== 'starting') throw error
-      this.engineStatus = current
+      // The restart race: the daemon still runs what an earlier app instance
+      // started. It is adopted only when it runs the path this start asked for.
+      const runsTunnel = Boolean(current.interface)
+      if ((current.state !== 'running' && current.state !== 'degraded' && current.state !== 'starting') || runsTunnel !== transparent || (!transparent && !current.proxy)) {
+        this.acceptDaemonFlows = false
+        throw error
+      }
+      status = current
+    }
+    this.engineStatus = status
+    this.engineProxyMode = !transparent
+    this.daemonProxyPort = transparent ? null : (status.proxy?.port ?? null)
+    if (!transparent && this.daemonProxyPort === null) {
+      this.acceptDaemonFlows = false
+      throw new NetworkServiceError('The network daemon did not report its proxy listener.')
     }
     this.engineActive = true
+    await this.pushRules()
     return true
   }
 
@@ -797,7 +947,22 @@ export class NetworkService {
 
     void this.enqueue(async () => {
       if (this.state !== 'running') return
-      if (this.engineActive) return
+      if (this.engineActive) {
+        // The daemon applies the port, the decryption choice and the body
+        // limit at start: a change to any of them is a restart. The browser
+        // and system proxy settings only concern proxy mode.
+        if (previous.port !== next.port || previous.captureHttps !== next.captureHttps || previous.bodyLimit !== next.bodyLimit) {
+          await this.stopNow()
+          await this.startNow()
+          return
+        }
+        if (this.engineProxyMode) {
+          if (previous.browserProxy !== next.browserProxy) await this.applyBrowserProxy()
+          if (previous.systemProxy !== next.systemProxy) await this.applySystemProxy()
+        }
+        await this.emitStatus()
+        return
+      }
       if (previous.port !== next.port) {
         await this.changePort()
       } else {
@@ -860,7 +1025,7 @@ export class NetworkService {
           })
         } else {
           try {
-            if (await this.startEngine()) {
+            if (await this.startEngine(true)) {
               // Transparent interception is the daemon's: the OS proxy is left
               // alone so QUIC is not disabled by an explicit proxy, and the
               // browser needs no proxy setting to be captured.
@@ -868,6 +1033,7 @@ export class NetworkService {
               const proxyState = await this.systemProxy.disable()
               if (proxyState.error) this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be reset for transparent mode.', detail: proxyState.error })
               this.state = 'running'
+              await this.diagnoseTrust()
               await this.emitStatus()
               this.options.log.info('Network interception started through the network daemon (transparent mode).')
               return
@@ -882,10 +1048,37 @@ export class NetworkService {
             this.diagnose({
               kind: 'engine',
               severity: 'warning',
-              message: 'Transparent interception is unavailable, so Roar is using its local proxy instead.',
+              message: 'Transparent interception is unavailable, so Roar is capturing through a proxy instead.',
               detail: message
             })
           }
+        }
+      }
+      // Proxy mode, or the auto fallback: the daemon's explicit proxy listener
+      // runs the same protocol stack as transparent mode. Only when the daemon
+      // cannot serve it does the legacy loopback proxy take over.
+      if (mode !== 'transparent' && this.engineLifecycle) {
+        try {
+          if (await this.startEngine(false)) {
+            await this.applyBrowserProxy()
+            await this.applySystemProxy()
+            this.state = 'running'
+            await this.diagnoseTrust()
+            await this.emitStatus()
+            this.options.log.info(`Network capture started through the network daemon's proxy on ${NETWORK_PROXY_HOST}:${this.daemonProxyPort ?? ''}`)
+            return
+          }
+        } catch (error) {
+          this.engineActive = false
+          this.engineProxyMode = false
+          this.daemonProxyPort = null
+          this.acceptDaemonFlows = false
+          this.diagnose({
+            kind: 'engine',
+            severity: 'warning',
+            message: "The network daemon's proxy is unavailable, so Roar is using its local proxy.",
+            detail: redactSecrets(errorMessage(error))
+          })
         }
       }
       await this.ensureProxy()
@@ -913,6 +1106,9 @@ export class NetworkService {
       // Cleared before the call: the daemon's own stopping/idle events during
       // the teardown must not read as a loss and trigger the fallback.
       this.engineActive = false
+      this.engineProxyMode = false
+      this.daemonProxyPort = null
+      this.acceptDaemonFlows = false
       try {
         await this.engineLifecycle.stop()
         this.options.log.info('Network interception stopped on the network daemon.')
@@ -1077,9 +1273,10 @@ export class NetworkService {
       browser.setCertificateTrust(null)
       return
     }
-    if (!this.proxy || this.proxyPort === null) return
+    const port = this.activeProxyPort()
+    if (port === null) return
     try {
-      await browser.setNetworkProxy({ host: NETWORK_PROXY_HOST, port: this.proxyPort })
+      await browser.setNetworkProxy({ host: NETWORK_PROXY_HOST, port })
       browser.setCertificateTrust((host, pem) => this.certificates.acceptsCertificate(host, pem))
       this.browserProxied = true
     } catch (error) {
@@ -1114,8 +1311,9 @@ export class NetworkService {
   private async applySystemProxy(): Promise<void> {
     const settings = this.currentSettings()
     try {
-      if (settings.systemProxy && this.proxy && this.proxyPort !== null) {
-        const state = await this.systemProxy.enable(NETWORK_PROXY_HOST, this.proxyPort)
+      const port = this.activeProxyPort()
+      if (settings.systemProxy && port !== null) {
+        const state = await this.systemProxy.enable(NETWORK_PROXY_HOST, port)
         this.systemProxyDetected = true
         if (state.error) this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be enabled.', detail: state.error })
         else if (state.enabled) this.options.log.info(`The system proxy now points at Roar (${state.detail ?? 'system'})`)
@@ -1197,7 +1395,7 @@ export class NetworkService {
       : null
     return {
       state: this.state,
-      proxy: this.proxy ? { host: NETWORK_PROXY_HOST, port: this.proxyPort ?? this.proxy.port() } : null,
+      proxy: this.activeProxyPort() !== null ? { host: NETWORK_PROXY_HOST, port: this.activeProxyPort()! } : null,
       ca,
       browserProxied: this.browserProxied,
       systemProxy: await this.systemProxyState(),
@@ -2233,6 +2431,9 @@ export class NetworkService {
   }
 
   private refreshEngine(): void {
+    // The daemon gets every saved version; it runs the same rules for the
+    // traffic it intercepts.
+    void this.pushRules()
     try {
       this.engine.setRules(this.rules.rules())
     } catch (error) {
@@ -2282,6 +2483,19 @@ export class NetworkService {
   async certificatePem(): Promise<string> {
     try {
       return await this.certificates.certificatePem()
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  /**
+   * The pin every Roar leaf shares, for a browser started with
+   * `--ignore-certificate-errors-spki-list`: one stable key certifies every
+   * host, so one pin trusts Roar's leaves and nothing else.
+   */
+  async leafSpki(): Promise<string> {
+    try {
+      return await this.certificates.leafSpki()
     } catch (error) {
       throw serviceError(error)
     }

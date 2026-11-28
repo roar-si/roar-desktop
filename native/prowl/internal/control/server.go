@@ -66,6 +66,8 @@ type Server struct {
 	// nothing will ever close.
 	pending map[net.Conn]struct{}
 	seq     atomic.Int64
+	// authSeq numbers completed handshakes, so the newest one is known.
+	authSeq atomic.Int64
 
 	onAuthenticated    func(peer Peer)
 	onConnectionClosed func()
@@ -369,6 +371,12 @@ type serverConn struct {
 	rateMu    sync.Mutex
 	rateStart time.Time
 	rateCount int
+
+	// calls are the daemon's own requests waiting for this connection's answer.
+	calls pendingCalls
+	// authedOrder orders authenticated connections, newest highest, so the
+	// daemon's requests go to the running app rather than a stale instance.
+	authedOrder atomic.Int64
 }
 
 // maxPendingBytes is how much unsent output one connection may queue.
@@ -489,11 +497,15 @@ func (c *serverConn) close() {
 		c.closed.Store(true)
 		c.cancel()
 		c.raw.Close()
+		c.calls.abandon()
 	})
 }
 
 // dispatch answers one frame.
 func (c *serverConn) dispatch(frame []byte) {
+	if c.routeAnswer(frame) {
+		return
+	}
 	request, rpcErr := wire.DecodeRequest(frame)
 	if rpcErr != nil {
 		c.reply(wire.NewError(request.ID, rpcErr))

@@ -1,7 +1,7 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { existsSync, readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -44,6 +44,28 @@ export function buildDaemon(): string {
     throw new Error(`The prowl daemon did not build:\n${build.stderr || build.stdout}`)
   }
   return binary
+}
+
+/**
+ * A copy of the daemon beside the runtime it loads (wintun.dll on Windows),
+ * for the suites that open a real tunnel.
+ */
+export function daemonBesideItsRuntime(): string {
+  const built = buildDaemon()
+  if (process.platform !== 'win32') return built
+  const wintun = join(root, 'resources', 'prowl', 'win', 'wintun.dll')
+  if (!existsSync(wintun)) throw new Error(`${wintun} is missing; run \`npm run prowl:deps\` to stage the pinned Wintun runtime.`)
+  const dir = mkdtempSync(join(tmpdir(), 'roar-prowl-priv-'))
+  const binary = join(dir, 'roar-prowl.exe')
+  copyFileSync(built, binary)
+  copyFileSync(wintun, join(dir, 'wintun.dll'))
+  return binary
+}
+
+/** Whether this process runs with the privilege a tunnel needs. */
+export function elevated(): boolean {
+  if (process.platform === 'win32') return spawnSync('net', ['session'], { stdio: 'ignore' }).status === 0
+  return typeof process.getuid === 'function' && process.getuid() === 0
 }
 
 /** The platform's control endpoint, unique to this test run. */

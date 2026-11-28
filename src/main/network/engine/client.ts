@@ -12,7 +12,7 @@ import {
 } from '../../../shared/prowl'
 import type { Logger } from '../../logger'
 import { ProwlEventStream } from './events'
-import { ProwlRpc } from './rpc'
+import { ProwlRpc, type ProwlRequestHandler } from './rpc'
 
 /**
  * The control plane's connection to the prowl daemon: dial the platform
@@ -57,6 +57,8 @@ export interface ProwlClientOptions {
   maxReconnectDelayMs?: number
   /** Retries the connection until closed when true (the default). */
   reconnect?: boolean
+  /** Answers the requests the daemon sends, such as `ca.leaf`. */
+  onRequest?: ProwlRequestHandler
   log: Logger
 }
 
@@ -193,6 +195,7 @@ export class ProwlClient {
         onNotification: (method, params) => {
           this.events.acceptNotification(method, params)
         },
+        onRequest: this.options.onRequest,
         onClose: (error) => this.connectionClosed(error)
       },
       { timeoutMs: HANDSHAKE_TIMEOUT_MS }
