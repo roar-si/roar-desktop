@@ -1,6 +1,7 @@
 import { mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { NetworkHeader, NetworkMessage } from '../../src/shared/network'
 import { FlowStore, FlowStoreError, type FlowStart, type FlowStoreOptions } from '../../src/main/network/flowStore'
@@ -439,6 +440,23 @@ describe('flow store', () => {
     const store = await flowStore()
     expect(store.stats().flows).toBe(0)
     expect((await readdir(dir)).some((name) => name.startsWith('flows.db.corrupt-'))).toBe(true)
+  })
+
+  it('moves a history written for a different schema aside and starts fresh', async () => {
+    // What a build with another SCHEMA_VERSION leaves behind: a sound file
+    // this one must not read, and must not lose the launch over.
+    const foreign = new DatabaseSync(join(dir, 'flows.db'))
+    foreign.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    foreign.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema', '2')
+    foreign.close()
+
+    const store = await flowStore()
+    expect(store.stats().flows).toBe(0)
+    expect((await readdir(dir)).some((name) => name.startsWith('flows.db.schema-2-'))).toBe(true)
+
+    // The fresh history it started is a normal one: it reopens cleanly.
+    const reopened = await flowStore()
+    expect(reopened.stats().flows).toBe(0)
   })
 })
 

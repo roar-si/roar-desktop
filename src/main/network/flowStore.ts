@@ -42,6 +42,21 @@ const PRUNE_BATCH = 200
 
 export class FlowStoreError extends Error {}
 
+/**
+ * The history file is sound but was written by a build with a different
+ * schema, so this one cannot read it. The file is kept aside and a new
+ * history starts; losing the launch over derived data is never worth it.
+ */
+export class FlowStoreVersionError extends FlowStoreError {
+  constructor(
+    message: string,
+    /** The schema version found in the file, as written. */
+    readonly version: string
+  ) {
+    super(message)
+  }
+}
+
 export interface FlowStoreOptions {
   dir: string
   log: Logger
@@ -287,8 +302,9 @@ export class FlowStore {
       this.db.exec(SCHEMA)
       const version = this.meta('schema')
       if (version !== null && version !== SCHEMA_VERSION) {
-        throw new FlowStoreError(
-          `The network history uses schema ${version}, and this version of Roar reads schema ${SCHEMA_VERSION}. The file was kept at ${path}; remove it to start a new history.`
+        throw new FlowStoreVersionError(
+          `The network history uses schema ${version}, and this version of Roar reads schema ${SCHEMA_VERSION}. The file was kept at ${path}.`,
+          version
         )
       }
       this.setMeta('schema', SCHEMA_VERSION)
@@ -316,12 +332,22 @@ export class FlowStore {
       await store.cleanup()
       return store
     } catch (error) {
-      if (!isCorrupt(error)) throw error
+      // A history this build cannot read — damaged, or written for another
+      // schema — must never stop the app from starting. It is moved aside with
+      // its WAL files, never deleted, and a new history begins.
+      const mismatch = error instanceof FlowStoreVersionError ? error : null
+      if (!isCorrupt(error) && !mismatch) throw error
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const label = mismatch
+        ? `schema-${mismatch.version.replace(/[^A-Za-z0-9.-]/g, '').slice(0, 24) || 'unknown'}`
+        : 'corrupt'
       for (const suffix of ['', '-wal', '-shm']) {
-        await rename(`${path}${suffix}`, `${path}.corrupt-${stamp}${suffix}`).catch(() => undefined)
+        await rename(`${path}${suffix}`, `${path}.${label}-${stamp}${suffix}`).catch(() => undefined)
       }
-      options.log.error('The network history was unreadable; it was moved aside and a new one was started', error)
+      const reason = mismatch
+        ? `was written for schema ${mismatch.version}, and this version of Roar reads schema ${SCHEMA_VERSION}`
+        : 'was unreadable'
+      options.log.error(`The network history ${reason}; it was moved aside and a new one was started`, error)
       const store = new FlowStore(options)
       await store.cleanup()
       return store
