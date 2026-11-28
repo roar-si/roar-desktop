@@ -70,7 +70,10 @@ func newClientBridge(t *testing.T) *bridgeDevice {
 
 // pump moves packets from the client's device into the bridge. The client's
 // netTun blocks its stack's write path until a read consumes each packet, so
-// the pump must always be running.
+// the pump must always be running — through Close as well: netTun.Close shuts
+// its stack down, which waits for every endpoint's lock, while a write still
+// in flight holds one and waits for this read. After the bridge closes the
+// pump keeps draining, discarding, until the device itself reports closed.
 func (b *bridgeDevice) pump() {
 	defer close(b.fromClient)
 	bufs := [][]byte{make([]byte, tun.MaxPacketSize)}
@@ -85,7 +88,7 @@ func (b *bridgeDevice) pump() {
 		select {
 		case b.fromClient <- packet:
 		case <-b.done:
-			return
+			// Closed: dropped, and the drain continues until Read fails.
 		}
 	}
 }
