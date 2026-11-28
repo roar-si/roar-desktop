@@ -21,6 +21,7 @@ import { MessageSquarePlus } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { logError } from '@/lib/utils'
 import { useWorkspace, type EditorDoc } from '@/store/workspace'
+import { Tooltip } from '../ui'
 
 /** Syntax colours come from the app's theme tokens, so light and dark need no second theme. */
 const highlight = HighlightStyle.define([
@@ -286,19 +287,20 @@ export function CodeEditor({ doc, autoFocus }: { doc: EditorDoc; autoFocus: bool
     <div className="relative min-h-0 flex-1" dir="ltr">
       <div ref={hostRef} className="absolute inset-0" data-testid="code-editor" data-doc={doc.key} />
       {selection ? (
-        <button
-          type="button"
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => quoteSelection()}
-          className="absolute right-4 z-10 flex h-7 animate-fade-in items-center gap-1.5 rounded-control border border-line bg-elevated px-2.5 text-secondary text-fg shadow-pop transition-colors duration-150 ease-ui hover:border-line-strong"
-          style={{ top: selection.top }}
-          data-testid="ask-agent-selection"
-          title="Quote the selected lines in the agent's message (Ctrl+L)"
-        >
-          <MessageSquarePlus className="size-3.5 text-icon" />
-          Add {selection.fromLine === selection.toLine ? `line ${selection.fromLine}` : `lines ${selection.fromLine}–${selection.toLine}`} to agent
-          <kbd className="ml-1 font-sans text-meta text-subtle">Ctrl L</kbd>
-        </button>
+        <Tooltip label="Quote the selected lines in the agent's message (Ctrl+L)">
+          <button
+            type="button"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => quoteSelection()}
+            className="absolute right-4 z-10 flex h-7 animate-fade-in items-center gap-1.5 rounded-control border border-line bg-elevated px-2.5 text-secondary text-fg shadow-pop transition-colors duration-150 ease-ui hover:border-line-strong"
+            style={{ top: selection.top }}
+            data-testid="ask-agent-selection"
+          >
+            <MessageSquarePlus className="size-3.5 text-icon" />
+            Add {selection.fromLine === selection.toLine ? `line ${selection.fromLine}` : `lines ${selection.fromLine}–${selection.toLine}`} to agent
+            <kbd className="ml-1 font-sans text-meta text-subtle">Ctrl L</kbd>
+          </button>
+        </Tooltip>
       ) : null}
     </div>
   )

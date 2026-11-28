@@ -3,7 +3,7 @@ import type { CodebaseStatus } from '@shared/schemas'
 import { cn, formatBytes } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useWorkspace } from '@/store/workspace'
-import { Button, Popover, Spinner } from '../ui'
+import { Button, Disclosure, Popover, Spinner, Tooltip } from '../ui'
 
 const BUSY = new Set<CodebaseStatus['state']>(['scanning', 'indexing', 'embedding'])
 
@@ -95,7 +95,11 @@ export function IndexStatusButton({ rootId }: { rootId: string }) {
             <p className="text-secondary text-subtle">Checking…</p>
           ) : (
             <>
-              {status.phase ? <p className="mb-1.5 truncate text-secondary text-muted" title={status.phase}>{status.phase}</p> : null}
+              {status.phase ? (
+                <Tooltip label={status.phase}>
+                  <p className="mb-1.5 truncate text-secondary text-muted">{status.phase}</p>
+                </Tooltip>
+              ) : null}
               {done !== null && busy ? (
                 <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-hover" role="progressbar" aria-valuenow={done} aria-valuemin={0} aria-valuemax={100}>
                   <div className="h-full origin-left rounded-full bg-fg transition-transform duration-150 ease-ui" style={{ transform: `scaleX(${done / 100})` }} />
@@ -121,14 +125,15 @@ export function IndexStatusButton({ rootId }: { rootId: string }) {
               </div>
               {status.limited ? <p className="mt-2 text-secondary leading-relaxed text-muted">The file limit was reached, so part of this folder is not indexed. Add exclusions (.roarignore or Settings) for folders you do not need.</p> : null}
               {Object.keys(status.excluded).length > 0 ? (
-                <details className="mt-2 text-secondary">
-                  <summary className="cursor-pointer text-subtle transition-colors duration-150 ease-ui hover:text-fg">Left out: {count(Object.values(status.excluded).reduce((sum, value) => sum + value, 0))}</summary>
-                  <div className="mt-1 space-y-0.5 pl-2">
-                    {Object.entries(status.excluded).map(([reason, value]) => (
-                      <Stat key={reason} label={reason} value={count(value)} />
-                    ))}
-                  </div>
-                </details>
+                <Disclosure
+                  label={`Left out: ${count(Object.values(status.excluded).reduce((sum, value) => sum + value, 0))}`}
+                  className="mt-2 text-secondary"
+                  contentClassName="mt-1 space-y-0.5 pl-2"
+                >
+                  {Object.entries(status.excluded).map(([reason, value]) => (
+                    <Stat key={reason} label={reason} value={count(value)} />
+                  ))}
+                </Disclosure>
               ) : null}
               <div className="mt-3 flex flex-wrap gap-1.5">
                 {busy ? (

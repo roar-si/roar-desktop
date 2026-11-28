@@ -23,7 +23,7 @@ import {
 } from '@shared/schemas'
 import { api, cn, errorMessage, formatTokens, logError, uid } from '@/lib/utils'
 import { useApp } from '@/store/app'
-import { Button, IconButton, Select, TextArea, TextInput, Toggle } from '../ui'
+import { Button, IconButton, SelectMenu, TextArea, TextInput, Toggle, Tooltip } from '../ui'
 import { SettingsField, SettingsGroup, SettingsPage, SettingsRow } from './layout'
 import { setSettingsNavigationGuard } from './unsaved'
 
@@ -169,9 +169,9 @@ function ModelsSection({
         ) : (
           visible.map((model) => (
             <div key={model.id} className="group/model flex h-9 items-center gap-2 border-b border-line px-3 last:border-0">
-              <span className="selectable min-w-0 flex-1 truncate font-mono text-secondary" title={model.id}>
-                {model.id}
-              </span>
+              <Tooltip label={model.id}>
+                <span className="selectable min-w-0 flex-1 truncate font-mono text-secondary">{model.id}</span>
+              </Tooltip>
               {model.custom ? <span className="rounded-control bg-hover px-1.5 py-0.5 text-meta text-subtle">manual</span> : null}
               {model.vision ? <Eye className="size-3.5 text-subtle" aria-label="Accepts images" /> : null}
               {model.contextWindow ? <span className="font-mono text-meta text-subtle">{formatTokens(model.contextWindow)}</span> : null}
@@ -376,18 +376,14 @@ function ProviderEditor({
         </SettingsField>
 
         <SettingsField title="API protocol" htmlFor="provider-protocol">
-          <Select
+          <SelectMenu
             id="provider-protocol"
             value={draft.protocol}
-            onChange={(event) => set('protocol', event.target.value as ProviderProtocol)}
-            className="h-8"
-          >
-            {(Object.keys(PROTOCOL_LABELS) as ProviderProtocol[]).map((protocol) => (
-              <option key={protocol} value={protocol}>
-                {PROTOCOL_LABELS[protocol]}
-              </option>
-            ))}
-          </Select>
+            onChange={(protocol) => set('protocol', protocol as ProviderProtocol)}
+            options={(Object.keys(PROTOCOL_LABELS) as ProviderProtocol[]).map((protocol) => ({ value: protocol, label: PROTOCOL_LABELS[protocol] }))}
+            label="API protocol"
+            className="h-8 w-full"
+          />
         </SettingsField>
 
         <SettingsField title="Base URL" description={ENDPOINT_HINT[draft.protocol]} htmlFor="provider-base-url-field">
@@ -528,15 +524,17 @@ function ProviderEditor({
             {draft.protocol === 'openai' ? (
               <>
                 <SettingsField title="Output limit field" description="Newer OpenAI models require max_completion_tokens." htmlFor="provider-max-tokens-param">
-                  <Select
+                  <SelectMenu
                     id="provider-max-tokens-param"
                     value={draft.maxTokensParam}
-                    onChange={(event) => set('maxTokensParam', event.target.value as Draft['maxTokensParam'])}
-                    className="h-8 font-mono text-secondary"
-                  >
-                    <option value="max_tokens">max_tokens</option>
-                    <option value="max_completion_tokens">max_completion_tokens</option>
-                  </Select>
+                    onChange={(maxTokensParam) => set('maxTokensParam', maxTokensParam as Draft['maxTokensParam'])}
+                    options={[
+                      { value: 'max_tokens', label: 'max_tokens' },
+                      { value: 'max_completion_tokens', label: 'max_completion_tokens' }
+                    ]}
+                    label="Output limit field"
+                    className="h-8 w-full font-mono text-secondary"
+                  />
                 </SettingsField>
                 <SettingsRow title="Request token usage" description="Turn off if the server rejects stream_options.">
                   <Toggle label="Request token usage" checked={draft.includeUsage} onChange={(next) => set('includeUsage', next)} />

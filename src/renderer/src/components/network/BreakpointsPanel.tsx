@@ -4,7 +4,7 @@ import type { NetworkBreakpoint } from '@shared/network'
 import { api, errorMessage, logError, relativeTime } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useNetwork } from '@/store/network'
-import { Button } from '../ui'
+import { Button, Disclosure, Tooltip } from '../ui'
 import { flowHost, flowPath, methodTone, statusText, statusTone } from './format'
 
 function BreakpointRow({ breakpoint }: { breakpoint: NetworkBreakpoint }) {
@@ -33,9 +33,9 @@ function BreakpointRow({ breakpoint }: { breakpoint: NetworkBreakpoint }) {
         <span className={statusTone({ status: breakpoint.status })}>
           <span className="font-mono text-meta tabular-nums">{statusText({ status: breakpoint.status })}</span>
         </span>
-        <span className="min-w-0 flex-1 truncate text-ui text-fg" title={breakpoint.url}>
-          {flowPath(breakpoint.url)}
-        </span>
+        <Tooltip label={breakpoint.url}>
+          <span className="min-w-0 flex-1 truncate text-ui text-fg">{flowPath(breakpoint.url)}</span>
+        </Tooltip>
       </div>
       <div className="mt-0.5 flex items-center gap-2 pl-1 text-meta text-subtle">
         <span className="min-w-0 truncate">{flowHost(breakpoint.url)}</span>
@@ -43,9 +43,8 @@ function BreakpointRow({ breakpoint }: { breakpoint: NetworkBreakpoint }) {
         <span className="shrink-0">{relativeTime(breakpoint.createdAt)}</span>
       </div>
       <p className="mt-1 text-meta leading-relaxed text-muted">{breakpoint.reason}</p>
-      <details className="mt-1">
-        <summary className="cursor-pointer text-meta text-subtle hover:text-fg">Headers and body</summary>
-        <dl className="mt-1 max-h-40 overflow-y-auto rounded-control border border-line px-2 py-1 font-mono text-meta">
+      <Disclosure label="Headers and body" className="mt-1" contentClassName="mt-1">
+        <dl className="max-h-40 overflow-y-auto rounded-control border border-line px-2 py-1 font-mono text-meta">
           {breakpoint.headers.map((header, index) => (
             <div key={`${header.name}-${index}`} className="flex gap-2 py-0.5">
               <dt className="shrink-0 text-subtle">{header.name}:</dt>
@@ -63,7 +62,7 @@ function BreakpointRow({ breakpoint }: { breakpoint: NetworkBreakpoint }) {
         ) : (
           <p className="mt-1 text-meta text-subtle">No text body.</p>
         )}
-      </details>
+      </Disclosure>
       <div className="mt-1.5 flex items-center gap-1.5">
         <Button size="sm" variant="primary" icon={<Play className="size-3" />} loading={busy === 'continue'} disabled={busy !== null} onClick={() => void resume(false)}>
           Continue

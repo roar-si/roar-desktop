@@ -5,15 +5,15 @@ import { analysisToMarkdown } from '@/lib/analysisFormat'
 import { cn, formatBytes } from '@/lib/utils'
 import { useWorkspace } from '@/store/workspace'
 import { useCopy } from '../Markdown'
-import { Button, Spinner } from '../ui'
+import { Button, Spinner, Tooltip } from '../ui'
 
 function Stat({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
     <div className="rounded-card border border-line bg-control px-3 py-2">
       <p className="section-label">{label}</p>
-      <p className={cn('mt-0.5 truncate text-ui', mono && 'font-mono text-code')} title={value}>
-        {value}
-      </p>
+      <Tooltip label={value}>
+        <p className={cn('mt-0.5 truncate text-ui', mono && 'font-mono text-code')}>{value}</p>
+      </Tooltip>
     </div>
   )
 }
@@ -83,7 +83,7 @@ function StringList({ strings }: { strings: ExtractedString[] }) {
           placeholder="Filter strings…"
           aria-label="Filter strings"
           spellCheck={false}
-          className="h-7 w-full rounded-control border border-line bg-control px-2 text-secondary placeholder:text-subtle"
+          className="h-7 w-full rounded-control border border-line bg-control px-2 text-secondary placeholder:text-subtle transition-colors duration-150 ease-ui focus:border-fg/25 focus-visible:outline-none"
         />
       </div>
       <div className="max-h-72 overflow-auto p-1">
@@ -104,16 +104,17 @@ function StringList({ strings }: { strings: ExtractedString[] }) {
 function Sha({ value }: { value: string }) {
   const [copied, copy] = useCopy()
   return (
-    <button
-      type="button"
-      onClick={() => copy(value)}
-      title="Copy SHA-256"
-      className="flex w-full items-center gap-2 rounded-card border border-line bg-control px-3 py-2 text-left transition-colors duration-150 ease-ui hover:bg-hover"
-    >
+    <Tooltip label="Copy SHA-256">
+      <button
+        type="button"
+        onClick={() => copy(value)}
+        className="flex w-full items-center gap-2 rounded-card border border-line bg-control px-3 py-2 text-left transition-colors duration-150 ease-ui hover:bg-hover"
+      >
       <Hash className="size-3.5 shrink-0 text-subtle" />
       <span className="min-w-0 flex-1 truncate font-mono text-code">{value}</span>
       {copied ? <Check className="size-3.5 shrink-0 text-ok" /> : <Copy className="size-3.5 shrink-0 text-subtle" />}
-    </button>
+      </button>
+    </Tooltip>
   )
 }
 

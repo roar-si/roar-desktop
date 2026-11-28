@@ -3,6 +3,7 @@ import type { Conversation, ConversationMeta } from '@shared/schemas'
 import { isPending, lastReply, threadReviews } from '@shared/review'
 import { cn } from '@/lib/utils'
 import { useChat } from '@/store/chat'
+import { Tooltip } from './ui'
 
 export type SessionState =
   | { kind: 'approval' }
@@ -89,18 +90,20 @@ export function SessionStatusMark({ state, className }: { state: SessionState; c
   const label = describeState(state)
   if (!label) return null
   return (
-    <span role="status" className={cn('flex shrink-0 items-center gap-1 text-meta tabular-nums', className)} title={label} aria-label={label} data-status={state.kind}>
-      <span key={state.kind} className="flex animate-status-in items-center gap-1">
-        {state.kind === 'approval' ? <ShieldAlert className="size-3.5 text-danger" /> : null}
-        {state.kind === 'running' ? <LoaderCircle className="size-3.5 animate-spin text-subtle" /> : null}
-        {state.kind === 'failed' ? <CircleAlert className="size-3.5 text-danger" /> : null}
-        {state.kind === 'review' ? (
-          <>
-            <FileDiff className="size-3.5 text-subtle" />
-            <span className="text-subtle">{state.count}</span>
-          </>
-        ) : null}
+    <Tooltip label={label}>
+      <span role="status" className={cn('flex shrink-0 items-center gap-1 text-meta tabular-nums', className)} aria-label={label} data-status={state.kind}>
+        <span key={state.kind} className="flex animate-status-in items-center gap-1">
+          {state.kind === 'approval' ? <ShieldAlert className="size-3.5 text-danger" /> : null}
+          {state.kind === 'running' ? <LoaderCircle className="size-3.5 animate-spin text-subtle" /> : null}
+          {state.kind === 'failed' ? <CircleAlert className="size-3.5 text-danger" /> : null}
+          {state.kind === 'review' ? (
+            <>
+              <FileDiff className="size-3.5 text-subtle" />
+              <span className="text-subtle">{state.count}</span>
+            </>
+          ) : null}
+        </span>
       </span>
-    </span>
+    </Tooltip>
   )
 }

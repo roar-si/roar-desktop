@@ -10,7 +10,7 @@ import type {
 import { api, cn, errorMessage, formatBytes, formatDuration, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useNetwork } from '@/store/network'
-import { Button, IconButton, Modal, Select, Spinner, TextArea, TextInput } from '../ui'
+import { Button, IconButton, Modal, SelectMenu, Spinner, TextArea, TextInput, Tooltip } from '../ui'
 import { clockTime, flowHost, methodTone, statusText, statusTone } from './format'
 import { PaneBack } from './PaneBack'
 
@@ -329,9 +329,9 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
         <div className="flex min-w-0 items-center gap-2">
           <span className={cn('shrink-0 font-mono text-meta font-medium', methodTone(detail.method))}>{detail.method}</span>
           <span className={cn('shrink-0 font-mono text-meta tabular-nums', statusTone(detail))}>{statusText(detail)}</span>
-          <span className="min-w-0 flex-1 truncate text-ui text-fg" title={detail.url}>
-            {detail.url}
-          </span>
+          <Tooltip label={detail.url}>
+            <span className="min-w-0 flex-1 truncate text-ui text-fg">{detail.url}</span>
+          </Tooltip>
         </div>
         <div className="flex items-center gap-1.5">
           <Button size="sm" icon={<Play className="size-3.5" />} loading={replaying} onClick={() => void replay()}>
@@ -583,14 +583,21 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
             </div>
             <div className="mt-2 flex items-center gap-2">
               <span className="shrink-0 text-secondary text-muted">Against</span>
-              <Select value={compareWith} onChange={(event) => setCompareWith(event.target.value)} aria-label="Flow to compare with" className="min-w-0 flex-1">
-                <option value="">Choose a flow</option>
-                {candidates.map((flow) => (
-                  <option key={flow.id} value={flow.id}>
-                    {flow.method} {flowHost(flow.url)} {flow.status === undefined ? '' : `(${flow.status})`}
-                  </option>
-                ))}
-              </Select>
+              <div className="min-w-0 flex-1">
+                <SelectMenu
+                  value={compareWith}
+                  onChange={setCompareWith}
+                  options={[
+                    { value: '', label: 'Choose a flow' },
+                    ...candidates.map((flow) => ({
+                      value: flow.id,
+                      label: `${flow.method} ${flowHost(flow.url)}${flow.status === undefined ? '' : ` (${flow.status})`}`
+                    }))
+                  ]}
+                  label="Flow to compare with"
+                  className="w-full"
+                />
+              </div>
               <Button size="sm" loading={comparing} disabled={!compareWith} onClick={() => void compare()}>
                 Compare
               </Button>

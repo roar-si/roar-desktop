@@ -5,7 +5,7 @@ import { useChat } from '@/store/chat'
 import { isDirty, tabId, useWorkspace, type EditorDoc, type TabRef } from '@/store/workspace'
 import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
 import { SessionView } from '../SessionView'
-import { Button, IconButton, Resizer, useDragSize } from '../ui'
+import { Button, IconButton, Resizer, Tooltip, useDragSize } from '../ui'
 import { AnalysisView } from '../workspace/AnalysisView'
 import { InstructionsView } from '../workspace/InstructionsView'
 import { CodeEditor, pruneEditorStates } from './CodeEditor'
@@ -47,15 +47,15 @@ function Tab({ group, index, tab, active }: { group: number; index: number; tab:
   }
 
   return (
-    <div
-      role="tab"
-      tabIndex={active ? 0 : -1}
-      aria-selected={active}
-      aria-keyshortcuts="Delete"
-      draggable
-      title={path ? `${path}\nDelete or middle-click to close` : 'Delete or middle-click to close'}
-      data-testid="editor-tab"
-      data-tab={tabId(tab)}
+    <Tooltip label={path ? `${path}\nDelete or middle-click to close` : 'Delete or middle-click to close'}>
+      <div
+        role="tab"
+        tabIndex={active ? 0 : -1}
+        aria-selected={active}
+        aria-keyshortcuts="Delete"
+        draggable
+        data-testid="editor-tab"
+        data-tab={tabId(tab)}
       onDragStart={(event) => {
         event.dataTransfer.setData(TAB_MIME, `${group}:${index}`)
         event.dataTransfer.effectAllowed = 'move'
@@ -109,7 +109,8 @@ function Tab({ group, index, tab, active }: { group: number; index: number; tab:
         {dirty ? <span className="size-2 rounded-full bg-fg group-hover/tab:hidden" /> : null}
         <X className={cn('size-3.5', dirty ? 'hidden group-hover/tab:block' : active ? '' : 'opacity-0 group-hover/tab:opacity-100')} />
       </button>
-    </div>
+      </div>
+    </Tooltip>
   )
 }
 
@@ -293,9 +294,11 @@ function AgentPane() {
     <aside className="@container flex h-full min-w-0 flex-col bg-bg" aria-label="Agent" data-testid="agent-pane">
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line bg-bg pr-1 pl-3">
         <span className="text-secondary font-normal">Agent</span>
-        <span className="min-w-0 flex-1 truncate text-secondary text-subtle" dir="auto" title={title}>
-          {session ? `· ${title || 'Untitled session'}` : '· new session'}
-        </span>
+        <Tooltip label={title}>
+          <span className="min-w-0 flex-1 truncate text-secondary text-subtle" dir="auto">
+            {session ? `· ${title || 'Untitled session'}` : '· new session'}
+          </span>
+        </Tooltip>
         <IconButton label="New session (Ctrl+N)" onClick={newChat}>
           <SquarePen className="size-3.5" />
         </IconButton>
@@ -304,7 +307,7 @@ function AgentPane() {
         </IconButton>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
-        <SessionView session={session} compact />
+        <SessionView session={session} />
       </div>
     </aside>
   )

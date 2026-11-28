@@ -7,29 +7,30 @@ import { useWorkspace, isDirty } from '@/store/workspace'
 import { browserPane, useBrowser } from '@/store/browser'
 import { networkPane, useNetwork } from '@/store/network'
 import { useAgentVisible, useLayout, useReviewVisible, workbench } from '@/store/workbench'
-import { BrandSymbol, IconButton } from './ui'
+import { BrandSymbol, IconButton, Tooltip } from './ui'
 
 function SwitchButton({ id, label, icon, badge }: { id: Workbench; label: string; icon: React.ReactNode; badge?: React.ReactNode }) {
   const current = useLayout((layout) => layout.workbench)
   const active = current === id
   return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      tabIndex={active ? 0 : -1}
-      onClick={() => workbench.set(id)}
-      data-testid={`workbench-${id}`}
-      title={`${label} (Ctrl+E switches)`}
-      className={cn(
-        'flex h-7 items-center gap-1.5 rounded-control px-2.5 text-ui transition-colors duration-150 ease-ui',
-        active ? 'bg-active font-normal text-fg' : 'text-muted hover:bg-hover hover:text-fg'
-      )}
-    >
-      {icon}
-      {label}
-      {badge}
-    </button>
+    <Tooltip label={`${label} (Ctrl+E switches)`}>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={active}
+        tabIndex={active ? 0 : -1}
+        onClick={() => workbench.set(id)}
+        data-testid={`workbench-${id}`}
+        className={cn(
+          'flex h-7 items-center gap-1.5 rounded-control px-2.5 text-ui transition-colors duration-150 ease-ui',
+          active ? 'bg-active font-normal text-fg' : 'text-muted hover:bg-hover hover:text-fg'
+        )}
+      >
+        {icon}
+        {label}
+        {badge}
+      </button>
+    </Tooltip>
   )
 }
 

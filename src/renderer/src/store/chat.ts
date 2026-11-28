@@ -58,6 +58,8 @@ interface ActiveStream {
 /** A destructive command waiting for the user, and the reply that asked. */
 export interface PendingApproval {
   requestId: string
+  /** The session that asked; its composer hosts the inline approval. */
+  conversationId: string
   request: ApprovalRequest
 }
 
@@ -497,7 +499,10 @@ export const useChat = create<ChatStore>((set, get) => {
         break
       case 'approval':
         set((state) => ({
-          approvals: [...state.approvals.filter((item) => item.request.id !== event.request.id), { requestId: event.requestId, request: event.request }]
+          approvals: [
+            ...state.approvals.filter((item) => item.request.id !== event.request.id),
+            { requestId: event.requestId, conversationId: stream.conversationId, request: event.request }
+          ]
         }))
         break
       case 'approval_done':

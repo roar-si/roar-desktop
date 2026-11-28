@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import type { StoredIndex } from '@shared/ipc'
 import { api, errorMessage, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
-import { Button, Segmented, Select, TextArea, TextInput, Toggle } from '../ui'
+import { Button, Segmented, SelectMenu, TextArea, TextInput, Toggle, Tooltip } from '../ui'
 import { SettingsField, SettingsGroup, SettingsNote, SettingsPage, SettingsRow } from './layout'
 
 /** Settings → Codebase: indexing, semantic search, exclusions, stored indexes and where instructions come from. */
@@ -92,20 +92,18 @@ export function CodebaseTab() {
           ) : (
             <>
               <SettingsField title="Provider" htmlFor="embedding-provider">
-                <Select
+                <SelectMenu
                   id="embedding-provider"
+                  testId="embedding-provider"
                   value={chosenProvider}
-                  onChange={(event) => saveProvider(event.target.value, model)}
-                  className="h-8"
-                  data-testid="embedding-provider"
-                >
-                  <option value="">Choose a provider…</option>
-                  {compatible.map((provider) => (
-                    <option key={provider.id} value={provider.id}>
-                      {provider.name}
-                    </option>
-                  ))}
-                </Select>
+                  onChange={(providerId) => saveProvider(providerId, model)}
+                  options={[
+                    { value: '', label: 'Choose a provider…' },
+                    ...compatible.map((provider) => ({ value: provider.id, label: provider.name }))
+                  ]}
+                  label="Embedding provider"
+                  className="h-8 w-full"
+                />
               </SettingsField>
               <SettingsField
                 title="Embedding model"
@@ -167,9 +165,9 @@ export function CodebaseTab() {
               {stored.map((entry) => (
                 <div key={entry.root} className="flex min-h-10 items-center gap-2 border-b border-line px-3 py-2 last:border-0">
                   {entry.exists ? null : <FolderX className="size-3.5 shrink-0 text-subtle" aria-label="The folder no longer exists" />}
-                  <span className="min-w-0 flex-1 truncate font-mono text-secondary" title={entry.root}>
-                    {entry.root}
-                  </span>
+                  <Tooltip label={entry.root}>
+                    <span className="min-w-0 flex-1 truncate font-mono text-secondary">{entry.root}</span>
+                  </Tooltip>
                   <span className="shrink-0 text-meta text-subtle">{entry.open ? 'open' : entry.exists ? 'not open' : 'folder gone'}</span>
                   <Button
                     size="sm"

@@ -16,7 +16,7 @@ import { memo, type ReactNode } from 'react'
 import type { FileEntry } from '@shared/schemas'
 import { cn, formatBytes } from '@/lib/utils'
 import { docKey, useWorkspace } from '@/store/workspace'
-import { MenuItem, Popover, Spinner } from '../ui'
+import { MenuItem, Popover, Spinner, Tooltip } from '../ui'
 
 const CODE_EXTS = new Set([
   'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'json', 'html', 'htm', 'css', 'scss', 'less', 'py', 'go', 'rs',
@@ -122,41 +122,42 @@ function Row({ rootId, entry, depth }: { rootId: string; entry: FileEntry; depth
 
   return (
     <>
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={() => (entry.type === 'dir' ? toggleDir(rootId, entry.path) : void openFilePath(rootId, entry.path))}
-        onKeyDown={(event) => {
-          // Keys pressed on the row's menu button belong to that button.
-          if (event.target !== event.currentTarget) return
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault()
-            entry.type === 'dir' ? toggleDir(rootId, entry.path) : void openFilePath(rootId, entry.path)
-          }
-        }}
-        title={entry.path}
-        aria-expanded={entry.type === 'dir' ? expanded : undefined}
-        aria-current={isActive ? 'true' : undefined}
-        className={cn(
-          'group/row flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1 text-ui transition-colors duration-150 ease-ui',
-          isActive ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
-        )}
-        style={{ paddingLeft: `${6 + depth * 12}px` }}
-      >
-        {entry.type === 'dir' ? (
-          <ChevronRight className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150 ease-ui', expanded && 'rotate-90')} />
-        ) : (
-          <span className="w-3.5 shrink-0" />
-        )}
-        <span className="shrink-0">{iconFor(entry, expanded)}</span>
-        <span className="min-w-0 flex-1 truncate" dir="ltr">
-          {entry.name}
-        </span>
-        {entry.type === 'file' && entry.size > 0 ? (
-          <span className="shrink-0 pr-1 font-mono text-micro text-subtle opacity-0 transition-opacity duration-150 ease-ui group-hover/row:opacity-100">{formatBytes(entry.size)}</span>
-        ) : null}
-        <RowMenu rootId={rootId} entry={entry} />
-      </div>
+      <Tooltip label={entry.path}>
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => (entry.type === 'dir' ? toggleDir(rootId, entry.path) : void openFilePath(rootId, entry.path))}
+          onKeyDown={(event) => {
+            // Keys pressed on the row's menu button belong to that button.
+            if (event.target !== event.currentTarget) return
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              entry.type === 'dir' ? toggleDir(rootId, entry.path) : void openFilePath(rootId, entry.path)
+            }
+          }}
+          aria-expanded={entry.type === 'dir' ? expanded : undefined}
+          aria-current={isActive ? 'true' : undefined}
+          className={cn(
+            'group/row flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1 text-ui transition-colors duration-150 ease-ui',
+            isActive ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
+          )}
+          style={{ paddingLeft: `${6 + depth * 12}px` }}
+        >
+          {entry.type === 'dir' ? (
+            <ChevronRight className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150 ease-ui', expanded && 'rotate-90')} />
+          ) : (
+            <span className="w-3.5 shrink-0" />
+          )}
+          <span className="shrink-0">{iconFor(entry, expanded)}</span>
+          <span className="min-w-0 flex-1 truncate" dir="ltr">
+            {entry.name}
+          </span>
+          {entry.type === 'file' && entry.size > 0 ? (
+            <span className="shrink-0 pr-1 font-mono text-micro text-subtle opacity-0 transition-opacity duration-150 ease-ui group-hover/row:opacity-100">{formatBytes(entry.size)}</span>
+          ) : null}
+          <RowMenu rootId={rootId} entry={entry} />
+        </div>
+      </Tooltip>
       {entry.type === 'dir' && expanded ? <FileTree rootId={rootId} dir={entry.path} depth={depth + 1} /> : null}
     </>
   )

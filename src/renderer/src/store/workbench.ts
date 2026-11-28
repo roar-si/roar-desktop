@@ -88,6 +88,18 @@ function changeTiles(change: (tiles: TileLayout) => TileLayout): void {
   })
 }
 
+/**
+ * Brings a session's composer on screen: the inline approvals live there, so a
+ * held command must be visible to be answered. In the agents workbench the
+ * tile showing the session is focused (a tile is opened for it when none is);
+ * in the editor the agent pane shows the focused session.
+ */
+function surfaceSession(session: string): void {
+  if (useApp.getState().settings.layout.workbench === 'editor') workbench.showAgent()
+  else workbench.split(session)
+  if (useChat.getState().activeId !== session) void useChat.getState().open(session)
+}
+
 /** Makes a session the focused one; the tile showing it takes focus through the sync below. */
 function activate(session: TileSession): void {
   const chat = useChat.getState()
@@ -224,6 +236,10 @@ export async function startWorkbench(): Promise<void> {
     if (state.promotedDraft !== previous.promotedDraft && state.promotedDraft) {
       const promoted = state.promotedDraft
       changeTiles((layout) => promoteDraft(layout, promoted))
+    }
+    if (state.approvals !== previous.approvals) {
+      // A newly held command must be answerable on screen; its composer hosts the prompt.
+      for (const item of state.approvals) if (!previous.approvals.includes(item)) surfaceSession(item.conversationId)
     }
     if (state.activeId !== previous.activeId) {
       const active = state.activeId

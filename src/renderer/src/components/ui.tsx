@@ -1,15 +1,18 @@
-import { Check, Info, LoaderCircle, TriangleExclamationPoint, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Info, LoaderCircle, TriangleExclamationPoint, X } from 'lucide-react'
 import {
+  cloneElement,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
   type ButtonHTMLAttributes,
   type CSSProperties,
   type InputHTMLAttributes,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactElement,
   type ReactNode,
-  type SelectHTMLAttributes,
   type TextareaHTMLAttributes
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -36,8 +39,8 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   icon?: ReactNode
 }
 
-export function Button({ variant = 'secondary', size = 'md', loading, icon, className, children, disabled, ...rest }: ButtonProps) {
-  return (
+export function Button({ variant = 'secondary', size = 'md', loading, icon, className, children, disabled, title, ...rest }: ButtonProps) {
+  const button = (
     <button
       type="button"
       {...rest}
@@ -54,6 +57,13 @@ export function Button({ variant = 'secondary', size = 'md', loading, icon, clas
       {children}
     </button>
   )
+  return title ? (
+    <Tooltip label={title}>
+      {button}
+    </Tooltip>
+  ) : (
+    button
+  )
 }
 
 interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -66,20 +76,21 @@ interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 export function IconButton({ label, active, pressed, className, children, ...rest }: IconButtonProps) {
   return (
-    <button
-      type="button"
-      aria-label={label}
-      aria-pressed={pressed}
-      title={label}
-      {...rest}
-      className={cn(
-        'no-drag inline-flex size-7 shrink-0 items-center justify-center rounded-control transition-colors duration-150 ease-ui disabled:opacity-40 active:bg-active',
-        active ? 'bg-active text-fg' : 'text-icon hover:bg-active hover:text-fg',
-        className
-      )}
-    >
-      {children}
-    </button>
+    <Tooltip label={label}>
+      <button
+        type="button"
+        aria-label={label}
+        aria-pressed={pressed}
+        {...rest}
+        className={cn(
+          'no-drag inline-flex size-7 shrink-0 items-center justify-center rounded-control transition-colors duration-150 ease-ui disabled:opacity-40 active:bg-active',
+          active ? 'bg-active text-fg' : 'text-icon hover:bg-active hover:text-fg',
+          className
+        )}
+      >
+        {children}
+      </button>
+    </Tooltip>
   )
 }
 
@@ -94,14 +105,6 @@ export function TextInput({ className, ...rest }: InputHTMLAttributes<HTMLInputE
 
 export function TextArea({ className, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
   return <textarea dir="auto" {...rest} className={cn(FIELD, 'resize-y py-2 leading-relaxed', className)} />
-}
-
-export function Select({ className, children, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
-  return (
-    <select {...rest} className={cn(FIELD, 'h-7 cursor-pointer py-0 pr-2', className)}>
-      {children}
-    </select>
-  )
 }
 
 export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
@@ -410,6 +413,282 @@ export function MenuItem({
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {trailing ? <span className="ml-auto pl-4 text-meta text-subtle">{trailing}</span> : null}
     </button>
+  )
+}
+
+/* ───────────── Tooltip ───────────── */
+
+/** How long a hover lingers before the hint appears; keyboard focus shows it sooner. */
+const TOOLTIP_HOVER_DELAY = 400
+const TOOLTIP_FOCUS_DELAY = 150
+
+type TooltipSide = 'top' | 'bottom'
+
+interface TooltipProps {
+  /** The hint's text. A string keeps its line breaks. */
+  label: ReactNode
+  side?: TooltipSide
+  /** The single element that anchors the hint; it keeps its own props and handlers. */
+  children: ReactElement
+}
+
+/**
+ * The app's hover hint, in place of the browser's unstyled `title` tooltip. It
+ * follows hover and keyboard focus (never touch input), is portalled and kept
+ * on screen like a popover, and hides on leave, press, scroll and Escape.
+ */
+export function Tooltip({ label, side = 'top', children }: TooltipProps) {
+  const [open, setOpen] = useState(false)
+  const [anchor, setAnchor] = useState<DOMRect | null>(null)
+  const [style, setStyle] = useState<CSSProperties>({ visibility: 'hidden' })
+  const timer = useRef<number | null>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const id = useId()
+  // Hover-only input has no way to summon a hint; the labels stay on the controls.
+  const coarse = useRef(window.matchMedia('(hover: none), (any-pointer: coarse)').matches)
+
+  const clear = useCallback((): void => {
+    if (timer.current !== null) window.clearTimeout(timer.current)
+    timer.current = null
+  }, [])
+  const show = useCallback(
+    (event: { currentTarget: HTMLElement }, delay: number): void => {
+      if (coarse.current) return
+      if (label === undefined || label === null || label === '') return
+      clear()
+      // The anchor is the trigger's box at summon time; the hint never re-anchors.
+      const rect = event.currentTarget.getBoundingClientRect()
+      timer.current = window.setTimeout(() => {
+        setAnchor(rect)
+        setOpen(true)
+      }, delay)
+    },
+    [clear, label]
+  )
+  const hide = useCallback((): void => {
+    clear()
+    setOpen(false)
+  }, [clear])
+
+  useLayoutEffect(() => {
+    if (!open || !anchor) return
+    const place = (): void => {
+      const panel = panelRef.current
+      if (!panel) return
+      const gap = 6
+      const margin = 8
+      const { offsetWidth: width, offsetHeight: height } = panel
+      let top = side === 'top' ? anchor.top - height - gap : anchor.bottom + gap
+      if (side === 'top' && top < margin) top = anchor.bottom + gap
+      if (side === 'bottom' && top + height > window.innerHeight - margin) top = anchor.top - height - gap
+      const left = Math.max(margin, Math.min(anchor.left + anchor.width / 2 - width / 2, window.innerWidth - width - margin))
+      setStyle({ top: Math.max(margin, top), left, visibility: 'visible' })
+    }
+    place()
+    const observer = new ResizeObserver(place)
+    if (panelRef.current) observer.observe(panelRef.current)
+    // The anchor is a snapshot: scrolling or resizing leaves it behind, so hide.
+    const onGone = (): void => hide()
+    window.addEventListener('resize', onGone)
+    window.addEventListener('scroll', onGone, true)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', onGone)
+      window.removeEventListener('scroll', onGone, true)
+    }
+  }, [open, anchor, side, hide])
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      // The hint yields quietly: it hides without consuming the key, so the
+      // panel below (a popover, Settings, a modal) keeps its own Escape.
+      hide()
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [open, hide])
+
+  useEffect(() => clear, [clear])
+
+  const child = children as ReactElement<Record<string, unknown>>
+  const describedBy = child.props['aria-describedby']
+  const anchorProps = {
+    onPointerEnter: composeHandler(child.props.onPointerEnter, (event: React.PointerEvent<HTMLElement>) => show(event, TOOLTIP_HOVER_DELAY)),
+    onPointerLeave: composeHandler(child.props.onPointerLeave, () => hide()),
+    onPointerDown: composeHandler(child.props.onPointerDown, () => hide()),
+    onFocus: composeHandler(child.props.onFocus, (event: React.FocusEvent<HTMLElement>) => {
+      // A click also focuses: only the keyboard's durable focus ring asks for the hint.
+      if (event.target.matches?.(':focus-visible')) show(event, TOOLTIP_FOCUS_DELAY)
+    }),
+    onBlur: composeHandler(child.props.onBlur, () => hide())
+  }
+
+  return (
+    <>
+      {cloneElement(children, {
+        ...anchorProps,
+        'aria-describedby': open ? (describedBy ? `${describedBy} ${id}` : id) : describedBy
+      } as Partial<Record<string, unknown>>)}
+      {open
+        ? createPortal(
+            <div
+              ref={panelRef}
+              id={id}
+              role="tooltip"
+              style={style}
+              // No data-overlay: an inert hint neither blocks the app's Escape
+              // paths nor needs the browser pane to step its page aside.
+              className="pointer-events-none fixed z-[70] max-w-72 animate-fade-in rounded-control border border-line bg-menu px-2 py-1 text-secondary leading-snug whitespace-pre-line text-fg shadow-pop"
+            >
+              {label}
+            </div>,
+            document.body
+          )
+        : null}
+    </>
+  )
+}
+
+/** Runs the child's own handler first, then the tooltip's. */
+function composeHandler<T>(theirs: unknown, mine: (event: T) => void): (event: T) => void {
+  return (event) => {
+    if (typeof theirs === 'function') (theirs as (event: T) => void)(event)
+    mine(event)
+  }
+}
+
+/* ───────────── Select menu ───────────── */
+
+export interface SelectOption {
+  value: string
+  label: string
+}
+
+/**
+ * A dropdown in the app's own language, replacing the platform-styled
+ * `<select>`: a popover listbox with a check on the chosen row, arrow-key
+ * focus movement, Home/End, typeahead and Escape to dismiss.
+ */
+export function SelectMenu({
+  value,
+  onChange,
+  options,
+  label,
+  className,
+  align = 'start',
+  id,
+  testId
+}: {
+  value: string
+  onChange: (value: string) => void
+  options: SelectOption[]
+  /** The accessible name of both the trigger and its listbox. */
+  label: string
+  className?: string
+  align?: 'start' | 'end'
+  /** On the trigger, for `<label htmlFor>` associations. */
+  id?: string
+  testId?: string
+}) {
+  const listId = useId()
+  const current = options.find((option) => option.value === value)
+
+  const onTypeAhead = (event: ReactKeyboardEvent): void => {
+    if (event.key.length !== 1 || event.metaKey || event.ctrlKey || event.altKey) return
+    const panel = event.currentTarget as HTMLElement
+    const typed = ((panel.dataset.typeahead ?? '') + event.key.toLowerCase()).slice(-16)
+    panel.dataset.typeahead = typed
+    window.clearTimeout(Number(panel.dataset.typeaheadTimer ?? 0))
+    panel.dataset.typeaheadTimer = String(window.setTimeout(() => delete panel.dataset.typeahead, 600))
+    const match = options.find((option) => option.label.toLowerCase().startsWith(typed))
+    if (!match) return
+    const target = panel.querySelector<HTMLElement>(`[data-option-value="${CSS.escape(match.value)}"]`)
+    if (target) {
+      event.preventDefault()
+      target.focus()
+    }
+  }
+
+  return (
+    <Popover
+      side="bottom"
+      align={align}
+      className="w-64 max-w-[80vw]"
+      trigger={(props, open) => (
+        <button
+          type="button"
+          id={id}
+          data-testid={testId}
+          {...props}
+          aria-haspopup="listbox"
+          aria-controls={open ? listId : undefined}
+          aria-label={label}
+          className={cn(
+            'flex h-7 min-w-0 items-center gap-1.5 rounded-control border border-line bg-control px-2 text-ui text-fg transition-colors duration-150 ease-ui hover:bg-hover',
+            className
+          )}
+        >
+          <span className="min-w-0 flex-1 truncate text-left">{current?.label ?? ''}</span>
+          <ChevronDown className="size-3 shrink-0 opacity-60" />
+        </button>
+      )}
+    >
+      {(close) => (
+        <div role="listbox" id={listId} aria-label={label} onKeyDown={onTypeAhead} className="max-h-64 overflow-y-auto p-1">
+          {options.map((option) => {
+            const selected = option.value === value
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                data-option-value={option.value}
+                data-autofocus={selected || undefined}
+                onClick={() => {
+                  onChange(option.value)
+                  close()
+                }}
+                className="flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-ui text-fg transition-colors duration-150 ease-ui hover:bg-hover"
+              >
+                <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                {selected ? <Check className="size-3.5 shrink-0 text-accent" /> : null}
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </Popover>
+  )
+}
+
+/* ───────────── Disclosure ───────────── */
+
+/**
+ * A progressive-disclosure section that keeps the native `<details>` keyboard
+ * and semantics but swaps the platform's marker triangle for the app's chevron.
+ */
+export function Disclosure({
+  label,
+  children,
+  className,
+  contentClassName
+}: {
+  label: ReactNode
+  children: ReactNode
+  className?: string
+  contentClassName?: string
+}) {
+  return (
+    <details className={cn('group/disclosure', className)}>
+      <summary className="flex min-w-0 cursor-pointer list-none items-center gap-1 text-secondary transition-colors duration-150 ease-ui hover:text-fg [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="size-3 shrink-0 text-subtle transition-transform duration-150 ease-ui group-open/disclosure:rotate-90" />
+        <span className="min-w-0 truncate">{label}</span>
+      </summary>
+      <div className={contentClassName}>{children}</div>
+    </details>
   )
 }
 

@@ -10,7 +10,7 @@ import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
 import { SessionView } from '../SessionView'
 import { SessionStatusMark, useSessionState } from '../SessionStatus'
 import { ConversationMenu } from '../Sidebar'
-import { IconButton, Resizer, useDragSize } from '../ui'
+import { IconButton, Resizer, Tooltip, useDragSize } from '../ui'
 import { ReviewPane } from './ReviewPane'
 
 /** Drag payload types; a session comes from the sidebar, a tile from a tile header. */
@@ -44,15 +44,16 @@ function TileTitle({ session, renaming, setRenaming }: { session: string | null;
   }
   return (
     <span className="flex min-w-0 flex-1 items-center gap-2">
-      <span
-        className={cn('min-w-0 truncate text-ui', session ? 'font-normal text-fg' : 'text-muted')}
-        dir="auto"
-        onDoubleClick={() => session && setRenaming(true)}
-        title={session ? 'Double-click to rename' : undefined}
-        data-testid="tile-title"
-      >
-        {session ? title || 'Untitled session' : 'New session'}
-      </span>
+      <Tooltip label={session ? `${title || 'Untitled session'}\nDouble-click to rename` : undefined}>
+        <span
+          className={cn('min-w-0 truncate text-ui', session ? 'font-normal text-fg' : 'text-muted')}
+          dir="auto"
+          onDoubleClick={() => session && setRenaming(true)}
+          data-testid="tile-title"
+        >
+          {session ? title || 'Untitled session' : 'New session'}
+        </span>
+      </Tooltip>
       {project ? (
         <span className="hidden min-w-0 shrink items-center gap-1 truncate text-meta text-subtle @[26rem]:flex">
           <FolderTree className="size-3 shrink-0" />
@@ -140,9 +141,9 @@ function Tile({ index, session, count }: { index: number; session: string | null
         className={cn('flex h-9 shrink-0 items-center gap-1.5 border-b pr-1 pl-2 transition-colors duration-150 ease-ui', focused && many ? 'border-line bg-hover' : 'border-line')}
       >
         {many ? <GripVertical className="size-3.5 shrink-0 cursor-grab text-subtle" aria-hidden="true" /> : null}
-        <span className="text-meta text-subtle tabular-nums" title={`Ctrl+${index + 1}`}>
-          {index + 1}
-        </span>
+        <Tooltip label={`Ctrl+${index + 1}`}>
+          <span className="text-meta text-subtle tabular-nums">{index + 1}</span>
+        </Tooltip>
         <TileTitle session={session} renaming={renaming} setRenaming={setRenaming} />
         <SessionStatusMark state={status} />
         <IconButton

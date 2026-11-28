@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { ChatParams } from '@shared/schemas'
 import { findModel, useApp } from '@/store/app'
 import { useChat, useSessionConfig } from '@/store/chat'
-import { TextArea, TextInput, Toggle, Range, Select } from './ui'
+import { TextArea, TextInput, Toggle, Range, SelectMenu } from './ui'
 
 function SliderRow({
   label,
@@ -81,11 +81,11 @@ export function SessionSettings({ session }: { session: string | null }) {
       <label className="mb-1.5 block text-secondary font-normal text-muted" htmlFor="persona-select">
         Persona
       </label>
-      <Select
+      <SelectMenu
         id="persona-select"
         value={config.personaId ?? ''}
-        onChange={(event) => {
-          const persona = personas.find((item) => item.id === event.target.value)
+        onChange={(personaId) => {
+          const persona = personas.find((item) => item.id === personaId)
           updateConfig(
             persona
               ? { personaId: persona.id, systemPrompt: persona.systemPrompt }
@@ -93,15 +93,10 @@ export function SessionSettings({ session }: { session: string | null }) {
             session
           )
         }}
-        className="mb-3"
-      >
-        <option value="">None</option>
-        {personas.map((persona) => (
-          <option key={persona.id} value={persona.id}>
-            {persona.name}
-          </option>
-        ))}
-      </Select>
+        options={[{ value: '', label: 'None' }, ...personas.map((persona) => ({ value: persona.id, label: persona.name }))]}
+        label="Persona"
+        className="mb-3 w-full"
+      />
 
       <label className="mb-1.5 block text-secondary font-normal text-muted" htmlFor="system-prompt">
         System prompt

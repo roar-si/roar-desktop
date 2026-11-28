@@ -4,7 +4,7 @@ import type { InstructionCreateRequest } from '@shared/ipc'
 import type { InstructionActivation, InstructionSourceInfo } from '@shared/schemas'
 import { cn, formatBytes } from '@/lib/utils'
 import { useWorkspace } from '@/store/workspace'
-import { Button, Field, IconButton, Segmented, Spinner, TextInput } from '../ui'
+import { Button, Field, IconButton, Segmented, Spinner, TextInput, Tooltip } from '../ui'
 
 const ACTIVATION_LABELS: Record<InstructionActivation, string> = {
   always: 'Always',
@@ -31,13 +31,13 @@ function SourceRow({ source, onOpen }: { source: InstructionSourceInfo; onOpen: 
   return (
     <button type="button" onClick={onOpen} className="block w-full border-b border-line px-3 py-2.5 text-left transition-colors duration-150 ease-ui last:border-0 hover:bg-hover" data-testid="instruction-source">
       <div className="flex min-w-0 items-center gap-1.5">
-        <span className="w-5 shrink-0 text-right font-mono text-meta text-subtle tabular-nums" title="Precedence: later files win when instructions conflict">
-          {source.order}
-        </span>
+        <Tooltip label="Precedence: later files win when instructions conflict">
+          <span className="w-5 shrink-0 text-right font-mono text-meta text-subtle tabular-nums">{source.order}</span>
+        </Tooltip>
         <FileText className="size-3.5 shrink-0 text-icon" />
-        <span className="min-w-0 flex-1 truncate font-mono text-code" title={source.path}>
-          {source.path}
-        </span>
+        <Tooltip label={source.path}>
+          <span className="min-w-0 flex-1 truncate font-mono text-code">{source.path}</span>
+        </Tooltip>
         <Badge tone={source.error ? 'danger' : source.activation === 'always' ? 'accent' : 'muted'}>{source.error ? 'Not used' : ACTIVATION_LABELS[source.activation]}</Badge>
       </div>
       <p className={cn('mt-1 pl-[26px] text-secondary leading-relaxed', source.error ? 'text-danger' : 'text-muted')}>{source.when}</p>

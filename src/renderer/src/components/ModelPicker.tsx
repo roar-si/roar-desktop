@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import type { ModelRef } from '@shared/schemas'
 import { cn, formatTokens } from '@/lib/utils'
 import { findModel, listModelOptions, modelDisplayName, useApp, type ModelOption } from '@/store/app'
-import { Popover } from './ui'
+import { Popover, Tooltip } from './ui'
 
 function sameRef(a: ModelRef | null, b: ModelRef): boolean {
   return a !== null && a.providerId === b.providerId && a.modelId === b.modelId
@@ -141,25 +141,33 @@ export function ModelPicker({ value, onChange }: { value: ModelRef | null; onCha
   return (
     <Popover
       side="top"
-      trigger={(props) => (
-        <button
-          type="button"
-          {...props}
-          data-testid="model-picker"
-          title={current ? `${modelDisplayName(current.model)} · ${current.provider.name}` : undefined}
-          className="flex h-6 max-w-full min-w-0 items-center gap-1 rounded-control px-1.5 text-ui leading-[1.125rem] text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
-        >
-          {current ? (
-            <>
-              <span className="truncate font-normal text-fg">{modelDisplayName(current.model)}</span>
-              <span className="hidden shrink-0 truncate text-muted @[34rem]:inline">· {current.provider.name}</span>
-            </>
-          ) : (
-            <span className="font-normal text-fg">{value ? 'Model unavailable — choose another' : 'Select a model'}</span>
-          )}
-          <ChevronDown className="size-3 shrink-0 text-subtle" />
-        </button>
-      )}
+      trigger={(props) => {
+        const button = (
+          <button
+            type="button"
+            {...props}
+            data-testid="model-picker"
+            className="flex h-6 max-w-full min-w-0 items-center gap-1 rounded-control px-1.5 text-ui leading-[1.125rem] text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
+          >
+            {current ? (
+              <>
+                <span className="truncate font-normal text-fg">{modelDisplayName(current.model)}</span>
+                <span className="hidden shrink-0 truncate text-muted @[34rem]:inline">· {current.provider.name}</span>
+              </>
+            ) : (
+              <span className="font-normal text-fg">{value ? 'Model unavailable — choose another' : 'Select a model'}</span>
+            )}
+            <ChevronDown className="size-3 shrink-0 text-subtle" />
+          </button>
+        )
+        return current ? (
+          <Tooltip label={`${modelDisplayName(current.model)} · ${current.provider.name}`}>
+            {button}
+          </Tooltip>
+        ) : (
+          button
+        )
+      }}
     >
       {(close) => <ModelList value={value} onSelect={onChange} close={close} />}
     </Popover>

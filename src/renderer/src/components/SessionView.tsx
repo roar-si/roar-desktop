@@ -10,7 +10,7 @@ import { useWorkbenchUi } from '@/store/workbench'
 import { Composer } from './Composer'
 import { MessageItem } from './MessageItem'
 import { CompactingNote, FoldBanners, RecoveryBanner, SessionRecap } from './SessionContext'
-import { BrandSymbol, Button } from './ui'
+import { BrandSymbol, Button, Tooltip } from './ui'
 
 /** Starting points that reflect what Roar is for: systems, security and backend engineering. */
 const STARTERS = [
@@ -50,18 +50,24 @@ function StarterChips() {
   }
 
   return (
-    <div className="mt-3 flex w-full flex-wrap items-center justify-center gap-1.5" data-testid="starters">
+    <div
+      className="mt-3 flex w-full flex-wrap items-center justify-center gap-1.5"
+      role="group"
+      aria-label="Suggested starting prompts"
+      data-testid="starters"
+    >
       {STARTERS.map(({ icon: Icon, label, detail, prompt }) => (
-        <button
-          key={label}
-          type="button"
-          title={detail}
-          onClick={() => insert(prompt)}
-          className="flex h-7 max-w-full items-center gap-1.5 rounded-full border border-line-strong px-2.5 text-ui leading-[1.125rem] whitespace-nowrap text-muted transition-colors duration-150 ease-ui hover:bg-hover hover:text-fg"
-        >
-          <Icon className="size-3.5 shrink-0" />
-          <span className="truncate">{label}</span>
-        </button>
+        <Tooltip key={label} label={detail}>
+          <button
+            type="button"
+            aria-label={`${label}. ${detail}`}
+            onClick={() => insert(prompt)}
+            className="flex h-7 max-w-full items-center gap-1.5 rounded-full border border-line px-2.5 text-ui leading-[1.125rem] whitespace-nowrap text-muted transition-colors duration-150 ease-ui hover:border-line-strong hover:bg-hover hover:text-fg"
+          >
+            <Icon className="size-3.5 shrink-0" />
+            <span className="truncate">{label}</span>
+          </button>
+        </Tooltip>
       ))}
     </div>
   )

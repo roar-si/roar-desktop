@@ -10,7 +10,7 @@ import { useLayout, useWorkbenchUi, workbench } from '@/store/workbench'
 import { SESSION_MIME } from './agents/AgentsWorkbench'
 import { Explorer } from './editor/Explorer'
 import { SessionStatusMark, describeState, needsReader, sessionStateOf, useSessionState } from './SessionStatus'
-import { IconButton, MenuItem, Popover, Resizer, useDragSize, useMediaQuery, useWindowWidth } from './ui'
+import { IconButton, MenuItem, Popover, Resizer, Tooltip, useDragSize, useMediaQuery, useWindowWidth } from './ui'
 
 const PROJECT_COLOR: Record<Accent, string> = {
   amber: 'var(--project-amber)',
@@ -186,49 +186,50 @@ const SessionRow = memo(function SessionRow({ meta, depth = 0 }: { meta: Convers
 
   const label = describeState(status)
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      draggable
-      onDragStart={(event) => {
-        event.dataTransfer.setData(SESSION_MIME, meta.id)
-        event.dataTransfer.effectAllowed = 'move'
-        setDrag({ kind: 'session', session: meta.id })
-      }}
-      onDragEnd={() => setDrag(null)}
-      onClick={(event) => openSession(meta.id, event.ctrlKey || event.metaKey)}
-      onAuxClick={(event) => {
-        if (event.button === 1) openSession(meta.id, true)
-      }}
-      onDoubleClick={() => setRenaming(true)}
-      onKeyDown={(event) => {
-        // Keys pressed on the row's menu button belong to that button.
-        if (event.target !== event.currentTarget) return
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault()
-          openSession(meta.id, event.ctrlKey || event.metaKey)
-        } else if (event.key === 'F2') setRenaming(true)
-      }}
-      title={`${meta.title || 'Untitled session'}${label ? ` — ${label}` : ''}\nCtrl+click or drag onto a tile to open it beside the others`}
-      data-testid="conversation-row"
-      data-session-id={meta.id}
-      aria-current={active ? 'true' : undefined}
-      className={cn(
-        'group/item relative flex h-7 cursor-pointer items-center gap-2 rounded-control pr-1 text-ui transition-colors duration-150 ease-ui',
-        active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
-      )}
-      style={{ paddingLeft: `${8 + depth * 12}px` }}
-    >
-      {shown ? <span className="absolute top-1.5 bottom-1.5 left-0.5 w-0.5 rounded-full bg-accent/70" aria-hidden="true" /> : null}
-      <span className="min-w-0 flex-1 truncate" dir="auto">
-        {meta.title || 'Untitled session'}
-      </span>
-      <SessionStatusMark state={status} />
-      <span className="shrink-0 text-meta text-subtle tabular-nums group-focus-within/item:hidden group-hover/item:hidden">{relativeTime(meta.updatedAt)}</span>
-      <span className="menu-slot hidden group-focus-within/item:flex group-hover/item:flex">
-        <ConversationMenu meta={meta} onRename={() => setRenaming(true)} trigger="dots" />
-      </span>
-    </div>
+    <Tooltip label={`${meta.title || 'Untitled session'}${label ? ` — ${label}` : ''}\nCtrl+click or drag onto a tile to open it beside the others`}>
+      <div
+        role="button"
+        tabIndex={0}
+        draggable
+        onDragStart={(event) => {
+          event.dataTransfer.setData(SESSION_MIME, meta.id)
+          event.dataTransfer.effectAllowed = 'move'
+          setDrag({ kind: 'session', session: meta.id })
+        }}
+        onDragEnd={() => setDrag(null)}
+        onClick={(event) => openSession(meta.id, event.ctrlKey || event.metaKey)}
+        onAuxClick={(event) => {
+          if (event.button === 1) openSession(meta.id, true)
+        }}
+        onDoubleClick={() => setRenaming(true)}
+        onKeyDown={(event) => {
+          // Keys pressed on the row's menu button belong to that button.
+          if (event.target !== event.currentTarget) return
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            openSession(meta.id, event.ctrlKey || event.metaKey)
+          } else if (event.key === 'F2') setRenaming(true)
+        }}
+        data-testid="conversation-row"
+        data-session-id={meta.id}
+        aria-current={active ? 'true' : undefined}
+        className={cn(
+          'group/item relative flex h-7 cursor-pointer items-center gap-2 rounded-control pr-1 text-ui transition-colors duration-150 ease-ui',
+          active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'
+        )}
+        style={{ paddingLeft: `${8 + depth * 12}px` }}
+      >
+        {shown ? <span className="absolute top-1.5 bottom-1.5 left-0.5 w-0.5 rounded-full bg-accent/70" aria-hidden="true" /> : null}
+        <span className="min-w-0 flex-1 truncate" dir="auto">
+          {meta.title || 'Untitled session'}
+        </span>
+        <SessionStatusMark state={status} />
+        <span className="shrink-0 text-meta text-subtle tabular-nums group-focus-within/item:hidden group-hover/item:hidden">{relativeTime(meta.updatedAt)}</span>
+        <span className="menu-slot hidden group-focus-within/item:flex group-hover/item:flex">
+          <ConversationMenu meta={meta} onRename={() => setRenaming(true)} trigger="dots" />
+        </span>
+      </div>
+    </Tooltip>
   )
 })
 
@@ -253,9 +254,11 @@ function SectionHeader({ children, actions, open, onToggle, count }: { children:
 
 function SmallAction({ label, onClick, children, testId }: { label: string; onClick: () => void; children: ReactNode; testId?: string }) {
   return (
-    <button type="button" aria-label={label} title={label} onClick={onClick} data-testid={testId} className="flex size-6 items-center justify-center rounded-control text-subtle transition-colors duration-150 ease-ui hover:bg-active hover:text-fg">
-      {children}
-    </button>
+    <Tooltip label={label}>
+      <button type="button" aria-label={label} onClick={onClick} data-testid={testId} className="flex size-6 items-center justify-center rounded-control text-subtle transition-colors duration-150 ease-ui hover:bg-active hover:text-fg">
+        {children}
+      </button>
+    </Tooltip>
   )
 }
 

@@ -279,7 +279,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
       {rounds.map((round, index) => (
         <div key={index}>
           {round.reasoning ? <Reasoning text={round.reasoning} live={false} /> : null}
-          {round.text.trim().length > 0 ? <Markdown content={round.text} /> : null}
+          {round.text.trim().length > 0 ? <Markdown content={round.text} conversationId={conversationId} /> : null}
           {round.gate ? <GateCard gate={round.gate} /> : null}
           {round.calls.length > 0 ? <ToolCallList calls={round.calls} /> : null}
         </div>
@@ -288,7 +288,7 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
       {reasoning.length > 0 ? <Reasoning text={reasoning} live={streaming && !hasContent} /> : null}
 
       {hasContent ? (
-        <Markdown content={message.content} streaming={streaming} />
+        <Markdown content={message.content} streaming={streaming} conversationId={conversationId} />
       ) : streaming && reasoning.length === 0 && !toolRunning && !verifying ? (
         <div className="flex h-7 items-center gap-1" aria-label="Waiting for the response">
           {[0, 1, 2].map((dot) => (

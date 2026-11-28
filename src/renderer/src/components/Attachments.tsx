@@ -2,6 +2,7 @@ import { FileText, Image, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { Attachment } from '@shared/schemas'
 import { api, cn, formatBytes } from '@/lib/utils'
+import { Tooltip } from './ui'
 
 const MAX_CACHED = 48
 const urlCache = new Map<string, Promise<string>>()
@@ -39,37 +40,40 @@ export function useAttachmentUrl(attachment: Attachment): string | null {
 function ImageThumb({ attachment, large }: { attachment: Attachment; large?: boolean }) {
   const url = useAttachmentUrl(attachment)
   return (
-    <div
-      className={cn(
-        'overflow-hidden rounded-card border border-line bg-hover',
-        large ? 'max-h-64 max-w-72' : 'size-14'
-      )}
-      title={attachment.name}
-    >
-      {url ? (
-        <img src={url} alt={attachment.name} className={cn(large ? 'max-h-64 w-auto object-contain' : 'size-full object-cover')} />
-      ) : (
-        <div className={cn('flex items-center justify-center text-subtle', large ? 'h-32 w-48' : 'size-full')}>
-          <Image className="size-5" />
-        </div>
-      )}
-    </div>
+    <Tooltip label={attachment.name}>
+      <div
+        className={cn(
+          'overflow-hidden rounded-card border border-line bg-hover',
+          large ? 'max-h-64 max-w-72' : 'size-14'
+        )}
+      >
+        {url ? (
+          <img src={url} alt={attachment.name} className={cn(large ? 'max-h-64 w-auto object-contain' : 'size-full object-cover')} />
+        ) : (
+          <div className={cn('flex items-center justify-center text-subtle', large ? 'h-32 w-48' : 'size-full')}>
+            <Image className="size-5" />
+          </div>
+        )}
+      </div>
+    </Tooltip>
   )
 }
 
 function FileChip({ attachment }: { attachment: Attachment }) {
   return (
-    <div className="flex h-14 max-w-56 items-center gap-2.5 rounded-card border border-line bg-hover pr-3 pl-2.5" title={attachment.name}>
-      <span className="flex size-8 shrink-0 items-center justify-center rounded-control bg-control text-icon">
-        <FileText className="size-4" />
-      </span>
-      <span className="min-w-0">
-        <span className="block truncate text-ui font-normal">{attachment.name}</span>
-        <span className="block text-meta text-subtle">
-          {attachment.kind === 'pdf' ? 'PDF' : 'Text'} · {formatBytes(attachment.size)}
+    <Tooltip label={attachment.name}>
+      <div className="flex h-14 max-w-56 items-center gap-2.5 rounded-card border border-line bg-hover pr-3 pl-2.5">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-control bg-control text-icon">
+          <FileText className="size-4" />
         </span>
-      </span>
-    </div>
+        <span className="min-w-0">
+          <span className="block truncate text-ui font-normal">{attachment.name}</span>
+          <span className="block text-meta text-subtle">
+            {attachment.kind === 'pdf' ? 'PDF' : 'Text'} · {formatBytes(attachment.size)}
+          </span>
+        </span>
+      </div>
+    </Tooltip>
   )
 }
 

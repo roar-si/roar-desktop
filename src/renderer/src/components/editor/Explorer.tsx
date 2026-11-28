@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import type { CodebaseSearchHit } from '@shared/schemas'
 import { cn } from '@/lib/utils'
 import { useWorkspace } from '@/store/workspace'
-import { Button, IconButton, MenuItem, Popover, Spinner } from '../ui'
+import { Button, IconButton, MenuItem, Popover, Spinner, Tooltip } from '../ui'
 import { FileTree } from '../workspace/FileTree'
 import { IndexStatusButton } from '../workspace/IndexStatus'
 
@@ -20,10 +20,12 @@ function CodeHit({ hit, onOpen }: { hit: CodebaseSearchHit; onOpen: () => void }
         </span>
         {hit.symbol ? <span className="min-w-0 shrink truncate font-mono text-meta text-muted">{hit.symbol}</span> : null}
       </span>
-      <span className="mt-0.5 block text-micro text-subtle" title="Which signals found this result, and its rank in each">
-        {signals.join(' · ')}
-        {hit.similarity !== undefined ? ` · similarity ${hit.similarity.toFixed(2)}` : ''}
-      </span>
+      <Tooltip label="Which signals found this result, and its rank in each">
+        <span className="mt-0.5 block text-micro text-subtle">
+          {signals.join(' · ')}
+          {hit.similarity !== undefined ? ` · similarity ${hit.similarity.toFixed(2)}` : ''}
+        </span>
+      </Tooltip>
       <pre className="mt-1 max-h-24 overflow-hidden font-mono text-meta leading-snug whitespace-pre text-muted">{hit.snippet}</pre>
     </button>
   )
@@ -40,19 +42,27 @@ function RootSwitcher() {
 
   return (
     <Popover
-      trigger={(props) => (
-        <button
-          type="button"
-          {...props}
-          className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-control px-2 text-ui transition-colors duration-150 ease-ui hover:bg-hover"
-          title={active?.path}
-          data-testid="root-switcher"
-        >
-          <FolderTree className="size-4 shrink-0 text-icon" />
-          <span className="min-w-0 flex-1 truncate text-left font-normal">{active?.name ?? 'No folder open'}</span>
-          <ChevronDown className="size-3.5 shrink-0 text-subtle" />
-        </button>
-      )}
+      trigger={(props) => {
+        const button = (
+          <button
+            type="button"
+            {...props}
+            className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-control px-2 text-ui transition-colors duration-150 ease-ui hover:bg-hover"
+            data-testid="root-switcher"
+          >
+            <FolderTree className="size-4 shrink-0 text-icon" />
+            <span className="min-w-0 flex-1 truncate text-left font-normal">{active?.name ?? 'No folder open'}</span>
+            <ChevronDown className="size-3.5 shrink-0 text-subtle" />
+          </button>
+        )
+        return active ? (
+          <Tooltip label={active.path}>
+            {button}
+          </Tooltip>
+        ) : (
+          button
+        )
+      }}
     >
       {(close) => (
         <div className="w-64 p-1.5">
@@ -65,9 +75,9 @@ function RootSwitcher() {
                 setActiveRoot(root.id)
               }}
             >
-              <span className="block truncate" title={root.path}>
-                {root.name}
-              </span>
+              <Tooltip label={root.path}>
+                <span className="block truncate">{root.name}</span>
+              </Tooltip>
             </MenuItem>
           ))}
           {list.length > 0 ? <div className="my-1 h-px bg-line" /> : null}
@@ -176,17 +186,17 @@ export function Explorer() {
             </button>
           ) : null}
           {(['text', 'codebase'] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              aria-pressed={searchMode === mode}
-              data-testid={`search-mode-${mode}`}
-              onClick={() => setSearchMode(mode)}
-              title={mode === 'text' ? 'Exact text in the files' : 'Hybrid search of the codebase index: meaning, words, symbols and paths'}
-              className={cn('h-6 rounded-control px-1.5 text-meta font-normal transition-colors duration-150 ease-ui', searchMode === mode ? 'bg-active text-fg' : 'text-subtle hover:text-fg')}
-            >
-              {mode === 'text' ? 'Text' : 'Code'}
-            </button>
+            <Tooltip key={mode} label={mode === 'text' ? 'Exact text in the files' : 'Hybrid search of the codebase index: meaning, words, symbols and paths'}>
+              <button
+                type="button"
+                aria-pressed={searchMode === mode}
+                data-testid={`search-mode-${mode}`}
+                onClick={() => setSearchMode(mode)}
+                className={cn('h-6 rounded-control px-1.5 text-meta font-normal transition-colors duration-150 ease-ui', searchMode === mode ? 'bg-active text-fg' : 'text-subtle hover:text-fg')}
+              >
+                {mode === 'text' ? 'Text' : 'Code'}
+              </button>
+            </Tooltip>
           ))}
         </div>
       </div>

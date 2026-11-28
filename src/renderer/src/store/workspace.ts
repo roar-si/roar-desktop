@@ -64,6 +64,8 @@ export interface PendingEdit {
   isNew: boolean
   /** Hash of `original` on disk (null for a new file), so the edit is not written over a later change. */
   hash: string | null
+  /** The session whose message proposed it; its composer hosts the inline review. */
+  conversationId: string | null
 }
 
 export function docKey(rootId: string, path: string): string {
@@ -183,7 +185,7 @@ interface WorkspaceStore {
   loadInstructions(rootId: string, reload?: boolean): Promise<void>
   explainInstructions(rootId: string, path: string): Promise<void>
   createInstruction(rootId: string, request: InstructionCreateRequest): Promise<boolean>
-  proposeEdit(path: string, next: string, rootId?: string): Promise<void>
+  proposeEdit(path: string, next: string, rootId?: string, conversationId?: string | null): Promise<void>
   confirmEdit(): Promise<void>
   cancelEdit(): void
   reveal(rootId: string, path: string): void
@@ -873,7 +875,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
       }
     },
 
-    async proposeEdit(path, next, rootId) {
+    async proposeEdit(path, next, rootId, conversationId) {
       const targetRoot = rootId ?? get().activeRootId
       if (!targetRoot) {
         useApp.getState().toast('error', 'Open a project folder first to apply edits to files.')
@@ -895,7 +897,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
         isNew = true // The file does not exist yet; this edit would create it.
       }
       set({
-        pendingEdit: { rootId: targetRoot, rootName: root?.name ?? 'workspace', path, original, next, isNew, hash }
+        pendingEdit: { rootId: targetRoot, rootName: root?.name ?? 'workspace', path, original, next, isNew, hash, conversationId: conversationId ?? null }
       })
     },
 

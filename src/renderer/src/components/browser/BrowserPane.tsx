@@ -4,7 +4,7 @@ import { VIEWPORT_PRESETS, type BrowserInput, type BrowserTabInfo, type Viewport
 import { api, cn, errorMessage, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { activeTab, browserPane, useBrowser } from '@/store/browser'
-import { Button, IconButton, MenuItem, Popover, Resizer, useDragSize } from '../ui'
+import { Button, IconButton, MenuItem, Popover, Resizer, Tooltip, useDragSize } from '../ui'
 import { Annotator } from './Annotator'
 import { Inspector } from './Inspector'
 

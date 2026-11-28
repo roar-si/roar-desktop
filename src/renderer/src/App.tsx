@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import { AgentsWorkbench } from './components/agents/AgentsWorkbench'
 import { BrowserDock } from './components/browser/BrowserDock'
 import { NetworkDock } from './components/network/NetworkDock'
-import { ApprovalDialog } from './components/ApprovalDialog'
 import { CommandPalette } from './components/CommandPalette'
 import { EditorWorkbench } from './components/editor/EditorWorkbench'
 import { Onboarding } from './components/onboarding/Onboarding'
@@ -13,7 +12,6 @@ import { navigateSettings, runSettingsNavigation } from './components/settings/u
 import { Sidebar } from './components/Sidebar'
 import { TitleBar } from './components/TitleBar'
 import { BrandSymbol, ConfirmDialog, Toasts } from './components/ui'
-import { EditApprovalModal } from './components/workspace/EditApprovalModal'
 import { api, errorMessage, logError } from './lib/utils'
 import { findModel, flushLayout, listModelOptions, useApp } from './store/app'
 import { useChat } from './store/chat'
@@ -307,8 +305,6 @@ export function App() {
         <SettingsView />
       </div>
       <CommandPalette />
-      <ApprovalDialog />
-      <EditApprovalModal />
       {projectDialog ? <ProjectDialog project={projectDialog.project} onClose={closeProjectDialog} /> : null}
       <ConfirmDialog />
       <Toasts />

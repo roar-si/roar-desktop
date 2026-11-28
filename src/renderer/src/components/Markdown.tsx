@@ -9,6 +9,7 @@ import { prepareMarkdown, textOf } from '@/lib/markdown'
 import { api, cn, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useWorkspace } from '@/store/workspace'
+import { Tooltip } from './ui'
 
 export function useCopy(): [boolean, (text: string) => void] {
   const [copied, setCopied] = useState(false)
@@ -31,6 +32,8 @@ const PREVIEWABLE = new Set(['html', 'svg', 'xml'])
 
 /** True while the surrounding message is still being written; previews wait for the full code. */
 const StreamingContext = createContext(false)
+/** The session the surrounding message belongs to, so Apply can anchor its review to that composer. */
+const ConversationContext = createContext<string | null>(null)
 
 function previewDocument(language: string, code: string): string | null {
   const trimmed = code.trim()
@@ -58,6 +61,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const [wrap, setWrap] = useState(false)
   const openPreview = useApp((state) => state.openPreview)
   const streaming = useContext(StreamingContext)
+  const conversationId = useContext(ConversationContext)
   const activeRootId = useWorkspace((state) => state.activeRootId)
   const proposeEdit = useWorkspace((state) => state.proposeEdit)
 
@@ -84,14 +88,15 @@ function CodeBlock({ children }: { children?: ReactNode }) {
           {filePath ?? language ?? 'text'}
         </span>
         {filePath && activeRootId ? (
-          <button
-            type="button"
-            onClick={() => void proposeEdit(filePath, code)}
-            title={`Review and apply to ${filePath}`}
-            className="flex h-6 items-center gap-1.5 rounded-control px-2 text-meta font-normal text-muted hover:bg-hover hover:text-fg"
-          >
-            <FileDiff className="size-3" /> Apply
-          </button>
+          <Tooltip label={`Review and apply to ${filePath}`}>
+            <button
+              type="button"
+              onClick={() => void proposeEdit(filePath, code, undefined, conversationId)}
+              className="flex h-6 items-center gap-1.5 rounded-control px-2 text-meta font-normal text-muted hover:bg-hover hover:text-fg"
+            >
+              <FileDiff className="size-3" /> Apply
+            </button>
+          </Tooltip>
         ) : null}
         {preview ? (
           <button
@@ -102,15 +107,16 @@ function CodeBlock({ children }: { children?: ReactNode }) {
             <Play className="size-3" /> Preview
           </button>
         ) : null}
-        <button
-          type="button"
-          title="Toggle line wrap"
-          aria-label="Toggle line wrap"
-          onClick={() => setWrap((value) => !value)}
-          className={cn('flex size-6 items-center justify-center rounded-control hover:bg-hover', wrap ? 'text-fg' : 'text-subtle')}
-        >
-          <TextWrap className="size-3.5" />
-        </button>
+        <Tooltip label="Toggle line wrap">
+          <button
+            type="button"
+            aria-label="Toggle line wrap"
+            onClick={() => setWrap((value) => !value)}
+            className={cn('flex size-6 items-center justify-center rounded-control hover:bg-hover', wrap ? 'text-fg' : 'text-subtle')}
+          >
+            <TextWrap className="size-3.5" />
+          </button>
+        </Tooltip>
         <button
           type="button"
           onClick={() => copy(code)}
@@ -129,18 +135,20 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 
 const components: Components = {
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-  a: ({ href, children }) => (
-    <a
-      href={href}
-      title={href}
-      onClick={(event) => {
-        event.preventDefault()
-        if (href) void api.app.openExternal(href)
-      }}
-    >
-      {children}
-    </a>
-  ),
+  a: ({ href, children }) => {
+    const link = (
+      <a
+        href={href}
+        onClick={(event) => {
+          event.preventDefault()
+          if (href) void api.app.openExternal(href)
+        }}
+      >
+        {children}
+      </a>
+    )
+    return href ? <Tooltip label={href}>{link}</Tooltip> : link
+  },
   // Remote images are never fetched: an image URL in model output can carry
   // conversation data to a third party. Embedded (data:) images still render.
   img: ({ src, alt }) => {
@@ -197,24 +205,29 @@ const rehypePlugins = [
 export const Markdown = memo(function Markdown({
   content,
   className,
-  streaming = false
+  streaming = false,
+  conversationId
 }: {
   content: string
   className?: string
   streaming?: boolean
+  /** The session this text belongs to; code-block Apply actions anchor their review to it. */
+  conversationId?: string
 }) {
   const prepared = useMemo(() => prepareMarkdown(content), [content])
   return (
-    <StreamingContext.Provider value={streaming}>
-      <div className={cn('md', streaming && 'md-streaming', className)} dir="auto">
-        <ReactMarkdown
-          remarkPlugins={remarkPlugins}
-          rehypePlugins={rehypePlugins as unknown as NonNullable<Parameters<typeof ReactMarkdown>[0]['rehypePlugins']>}
-          components={components}
-        >
-          {prepared}
-        </ReactMarkdown>
-      </div>
-    </StreamingContext.Provider>
+    <ConversationContext.Provider value={conversationId ?? null}>
+      <StreamingContext.Provider value={streaming}>
+        <div className={cn('md', streaming && 'md-streaming', className)} dir="auto">
+          <ReactMarkdown
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={rehypePlugins as unknown as NonNullable<Parameters<typeof ReactMarkdown>[0]['rehypePlugins']>}
+            components={components}
+          >
+            {prepared}
+          </ReactMarkdown>
+        </div>
+      </StreamingContext.Provider>
+    </ConversationContext.Provider>
   )
 })

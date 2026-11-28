@@ -20,6 +20,7 @@ import { memo, useState, type ReactNode } from 'react'
 import type { ChangedFile, CheckResult, CheckStatus, Criterion, VerificationGate, VerificationRun, VerificationStatus, VerificationSummary } from '@shared/schemas'
 import { api, cn, errorMessage, formatDuration } from '@/lib/utils'
 import { useApp } from '@/store/app'
+import { Tooltip } from './ui'
 
 /**
  * How the evidence stands for a reply: Roar's own verdict from the checks it
@@ -87,15 +88,16 @@ function openEvidence(path: string): void {
 
 function EvidenceLink({ path, label, icon: Icon }: { path: string; label: string; icon: typeof ExternalLink }) {
   return (
-    <button
-      type="button"
-      onClick={() => openEvidence(path)}
-      title={path}
-      className="inline-flex items-center gap-1 rounded-control px-1.5 py-0.5 text-secondary text-muted hover:bg-hover hover:text-fg"
-    >
-      <Icon className="size-3" />
-      {label}
-    </button>
+    <Tooltip label={path}>
+      <button
+        type="button"
+        onClick={() => openEvidence(path)}
+        className="inline-flex items-center gap-1 rounded-control px-1.5 py-0.5 text-secondary text-muted hover:bg-hover hover:text-fg"
+      >
+        <Icon className="size-3" />
+        {label}
+      </button>
+    </Tooltip>
   )
 }
 
@@ -133,9 +135,9 @@ const CheckRow = memo(function CheckRow({ check, stale }: { check: CheckResult; 
         <span className="shrink-0 font-normal text-fg">{check.name}</span>
         {check.partial ? <span className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle">partial</span> : null}
         {stale ? (
-          <span className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle" title="This result describes an earlier state; the files changed after it ran.">
-            before final changes
-          </span>
+          <Tooltip label="This result describes an earlier state; the files changed after it ran.">
+            <span className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle">before final changes</span>
+          </Tooltip>
         ) : null}
         <span className="min-w-0 flex-1 truncate text-secondary text-muted">{check.summary}</span>
         <span className="shrink-0 font-mono text-meta text-subtle tabular-nums">{formatDuration(check.durationMs)}</span>
@@ -233,9 +235,11 @@ function ChangedFiles({ files, total }: { files: ChangedFile[]; total: number })
       {open ? (
         <ul className="mt-1 flex animate-fade-in flex-col gap-0.5 font-mono text-secondary selectable">
           {files.map((file) => (
-            <li key={file.path} className="flex min-w-0 items-baseline gap-2" title={file.path}>
+            <li key={file.path} className="flex min-w-0 items-baseline gap-2">
               <span className={cn('w-14 shrink-0 text-meta', file.change === 'deleted' ? 'text-danger' : file.change === 'added' ? 'text-ok' : 'text-subtle')}>{file.change ?? 'changed'}</span>
-              <span className="min-w-0 flex-1 truncate">{shortPath(file.path, file.root)}</span>
+              <Tooltip label={file.path}>
+                <span className="min-w-0 flex-1 truncate">{shortPath(file.path, file.root)}</span>
+              </Tooltip>
               <span className="shrink-0 text-meta text-subtle">{file.kind === 'doc' || file.kind === 'other' ? `${file.kind} · ` : ''}{VIA[file.via]}</span>
             </li>
           ))}
@@ -261,9 +265,9 @@ export const VerificationPanel = memo(function VerificationPanel({ summary }: { 
           <span className="selectable ml-2 text-muted">{summary.headline}</span>
         </span>
         {summary.gateCycles > 0 ? (
-          <span className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle" title="Times Roar sent the model back because its work was not established.">
-            sent back {summary.gateCycles}×
-          </span>
+          <Tooltip label="Times Roar sent the model back because its work was not established.">
+            <span className="shrink-0 rounded-control bg-hover px-1.5 py-px text-meta text-subtle">sent back {summary.gateCycles}×</span>
+          </Tooltip>
         ) : null}
         <ChevronDown className={cn('mt-0.5 size-3.5 shrink-0 text-subtle transition-transform duration-150', open && 'rotate-180')} />
       </button>

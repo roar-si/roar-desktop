@@ -6,9 +6,10 @@ import { findModel, useApp } from '@/store/app'
 import { useChat, useSessionConfig } from '@/store/chat'
 import { composerKey, useComposer } from '@/store/composer'
 import { PendingAttachments } from './Attachments'
+import { ApprovalTray } from './ApprovalPrompt'
 import { ModelPicker } from './ModelPicker'
 import { SessionSettings } from './SessionSettings'
-import { Popover } from './ui'
+import { Popover, Tooltip } from './ui'
 
 const EMPTY: Attachment[] = []
 const MAX_ATTACHMENTS = 16
@@ -38,17 +39,18 @@ function EffortControl({ session }: { session: string | null }) {
     <Popover
       side="top"
       trigger={(props) => (
-        <button
-          type="button"
-          {...props}
-          title={`Reasoning effort: ${current.label}`}
-          aria-label={`Reasoning effort: ${current.label}`}
-          className={cn(TOOL, config.params.reasoningEffort === 'default' ? 'text-muted' : 'text-fg')}
-        >
-          <Brain className="size-3.5" />
-          <span className="hidden @[30rem]:inline">{current.label}</span>
-          <ChevronDown className="size-3 opacity-60" />
-        </button>
+        <Tooltip label={`Reasoning effort: ${current.label}`}>
+          <button
+            type="button"
+            {...props}
+            aria-label={`Reasoning effort: ${current.label}`}
+            className={cn(TOOL, config.params.reasoningEffort === 'default' ? 'text-muted' : 'text-fg')}
+          >
+            <Brain className="size-3.5" />
+            <span className="hidden @[30rem]:inline">{current.label}</span>
+            <ChevronDown className="size-3 opacity-60" />
+          </button>
+        </Tooltip>
       )}
     >
       {(close) => (
@@ -88,17 +90,18 @@ function AgentToggle({ session }: { session: string | null }) {
   const config = useSessionConfig(session)
   const updateConfig = useChat((state) => state.updateConfig)
   return (
-    <button
-      type="button"
-      onClick={() => updateConfig({ agent: !config.agent }, session)}
-      aria-pressed={config.agent}
-      data-testid="agent-toggle"
-      title={config.agent ? 'Agent mode on: the model can work with files and run commands on this computer' : 'Agent mode off: chat only'}
-      className={cn(TOOL, config.agent ? 'text-accent' : 'text-muted')}
-    >
-      <Terminal className="size-3.5" />
-      <span className="hidden @[30rem]:inline">Agent</span>
-    </button>
+    <Tooltip label={config.agent ? 'Agent mode on: the model can work with files and run commands on this computer' : 'Agent mode off: chat only'}>
+      <button
+        type="button"
+        onClick={() => updateConfig({ agent: !config.agent }, session)}
+        aria-pressed={config.agent}
+        data-testid="agent-toggle"
+        className={cn(TOOL, config.agent ? 'text-accent' : 'text-muted')}
+      >
+        <Terminal className="size-3.5" />
+        <span className="hidden @[30rem]:inline">Agent</span>
+      </button>
+    </Tooltip>
   )
 }
 
@@ -115,12 +118,14 @@ function SettingsButton({ session }: { session: string | null }) {
       side="top"
       align="end"
       trigger={(props, open) => (
-        <button type="button" {...props} aria-label="Session settings" title="Session settings" className={cn(TOOL, open ? 'bg-active text-fg' : 'text-muted')}>
-          <span className="relative">
-            <SlidersHorizontal className="size-3.5" />
-            {customized ? <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-fg" /> : null}
-          </span>
-        </button>
+        <Tooltip label="Session settings">
+          <button type="button" {...props} aria-label="Session settings" className={cn(TOOL, open ? 'bg-active text-fg' : 'text-muted')}>
+            <span className="relative">
+              <SlidersHorizontal className="size-3.5" />
+              {customized ? <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-fg" /> : null}
+            </span>
+          </button>
+        </Tooltip>
       )}
     >
       {() => <SessionSettings key={session ?? 'draft'} session={session} />}
@@ -162,6 +167,7 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
   const streaming = useChat((state) => (session ? state.streaming[session] !== undefined : false))
   const send = useChat((state) => state.send)
   const stop = useChat((state) => state.stop)
+  const approve = useChat((state) => state.approve)
   const updateConfig = useChat((state) => state.updateConfig)
   const sendOnEnter = useApp((state) => state.settings.sendOnEnter)
   const fontScale = useApp((state) => state.settings.fontScale)
@@ -317,9 +323,10 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
       <div
         className={cn(
           'rounded-composer border bg-elevated shadow-float transition-[border-color,box-shadow] duration-150 ease-ui',
-          dragging ? 'border-accent ring-1 ring-accent' : 'border-line-strong focus-within:border-fg/25'
+          dragging ? 'border-accent ring-1 ring-accent' : 'border-line-strong focus-within:border-fg/35'
         )}
       >
+        <ApprovalTray session={session} onDecided={() => inputRef.current?.focus()} />
         {attachments.length > 0 ? (
           <PendingAttachments attachments={attachments} onRemove={(id) => setAttachments(key, attachments.filter((item) => item.id !== id))} />
         ) : null}
@@ -334,10 +341,20 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
           onChange={(event) => setText(key, event.target.value)}
           onPaste={onPaste}
           onKeyDown={(event) => {
-            if (event.key === 'Escape' && streaming && session) {
-              event.preventDefault()
-              stop(session)
-              return
+            if (event.key === 'Escape' && session) {
+              // A held approval is the session's blocked state: Escape refuses
+              // it, exactly as the dialog did. Otherwise Escape stops streaming.
+              const held = useChat.getState().approvals.find((item) => item.conversationId === session)
+              if (held) {
+                event.preventDefault()
+                approve(held.request.id, false)
+                return
+              }
+              if (streaming) {
+                event.preventDefault()
+                stop(session)
+                return
+              }
             }
             if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
             const wantsSend = sendOnEnter ? !event.shiftKey : event.ctrlKey || event.metaKey
@@ -349,15 +366,16 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
           className="composer-input selectable block max-h-80 min-h-16 w-full resize-none bg-transparent px-3 pt-2.5 pb-0 text-body leading-6 placeholder:text-muted focus-visible:outline-none"
         />
         <div className="flex h-10 min-w-0 items-center gap-0.5 px-2.5 pb-2">
-          <button
-            type="button"
-            onClick={() => void pick()}
-            title="Attach files (images, PDFs, text)"
-            aria-label="Attach files"
-            className="relative flex size-5 shrink-0 items-center justify-center rounded-full text-muted transition-colors duration-150 ease-ui after:absolute after:-inset-1.5 after:content-[''] hover:bg-hover hover:text-fg"
-          >
-            <Paperclip className="size-3.5" />
-          </button>
+          <Tooltip label="Attach files (images, PDFs, text)">
+            <button
+              type="button"
+              onClick={() => void pick()}
+              aria-label="Attach files"
+              className="relative flex size-5 shrink-0 items-center justify-center rounded-full text-muted transition-colors duration-150 ease-ui after:absolute after:-inset-1.5 after:content-[''] hover:bg-hover hover:text-fg"
+            >
+              <Paperclip className="size-3.5" />
+            </button>
+          </Tooltip>
           <div className="min-w-0 flex-1" />
           <PersonaChip session={session} />
           <EffortControl session={session} />
@@ -368,17 +386,18 @@ export function Composer({ session, autoFocus }: { session: string | null; autoF
           </div>
           {uploading > 0 ? <span className="mr-0.5 shrink-0 text-secondary text-subtle">Attaching…</span> : null}
           {streaming && session ? (
-            <button
-              type="button"
-              onClick={() => stop(session)}
-              aria-label="Stop generating"
-              title="Stop (Esc)"
-              className="ml-0.5 flex size-[25px] shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-colors duration-150 ease-ui hover:bg-fg/90"
-            >
-              <span key="stop" className="flex animate-icon-in">
-                <Square className="size-3 fill-current" />
-              </span>
-            </button>
+            <Tooltip label="Stop (Esc)">
+              <button
+                type="button"
+                onClick={() => stop(session)}
+                aria-label="Stop generating"
+                className="ml-0.5 flex size-[25px] shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-colors duration-150 ease-ui hover:bg-fg/90"
+              >
+                <span key="stop" className="flex animate-icon-in">
+                  <Square className="size-3 fill-current" />
+                </span>
+              </button>
+            </Tooltip>
           ) : (
             <button
               type="button"

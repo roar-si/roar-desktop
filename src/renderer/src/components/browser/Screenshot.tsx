@@ -2,7 +2,7 @@ import { ImageOff } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { ToolImage } from '@shared/schemas'
 import { api, cn } from '@/lib/utils'
-import { Modal } from '../ui'
+import { Modal, Tooltip } from '../ui'
 
 /** Data URLs of screenshots already loaded, so lists and cards do not read them again. */
 const cache = new Map<string, Promise<string>>()
@@ -43,15 +43,16 @@ export function Screenshot({ image, caption, className }: { image: Pick<ToolImag
   }
   return (
     <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        title={caption ?? 'Open the screenshot'}
-        className={cn('block overflow-hidden rounded-card border border-line bg-hover transition-colors duration-150 ease-ui hover:border-line-strong', className)}
-        data-testid="screenshot-thumb"
-      >
-        {src ? <img src={src} alt={caption ?? 'Screenshot'} className="h-20 w-auto max-w-56 object-cover object-top" /> : <span className="block h-20 w-32 animate-pulse" />}
-      </button>
+      <Tooltip label={caption ?? 'Open the screenshot'}>
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className={cn('block overflow-hidden rounded-card border border-line bg-hover transition-colors duration-150 ease-ui hover:border-line-strong', className)}
+          data-testid="screenshot-thumb"
+        >
+          {src ? <img src={src} alt={caption ?? 'Screenshot'} className="h-20 w-auto max-w-56 object-cover object-top" /> : <span className="block h-20 w-32 animate-pulse" />}
+        </button>
+      </Tooltip>
       {open && src ? (
         <Modal onClose={() => setOpen(false)} className="flex max-h-[92vh] w-[min(1400px,96vw)] flex-col">
           <div className="flex items-center gap-2 border-b border-line px-4 py-2.5 text-secondary">

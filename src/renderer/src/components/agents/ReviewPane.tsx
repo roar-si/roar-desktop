@@ -11,7 +11,7 @@ import { pendingOf } from '../SessionStatus'
 import { FileReview } from '../review/FileReview'
 import { TurnBrowser } from '../browser/TurnBrowser'
 import { ICONS, LABELS, formatDuration, summary } from '../ToolCalls'
-import { Button, IconButton } from '../ui'
+import { Button, IconButton, Tooltip } from '../ui'
 
 type Tab = 'changes' | 'activity'
 
@@ -132,26 +132,27 @@ function CallRow({ call, session }: { call: ToolCall; session: string }) {
   const Icon = ICONS[call.name] ?? Wrench
   const running = call.output === undefined
   return (
-    <button
-      type="button"
-      onClick={() => scrollToCall(session, call.id)}
-      className="flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-secondary transition-colors duration-150 hover:bg-hover"
-      title="Show in the session"
-    >
-      <Icon className="size-3.5 shrink-0 text-muted" />
-      <span className="shrink-0 text-muted">{LABELS[call.name] ?? call.name}</span>
-      <span className="min-w-0 flex-1 truncate font-mono text-secondary text-fg">{summary(call)}</span>
-      {call.durationMs !== undefined && !running ? <span className="shrink-0 font-mono text-meta text-subtle tabular-nums">{formatDuration(call.durationMs)}</span> : null}
-      <span key={running ? 'running' : call.isError ? 'error' : 'done'} className="flex shrink-0 animate-status-in">
-        {running ? (
-          <LoaderCircle className="size-3.5 animate-spin text-subtle" aria-label="Running" />
-        ) : call.isError ? (
-          <CircleX className="size-3.5 text-danger" aria-label="Failed" />
-        ) : (
-          <CircleCheck className="size-3.5 text-ok" aria-label="Done" />
-        )}
-      </span>
-    </button>
+    <Tooltip label="Show in the session">
+      <button
+        type="button"
+        onClick={() => scrollToCall(session, call.id)}
+        className="flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-secondary transition-colors duration-150 hover:bg-hover"
+      >
+        <Icon className="size-3.5 shrink-0 text-muted" />
+        <span className="shrink-0 text-muted">{LABELS[call.name] ?? call.name}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-secondary text-fg">{summary(call)}</span>
+        {call.durationMs !== undefined && !running ? <span className="shrink-0 font-mono text-meta text-subtle tabular-nums">{formatDuration(call.durationMs)}</span> : null}
+        <span key={running ? 'running' : call.isError ? 'error' : 'done'} className="flex shrink-0 animate-status-in">
+          {running ? (
+            <LoaderCircle className="size-3.5 animate-spin text-subtle" aria-label="Running" />
+          ) : call.isError ? (
+            <CircleX className="size-3.5 text-danger" aria-label="Failed" />
+          ) : (
+            <CircleCheck className="size-3.5 text-ok" aria-label="Done" />
+          )}
+        </span>
+      </button>
+    </Tooltip>
   )
 }
 
@@ -255,9 +256,9 @@ export function ReviewPane() {
             </button>
           ))}
         </div>
-        <span className="min-w-0 flex-1 truncate px-2 text-right text-secondary text-subtle" title={title}>
-          {title}
-        </span>
+        <Tooltip label={title}>
+          <span className="min-w-0 flex-1 truncate px-2 text-right text-secondary text-subtle">{title}</span>
+        </Tooltip>
         <IconButton label="Hide review (Ctrl+Shift+R)" onClick={() => workbench.toggleReview(false)}>
           <X className="size-3.5" />
         </IconButton>

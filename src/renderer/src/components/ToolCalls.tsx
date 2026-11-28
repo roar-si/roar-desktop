@@ -2,6 +2,7 @@ import { AppWindow, BookMarked, BookOpenCheck, Braces, Brain, Camera, ChevronDow
 import { memo, useState, type ReactNode } from 'react'
 import type { ToolCall } from '@shared/schemas'
 import { cn } from '@/lib/utils'
+import { Tooltip } from './ui'
 import { RunDetails } from './Verification'
 import { Screenshot } from './browser/Screenshot'
 
@@ -262,12 +263,9 @@ export const ToolCallCard = memo(function ToolCallCard({ call }: { call: ToolCal
         {shell ? <span className="shrink-0 font-mono text-meta text-subtle">{shell}</span> : null}
         <span className="min-w-0 flex-1 truncate font-mono text-secondary text-muted">{summary(call)}</span>
         {call.cleared ? (
-          <span
-            className="shrink-0 text-meta text-subtle"
-            title="Cleared from the model's context to make room; the model sees a note pointing to the saved file."
-          >
-            cleared
-          </span>
+          <Tooltip label="Cleared from the model's context to make room; the model sees a note pointing to the saved file.">
+            <span className="shrink-0 text-meta text-subtle">cleared</span>
+          </Tooltip>
         ) : null}
         {call.durationMs !== undefined && !running ? (
           <span className="shrink-0 font-mono text-meta text-subtle tabular-nums">{formatDuration(call.durationMs)}</span>

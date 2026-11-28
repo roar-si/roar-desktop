@@ -4,7 +4,7 @@ import type { NetworkPacketCapture } from '@shared/network'
 import { api, cn, errorMessage, formatBytes, logError, relativeTime } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useNetwork } from '@/store/network'
-import { Button, IconButton, Spinner } from '../ui'
+import { Button, IconButton, Spinner, Tooltip } from '../ui'
 import { clockTime } from './format'
 import { PaneBack } from './PaneBack'
 
@@ -177,15 +177,15 @@ export function PacketsPanel({ onOpenFlow }: { onOpenFlow: (flowId: string) => v
                     {connection.flowIds.length > 0 ? (
                       <div className="mt-1 flex flex-wrap items-center gap-1">
                         {connection.flowIds.map((id) => (
-                          <button
-                            key={id}
-                            type="button"
-                            onClick={() => onOpenFlow(id)}
-                            title={`Open flow ${id}`}
-                            className="rounded-control border border-line px-1.5 py-0.5 font-mono text-meta text-info-accent transition-colors duration-150 hover:bg-hover"
-                          >
-                            {id.slice(0, 10)}
-                          </button>
+                          <Tooltip key={id} label={`Open flow ${id}`}>
+                            <button
+                              type="button"
+                              onClick={() => onOpenFlow(id)}
+                              className="rounded-control border border-line px-1.5 py-0.5 font-mono text-meta text-info-accent transition-colors duration-150 hover:bg-hover"
+                            >
+                              {id.slice(0, 10)}
+                            </button>
+                          </Tooltip>
                         ))}
                       </div>
                     ) : (

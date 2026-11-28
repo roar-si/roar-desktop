@@ -4,7 +4,7 @@ import type { NetworkFlowSummary } from '@shared/network'
 import { api, cn, errorMessage, formatDuration, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useNetwork, type NetworkFilters } from '@/store/network'
-import { Button, IconButton, Select, Spinner, TextInput } from '../ui'
+import { Button, IconButton, SelectMenu, Spinner, TextInput } from '../ui'
 import { clockTime, flowHost, flowPath, methodTone, statusText, statusTone } from './format'
 import { FlowDetail } from './FlowDetail'
 
@@ -137,45 +137,28 @@ export function FlowsPanel({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
           </IconButton>
         </div>
         <div className="flex items-center gap-1.5">
-          <Select
+          <SelectMenu
             value={filters.method}
-            onChange={(event) => setFilters({ method: event.target.value })}
-            aria-label="Filter by method"
+            onChange={(method) => setFilters({ method })}
+            options={[{ value: '', label: 'Any method' }, ...methods.map((method) => ({ value: method, label: method }))]}
+            label="Filter by method"
             className="min-w-0 flex-1"
-          >
-            <option value="">Any method</option>
-            {methods.map((method) => (
-              <option key={method} value={method}>
-                {method}
-              </option>
-            ))}
-          </Select>
-          <Select
+          />
+          <SelectMenu
             value={filters.status}
-            onChange={(event) => setFilters({ status: event.target.value as NetworkFilters['status'] })}
-            aria-label="Filter by status"
+            onChange={(status) => setFilters({ status: status as NetworkFilters['status'] })}
+            options={STATUS_OPTIONS}
+            label="Filter by status"
             className="min-w-0 flex-1"
-          >
-            {STATUS_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </Select>
+          />
           {sessions.length > 1 ? (
-            <Select
+            <SelectMenu
               value={filters.sessionId ?? ''}
-              onChange={(event) => setFilters({ sessionId: event.target.value || null })}
-              aria-label="Filter by capture session"
+              onChange={(sessionId) => setFilters({ sessionId: sessionId || null })}
+              options={[{ value: '', label: 'All sessions' }, ...sessions.map((session) => ({ value: session.id, label: session.name }))]}
+              label="Filter by capture session"
               className="min-w-0 flex-1"
-            >
-              <option value="">All sessions</option>
-              {sessions.map((session) => (
-                <option key={session.id} value={session.id}>
-                  {session.name}
-                </option>
-              ))}
-            </Select>
+            />
           ) : null}
         </div>
       </div>

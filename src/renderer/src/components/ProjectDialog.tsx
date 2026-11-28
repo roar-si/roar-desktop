@@ -4,7 +4,7 @@ import type { Accent, Project } from '@shared/schemas'
 import { api, cn, errorMessage, logError, uid } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useWorkspace } from '@/store/workspace'
-import { Button, Field, IconButton, Modal, TextArea, TextInput } from './ui'
+import { Button, Field, IconButton, Modal, TextArea, TextInput, Tooltip } from './ui'
 
 const ACCENTS: Array<{ id: Accent; color: string }> = [
   { id: 'amber', color: 'var(--project-amber)' },
@@ -126,9 +126,11 @@ export function ProjectDialog({ project, onClose }: { project: Project | null; o
           {rootPath ? (
             <div className="flex items-center gap-2 rounded-control border border-line bg-control px-3 py-2">
               <FolderOpen className="size-4 shrink-0 text-icon" />
-              <span className="min-w-0 flex-1 truncate font-mono text-secondary" dir="ltr" title={rootPath}>
-                {rootPath}
-              </span>
+              <Tooltip label={rootPath}>
+                <span className="min-w-0 flex-1 truncate font-mono text-secondary" dir="ltr">
+                  {rootPath}
+                </span>
+              </Tooltip>
               <button type="button" onClick={() => setRootPath(null)} className="text-secondary text-muted hover:text-fg">
                 Remove
               </button>

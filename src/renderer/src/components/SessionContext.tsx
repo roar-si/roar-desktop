@@ -2,6 +2,7 @@ import { ChevronRight, History, Layers, Loader2, Sparkles } from 'lucide-react'
 import { useState } from 'react'
 import type { ConversationRecovery, ContextFold, RecoveryReason } from '@shared/schemas'
 import { cn } from '@/lib/utils'
+import { Tooltip } from './ui'
 
 /**
  * The automatic-context affordances: the note explaining that earlier messages
@@ -116,9 +117,11 @@ export function CompactingNote() {
 
 export function SessionRecap({ text }: { text: string }) {
   return (
-    <div className="flex animate-fade-in items-center gap-2 px-1 pb-2 text-secondary text-muted" data-testid="session-recap" title={text}>
-      <Sparkles className="size-3.5 shrink-0 text-icon" />
-      <span className="truncate">{text}</span>
-    </div>
+    <Tooltip label={text}>
+      <div className="flex animate-fade-in items-center gap-2 px-1 pb-2 text-secondary text-muted" data-testid="session-recap">
+        <Sparkles className="size-3.5 shrink-0 text-icon" />
+        <span className="truncate">{text}</span>
+      </div>
+    </Tooltip>
   )
 }

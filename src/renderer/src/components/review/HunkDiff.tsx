@@ -43,7 +43,7 @@ function CommentBox({ onSave, onCancel }: { onSave: (text: string) => void; onCa
             onSave(text)
           }
         }}
-        className="selectable block w-full resize-y rounded-control border border-line bg-control px-2 py-1.5 text-ui leading-relaxed"
+        className="selectable block w-full resize-y rounded-control border border-line bg-control px-2 py-1.5 text-ui leading-relaxed transition-colors duration-150 ease-ui focus:border-fg/25 focus-visible:outline-none"
       />
       <div className="mt-1.5 flex items-center justify-end gap-1.5">
         <span className="mr-auto text-meta text-subtle">Ctrl Enter to add</span>

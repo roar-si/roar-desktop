@@ -6,7 +6,7 @@ import { api, cn, errorMessage, formatBytes, logError } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { activeTab, browserPane, useBrowser, type Selection } from '@/store/browser'
 import { useWorkspace } from '@/store/workspace'
-import { Button, IconButton, Segmented, TextArea } from '../ui'
+import { Button, IconButton, Segmented, TextArea, Tooltip } from '../ui'
 
 type Tab = 'console' | 'network' | 'design'
 
@@ -145,7 +145,9 @@ function Detail({ tabId, id, onClose }: { tabId: string; id: string; onClose: ()
           <p className="section-label mb-1">Timing</p>
           <div className="flex h-2 overflow-hidden rounded-control bg-hover">
             {timing.map(([phase, value], index) => (
-              <span key={phase} title={`${phase}: ${value} ms`} style={{ width: `${((value ?? 0) / total) * 100}%`, opacity: 0.4 + (index / timing.length) * 0.6 }} className="bg-fg" />
+              <Tooltip key={phase} label={`${phase}: ${value} ms`}>
+                <span style={{ width: `${((value ?? 0) / total) * 100}%`, opacity: 0.4 + (index / timing.length) * 0.6 }} className="bg-fg" />
+              </Tooltip>
             ))}
           </div>
           <p className="mt-1 text-meta text-muted">{timing.map(([phase, value]) => `${phase} ${value} ms`).join(' · ')}</p>
@@ -242,8 +244,10 @@ function NetworkView({ tabId }: { tabId: string }) {
                   >
                     <td className={cn('px-2 py-0.5', statusClass(entry))}>{entry.failed ? (entry.failed === 'canceled' ? '(canceled)' : 'failed') : (entry.status ?? '…')}</td>
                     <td className="px-1 py-0.5 text-muted">{entry.method}</td>
-                    <td className="truncate px-1 py-0.5" title={entry.url}>
-                      {entry.url.replace(/^https?:\/\/[^/]+/, '') || entry.url}
+                    <td className="truncate px-1 py-0.5">
+                      <Tooltip label={entry.url}>
+                        <span className="block truncate">{entry.url.replace(/^https?:\/\/[^/]+/, '') || entry.url}</span>
+                      </Tooltip>
                     </td>
                     <td className="hidden truncate px-1 py-0.5 text-muted @[36rem]:table-cell">{entry.type}</td>
                     <td className="hidden px-1 py-0.5 text-right text-muted @[30rem]:table-cell">{entry.fromCache ? 'cache' : entry.size !== undefined ? formatBytes(entry.size) : ''}</td>
@@ -311,9 +315,9 @@ function SelectionCard({ item, index }: { item: Selection; index: number }) {
         </IconButton>
       </div>
       <div className="flex flex-col gap-1 border-t border-line px-2.5 py-1.5">
-        <p className="truncate font-mono text-code text-subtle" title={element.selector}>
-          {element.selector}
-        </p>
+        <Tooltip label={element.selector}>
+          <p className="truncate font-mono text-code text-subtle">{element.selector}</p>
+        </Tooltip>
         {element.components.length > 0 ? <p className="truncate text-meta text-muted">Components: {element.components.slice(0, 5).join(' < ')}</p> : null}
         {item.sources === null ? (
           <p className="flex items-center gap-1 text-meta text-subtle">
@@ -322,20 +326,20 @@ function SelectionCard({ item, index }: { item: Selection; index: number }) {
         ) : sources && sources.length > 0 ? (
           <div className="flex flex-col">
             {sources.slice(0, 4).map((location) => (
-              <button
-                key={`${location.file}:${location.line}`}
-                type="button"
-                className="flex min-h-6 min-w-0 items-center gap-1 rounded-control px-1 py-0.5 text-left font-mono text-code text-fg transition-colors duration-150 ease-ui hover:bg-hover"
-                title="Open in the editor"
-                onClick={() => {
-                  if (!root) return
-                  const rel = location.file.replace(/\\/g, '/').slice(root.path.replace(/\\/g, '/').replace(/\/$/, '').length + 1)
-                  void openFilePath(root.id, rel, location.line)
-                }}
-              >
-                <FileCode className="size-3 shrink-0 text-subtle" />
-                <span className="truncate">{describeSource(location, root?.path)}</span>
-              </button>
+              <Tooltip key={`${location.file}:${location.line}`} label="Open in the editor">
+                <button
+                  type="button"
+                  className="flex min-h-6 min-w-0 items-center gap-1 rounded-control px-1 py-0.5 text-left font-mono text-code text-fg transition-colors duration-150 ease-ui hover:bg-hover"
+                  onClick={() => {
+                    if (!root) return
+                    const rel = location.file.replace(/\\/g, '/').slice(root.path.replace(/\\/g, '/').replace(/\/$/, '').length + 1)
+                    void openFilePath(root.id, rel, location.line)
+                  }}
+                >
+                  <FileCode className="size-3 shrink-0 text-subtle" />
+                  <span className="truncate">{describeSource(location, root?.path)}</span>
+                </button>
+              </Tooltip>
             ))}
           </div>
         ) : (

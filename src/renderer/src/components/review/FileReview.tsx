@@ -2,7 +2,7 @@ import { Check, ChevronDown, FilePen, FilePlus, FileX, LoaderCircle, RotateCcw, 
 import { memo, useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
 import { useReview, type ReviewTarget } from '@/store/review'
-import { Button, IconButton } from '../ui'
+import { Button, IconButton, Tooltip } from '../ui'
 import { HunkDiff } from './HunkDiff'
 
 /**
@@ -54,31 +54,36 @@ export const FileReview = memo(function FileReview({ target, defaultOpen = false
   return (
     <div className="@container rounded-card border border-line bg-elevated" data-testid="review-file" data-path={file.path} data-decision={file.decision ?? 'pending'}>
       <div className="flex min-w-0 items-center gap-1.5 py-1.5 pr-1.5 pl-2.5">
-        <button
-          type="button"
-          onClick={() => setOpen((value) => !value)}
-          disabled={closed}
-          aria-expanded={open && !closed}
-          title={expired ? 'This change was made in an earlier run of Roar. It stayed as written; its saved copy is in the agent output folder.' : undefined}
-          data-review-row
-          className="flex min-w-0 flex-1 items-center gap-2 rounded-control text-left disabled:cursor-default"
-        >
-          <Icon className={cn('size-3.5 shrink-0', undone ? 'text-subtle' : file.created ? 'text-ok' : 'text-icon')} />
-          <span className="flex min-w-0 flex-1 items-baseline font-mono text-code" title={file.path} dir="ltr">
-            {dir ? <span className="hidden min-w-0 truncate text-subtle @[26rem]:inline">{dir}</span> : null}
-            <span className={cn('min-w-0 truncate', undone ? 'text-subtle line-through' : 'text-fg')}>{name}</span>
-          </span>
-          {commentCount > 0 ? <span className="hidden shrink-0 rounded-control bg-active px-1.5 py-px text-micro text-fg @[22rem]:inline">{commentCount} note{commentCount === 1 ? '' : 's'}</span> : null}
-          <span
-            className={cn(
-              'hidden shrink-0 rounded-control px-1.5 py-px text-micro @[19rem]:inline',
-              file.decision === 'kept' ? 'bg-ok/10 text-ok' : closed ? 'bg-hover text-subtle' : 'bg-active text-fg'
-            )}
+        <Tooltip label={expired ? 'This change was made in an earlier run of Roar. It stayed as written; its saved copy is in the agent output folder.' : undefined}>
+          <button
+            type="button"
+            onClick={() => setOpen((value) => !value)}
+            disabled={closed}
+            aria-expanded={open && !closed}
+            data-review-row
+            className="flex min-w-0 flex-1 items-center gap-2 rounded-control text-left disabled:cursor-default"
           >
-            {file.decision ? DECISION_LABEL[file.decision] : file.created ? 'new file' : 'edited'}
-          </span>
-          {!closed ? <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150 ease-ui', open && 'rotate-180')} /> : null}
-        </button>
+            <Icon className={cn('size-3.5 shrink-0', undone ? 'text-subtle' : file.created ? 'text-ok' : 'text-icon')} />
+            <span className="flex min-w-0 flex-1 items-baseline font-mono text-code" dir="ltr">
+              <Tooltip label={file.path}>
+                <span className="flex min-w-0 flex-1 items-baseline">
+                  {dir ? <span className="hidden min-w-0 truncate text-subtle @[26rem]:inline">{dir}</span> : null}
+                  <span className={cn('min-w-0 truncate', undone ? 'text-subtle line-through' : 'text-fg')}>{name}</span>
+                </span>
+              </Tooltip>
+            </span>
+            {commentCount > 0 ? <span className="hidden shrink-0 rounded-control bg-active px-1.5 py-px text-micro text-fg @[22rem]:inline">{commentCount} note{commentCount === 1 ? '' : 's'}</span> : null}
+            <span
+              className={cn(
+                'hidden shrink-0 rounded-control px-1.5 py-px text-micro @[19rem]:inline',
+                file.decision === 'kept' ? 'bg-ok/10 text-ok' : closed ? 'bg-hover text-subtle' : 'bg-active text-fg'
+              )}
+            >
+              {file.decision ? DECISION_LABEL[file.decision] : file.created ? 'new file' : 'edited'}
+            </span>
+            {!closed ? <ChevronDown className={cn('size-3.5 shrink-0 text-subtle transition-transform duration-150 ease-ui', open && 'rotate-180')} /> : null}
+          </button>
+        </Tooltip>
         {!undone ? (
           <span className="hidden @[18rem]:flex">
             <IconButton label={`Open ${name} in the editor`} onClick={() => void openInEditor(session, file.path)}>
