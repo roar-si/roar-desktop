@@ -188,12 +188,16 @@ export async function prepareHttp3SelfCheck(log: Logger): Promise<Http3Report> {
 /** `check`: every Phase 3 end-to-end check, recorded rather than thrown so one failure still shows the rest. */
 export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
   const checks: Http3Check[] = []
+  // A failure carries what the run saw, so a CI log explains itself: the
+  // latest diagnostics, the flows by protocol and inspection, and the
+  // daemon's tunnel state.
+  let context = (): string => ''
   const record = async (name: string, run: () => Promise<string>): Promise<boolean> => {
     try {
       checks.push({ name, ok: true, detail: await run() })
       return true
     } catch (error) {
-      checks.push({ name, ok: false, detail: errorMessage(error) })
+      checks.push({ name, ok: false, detail: `${errorMessage(error)}${context()}` })
       return false
     }
   }
@@ -233,6 +237,19 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
     network = await NetworkService.open({ dataDir, log, settings: () => settings, emit: () => {}, browser: integration, engine: { clientVersion: app.getVersion() } })
     const service = network
     const flows = (): NetworkFlowSummary[] => service.listFlows({ limit: 500 }).flows
+    context = () => {
+      const counts = new Map<string, number>()
+      for (const flow of flows()) {
+        const key = `${flow.protocol}/${flow.transport}/${flow.inspection}${flow.process ? '' : '/unattributed'}`
+        counts.set(key, (counts.get(key) ?? 0) + 1)
+      }
+      const hosts = [...new Set(flows().filter((flow) => flow.transport !== 'tcp').map((flow) => `${flow.protocol}:${flow.host}`))].slice(0, 12)
+      const diagnostics = service
+        .diagnostics()
+        .slice(-8)
+        .map((diagnostic) => `${diagnostic.kind}${diagnostic.host ? `(${diagnostic.host})` : ''}: ${diagnostic.message}`)
+      return ` || flows ${JSON.stringify(Object.fromEntries(counts))} || udp/quic hosts ${hosts.join(', ') || 'none'} || diagnostics ${diagnostics.join(' | ') || 'none'}`
+    }
     const hostFlows = (match: (flow: NetworkFlowSummary) => boolean): NetworkFlowSummary | undefined =>
       flows().find((flow) => (flow.host === origin || flow.host.endsWith(`.${origin}`)) && match(flow))
 

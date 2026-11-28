@@ -61,6 +61,9 @@ type Config struct {
 	// Attribute names the process behind a flow's client endpoint, and
 	// reports it with a flow-updated event. Nil attributes nothing.
 	Attribute func(flowID string, client netip.AddrPort)
+	// AttributeDatagram does the same for an HTTP/3 exchange, whose client
+	// owns a UDP socket. Nil attributes nothing.
+	AttributeDatagram func(flowID string, client netip.AddrPort)
 	// RootCAs verifies upstream servers. Nil is the system pool.
 	RootCAs *x509.CertPool
 	// Now is the clock. Nil is time.Now.

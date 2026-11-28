@@ -40,9 +40,7 @@ func (s *session) webSocket(w http.ResponseWriter, r *http.Request, method strin
 	state := &exchangeState{flowID: stack.newFlowID(), requestHeaders: initialHeaders, messages: newMessageCollector(stack.now), websocket: true}
 	start := s.flowStart(state.flowID, method, target, initialHeaders, tab)
 	stack.emit(ipc.Event{Type: ipc.EventFlowStarted, Flow: start})
-	if stack.config.Attribute != nil && s.conn.Client.IsValid() {
-		stack.config.Attribute(state.flowID, s.conn.Client)
-	}
+	s.attribute(state.flowID)
 	flowID := state.flowID
 	switching := http.StatusSwitchingProtocols
 	switchingText := "Switching Protocols"

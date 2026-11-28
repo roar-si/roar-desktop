@@ -188,6 +188,10 @@ type adapterInfo struct {
 	Loopback     bool
 	Addresses    []netip.Prefix
 	Prefixes     []netip.Prefix
+	// Operational is the adapter's operational status being up; Resolvers
+	// are its configured DNS servers.
+	Operational bool
+	Resolvers   []netip.Addr
 }
 
 func readAdapters() ([]adapterInfo, error) {
@@ -238,6 +242,12 @@ func adaptersFrom(first *windows.IpAdapterAddresses) []adapterInfo {
 		for prefix := adapter.FirstPrefix; prefix != nil; prefix = prefix.Next {
 			if address, ok := writeablePrefix(prefix); ok {
 				info.Prefixes = append(info.Prefixes, address)
+			}
+		}
+		info.Operational = adapter.OperStatus == windows.IfOperStatusUp
+		for server := adapter.FirstDnsServerAddress; server != nil; server = server.Next {
+			if address, ok := socketAddressToAddr(&server.Address); ok {
+				info.Resolvers = append(info.Resolvers, address)
 			}
 		}
 		out = append(out, info)
@@ -433,4 +443,21 @@ func writeSockaddr(sockaddr *windows.RawSockaddrInet, address netip.Addr) error 
 		return fmt.Errorf("windows: %s is not an address", address)
 	}
 	return nil
+}
+
+// SystemResolvers lists the DNS servers configured on the machine's
+// operational adapters, other than the tunnel's own.
+func SystemResolvers(tunnel string) ([]netip.Addr, error) {
+	adapters, err := readAdapters()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, adapter := range adapters {
+		if !adapter.Operational || adapter.Loopback || adapter.FriendlyName == tunnel {
+			continue
+		}
+		out = append(out, adapter.Resolvers...)
+	}
+	return usableResolvers(out), nil
 }

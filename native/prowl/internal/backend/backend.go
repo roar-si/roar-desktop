@@ -139,6 +139,9 @@ type Config struct {
 	// reinstall rebuilds the upstream dialer. Nil uses flow.ResolveInterface,
 	// the production behavior.
 	ResolveInterface func(name string) (int, error)
+	// Resolvers lists the machine's DNS servers for DNS interception's host
+	// routes. Nil reads the platform's (routes.SystemResolvers).
+	Resolvers func(tunnel string) ([]netip.Addr, error)
 	// Processes attributes flows to the processes that own their sockets.
 	// Nil disables attribution: flows are reported without a process, which
 	// is the honest answer of a build that cannot know.
@@ -257,6 +260,8 @@ type liveState struct {
 	quic   *quic.Mux
 	dns    *dns.Server
 	router *quic.Router
+	// resolvers are the DNS servers steered into the tunnel, for the status.
+	resolvers []string
 }
 
 // ErrNoBypass reports that the machine no longer has a default route to bind
@@ -355,7 +360,8 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 	}
 
 	manager := routes.NewManager(system)
-	plan, err := manager.Apply(ctx, routes.Options{Tunnel: device.Name(), CaptureLan: params.CaptureLan, JournalPath: b.config.JournalPath})
+	resolvers := b.dnsResolvers(params.DNS, device.Name())
+	plan, err := manager.Apply(ctx, routes.Options{Tunnel: device.Name(), CaptureLan: params.CaptureLan, Resolvers: resolvers, JournalPath: b.config.JournalPath})
 	if err != nil {
 		_ = device.Close()
 		return engine.BackendStatus{}, engine.Refuse(wire.ErrRouteConflict, "%s", err)
@@ -377,6 +383,7 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 		captureLan:    params.CaptureLan,
 		active:        true,
 		params:        params,
+		resolvers:     resolverStrings(resolvers),
 		router:        quic.NewRouter(),
 	}
 	state.http = b.newStack(params)
@@ -620,7 +627,9 @@ func (b *Backend) reinstall(ctx context.Context, state liveState) error {
 	if err := state.routeManager.Restore(ctx); err != nil {
 		return fmt.Errorf("backend: removing the old route set: %w", err)
 	}
-	plan, err := state.routeManager.Apply(ctx, routes.Options{Tunnel: state.interfaceName, CaptureLan: state.captureLan, JournalPath: b.config.JournalPath})
+	// A network change can bring new resolvers with it.
+	resolvers := b.dnsResolvers(state.params.DNS, state.interfaceName)
+	plan, err := state.routeManager.Apply(ctx, routes.Options{Tunnel: state.interfaceName, CaptureLan: state.captureLan, Resolvers: resolvers, JournalPath: b.config.JournalPath})
 	if err != nil {
 		return fmt.Errorf("backend: installing the route set again: %w", err)
 	}
@@ -630,6 +639,7 @@ func (b *Backend) reinstall(ctx context.Context, state liveState) error {
 	live.dialer = dialer
 	live.bypass = bypass
 	live.routeSet = routeReport(plan)
+	live.resolvers = resolverStrings(resolvers)
 	b.live = live
 	b.mu.Unlock()
 	// A new path invalidates what the old one learned about HTTP/3.
@@ -659,6 +669,7 @@ func (b *Backend) Snapshot() engine.BackendStatus {
 	status.Addresses = state.addresses
 	status.Routes = state.routeSet
 	status.BypassInterface = state.bypass
+	status.Resolvers = state.resolvers
 
 	stats := state.stack.Stats()
 	status.Bytes = ipc.ByteCounts{In: stats.BytesIn, Out: stats.BytesOut}
@@ -986,16 +997,17 @@ func (b *Backend) newStack(params ipc.StartParams) *httpstack.Stack {
 		return dialer.DialDatagram(ctx, destination)
 	}
 	return httpstack.New(httpstack.Config{
-		Logger:       b.logger,
-		Emitter:      b.emitter,
-		Rules:        config.Rules,
-		Certs:        config.Certs,
-		Breakpoints:  config.Breakpoints,
-		Bodies:       config.Bodies,
-		Dial:         dial,
-		DialDatagram: dialDatagram,
-		Attribute:    b.attributeExchange,
-		RootCAs:      config.RootCAs,
+		Logger:            b.logger,
+		Emitter:           b.emitter,
+		Rules:             config.Rules,
+		Certs:             config.Certs,
+		Breakpoints:       config.Breakpoints,
+		Bodies:            config.Bodies,
+		Dial:              dial,
+		DialDatagram:      dialDatagram,
+		Attribute:         b.attributeExchange,
+		AttributeDatagram: b.attributeDatagram,
+		RootCAs:           config.RootCAs,
 	}, httpstack.Settings{BodyLimit: params.BodyLimit, Decrypt: params.Decrypt && config.Certs != nil, UpstreamHTTP3: params.UpstreamHTTP3})
 }
 
@@ -1236,4 +1248,31 @@ func (b *Backend) attributeDatagram(id string, client netip.AddrPort) {
 		}
 		b.emitUpdate(id, info)
 	}()
+}
+
+// dnsResolvers reads the machine's DNS servers when DNS interception is on, so
+// the route set can steer them into the tunnel. A failure to read them is
+// logged and leaves DNS to whatever the splits reach; it never stops a start.
+func (b *Backend) dnsResolvers(enabled bool, tunnel string) []netip.Addr {
+	if !enabled {
+		return nil
+	}
+	read := b.config.Resolvers
+	if read == nil {
+		read = routes.SystemResolvers
+	}
+	resolvers, err := read(tunnel)
+	if err != nil {
+		b.logger.Warn("backend: reading the DNS resolvers", "error", err)
+		return nil
+	}
+	return resolvers
+}
+
+func resolverStrings(addresses []netip.Addr) []string {
+	out := make([]string, 0, len(addresses))
+	for _, address := range addresses {
+		out = append(out, address.String())
+	}
+	return out
 }

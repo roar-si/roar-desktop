@@ -148,3 +148,20 @@ func (h *H3Session) early(r *http.Request) bool {
 func idempotentEarly(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
+
+// attribute names the process behind an exchange's client: by its UDP socket
+// for an HTTP/3 session, by its TCP socket otherwise.
+func (s *session) attribute(flowID string) {
+	if !s.conn.Client.IsValid() {
+		return
+	}
+	if s.h3 != nil {
+		if s.stack.config.AttributeDatagram != nil {
+			s.stack.config.AttributeDatagram(flowID, s.h3.currentClient())
+		}
+		return
+	}
+	if s.stack.config.Attribute != nil {
+		s.stack.config.Attribute(flowID, s.conn.Client)
+	}
+}

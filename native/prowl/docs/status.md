@@ -4,7 +4,9 @@ As of 2026-11-28, on branch `worktree-native-network-env`: the Phase 1
 foundation, the TypeScript engine client, the first privileged runs of the data
 plane on all three platforms (§4H), and Phase 2 — TLS interception, HTTP/1.1 and
 HTTP/2, rules, breakpoints, the explicit proxy listener and the control plane's
-ingestion of daemon flows (§4I).
+ingestion of daemon flows (§4I), and Phase 3 — QUIC and HTTP/3 in both
+directions, DNS, UDP, raw TCP passthrough, pinning/ECH/mTLS diagnostics, managed
+Chrome's pin and unmanaged Chrome's metadata (§4J).
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -47,14 +49,17 @@ ingestion of daemon flows into the flow history, which belongs with FlowStore
 v2 (Phase 2). **Phase 2 is implemented** (§4I): every check that runs without
 privilege passes on this machine, and the two privileged levels — the data
 plane with the protocol stack in it, and real Chrome through transparent mode —
-run in the `dataplane` CI job. Phases 3 through 7 are not started.
+run in the `dataplane` CI job. **Phase 3 is implemented** (§4J): every
+unprivileged check passes on this machine, and its privileged end-to-end check
+(`tests/e2e/http3.mjs`) runs in the `dataplane` CI job. Phases 4 through 7 are
+not started.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
 | 1 | Native Go foundation | **Complete** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend`, `internal/netmon`, `internal/procattr` and the TypeScript engine client are done (§4, §4A–§4G) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | **Implemented** — `internal/rules`, `internal/certs`, `internal/httpstack`, daemon-to-app RPC, flow ingestion, FlowStore schema 3, the stable leaf key; unprivileged checks pass locally, privileged ones run in CI (§4I) |
-| 3 | QUIC/HTTP-3, DNS, UDP | Not started |
+| 3 | QUIC/HTTP-3, DNS, UDP | **Implemented** — `internal/quic`, `internal/dns`, connection rules, HTTP/3 down/upstream, 0-RTT, migration, UDP classification, ECH/mTLS/pinning, QUIC trust, FlowStore schema 4, protocol 3; unprivileged checks pass locally, privileged ones run in CI (§4J) |
 | 4 | Live capture and visibility | Not started |
 | 5 | Security enforcement in the engine | Not started |
 | 6 | Packaging, signing, CI, updater | **Partial** — daemon CI matrix (§5), third-party acquisition and the signing gate (§8) |
@@ -1450,6 +1455,102 @@ Results: `docs/validation.md` §11.
 
 ---
 
+## 4J. Phase 3 — QUIC, HTTP/3, DNS, UDP
+
+What the daemon gained:
+
+- **`internal/quic`** — reads a client's first flight without terminating it:
+  the Initial is decrypted with keys derived from its own destination
+  connection ID (RFC 9001 §5, RFC 9369 for version 2), CRYPTO frames are
+  reassembled by offset (Chrome splits and reorders them), and the ClientHello
+  gives SNI, ALPN and the ECH extension. Terminated connections run on one
+  quic-go transport per original destination over a packet connection
+  assembled from the tunnel's client tuples, with a connection-ID router (the
+  server's own IDs are registered as issued) so a migrating client continues
+  its connection; quic-go validates the path and the flows are updated with
+  the new client endpoint and `migrationCount`, keeping their ids. Blind
+  connections learn the server's IDs from its long headers (NAT rebinding),
+  and a migration to a connection ID issued inside the encrypted connection —
+  invisible to any observer by design — is correlated by the time window only
+  when exactly one blind connection to that server from that client address
+  is live.
+- **HTTP/3 in `internal/httpstack`** — h3 requests go through the same
+  exchange path as h1/h2 (rules, breakpoints, bodies, taps), one flow per
+  request stream with the QUIC facts. Upstream: an h3 client is served over h3
+  first, then h2, then h1, falling back only before any byte was sent;
+  `upstreamHttp3: always` uses h3 for h1/h2 clients when Alt-Svc or an
+  HTTPS record advertised it. 0-RTT: the exact set of streams that arrived in
+  0-RTT packets is taken from quic-go's packet trace (a handshake-complete
+  check at handler time is a race); early non-idempotent requests get 425
+  unless a request rule sets `Early-Data: 1`, and early requests are forwarded
+  marked `Early-Data: 1` (RFC 8470). Upstream 0-RTT stays off. WebSocket over
+  h3 is RFC 9220 extended CONNECT with the shared frame tap (the upstream
+  handshake is HTTP/1.1).
+- **`internal/dns`** — DNS over UDP and TCP port 53: connection rules answer
+  NXDOMAIN, mocked addresses or forward to another resolver; everything else
+  goes to the resolver the application chose through the bypass socket. One
+  flow per query with question, rcode and answers. HTTPS/SVCB answers that
+  offer h3 feed discovery; their ECH configurations are recorded (never
+  stripped) and their public names tell real ECH from GREASE. DoH exchanges
+  are described from their `application/dns-message` bodies; DoT (TCP 853)
+  and DoQ (ALPN `doq`) are relayed blind as DNS flows.
+- **Connection rules** (`internal/rules/connection.go`) — protocols `tcp`,
+  `udp`, `quic`, `dns`; actions `passthrough`, `block`/`abort`, `redirect` (an
+  IP and port, or `dns://ip`), and for DNS `mock` (addresses in `body`). They
+  never run on exchanges, HTTP rules never run on connections, a rule mixing
+  the two is refused; the TypeScript store refuses the same things in the same
+  words.
+- **The UDP path** (`internal/backend/udp.go`) — DNS; a tuple the router knows
+  (terminated or blind); a QUIC Initial, terminated only for a client that
+  trusts Roar's leaf for QUIC with decryption on, h3 offered, no real ECH, no
+  passthrough or block rule and a leaf available, everything else QUIC relayed
+  blind as a metadata-only flow (version, IDs, SNI, bytes, timing, process,
+  datagram counts) — never blocked, never forced to fall back; plain UDP with
+  block/redirect rules, DTLS detection and datagram records.
+- **QUIC trust** (`internal/backend/trust.go`, `quic.trust`) — the control
+  plane names process trees (managed Chrome, the app); a client is trusted
+  when its socket's process is the root or a descendant running the root's
+  executable (or, on macOS, one inside the root's `.app` bundle). A trusted
+  client that refuses the leaf anyway is remembered for ten minutes and its
+  next connections are relayed blind. Process ancestry: toolhelp (Windows),
+  `/proc/<pid>/stat` (Linux), `ps` (macOS, cgo-free like the lsof source).
+- **TLS side** — real ECH (outer name a known public name, or a learned
+  `ech_required` refusal) is relayed blind as metadata-only with a diagnostic;
+  Chrome's GREASE ECH is intercepted normally. A non-HTTP ALPN, or no ALPN on
+  a port other than 443/8443, is relayed blind; a passthrough rule relays its
+  hosts blind; a server requiring a client certificate is diagnosed as mutual
+  TLS (TLS 1.3's refusal is remembered per host, because Windows turns its
+  alert into a reset). Diagnostics carry a kind and a host.
+- Protocol 3; capabilities `http3` and `dns`.
+
+What the control plane gained: the wire schemas (QUIC/DNS/datagram facts,
+migration updates, diagnostic kind and host, `quic.trust`), FlowStore schema 4
+(`quic`, `dns`, `datagrams`; relays keep their real byte counts), settings
+`quicIntercept`, `dnsIntercept`, `upstreamHttp3`, managed Chrome started with
+the leaf SPKI pin and `--enable-quic` and registered as a trusted QUIC client,
+Roar's own browser pinned on its command line before ready (read synchronously
+from the shared leaf key, trusted only while the pin is current), the rule
+editor and agent tool for connection rules, the flow detail's QUIC, DNS,
+datagram and raw-connection sections, a one-click passthrough for pinning and
+mutual-TLS diagnostics, and an honest coverage list in the Setup panel.
+
+### 4J.1 Phase 3 tests
+
+| Level | Where | What |
+|---|---|---|
+| QUIC reading | `internal/quic/sniff_test.go` | real quic-go v1 and v2 first flights, reordered CRYPTO, bounds, headers |
+| HTTP/3 | `internal/quic/endpoint_test.go` | h3 down/upstream with an h3 rule, TCP fallback before sending, 0-RTT (early POST 425, early GET marked, rule override, post-handshake POST), migration keeping the flow, RFC 9220 WebSocket, router, correlation ambiguity |
+| DNS | `internal/dns/dns_test.go` | forward, block/mock/redirect, HTTPS discovery and ECH hand-off, TCP framing |
+| Rules | `internal/rules/connection_test.go`, conformance corpus (83 cases, h3 and connection rules) | decisions and refusals, both engines |
+| TLS | `internal/httpstack/phase3_test.go` | real ECH vs GREASE, non-HTTP ALPN, passthrough rule, mTLS on TLS 1.2/1.3 h1/h2, DoH |
+| Data plane | `internal/backend/phase3_test.go` (through the gVisor bridge) | DNS, UDP block/redirect/DTLS, trusted QUIC terminated as h3, untrusted QUIC blind with metadata, blind migration correlated |
+| Control plane | `tests/unit/network-phase3.test.ts` | QUIC/DNS/datagram ingestion and migration, diagnostics, QUIC trust pushes, settings, embedded pin, connection rules |
+| End to end, privileged | `tests/e2e/http3.mjs` (CI `dataplane`) | managed Chrome h3 decrypted, Roar's browser h3 decrypted, unmanaged Chrome metadata-only and loading, DNS recorded, DNS rule answering |
+
+Results: `docs/validation.md` §12.
+
+---
+
 ## 6. Remaining work
 
 Ordered so each item is independently testable and the security posture never
@@ -1507,7 +1608,7 @@ regresses.
    plan's Phase 7 item: the legacy proxy remains only as the fallback when no
    daemon can serve, and `network_send` still uses the TypeScript engine until
    Phase 5 moves sends into the daemon.
-10. **Phase 3** — QUIC/HTTP-3 both directions, `internal/quic`, `internal/dns`,
+10. ~~**Phase 3**~~ — **implemented** (§4J). Originally: QUIC/HTTP-3 both directions, `internal/quic`, `internal/dns`,
     UDP relay, raw TCP passthrough, pinning/ECH/mTLS diagnostics, managed Chrome
     SPKI, unmanaged-Chrome metadata-only.
 11. **Phase 4** — pcapng writer, TUN and socket tees, device packet source

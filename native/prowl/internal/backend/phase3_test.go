@@ -399,6 +399,10 @@ func TestTrustedQUICIsTerminatedAsHTTP3(t *testing.T) {
 	if finish.TLS == nil || finish.TLS.UpstreamProtocol == nil || *finish.TLS.UpstreamProtocol != ipc.ProtoHTTP3 {
 		t.Fatalf("upstream %+v", finish.TLS)
 	}
+	// The exchange is attributed by the client's UDP socket.
+	f.waitFor(t, "the exchange's process", func(e ipc.Event) bool {
+		return e.Type == ipc.EventFlowUpdated && e.ID == start.ID && e.Process != nil && e.Process.PID == os.Getpid()
+	})
 }
 
 func TestUntrustedQUICIsRelayedBlindWithItsMetadata(t *testing.T) {

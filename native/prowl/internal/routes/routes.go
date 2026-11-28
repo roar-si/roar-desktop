@@ -120,6 +120,9 @@ type Options struct {
 	// CaptureLan keeps on-link LAN unicast inside the tunnel, so LAN traffic and
 	// LAN DNS resolvers are visible. When false, the LAN stays direct.
 	CaptureLan bool
+	// Resolvers are DNS servers to steer into the tunnel with host routes,
+	// for DNS interception (resolvers.go). Empty steers none.
+	Resolvers []netip.Addr
 	// Metric is the metric the tunnel routes are installed with. Zero means
 	// DefaultTunnelMetric.
 	Metric int
@@ -247,6 +250,22 @@ func Plan(table Table, options Options) (RouteSet, error) {
 			// The machine already has a route for this prefix. Hand the existing
 			// one to the platform so it can take the prefix over the way that
 			// works there, and can put exactly that route back afterwards.
+			plan.Takeovers = append(plan.Takeovers, Change{Before: existing, After: after})
+			continue
+		}
+		plan.Add = append(plan.Add, after)
+	}
+
+	// DNS resolvers get host routes through the tunnel, so DNS interception
+	// sees queries the splits cannot reach; an existing host route of the
+	// machine's is taken over and put back exactly afterwards.
+	for _, resolver := range usableResolvers(options.Resolvers) {
+		if !hasFamily[resolver.Is6()] {
+			continue
+		}
+		host := netip.PrefixFrom(resolver, resolver.BitLen())
+		after := Entry{Destination: host, Interface: options.Tunnel, Metric: metric}
+		if existing, ok := existingRoute(host, table); ok {
 			plan.Takeovers = append(plan.Takeovers, Change{Before: existing, After: after})
 			continue
 		}
