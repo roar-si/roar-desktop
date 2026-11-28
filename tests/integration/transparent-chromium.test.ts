@@ -123,8 +123,12 @@ describe.skipIf(!ALLOWED)('real Chromium through transparent mode', () => {
   afterAll(async () => {
     // A browser that does not close in time is killed: a lingering Chrome
     // would keep the test process, and the CI job, alive indefinitely.
-    await Promise.race([browser?.close().catch(() => undefined), pause(15_000)])
-    await Promise.race([browserServer?.kill().catch(() => undefined), pause(15_000)])
+    // Either bound stepping in is reported, never hidden: it is the trace a
+    // recurrence of the Windows teardown hang (CI run 46099432402) leaves.
+    const settled = (work: Promise<void> | undefined): Promise<boolean> =>
+      Promise.race([(work ?? Promise.resolve()).then(() => true, () => true), pause(15_000).then(() => false)])
+    if (!(await settled(browser?.close()))) console.warn('[chromium] the browser did not close within 15 s; killing it')
+    if (!(await settled(browserServer?.kill()))) console.warn('[chromium] the browser server did not exit within 15 s of kill')
     await service?.dispose()
     const log = daemon?.log() ?? ''
     if (log) console.log(`[chromium] daemon log tail:\n${log.slice(-4_000)}`)

@@ -1442,9 +1442,9 @@ What the control plane gained:
 | Ported proxy tests | `internal/httpstack/proxy_test.go` (12) | `network-proxy.test.ts`, case for case |
 | Stack | `internal/httpstack/stack_test.go` (25) | h2 and h1 tunnels, rules in tunnels, SSE streaming, ws and wss, 502/204/HEAD, rewrite, abort, expired and refused breakpoints, the body store, body decoding, transparent TLS and HTTP with pinning, passthrough cases, ClientHello identification, taps, concurrency |
 | Backend | `internal/backend/httpstack_test.go` (5) | HTTP and TLS-to-h2 through the real gVisor tunnel, passthrough with SNI, degraded, proxy-only mode |
-| Control plane | `network-engine-ingest.test.ts` (11), updated service/store tests | leaves, ingestion, security section, live messages, breakpoints, rule pushes, the replay gate |
+| Control plane | `network-engine-ingest.test.ts` (12), updated service/store tests | leaves, ingestion, security section, live messages, breakpoints, rule pushes, the replay gate, late attribution |
 | End to end, real daemon | `tests/integration/daemon-proxy.test.ts` (13) | the reference proxy's scenarios through the real binary, plus a public origin over h2 and h1 |
-| Privileged | `dataplane-privileged.test.ts` (now 15), `transparent-chromium.test.ts` (3) | HTTP served as an exchange through the tunnel and attributed; TLS passthrough naming its SNI; real Chrome pinned to Roar's SPKI loading a public HTTPS page decrypted, with a rule-tagged response and a rule mock — CI `dataplane` job |
+| Privileged | `dataplane-privileged.test.ts` (now 15), `transparent-chromium.test.ts` (3) | HTTP served as an exchange through the tunnel and attributed; TLS passthrough naming its SNI; real Chrome pinned to Roar's SPKI loading a public HTTPS page decrypted, with a rule-tagged response and a rule mock — CI `dataplane` job, **17/17 on Windows, Linux and macOS** (`validation.md` §11.1) |
 
 Results: `docs/validation.md` §11.
 

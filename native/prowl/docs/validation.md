@@ -573,6 +573,7 @@ Defects the new levels found, each fixed with a test that fails without the fix:
 | [46098871812](https://github.com/roar-si/roar-desktop/actions/runs/46098871812) `app`, [46098871825](https://github.com/roar-si/roar-desktop/actions/runs/46098871825) `prowl` | `53479d8` | `prowl`: **every job passed**. `app`: unit/typecheck and integration on all three **passed**; privileged data plane **15/15 on Windows, Linux and macOS**; real Chrome through transparent mode **passed on Windows (3/3)**, and on Linux and macOS failed one assertion — the browser's process attribution never reached the history |
 | [46099432402](https://github.com/roar-si/roar-desktop/actions/runs/46099432402) `app` | `d19971b` | Linux privileged: **17/17** (data plane and Chrome). macOS: 15/17 — two starts refused `E_VPN_DETECTED` naming the daemon's own just-closed `utun4`. Windows: the suite step hung until the job was cancelled at its 35-minute limit, which leaves no log |
 | `app`/`prowl` for `5fabd00` | `5fabd00` | **not run**: GitHub refused to start any job ("recent account payments have failed or your spending limit needs to be increased") |
+| [46102690047](https://github.com/roar-si/roar-desktop/actions/runs/46102690047) `app`, [46102689979](https://github.com/roar-si/roar-desktop/actions/runs/46102689979) `prowl` (rerun once billing was restored) | `6b69f40` (contains `5fabd00`) | `prowl`: **all 12 jobs passed**, including the root/administrator kernel-integration jobs on Linux, macOS and Windows. `app`: **every job passed**; privileged data plane plus real Chrome **17/17, 0 skipped on Windows, Linux and macOS** (the job asserts no skip) — the macOS starts that were refused `E_VPN_DETECTED` now succeed. The Windows privileged job was run **twice** (attempts 1 and 2): 17/17 both times, the suite step finishing in about 3½ minutes |
 
 Defects these runs found, each fixed with a test that fails without the fix:
 
@@ -581,8 +582,14 @@ Defects these runs found, each fixed with a test that fails without the fix:
 | A process attribution landing after a short exchange finished was dropped (`d19971b`) | on Linux and macOS, where the socket lookup is slower than a page request, history rows lost their process; Windows' faster lookup hid it | finished flows keep their mapping (bounded) for late process updates (`network-engine-ingest.test.ts`) |
 | The daemon's own departing tunnel read as a full-tunnel VPN (`5fabd00`) | macOS still lists a closed utun's splits for a moment; a classification then vetoed the next start | tunnels the backend opened are excluded while open and for 30 s after close (`TestDetectVPNNeverMistakesTheDaemonsOwnDepartingTunnel`, `owntunnel_test.go`) |
 
-**Still to be shown on a runner (or an elevated local shell):** the macOS
-privileged job after `5fabd00`, and whether the Windows hang in
-46099432402 recurs. `5fabd00` bounds the suite step at 15 minutes so a hang
-still uploads the daemon log, and the Chrome suite now launches through a
-killable server so a browser that will not close cannot hold the job open.
+The Windows hang in 46099432402 was a real hang, not a matrix cancellation:
+the matrix runs with `fail-fast: false`, and the suite step started at 02:44:18
+and never ended before the job's limit. Its log is unrecoverable, so the stuck
+point is not known for certain. At that commit the Chrome suite's teardown
+awaited `browser.close()` without bound, and a browser that does not exit keeps
+the test process — and the step — alive, which matches a step that never ends.
+`5fabd00` launches Chrome through a killable server and bounds close and kill
+at 15 s each, and bounds the suite step at 15 minutes so any hang still uploads
+the daemon log. The teardown now prints a warning whenever either bound has to
+step in, so a recurrence is visible in the job output rather than masked. With
+those in place the Windows privileged job passed in both attempts since (above).
