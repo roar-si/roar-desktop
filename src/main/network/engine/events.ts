@@ -18,6 +18,11 @@ import { ProwlTransportError } from './rpc'
  * not serve in full means flows were seen and lost, and the owner turns that
  * into a visible diagnostic. Duplicates — the same event arriving live while
  * its replay is still in flight — are dropped on the sequence number.
+ *
+ * Live events that arrive while a replay is in flight are held until the
+ * replay has been delivered. Delivering them at once would move the last seen
+ * sequence past the older events the replay is about to bring, and those would
+ * then be dropped as duplicates although nothing had delivered them.
  */
 
 /** The call shape `replay` needs, so the stream does not own the connection. */
@@ -45,6 +50,8 @@ export interface ProwlReplayResult {
 export class ProwlEventStream {
   private lastSeq = 0
   private readonly listeners = new Set<(event: ProwlEvent) => void>()
+  /** Live events held while a replay is in flight; null when none is. */
+  private held: ProwlEvent[] | null = null
 
   constructor(private readonly hooks: ProwlEventStreamHooks) {}
 
@@ -76,7 +83,8 @@ export class ProwlEventStream {
       this.hooks.onInvalidEvent(`The daemon pushed an event that does not match the contract: ${parsed.error.message}`)
       return true
     }
-    this.deliver(parsed.data)
+    if (this.held) this.held.push(parsed.data)
+    else this.deliver(parsed.data)
     return true
   }
 
@@ -88,16 +96,34 @@ export class ProwlEventStream {
    */
   async replay(call: ProwlEventCall, timeoutMs?: number): Promise<ProwlReplayResult> {
     const since = this.lastSeq
+    const held: ProwlEvent[] = []
+    this.held = held
     let result: ProwlEventsSinceResult
     try {
       result = await call('events.since', { seq: since }, prowlEventsSinceResultSchema, timeoutMs)
     } catch (error) {
+      // What arrived live meanwhile is real; it is delivered either way.
+      this.releaseHeld(held)
       // A replay that cannot be served is a gap, not a reason to drop the
       // connection: live events keep flowing and the owner says what is lost.
       if (error instanceof ProwlTransportError && error.reason === 'closed') throw error
       this.hooks.onEventGap(since, since)
       return { delivered: 0, truncated: true, oldest: since, latest: since }
     }
+    try {
+      return this.deliverReplay(result, since)
+    } finally {
+      // The replay overlaps the held events; the duplicates drop on sequence.
+      this.releaseHeld(held)
+    }
+  }
+
+  private releaseHeld(held: ProwlEvent[]): void {
+    if (this.held === held) this.held = null
+    for (const event of held) this.deliver(event)
+  }
+
+  private deliverReplay(result: ProwlEventsSinceResult, since: number): ProwlReplayResult {
     let delivered = 0
     for (const raw of result.events) {
       const parsed = prowlEventSchema.safeParse(raw)

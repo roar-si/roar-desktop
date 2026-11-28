@@ -103,18 +103,54 @@ describe('event stream', () => {
     expect(stream.lastSeen).toBe(4)
   })
 
-  it('drops replayed events that arrived live while the call was in flight', async () => {
-    const { stream, events } = makeStream()
+  it('delivers the replay before what arrived live while it was in flight, once each', async () => {
+    const { stream, events, gaps } = makeStream()
     const call: ProwlEventCall = vi.fn(async () => {
       // The daemon pushed live while the replay was in flight.
       stream.acceptNotification('events.push', flowStart(2, 'tcp-2'))
       return { events: [flowStart(1, 'tcp-1'), flowStart(2, 'tcp-2')], oldest: 1, latest: 2, truncated: false }
     })
     const result = await stream.replay(call)
-    // Only one copy of seq 2 survives; seq 1 was genuinely past.
-    expect(result.delivered).toBe(0)
-    expect(events.map((event) => event.seq)).toEqual([2])
+    // Seq 1 was never delivered: the live seq 2 must not push it out as a
+    // duplicate. Only one copy of seq 2 survives.
+    expect(result.delivered).toBe(2)
+    expect(events.map((event) => event.seq)).toEqual([1, 2])
+    expect(gaps).toEqual([])
     expect(stream.lastSeen).toBe(2)
+  })
+
+  it('delivers live events past the replay window after it, in order', async () => {
+    const { stream, events, gaps } = makeStream()
+    stream.acceptNotification('events.push', flowStart(1, 'tcp-1'))
+    const call: ProwlEventCall = vi.fn(async () => {
+      stream.acceptNotification('events.push', flowStart(4, 'tcp-4'))
+      stream.acceptNotification('events.push', flowStart(5, 'tcp-5'))
+      return { events: [flowStart(2, 'tcp-2'), flowStart(3, 'tcp-3'), flowStart(4, 'tcp-4')], oldest: 2, latest: 4, truncated: false }
+    })
+    await stream.replay(call)
+    expect(events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5])
+    expect(gaps).toEqual([])
+    // Once the replay is done, live events flow straight through again.
+    stream.acceptNotification('events.push', flowStart(6, 'tcp-6'))
+    expect(events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5, 6])
+  })
+
+  it('delivers what arrived live during a replay that failed', async () => {
+    const { stream, events, gaps } = makeStream()
+    stream.acceptNotification('events.push', flowStart(1, 'tcp-1'))
+    const call: ProwlEventCall = vi.fn(async () => {
+      stream.acceptNotification('events.push', flowStart(3, 'tcp-3'))
+      throw new Error('events.since was refused')
+    })
+    await stream.replay(call)
+    expect(events.map((event) => event.seq)).toEqual([1, 3])
+    // The refused replay is a gap, and so is the hole the live event shows.
+    expect(gaps).toEqual([
+      [1, 2],
+      [1, 1]
+    ])
+    stream.acceptNotification('events.push', flowStart(4, 'tcp-4'))
+    expect(events.map((event) => event.seq)).toEqual([1, 3, 4])
   })
 
   it('reports a truncated replay as an incomplete window', async () => {

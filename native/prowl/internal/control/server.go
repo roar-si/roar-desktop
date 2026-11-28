@@ -65,7 +65,11 @@ type Server struct {
 	// verification that finishes after it would start serving a connection
 	// nothing will ever close.
 	pending map[net.Conn]struct{}
-	seq     atomic.Int64
+	// emitMu makes an event's number and its place in every queue one step:
+	// numbers taken out of order would reach peers out of order, and a peer
+	// drops a number below the last it saw as a duplicate.
+	emitMu sync.Mutex
+	seq    atomic.Int64
 	// authSeq numbers completed handshakes, so the newest one is known.
 	authSeq atomic.Int64
 
@@ -312,7 +316,15 @@ const EventMethod = "events.push"
 // Emit stamps an event with the next sequence number, records it for replay and
 // pushes it to every authenticated connection as a notification. Encoding
 // happens once so every peer and the replay buffer see identical bytes.
+//
+// Events come from many goroutines at once — a relay's finish beside its
+// process attribution — so numbering, buffering and queueing happen under one
+// lock: every peer and the buffer receive events in exactly the order of their
+// numbers. Nothing under the lock blocks; a peer's queue sheds rather than
+// waits.
 func (s *Server) Emit(event ipc.Event) {
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
 	event.Seq = s.nextSeq()
 	payload, err := json.Marshal(event)
 	if err != nil {

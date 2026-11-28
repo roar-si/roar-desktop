@@ -442,8 +442,6 @@ func (s *eventSink) Emit(event ipc.Event) {
 	s.early.Add(1)
 }
 
-// attach makes the server the event destination and reports how many events
-// arrived before it could.
 // leaf asks the control plane for a certificate over the authenticated
 // channel. The authority's private key never leaves the control plane; with no
 // control plane connected there is no leaf, and the flow is relayed blind.
@@ -466,6 +464,8 @@ func (s *eventSink) hasControlPlane() bool {
 	return server != nil && server.HasControlPlane()
 }
 
+// attach makes the server the event destination and reports how many events
+// arrived before it could.
 func (s *eventSink) attach(server *control.Server) int64 {
 	s.server.Store(server)
 	return s.early.Load()
