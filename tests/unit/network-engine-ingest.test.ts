@@ -181,6 +181,20 @@ describe('daemon flows in the history', () => {
     expect(daemon.requests.filter((request) => request.method === 'flows.body')).toHaveLength(1)
   })
 
+  it('keeps a process that is known only after a short exchange finished', async () => {
+    const { service, daemon } = await harness()
+    await service.start()
+    daemon.emitEvent({ type: 'flow-started', flow: flowStart('h1-late') })
+    daemon.emitEvent({ type: 'flow-finished', flow: flowFinish('h1-late', { bodies: {} }) })
+    await eventually(() => service.listFlows({}).flows[0]?.status === 201)
+    // The daemon's attribution lands after the finish, as it does for a short
+    // exchange on a platform whose lookup is slower than the exchange.
+    daemon.emitEvent({ type: 'flow-updated', id: 'h1-late', process: { pid: 999, name: 'chrome', source: 'lsof', status: 'resolved' } })
+    const id = service.listFlows({}).flows[0]!.id
+    await eventually(() => service.detail(id).process?.pid === 999)
+    expect(service.detail(id).process).toMatchObject({ name: 'chrome', source: 'lsof', status: 'resolved' })
+  })
+
   it('records a blind relay with a listing address and passthrough inspection', async () => {
     const { service, daemon } = await harness()
     await service.start()

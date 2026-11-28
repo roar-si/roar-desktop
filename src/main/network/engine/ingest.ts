@@ -34,6 +34,13 @@ import type { ProwlLifecycle } from './lifecycle'
  */
 
 const MAX_TRACKED = 20_000
+/**
+ * How many finished flows keep their mapping for a late process update. The
+ * daemon attributes a flow beside it, never in it — a lookup bounded at 250 ms
+ * plus one retry — so a short exchange routinely finishes before its process
+ * is known, and that answer must still reach its row.
+ */
+const MAX_FINISHED = 5_000
 
 export interface DaemonIngestOptions {
   store: FlowStore
@@ -87,6 +94,8 @@ export class DaemonIngest {
   private readonly tracked = new Map<string, Tracked>()
   /** Daemon breakpoint id → the store flow it holds. */
   private readonly holds = new Map<string, string>()
+  /** Daemon id → store id of recently finished flows, for late attribution. */
+  private readonly finishedIds = new Map<string, string>()
 
   constructor(private readonly options: DaemonIngestOptions) {}
 
@@ -94,6 +103,7 @@ export class DaemonIngest {
   reset(): void {
     this.tracked.clear()
     this.holds.clear()
+    this.finishedIds.clear()
   }
 
   /** The store id of a daemon flow, when it was ingested. */
@@ -137,13 +147,15 @@ export class DaemonIngest {
 
   updated(id: string, process: ProwlFlowStart['process'], messages?: ProwlMessage[]): void {
     const tracked = this.tracked.get(id)
-    if (!tracked) return
+    // A finished flow still takes its process; its messages are final.
+    const storeId = tracked?.storeId ?? this.finishedIds.get(id)
+    if (!storeId) return
     const patch: { process?: NetworkProcessInfo | null; messages?: NetworkMessage[] } = {}
     if (process) patch.process = processOf(process)
-    if (messages) patch.messages = messagesOf(messages)
+    if (messages && tracked) patch.messages = messagesOf(messages)
     if (patch.process === undefined && patch.messages === undefined) return
     try {
-      const summary = this.options.store.updateLive(tracked.storeId, patch)
+      const summary = this.options.store.updateLive(storeId, patch)
       if (summary) this.options.emitFlow(summary)
     } catch (error) {
       this.options.log.debug('A daemon flow update could not be recorded', error)
@@ -215,6 +227,11 @@ export class DaemonIngest {
       this.options.log.error(`The daemon flow ${flow.id} could not be finished`, error)
     }
     this.tracked.delete(flow.id)
+    this.finishedIds.set(flow.id, tracked.storeId)
+    if (this.finishedIds.size > MAX_FINISHED) {
+      const oldest = this.finishedIds.keys().next().value
+      if (oldest !== undefined) this.finishedIds.delete(oldest)
+    }
   }
 
   /**
