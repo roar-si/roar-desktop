@@ -168,9 +168,15 @@ func (b *bridgeDevice) MTU() (int, error)        { return 1500, nil }
 func (b *bridgeDevice) Events() <-chan tun.Event { return b.client.Events() }
 
 func (b *bridgeDevice) Close() error {
+	// The client's device is deliberately left open. wireguard-go's
+	// netTun.Close closes its packet channel while its own TCP processors may
+	// still be sending a reset on it — an upstream race the race detector
+	// reports from whichever test tears down at the wrong moment, and a send on
+	// a closed channel that could panic. The client stack lives only as long as
+	// the test binary, and the pump keeps draining it, so nothing it writes can
+	// block; the daemon's side of the bridge is what Close ends.
 	b.closeOnce.Do(func() {
 		close(b.done)
-		b.client.Close()
 	})
 	return nil
 }

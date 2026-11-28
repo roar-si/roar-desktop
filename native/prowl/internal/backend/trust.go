@@ -81,7 +81,10 @@ func (b *Backend) trustedQUIC(ctx context.Context, client netip.AddrPort, host s
 	pid := info.PID
 	for depth := 0; depth < maxAncestry && pid > 0; depth++ {
 		for _, entry := range entries {
-			if entry.PID == pid && sameProgram(entry.Path, path) {
+			// The root's executable is read again: a launcher script (Linux's
+			// /usr/bin/google-chrome) execs the browser under the same pid, so
+			// the path the app started is not the one the process now runs.
+			if entry.PID == pid && (sameProgram(entry.Path, path) || sameProgram(procattr.PathOf(entry.PID), path)) {
 				if b.trust.wasRejected(info.PID, host) {
 					return false, info
 				}
@@ -124,7 +127,7 @@ func sameProgram(root, client string) bool {
 	if root == "" || client == "" {
 		return false
 	}
-	root, client = filepath.Clean(root), filepath.Clean(client)
+	root, client = canonical(root), canonical(client)
 	equal := func(a, b string) bool {
 		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 			return strings.EqualFold(a, b)
@@ -139,4 +142,13 @@ func sameProgram(root, client string) bool {
 		return len(client) > len(bundle) && equal(client[:len(bundle)], bundle)
 	}
 	return false
+}
+
+// canonical resolves symbolic links where it can, so a link to the browser
+// and the browser itself compare equal.
+func canonical(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(path)
 }

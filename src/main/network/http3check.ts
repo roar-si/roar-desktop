@@ -60,7 +60,11 @@ function dnsServer(): string {
 
 /** The public HTTP/3 origin the check loads; overridable for a network that cannot reach it. */
 export function http3Origin(): string {
-  return (process.env['ROAR_E2E_H3_ORIGIN'] ?? 'cloudflare-quic.com').trim()
+  // www.google.com speaks HTTP/3 and does not use Encrypted Client Hello,
+  // so a blind connection to it is named by its real server name. (An
+  // ECH origin such as cloudflare-quic.com is named by its public name,
+  // cloudflare-ech.com, which is exactly what metadata-only means.)
+  return (process.env['ROAR_E2E_H3_ORIGIN'] ?? 'www.google.com').trim()
 }
 
 function errorMessage(error: unknown): string {
@@ -293,8 +297,9 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
       await record("Roar's own browser decrypts HTTPS through the tunnel and its QUIC is relayed untouched", async () => {
         // TLS over TCP: decrypted with the session's trust of Roar's leaves.
         const before = new Set(flows().map((flow) => flow.id))
-        const tcp = await sessionFetch(embedded, 'https://example.com/?roar-embedded-tls=1')
-        if (tcp.status !== 200) throw new Error(`Roar's browser got HTTP ${tcp.status} from example.com.`)
+        // github.com does not offer HTTP/3, so this request travels over TLS.
+        const tcp = await sessionFetch(embedded, 'https://github.com/robots.txt?roar-embedded-tls=1')
+        if (tcp.status !== 200) throw new Error(`Roar's browser got HTTP ${tcp.status} from github.com.`)
         const decrypted = await eventually(
           () => flows().find((f) => !before.has(f.id) && f.url.includes('roar-embedded-tls=1') && f.inspection === 'decrypted'),
           30_000,
