@@ -458,6 +458,12 @@ export class NetworkService {
    */
   private acceptDaemonFlows = false
   private readonly ingest: DaemonIngest
+  /**
+   * The client processes whose QUIC the daemon may terminate, by source:
+   * the managed Chrome the browser manager started, and the app's own
+   * browser. Every other client's QUIC is recorded as metadata only.
+   */
+  private readonly quicTrust = new Map<string, { pid: number; path: string }>()
 
   private readonly diagnosticLog: NetworkDiagnostic[] = []
   private readonly recentDiagnostics = new Map<string, number>()
@@ -555,6 +561,27 @@ export class NetworkService {
   private activeProxyPort(): number | null {
     if (this.engineActive && this.engineProxyMode) return this.daemonProxyPort
     return this.proxy ? this.proxyPort : null
+  }
+
+  /**
+   * Names (or, with null, forgets) a client process tree that trusts Roar's
+   * leaf for QUIC. The daemon terminates QUIC only for these; the set is
+   * pushed at once while the daemon intercepts, and with every start.
+   */
+  async setQuicTrust(source: string, process: { pid: number; path: string } | null): Promise<void> {
+    if (process && process.pid > 0 && process.path) this.quicTrust.set(source, { pid: process.pid, path: process.path })
+    else this.quicTrust.delete(source)
+    const lifecycle = this.engineLifecycle
+    if (!lifecycle || !this.engineActive || this.engineProxyMode) return
+    try {
+      await lifecycle.setQuicTrust({ processes: this.quicTrustEntries() })
+    } catch (error) {
+      this.options.log.warn('The network daemon did not accept the QUIC trust list', error)
+    }
+  }
+
+  private quicTrustEntries(): Array<{ pid: number; path: string }> {
+    return [...this.quicTrust.values()]
   }
 
   /** Sends the rule snapshot to the daemon; a refusal is reported, never silent. */
@@ -683,7 +710,12 @@ export class NetworkService {
         return
       }
       case 'diagnostic':
-        this.diagnose({ kind: 'engine', severity: event.level, message: event.message })
+        this.diagnose({
+          kind: event.kind === 'capture' || event.kind === undefined ? 'engine' : event.kind,
+          severity: event.level,
+          message: event.message,
+          ...(event.host ? { host: event.host } : {})
+        })
         return
       case 'network-changed':
         this.diagnose({ kind: 'engine', severity: 'info', message: `The network changed (${event.reason}); the daemon re-checked interception.` })
@@ -708,7 +740,7 @@ export class NetworkService {
         this.ingest.started(event.flow)
         return
       case 'flow-updated':
-        this.ingest.updated(event.id, event.process, event.messages)
+        this.ingest.updated(event.id, event.process, event.messages, event.quic, event.client)
         return
       case 'flow-finished':
         void this.ingest.finished(event.flow)
@@ -783,11 +815,13 @@ export class NetworkService {
         transparent,
         capture: false,
         captureLan: false,
-        quic: false,
-        dns: false,
+        quic: transparent && settings.quicIntercept,
+        dns: transparent && settings.dnsIntercept,
         bodyLimit: settings.bodyLimit,
         decrypt: settings.captureHttps,
-        proxy: transparent ? null : { host: NETWORK_PROXY_HOST as '127.0.0.1', port: settings.port }
+        proxy: transparent ? null : { host: NETWORK_PROXY_HOST as '127.0.0.1', port: settings.port },
+        upstreamHttp3: settings.upstreamHttp3,
+        quicTrust: this.quicTrustEntries()
       })
     } catch (error) {
       if (!(error instanceof ProwlError && error.prowlCode === 'E_ALREADY_RUNNING')) {

@@ -4165,13 +4165,407 @@
       }
     },
     {
+      "name": "protocol h3 on h3",
+      "stage": "request",
+      "protocol": "http/3",
+      "rules": [
+        {
+          "id": "r_0042",
+          "name": "Rule 42",
+          "enabled": true,
+          "order": 10,
+          "stage": "request",
+          "match": {
+            "protocols": [
+              "http/3"
+            ]
+          },
+          "actions": [
+            {
+              "type": "set_header",
+              "name": "x-p",
+              "value": "3"
+            }
+          ],
+          "stop": false,
+          "createdAt": 1700000000042,
+          "updatedAt": 1700000000042
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "https://api.example.com/v1/users?id=7",
+        "headers": [
+          {
+            "name": "host",
+            "value": "api.example.com"
+          }
+        ],
+        "bodyText": null
+      },
+      "snapshot": [
+        {
+          "id": "r_0042",
+          "name": "Rule 42",
+          "order": 10,
+          "enabled": true,
+          "createdAt": 1700000000042,
+          "stage": "request",
+          "match": {
+            "methods": [],
+            "hosts": [],
+            "status": [],
+            "protocols": [
+              "http/3"
+            ]
+          },
+          "actions": [
+            {
+              "type": "set_header",
+              "name": "x-p",
+              "value": "3"
+            }
+          ],
+          "stop": false
+        }
+      ],
+      "expected": {
+        "trace": [
+          {
+            "ruleId": "r_0042",
+            "name": "Rule 42",
+            "matched": true,
+            "reasons": [
+              "Protocol http/3 is one of http/3."
+            ],
+            "actions": [
+              "Set request header x-p to 3."
+            ]
+          }
+        ],
+        "matched": [
+          "Rule 42"
+        ],
+        "changed": true,
+        "terminal": null,
+        "stopped": false,
+        "request": {
+          "method": "GET",
+          "url": "https://api.example.com/v1/users?id=7",
+          "headers": [
+            {
+              "name": "host",
+              "value": "api.example.com"
+            },
+            {
+              "name": "x-p",
+              "value": "3"
+            }
+          ],
+          "bodyText": null
+        },
+        "response": null,
+        "sleeps": [],
+        "breakpoints": []
+      }
+    },
+    {
+      "name": "no protocols match h3",
+      "stage": "request",
+      "protocol": "http/3",
+      "rules": [
+        {
+          "id": "r_0043",
+          "name": "Rule 43",
+          "enabled": true,
+          "order": 10,
+          "stage": "request",
+          "match": {},
+          "actions": [
+            {
+              "type": "set_header",
+              "name": "x-any",
+              "value": "1"
+            }
+          ],
+          "stop": false,
+          "createdAt": 1700000000043,
+          "updatedAt": 1700000000043
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "https://api.example.com/v1/users?id=7",
+        "headers": [
+          {
+            "name": "host",
+            "value": "api.example.com"
+          }
+        ],
+        "bodyText": null
+      },
+      "snapshot": [
+        {
+          "id": "r_0043",
+          "name": "Rule 43",
+          "order": 10,
+          "enabled": true,
+          "createdAt": 1700000000043,
+          "stage": "request",
+          "match": {
+            "methods": [],
+            "hosts": [],
+            "status": [],
+            "protocols": []
+          },
+          "actions": [
+            {
+              "type": "set_header",
+              "name": "x-any",
+              "value": "1"
+            }
+          ],
+          "stop": false
+        }
+      ],
+      "expected": {
+        "trace": [
+          {
+            "ruleId": "r_0043",
+            "name": "Rule 43",
+            "matched": true,
+            "reasons": [
+              "No conditions; matches every exchange."
+            ],
+            "actions": [
+              "Set request header x-any to 1."
+            ]
+          }
+        ],
+        "matched": [
+          "Rule 43"
+        ],
+        "changed": true,
+        "terminal": null,
+        "stopped": false,
+        "request": {
+          "method": "GET",
+          "url": "https://api.example.com/v1/users?id=7",
+          "headers": [
+            {
+              "name": "host",
+              "value": "api.example.com"
+            },
+            {
+              "name": "x-any",
+              "value": "1"
+            }
+          ],
+          "bodyText": null
+        },
+        "response": null,
+        "sleeps": [],
+        "breakpoints": []
+      }
+    },
+    {
+      "name": "connection rules never run on exchanges",
+      "stage": "request",
+      "protocol": "http/1.1",
+      "rules": [
+        {
+          "id": "r_0044",
+          "name": "Rule 44",
+          "enabled": true,
+          "order": 10,
+          "stage": "request",
+          "match": {
+            "protocols": [
+              "tcp",
+              "quic"
+            ],
+            "hosts": [
+              "api.*"
+            ]
+          },
+          "actions": [
+            {
+              "type": "passthrough"
+            }
+          ],
+          "stop": false,
+          "createdAt": 1700000000044,
+          "updatedAt": 1700000000044
+        },
+        {
+          "id": "r_0045",
+          "name": "Rule 45",
+          "enabled": true,
+          "order": 10,
+          "stage": "request",
+          "match": {
+            "protocols": [
+              "dns"
+            ]
+          },
+          "actions": [
+            {
+              "type": "block"
+            }
+          ],
+          "stop": false,
+          "createdAt": 1700000000045,
+          "updatedAt": 1700000000045
+        },
+        {
+          "id": "r_0046",
+          "name": "Rule 46",
+          "enabled": true,
+          "order": 10,
+          "stage": "request",
+          "match": {},
+          "actions": [
+            {
+              "type": "set_header",
+              "name": "x-after",
+              "value": "1"
+            }
+          ],
+          "stop": false,
+          "createdAt": 1700000000046,
+          "updatedAt": 1700000000046
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "https://api.example.com/v1/users?id=7",
+        "headers": [
+          {
+            "name": "host",
+            "value": "api.example.com"
+          }
+        ],
+        "bodyText": null
+      },
+      "snapshot": [
+        {
+          "id": "r_0044",
+          "name": "Rule 44",
+          "order": 10,
+          "enabled": true,
+          "createdAt": 1700000000044,
+          "stage": "request",
+          "match": {
+            "methods": [],
+            "hosts": [
+              "api.*"
+            ],
+            "status": [],
+            "protocols": [
+              "tcp",
+              "quic"
+            ]
+          },
+          "actions": [
+            {
+              "type": "passthrough"
+            }
+          ],
+          "stop": false
+        },
+        {
+          "id": "r_0045",
+          "name": "Rule 45",
+          "order": 10,
+          "enabled": true,
+          "createdAt": 1700000000045,
+          "stage": "request",
+          "match": {
+            "methods": [],
+            "hosts": [],
+            "status": [],
+            "protocols": [
+              "dns"
+            ]
+          },
+          "actions": [
+            {
+              "type": "block"
+            }
+          ],
+          "stop": false
+        },
+        {
+          "id": "r_0046",
+          "name": "Rule 46",
+          "order": 10,
+          "enabled": true,
+          "createdAt": 1700000000046,
+          "stage": "request",
+          "match": {
+            "methods": [],
+            "hosts": [],
+            "status": [],
+            "protocols": []
+          },
+          "actions": [
+            {
+              "type": "set_header",
+              "name": "x-after",
+              "value": "1"
+            }
+          ],
+          "stop": false
+        }
+      ],
+      "expected": {
+        "trace": [
+          {
+            "ruleId": "r_0046",
+            "name": "Rule 46",
+            "matched": true,
+            "reasons": [
+              "No conditions; matches every exchange."
+            ],
+            "actions": [
+              "Set request header x-after to 1."
+            ]
+          }
+        ],
+        "matched": [
+          "Rule 46"
+        ],
+        "changed": true,
+        "terminal": null,
+        "stopped": false,
+        "request": {
+          "method": "GET",
+          "url": "https://api.example.com/v1/users?id=7",
+          "headers": [
+            {
+              "name": "host",
+              "value": "api.example.com"
+            },
+            {
+              "name": "x-after",
+              "value": "1"
+            }
+          ],
+          "bodyText": null
+        },
+        "response": null,
+        "sleeps": [],
+        "breakpoints": []
+      }
+    },
+    {
       "name": "every condition, one failing",
       "stage": "request",
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0042",
-          "name": "Rule 42",
+          "id": "r_0047",
+          "name": "Rule 47",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -4198,8 +4592,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000042,
-          "updatedAt": 1700000000042
+          "createdAt": 1700000000047,
+          "updatedAt": 1700000000047
         }
       ],
       "request": {
@@ -4215,11 +4609,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0042",
-          "name": "Rule 42",
+          "id": "r_0047",
+          "name": "Rule 47",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000042,
+          "createdAt": 1700000000047,
           "stage": "request",
           "match": {
             "methods": [
@@ -4250,8 +4644,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0042",
-            "name": "Rule 42",
+            "ruleId": "r_0047",
+            "name": "Rule 47",
             "matched": false,
             "reasons": [
               "Method GET is one of GET.",
@@ -4289,8 +4683,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0043",
-          "name": "Rule 43",
+          "id": "r_0048",
+          "name": "Rule 48",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -4317,8 +4711,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000043,
-          "updatedAt": 1700000000043
+          "createdAt": 1700000000048,
+          "updatedAt": 1700000000048
         }
       ],
       "request": {
@@ -4338,11 +4732,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0043",
-          "name": "Rule 43",
+          "id": "r_0048",
+          "name": "Rule 48",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000043,
+          "createdAt": 1700000000048,
           "stage": "request",
           "match": {
             "methods": [
@@ -4373,8 +4767,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0043",
-            "name": "Rule 43",
+            "ruleId": "r_0048",
+            "name": "Rule 48",
             "matched": true,
             "reasons": [
               "Method GET is one of GET.",
@@ -4389,7 +4783,7 @@
           }
         ],
         "matched": [
-          "Rule 43"
+          "Rule 48"
         ],
         "changed": true,
         "terminal": null,
@@ -4424,8 +4818,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0044",
-          "name": "Rule 44",
+          "id": "r_0049",
+          "name": "Rule 49",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -4438,8 +4832,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000044,
-          "updatedAt": 1700000000044
+          "createdAt": 1700000000049,
+          "updatedAt": 1700000000049
         }
       ],
       "request": {
@@ -4467,11 +4861,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0044",
-          "name": "Rule 44",
+          "id": "r_0049",
+          "name": "Rule 49",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000044,
+          "createdAt": 1700000000049,
           "stage": "request",
           "match": {
             "methods": [],
@@ -4492,8 +4886,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0044",
-            "name": "Rule 44",
+            "ruleId": "r_0049",
+            "name": "Rule 49",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -4504,7 +4898,7 @@
           }
         ],
         "matched": [
-          "Rule 44"
+          "Rule 49"
         ],
         "changed": true,
         "terminal": null,
@@ -4539,8 +4933,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0045",
-          "name": "Rule 45",
+          "id": "r_0050",
+          "name": "Rule 50",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -4552,8 +4946,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000045,
-          "updatedAt": 1700000000045
+          "createdAt": 1700000000050,
+          "updatedAt": 1700000000050
         }
       ],
       "request": {
@@ -4577,11 +4971,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0045",
-          "name": "Rule 45",
+          "id": "r_0050",
+          "name": "Rule 50",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000045,
+          "createdAt": 1700000000050,
           "stage": "request",
           "match": {
             "methods": [],
@@ -4601,8 +4995,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0045",
-            "name": "Rule 45",
+            "ruleId": "r_0050",
+            "name": "Rule 50",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -4613,7 +5007,7 @@
           }
         ],
         "matched": [
-          "Rule 45"
+          "Rule 50"
         ],
         "changed": true,
         "terminal": null,
@@ -4640,8 +5034,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0046",
-          "name": "Rule 46",
+          "id": "r_0051",
+          "name": "Rule 51",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -4653,8 +5047,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000046,
-          "updatedAt": 1700000000046
+          "createdAt": 1700000000051,
+          "updatedAt": 1700000000051
         }
       ],
       "request": {
@@ -4670,11 +5064,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0046",
-          "name": "Rule 46",
+          "id": "r_0051",
+          "name": "Rule 51",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000046,
+          "createdAt": 1700000000051,
           "stage": "request",
           "match": {
             "methods": [],
@@ -4694,8 +5088,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0046",
-            "name": "Rule 46",
+            "ruleId": "r_0051",
+            "name": "Rule 51",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -4731,8 +5125,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0047",
-          "name": "Rule 47",
+          "id": "r_0052",
+          "name": "Rule 52",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -4744,8 +5138,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000047,
-          "updatedAt": 1700000000047
+          "createdAt": 1700000000052,
+          "updatedAt": 1700000000052
         }
       ],
       "request": {
@@ -4761,11 +5155,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0047",
-          "name": "Rule 47",
+          "id": "r_0052",
+          "name": "Rule 52",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000047,
+          "createdAt": 1700000000052,
           "stage": "request",
           "match": {
             "methods": [],
@@ -4785,8 +5179,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0047",
-            "name": "Rule 47",
+            "ruleId": "r_0052",
+            "name": "Rule 52",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -4797,7 +5191,7 @@
           }
         ],
         "matched": [
-          "Rule 47"
+          "Rule 52"
         ],
         "changed": true,
         "terminal": null,
@@ -4824,8 +5218,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0048",
-          "name": "Rule 48",
+          "id": "r_0053",
+          "name": "Rule 53",
           "enabled": true,
           "order": 1,
           "stage": "request",
@@ -4837,12 +5231,12 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000048,
-          "updatedAt": 1700000000048
+          "createdAt": 1700000000053,
+          "updatedAt": 1700000000053
         },
         {
-          "id": "r_0049",
-          "name": "Rule 49",
+          "id": "r_0054",
+          "name": "Rule 54",
           "enabled": true,
           "order": 2,
           "stage": "request",
@@ -4859,8 +5253,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000049,
-          "updatedAt": 1700000000049
+          "createdAt": 1700000000054,
+          "updatedAt": 1700000000054
         }
       ],
       "request": {
@@ -4876,11 +5270,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0048",
-          "name": "Rule 48",
+          "id": "r_0053",
+          "name": "Rule 53",
           "order": 1,
           "enabled": true,
-          "createdAt": 1700000000048,
+          "createdAt": 1700000000053,
           "stage": "request",
           "match": {
             "methods": [],
@@ -4897,11 +5291,11 @@
           "stop": false
         },
         {
-          "id": "r_0049",
-          "name": "Rule 49",
+          "id": "r_0054",
+          "name": "Rule 54",
           "order": 2,
           "enabled": true,
-          "createdAt": 1700000000049,
+          "createdAt": 1700000000054,
           "stage": "request",
           "match": {
             "methods": [],
@@ -4924,8 +5318,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0048",
-            "name": "Rule 48",
+            "ruleId": "r_0053",
+            "name": "Rule 53",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -4935,8 +5329,8 @@
             ]
           },
           {
-            "ruleId": "r_0049",
-            "name": "Rule 49",
+            "ruleId": "r_0054",
+            "name": "Rule 54",
             "matched": true,
             "reasons": [
               "Host mirror.example.com matches mirror.example.com."
@@ -4947,8 +5341,8 @@
           }
         ],
         "matched": [
-          "Rule 48",
-          "Rule 49"
+          "Rule 53",
+          "Rule 54"
         ],
         "changed": true,
         "terminal": null,
@@ -4979,8 +5373,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0050",
-          "name": "Rule 50",
+          "id": "r_0055",
+          "name": "Rule 55",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -4998,12 +5392,12 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000050,
-          "updatedAt": 1700000000050
+          "createdAt": 1700000000055,
+          "updatedAt": 1700000000055
         },
         {
-          "id": "r_0051",
-          "name": "Rule 51",
+          "id": "r_0056",
+          "name": "Rule 56",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -5016,8 +5410,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000051,
-          "updatedAt": 1700000000051
+          "createdAt": 1700000000056,
+          "updatedAt": 1700000000056
         }
       ],
       "request": {
@@ -5033,11 +5427,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0050",
-          "name": "Rule 50",
+          "id": "r_0055",
+          "name": "Rule 55",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000050,
+          "createdAt": 1700000000055,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5060,11 +5454,11 @@
           "stop": false
         },
         {
-          "id": "r_0051",
-          "name": "Rule 51",
+          "id": "r_0056",
+          "name": "Rule 56",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000051,
+          "createdAt": 1700000000056,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5085,8 +5479,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0050",
-            "name": "Rule 50",
+            "ruleId": "r_0055",
+            "name": "Rule 55",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -5097,7 +5491,7 @@
           }
         ],
         "matched": [
-          "Rule 50"
+          "Rule 55"
         ],
         "changed": true,
         "terminal": "redirect",
@@ -5134,8 +5528,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0052",
-          "name": "Rule 52",
+          "id": "r_0057",
+          "name": "Rule 57",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -5146,8 +5540,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000052,
-          "updatedAt": 1700000000052
+          "createdAt": 1700000000057,
+          "updatedAt": 1700000000057
         }
       ],
       "request": {
@@ -5163,11 +5557,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0052",
-          "name": "Rule 52",
+          "id": "r_0057",
+          "name": "Rule 57",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000052,
+          "createdAt": 1700000000057,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5186,8 +5580,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0052",
-            "name": "Rule 52",
+            "ruleId": "r_0057",
+            "name": "Rule 57",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -5198,7 +5592,7 @@
           }
         ],
         "matched": [
-          "Rule 52"
+          "Rule 57"
         ],
         "changed": true,
         "terminal": "block",
@@ -5235,8 +5629,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0053",
-          "name": "Rule 53",
+          "id": "r_0058",
+          "name": "Rule 58",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -5248,8 +5642,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000053,
-          "updatedAt": 1700000000053
+          "createdAt": 1700000000058,
+          "updatedAt": 1700000000058
         }
       ],
       "request": {
@@ -5265,11 +5659,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0053",
-          "name": "Rule 53",
+          "id": "r_0058",
+          "name": "Rule 58",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000053,
+          "createdAt": 1700000000058,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5289,8 +5683,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0053",
-            "name": "Rule 53",
+            "ruleId": "r_0058",
+            "name": "Rule 58",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -5301,7 +5695,7 @@
           }
         ],
         "matched": [
-          "Rule 53"
+          "Rule 58"
         ],
         "changed": true,
         "terminal": "block",
@@ -5338,8 +5732,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0054",
-          "name": "Rule 54",
+          "id": "r_0059",
+          "name": "Rule 59",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -5351,8 +5745,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000054,
-          "updatedAt": 1700000000054
+          "createdAt": 1700000000059,
+          "updatedAt": 1700000000059
         }
       ],
       "request": {
@@ -5368,11 +5762,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0054",
-          "name": "Rule 54",
+          "id": "r_0059",
+          "name": "Rule 59",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000054,
+          "createdAt": 1700000000059,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5392,8 +5786,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0054",
-            "name": "Rule 54",
+            "ruleId": "r_0059",
+            "name": "Rule 59",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -5404,7 +5798,7 @@
           }
         ],
         "matched": [
-          "Rule 54"
+          "Rule 59"
         ],
         "changed": true,
         "terminal": "block",
@@ -5441,8 +5835,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0055",
-          "name": "Rule 55",
+          "id": "r_0060",
+          "name": "Rule 60",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -5453,8 +5847,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000055,
-          "updatedAt": 1700000000055
+          "createdAt": 1700000000060,
+          "updatedAt": 1700000000060
         }
       ],
       "request": {
@@ -5470,11 +5864,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0055",
-          "name": "Rule 55",
+          "id": "r_0060",
+          "name": "Rule 60",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000055,
+          "createdAt": 1700000000060,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5493,8 +5887,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0055",
-            "name": "Rule 55",
+            "ruleId": "r_0060",
+            "name": "Rule 60",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -5505,7 +5899,7 @@
           }
         ],
         "matched": [
-          "Rule 55"
+          "Rule 60"
         ],
         "changed": true,
         "terminal": "abort",
@@ -5532,8 +5926,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0056",
-          "name": "Rule 56",
+          "id": "r_0061",
+          "name": "Rule 61",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -5551,8 +5945,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000056,
-          "updatedAt": 1700000000056
+          "createdAt": 1700000000061,
+          "updatedAt": 1700000000061
         }
       ],
       "request": {
@@ -5568,11 +5962,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0056",
-          "name": "Rule 56",
+          "id": "r_0061",
+          "name": "Rule 61",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000056,
+          "createdAt": 1700000000061,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5598,8 +5992,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0056",
-            "name": "Rule 56",
+            "ruleId": "r_0061",
+            "name": "Rule 61",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -5610,7 +6004,7 @@
           }
         ],
         "matched": [
-          "Rule 56"
+          "Rule 61"
         ],
         "changed": true,
         "terminal": "mock",
@@ -5655,8 +6049,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0057",
-          "name": "Rule 57",
+          "id": "r_0062",
+          "name": "Rule 62",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -5674,8 +6068,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000057,
-          "updatedAt": 1700000000057
+          "createdAt": 1700000000062,
+          "updatedAt": 1700000000062
         }
       ],
       "request": {
@@ -5691,11 +6085,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0057",
-          "name": "Rule 57",
+          "id": "r_0062",
+          "name": "Rule 62",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000057,
+          "createdAt": 1700000000062,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5721,8 +6115,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0057",
-            "name": "Rule 57",
+            "ruleId": "r_0062",
+            "name": "Rule 62",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -5733,7 +6127,7 @@
           }
         ],
         "matched": [
-          "Rule 57"
+          "Rule 62"
         ],
         "changed": true,
         "terminal": "mock",
@@ -5782,8 +6176,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0058",
-          "name": "Rule 58",
+          "id": "r_0063",
+          "name": "Rule 63",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -5799,8 +6193,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000058,
-          "updatedAt": 1700000000058
+          "createdAt": 1700000000063,
+          "updatedAt": 1700000000063
         }
       ],
       "request": {
@@ -5816,11 +6210,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0058",
-          "name": "Rule 58",
+          "id": "r_0063",
+          "name": "Rule 63",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000058,
+          "createdAt": 1700000000063,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5844,8 +6238,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0058",
-            "name": "Rule 58",
+            "ruleId": "r_0063",
+            "name": "Rule 63",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -5856,7 +6250,7 @@
           }
         ],
         "matched": [
-          "Rule 58"
+          "Rule 63"
         ],
         "changed": true,
         "terminal": "mock",
@@ -5893,8 +6287,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0059",
-          "name": "Rule 59",
+          "id": "r_0064",
+          "name": "Rule 64",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -5906,8 +6300,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000059,
-          "updatedAt": 1700000000059
+          "createdAt": 1700000000064,
+          "updatedAt": 1700000000064
         }
       ],
       "request": {
@@ -5923,11 +6317,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0059",
-          "name": "Rule 59",
+          "id": "r_0064",
+          "name": "Rule 64",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000059,
+          "createdAt": 1700000000064,
           "stage": "request",
           "match": {
             "methods": [],
@@ -5947,8 +6341,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0059",
-            "name": "Rule 59",
+            "ruleId": "r_0064",
+            "name": "Rule 64",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -5959,7 +6353,7 @@
           }
         ],
         "matched": [
-          "Rule 59"
+          "Rule 64"
         ],
         "changed": true,
         "terminal": "mock",
@@ -5991,8 +6385,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0060",
-          "name": "Rule 60",
+          "id": "r_0065",
+          "name": "Rule 65",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -6009,8 +6403,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000060,
-          "updatedAt": 1700000000060
+          "createdAt": 1700000000065,
+          "updatedAt": 1700000000065
         }
       ],
       "request": {
@@ -6026,11 +6420,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0060",
-          "name": "Rule 60",
+          "id": "r_0065",
+          "name": "Rule 65",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000060,
+          "createdAt": 1700000000065,
           "stage": "request",
           "match": {
             "methods": [],
@@ -6055,8 +6449,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0060",
-            "name": "Rule 60",
+            "ruleId": "r_0065",
+            "name": "Rule 65",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -6068,7 +6462,7 @@
           }
         ],
         "matched": [
-          "Rule 60"
+          "Rule 65"
         ],
         "changed": true,
         "terminal": null,
@@ -6101,8 +6495,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0061",
-          "name": "Rule 61",
+          "id": "r_0066",
+          "name": "Rule 66",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -6115,8 +6509,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000061,
-          "updatedAt": 1700000000061
+          "createdAt": 1700000000066,
+          "updatedAt": 1700000000066
         }
       ],
       "request": {
@@ -6144,11 +6538,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0061",
-          "name": "Rule 61",
+          "id": "r_0066",
+          "name": "Rule 66",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000061,
+          "createdAt": 1700000000066,
           "stage": "request",
           "match": {
             "methods": [],
@@ -6169,8 +6563,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0061",
-            "name": "Rule 61",
+            "ruleId": "r_0066",
+            "name": "Rule 66",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -6181,7 +6575,7 @@
           }
         ],
         "matched": [
-          "Rule 61"
+          "Rule 66"
         ],
         "changed": true,
         "terminal": null,
@@ -6212,8 +6606,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0062",
-          "name": "Rule 62",
+          "id": "r_0067",
+          "name": "Rule 67",
           "enabled": true,
           "order": 1,
           "stage": "request",
@@ -6225,12 +6619,12 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000062,
-          "updatedAt": 1700000000062
+          "createdAt": 1700000000067,
+          "updatedAt": 1700000000067
         },
         {
-          "id": "r_0063",
-          "name": "Rule 63",
+          "id": "r_0068",
+          "name": "Rule 68",
           "enabled": true,
           "order": 2,
           "stage": "request",
@@ -6245,8 +6639,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000063,
-          "updatedAt": 1700000000063
+          "createdAt": 1700000000068,
+          "updatedAt": 1700000000068
         }
       ],
       "request": {
@@ -6262,11 +6656,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0062",
-          "name": "Rule 62",
+          "id": "r_0067",
+          "name": "Rule 67",
           "order": 1,
           "enabled": true,
-          "createdAt": 1700000000062,
+          "createdAt": 1700000000067,
           "stage": "request",
           "match": {
             "methods": [],
@@ -6283,11 +6677,11 @@
           "stop": false
         },
         {
-          "id": "r_0063",
-          "name": "Rule 63",
+          "id": "r_0068",
+          "name": "Rule 68",
           "order": 2,
           "enabled": true,
-          "createdAt": 1700000000063,
+          "createdAt": 1700000000068,
           "stage": "request",
           "match": {
             "methods": [],
@@ -6309,8 +6703,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0062",
-            "name": "Rule 62",
+            "ruleId": "r_0067",
+            "name": "Rule 67",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -6320,8 +6714,8 @@
             ]
           },
           {
-            "ruleId": "r_0063",
-            "name": "Rule 63",
+            "ruleId": "r_0068",
+            "name": "Rule 68",
             "matched": true,
             "reasons": [
               "The request body contains the configured text."
@@ -6332,8 +6726,8 @@
           }
         ],
         "matched": [
-          "Rule 62",
-          "Rule 63"
+          "Rule 67",
+          "Rule 68"
         ],
         "changed": true,
         "terminal": null,
@@ -6364,8 +6758,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0064",
-          "name": "Rule 64",
+          "id": "r_0069",
+          "name": "Rule 69",
           "enabled": true,
           "order": 1,
           "stage": "request",
@@ -6378,12 +6772,12 @@
             }
           ],
           "stop": true,
-          "createdAt": 1700000000064,
-          "updatedAt": 1700000000064
+          "createdAt": 1700000000069,
+          "updatedAt": 1700000000069
         },
         {
-          "id": "r_0065",
-          "name": "Rule 65",
+          "id": "r_0070",
+          "name": "Rule 70",
           "enabled": true,
           "order": 2,
           "stage": "request",
@@ -6396,8 +6790,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000065,
-          "updatedAt": 1700000000065
+          "createdAt": 1700000000070,
+          "updatedAt": 1700000000070
         }
       ],
       "request": {
@@ -6413,11 +6807,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0064",
-          "name": "Rule 64",
+          "id": "r_0069",
+          "name": "Rule 69",
           "order": 1,
           "enabled": true,
-          "createdAt": 1700000000064,
+          "createdAt": 1700000000069,
           "stage": "request",
           "match": {
             "methods": [],
@@ -6435,11 +6829,11 @@
           "stop": true
         },
         {
-          "id": "r_0065",
-          "name": "Rule 65",
+          "id": "r_0070",
+          "name": "Rule 70",
           "order": 2,
           "enabled": true,
-          "createdAt": 1700000000065,
+          "createdAt": 1700000000070,
           "stage": "request",
           "match": {
             "methods": [],
@@ -6460,8 +6854,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0064",
-            "name": "Rule 64",
+            "ruleId": "r_0069",
+            "name": "Rule 69",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -6472,7 +6866,7 @@
           }
         ],
         "matched": [
-          "Rule 64"
+          "Rule 69"
         ],
         "changed": true,
         "terminal": null,
@@ -6503,8 +6897,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0066",
-          "name": "Rule 66",
+          "id": "r_0071",
+          "name": "Rule 71",
           "enabled": true,
           "order": 1,
           "stage": "request",
@@ -6521,12 +6915,12 @@
             }
           ],
           "stop": true,
-          "createdAt": 1700000000066,
-          "updatedAt": 1700000000066
+          "createdAt": 1700000000071,
+          "updatedAt": 1700000000071
         },
         {
-          "id": "r_0067",
-          "name": "Rule 67",
+          "id": "r_0072",
+          "name": "Rule 72",
           "enabled": true,
           "order": 2,
           "stage": "request",
@@ -6539,8 +6933,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000067,
-          "updatedAt": 1700000000067
+          "createdAt": 1700000000072,
+          "updatedAt": 1700000000072
         }
       ],
       "request": {
@@ -6556,11 +6950,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0066",
-          "name": "Rule 66",
+          "id": "r_0071",
+          "name": "Rule 71",
           "order": 1,
           "enabled": true,
-          "createdAt": 1700000000066,
+          "createdAt": 1700000000071,
           "stage": "request",
           "match": {
             "methods": [],
@@ -6580,11 +6974,11 @@
           "stop": true
         },
         {
-          "id": "r_0067",
-          "name": "Rule 67",
+          "id": "r_0072",
+          "name": "Rule 72",
           "order": 2,
           "enabled": true,
-          "createdAt": 1700000000067,
+          "createdAt": 1700000000072,
           "stage": "request",
           "match": {
             "methods": [],
@@ -6605,8 +6999,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0066",
-            "name": "Rule 66",
+            "ruleId": "r_0071",
+            "name": "Rule 71",
             "matched": false,
             "reasons": [
               "Host api.example.com does not match nope."
@@ -6614,8 +7008,8 @@
             "actions": []
           },
           {
-            "ruleId": "r_0067",
-            "name": "Rule 67",
+            "ruleId": "r_0072",
+            "name": "Rule 72",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -6626,7 +7020,7 @@
           }
         ],
         "matched": [
-          "Rule 67"
+          "Rule 72"
         ],
         "changed": true,
         "terminal": null,
@@ -6657,8 +7051,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0068",
-          "name": "Rule 68",
+          "id": "r_0073",
+          "name": "Rule 73",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -6670,8 +7064,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000068,
-          "updatedAt": 1700000000068
+          "createdAt": 1700000000073,
+          "updatedAt": 1700000000073
         }
       ],
       "request": {
@@ -6687,11 +7081,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0068",
-          "name": "Rule 68",
+          "id": "r_0073",
+          "name": "Rule 73",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000068,
+          "createdAt": 1700000000073,
           "stage": "request",
           "match": {
             "methods": [],
@@ -6711,8 +7105,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0068",
-            "name": "Rule 68",
+            "ruleId": "r_0073",
+            "name": "Rule 73",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -6749,7 +7143,7 @@
       "rules": [
         {
           "id": "r_b",
-          "name": "Rule 69",
+          "name": "Rule 74",
           "enabled": true,
           "order": 5,
           "stage": "request",
@@ -6763,11 +7157,11 @@
           ],
           "stop": false,
           "createdAt": 2,
-          "updatedAt": 1700000000069
+          "updatedAt": 1700000000074
         },
         {
           "id": "r_a",
-          "name": "Rule 70",
+          "name": "Rule 75",
           "enabled": true,
           "order": 5,
           "stage": "request",
@@ -6781,11 +7175,11 @@
           ],
           "stop": false,
           "createdAt": 2,
-          "updatedAt": 1700000000070
+          "updatedAt": 1700000000075
         },
         {
-          "id": "r_0071",
-          "name": "Rule 71",
+          "id": "r_0076",
+          "name": "Rule 76",
           "enabled": true,
           "order": 1,
           "stage": "request",
@@ -6799,7 +7193,7 @@
           ],
           "stop": false,
           "createdAt": 9,
-          "updatedAt": 1700000000071
+          "updatedAt": 1700000000076
         }
       ],
       "request": {
@@ -6815,8 +7209,8 @@
       },
       "snapshot": [
         {
-          "id": "r_0071",
-          "name": "Rule 71",
+          "id": "r_0076",
+          "name": "Rule 76",
           "order": 1,
           "enabled": true,
           "createdAt": 9,
@@ -6838,7 +7232,7 @@
         },
         {
           "id": "r_a",
-          "name": "Rule 70",
+          "name": "Rule 75",
           "order": 5,
           "enabled": true,
           "createdAt": 2,
@@ -6860,7 +7254,7 @@
         },
         {
           "id": "r_b",
-          "name": "Rule 69",
+          "name": "Rule 74",
           "order": 5,
           "enabled": true,
           "createdAt": 2,
@@ -6884,8 +7278,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0071",
-            "name": "Rule 71",
+            "ruleId": "r_0076",
+            "name": "Rule 76",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -6896,7 +7290,7 @@
           },
           {
             "ruleId": "r_a",
-            "name": "Rule 70",
+            "name": "Rule 75",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -6907,7 +7301,7 @@
           },
           {
             "ruleId": "r_b",
-            "name": "Rule 69",
+            "name": "Rule 74",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -6918,9 +7312,9 @@
           }
         ],
         "matched": [
-          "Rule 71",
-          "Rule 70",
-          "Rule 69"
+          "Rule 76",
+          "Rule 75",
+          "Rule 74"
         ],
         "changed": true,
         "terminal": null,
@@ -6951,8 +7345,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0072",
-          "name": "Rule 72",
+          "id": "r_0077",
+          "name": "Rule 77",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -6968,8 +7362,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000072,
-          "updatedAt": 1700000000072
+          "createdAt": 1700000000077,
+          "updatedAt": 1700000000077
         }
       ],
       "request": {
@@ -7002,11 +7396,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0072",
-          "name": "Rule 72",
+          "id": "r_0077",
+          "name": "Rule 77",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000072,
+          "createdAt": 1700000000077,
           "stage": "request",
           "match": {
             "methods": [],
@@ -7030,8 +7424,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0072",
-            "name": "Rule 72",
+            "ruleId": "r_0077",
+            "name": "Rule 77",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -7043,7 +7437,7 @@
           }
         ],
         "matched": [
-          "Rule 72"
+          "Rule 77"
         ],
         "changed": true,
         "terminal": null,
@@ -7071,7 +7465,7 @@
         "sleeps": [],
         "breakpoints": [
           {
-            "rule": "Rule 72",
+            "rule": "Rule 77",
             "stage": "request"
           }
         ]
@@ -7083,8 +7477,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0073",
-          "name": "Rule 73",
+          "id": "r_0078",
+          "name": "Rule 78",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -7100,8 +7494,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000073,
-          "updatedAt": 1700000000073
+          "createdAt": 1700000000078,
+          "updatedAt": 1700000000078
         }
       ],
       "request": {
@@ -7120,11 +7514,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0073",
-          "name": "Rule 73",
+          "id": "r_0078",
+          "name": "Rule 78",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000073,
+          "createdAt": 1700000000078,
           "stage": "request",
           "match": {
             "methods": [],
@@ -7148,8 +7542,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0073",
-            "name": "Rule 73",
+            "ruleId": "r_0078",
+            "name": "Rule 78",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -7160,7 +7554,7 @@
           }
         ],
         "matched": [
-          "Rule 73"
+          "Rule 78"
         ],
         "changed": true,
         "terminal": "abort",
@@ -7180,7 +7574,7 @@
         "sleeps": [],
         "breakpoints": [
           {
-            "rule": "Rule 73",
+            "rule": "Rule 78",
             "stage": "request"
           }
         ]
@@ -7192,8 +7586,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0074",
-          "name": "Rule 74",
+          "id": "r_0079",
+          "name": "Rule 79",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -7204,8 +7598,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000074,
-          "updatedAt": 1700000000074
+          "createdAt": 1700000000079,
+          "updatedAt": 1700000000079
         }
       ],
       "request": {
@@ -7235,11 +7629,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0074",
-          "name": "Rule 74",
+          "id": "r_0079",
+          "name": "Rule 79",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000074,
+          "createdAt": 1700000000079,
           "stage": "request",
           "match": {
             "methods": [],
@@ -7258,8 +7652,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0074",
-            "name": "Rule 74",
+            "ruleId": "r_0079",
+            "name": "Rule 79",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -7270,7 +7664,7 @@
           }
         ],
         "matched": [
-          "Rule 74"
+          "Rule 79"
         ],
         "changed": true,
         "terminal": "mock",
@@ -7300,7 +7694,7 @@
         "sleeps": [],
         "breakpoints": [
           {
-            "rule": "Rule 74",
+            "rule": "Rule 79",
             "stage": "request"
           }
         ]
@@ -7312,8 +7706,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0075",
-          "name": "Rule 75",
+          "id": "r_0080",
+          "name": "Rule 80",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -7332,8 +7726,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000075,
-          "updatedAt": 1700000000075
+          "createdAt": 1700000000080,
+          "updatedAt": 1700000000080
         }
       ],
       "request": {
@@ -7360,11 +7754,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0075",
-          "name": "Rule 75",
+          "id": "r_0080",
+          "name": "Rule 80",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000075,
+          "createdAt": 1700000000080,
           "stage": "response",
           "match": {
             "methods": [],
@@ -7389,8 +7783,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0075",
-            "name": "Rule 75",
+            "ruleId": "r_0080",
+            "name": "Rule 80",
             "matched": true,
             "reasons": [
               "Status 200 is one of 404, 200."
@@ -7401,7 +7795,7 @@
           }
         ],
         "matched": [
-          "Rule 75"
+          "Rule 80"
         ],
         "changed": true,
         "terminal": null,
@@ -7442,8 +7836,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0076",
-          "name": "Rule 76",
+          "id": "r_0081",
+          "name": "Rule 81",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -7460,8 +7854,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000076,
-          "updatedAt": 1700000000076
+          "createdAt": 1700000000081,
+          "updatedAt": 1700000000081
         }
       ],
       "request": {
@@ -7488,11 +7882,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0076",
-          "name": "Rule 76",
+          "id": "r_0081",
+          "name": "Rule 81",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000076,
+          "createdAt": 1700000000081,
           "stage": "response",
           "match": {
             "methods": [],
@@ -7515,8 +7909,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0076",
-            "name": "Rule 76",
+            "ruleId": "r_0081",
+            "name": "Rule 81",
             "matched": false,
             "reasons": [
               "Status 200 is not one of 500."
@@ -7560,8 +7954,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0077",
-          "name": "Rule 77",
+          "id": "r_0082",
+          "name": "Rule 82",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -7578,8 +7972,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000077,
-          "updatedAt": 1700000000077
+          "createdAt": 1700000000082,
+          "updatedAt": 1700000000082
         }
       ],
       "request": {
@@ -7614,11 +8008,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0077",
-          "name": "Rule 77",
+          "id": "r_0082",
+          "name": "Rule 82",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000077,
+          "createdAt": 1700000000082,
           "stage": "response",
           "match": {
             "methods": [],
@@ -7643,8 +8037,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0077",
-            "name": "Rule 77",
+            "ruleId": "r_0082",
+            "name": "Rule 82",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -7656,7 +8050,7 @@
           }
         ],
         "matched": [
-          "Rule 77"
+          "Rule 82"
         ],
         "changed": true,
         "terminal": null,
@@ -7697,8 +8091,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0078",
-          "name": "Rule 78",
+          "id": "r_0083",
+          "name": "Rule 83",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -7711,8 +8105,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000078,
-          "updatedAt": 1700000000078
+          "createdAt": 1700000000083,
+          "updatedAt": 1700000000083
         }
       ],
       "request": {
@@ -7747,11 +8141,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0078",
-          "name": "Rule 78",
+          "id": "r_0083",
+          "name": "Rule 83",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000078,
+          "createdAt": 1700000000083,
           "stage": "response",
           "match": {
             "methods": [],
@@ -7772,8 +8166,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0078",
-            "name": "Rule 78",
+            "ruleId": "r_0083",
+            "name": "Rule 83",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -7784,7 +8178,7 @@
           }
         ],
         "matched": [
-          "Rule 78"
+          "Rule 83"
         ],
         "changed": true,
         "terminal": null,
@@ -7821,8 +8215,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0079",
-          "name": "Rule 79",
+          "id": "r_0084",
+          "name": "Rule 84",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -7837,8 +8231,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000079,
-          "updatedAt": 1700000000079
+          "createdAt": 1700000000084,
+          "updatedAt": 1700000000084
         }
       ],
       "request": {
@@ -7865,11 +8259,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0079",
-          "name": "Rule 79",
+          "id": "r_0084",
+          "name": "Rule 84",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000079,
+          "createdAt": 1700000000084,
           "stage": "response",
           "match": {
             "methods": [],
@@ -7891,8 +8285,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0079",
-            "name": "Rule 79",
+            "ruleId": "r_0084",
+            "name": "Rule 84",
             "matched": true,
             "reasons": [
               "The response body contains the configured text."
@@ -7903,7 +8297,7 @@
           }
         ],
         "matched": [
-          "Rule 79"
+          "Rule 84"
         ],
         "changed": true,
         "terminal": null,
@@ -7944,8 +8338,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0080",
-          "name": "Rule 80",
+          "id": "r_0085",
+          "name": "Rule 85",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -7960,8 +8354,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000080,
-          "updatedAt": 1700000000080
+          "createdAt": 1700000000085,
+          "updatedAt": 1700000000085
         }
       ],
       "request": {
@@ -7988,11 +8382,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0080",
-          "name": "Rule 80",
+          "id": "r_0085",
+          "name": "Rule 85",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000080,
+          "createdAt": 1700000000085,
           "stage": "response",
           "match": {
             "methods": [],
@@ -8014,8 +8408,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0080",
-            "name": "Rule 80",
+            "ruleId": "r_0085",
+            "name": "Rule 85",
             "matched": false,
             "reasons": [
               "The response body is not text."
@@ -8059,8 +8453,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0081",
-          "name": "Rule 81",
+          "id": "r_0086",
+          "name": "Rule 86",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -8077,8 +8471,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000081,
-          "updatedAt": 1700000000081
+          "createdAt": 1700000000086,
+          "updatedAt": 1700000000086
         }
       ],
       "request": {
@@ -8109,11 +8503,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0081",
-          "name": "Rule 81",
+          "id": "r_0086",
+          "name": "Rule 86",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000081,
+          "createdAt": 1700000000086,
           "stage": "response",
           "match": {
             "methods": [],
@@ -8137,8 +8531,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0081",
-            "name": "Rule 81",
+            "ruleId": "r_0086",
+            "name": "Rule 86",
             "matched": true,
             "reasons": [
               "Header x-trace is present."
@@ -8149,7 +8543,7 @@
           }
         ],
         "matched": [
-          "Rule 81"
+          "Rule 86"
         ],
         "changed": true,
         "terminal": null,
@@ -8194,8 +8588,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0082",
-          "name": "Rule 82",
+          "id": "r_0087",
+          "name": "Rule 87",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -8207,8 +8601,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000082,
-          "updatedAt": 1700000000082
+          "createdAt": 1700000000087,
+          "updatedAt": 1700000000087
         }
       ],
       "request": {
@@ -8235,11 +8629,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0082",
-          "name": "Rule 82",
+          "id": "r_0087",
+          "name": "Rule 87",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000082,
+          "createdAt": 1700000000087,
           "stage": "response",
           "match": {
             "methods": [],
@@ -8259,8 +8653,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0082",
-            "name": "Rule 82",
+            "ruleId": "r_0087",
+            "name": "Rule 87",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -8271,7 +8665,7 @@
           }
         ],
         "matched": [
-          "Rule 82"
+          "Rule 87"
         ],
         "changed": true,
         "terminal": null,
@@ -8310,8 +8704,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0083",
-          "name": "Rule 83",
+          "id": "r_0088",
+          "name": "Rule 88",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -8322,8 +8716,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000083,
-          "updatedAt": 1700000000083
+          "createdAt": 1700000000088,
+          "updatedAt": 1700000000088
         }
       ],
       "request": {
@@ -8359,11 +8753,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0083",
-          "name": "Rule 83",
+          "id": "r_0088",
+          "name": "Rule 88",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000083,
+          "createdAt": 1700000000088,
           "stage": "response",
           "match": {
             "methods": [],
@@ -8382,8 +8776,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0083",
-            "name": "Rule 83",
+            "ruleId": "r_0088",
+            "name": "Rule 88",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -8394,7 +8788,7 @@
           }
         ],
         "matched": [
-          "Rule 83"
+          "Rule 88"
         ],
         "changed": true,
         "terminal": null,
@@ -8428,7 +8822,7 @@
         "sleeps": [],
         "breakpoints": [
           {
-            "rule": "Rule 83",
+            "rule": "Rule 88",
             "stage": "response"
           }
         ]
@@ -8440,8 +8834,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0084",
-          "name": "Rule 84",
+          "id": "r_0089",
+          "name": "Rule 89",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -8457,8 +8851,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000084,
-          "updatedAt": 1700000000084
+          "createdAt": 1700000000089,
+          "updatedAt": 1700000000089
         }
       ],
       "request": {
@@ -8493,11 +8887,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0084",
-          "name": "Rule 84",
+          "id": "r_0089",
+          "name": "Rule 89",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000084,
+          "createdAt": 1700000000089,
           "stage": "response",
           "match": {
             "methods": [],
@@ -8521,8 +8915,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0084",
-            "name": "Rule 84",
+            "ruleId": "r_0089",
+            "name": "Rule 89",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -8534,7 +8928,7 @@
           }
         ],
         "matched": [
-          "Rule 84"
+          "Rule 89"
         ],
         "changed": true,
         "terminal": null,
@@ -8564,7 +8958,7 @@
         "sleeps": [],
         "breakpoints": [
           {
-            "rule": "Rule 84",
+            "rule": "Rule 89",
             "stage": "response"
           }
         ]
@@ -8576,8 +8970,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0085",
-          "name": "Rule 85",
+          "id": "r_0090",
+          "name": "Rule 90",
           "enabled": true,
           "order": 10,
           "stage": "response",
@@ -8593,8 +8987,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000085,
-          "updatedAt": 1700000000085
+          "createdAt": 1700000000090,
+          "updatedAt": 1700000000090
         }
       ],
       "request": {
@@ -8624,11 +9018,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0085",
-          "name": "Rule 85",
+          "id": "r_0090",
+          "name": "Rule 90",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000085,
+          "createdAt": 1700000000090,
           "stage": "response",
           "match": {
             "methods": [],
@@ -8652,8 +9046,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0085",
-            "name": "Rule 85",
+            "ruleId": "r_0090",
+            "name": "Rule 90",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -8664,7 +9058,7 @@
           }
         ],
         "matched": [
-          "Rule 85"
+          "Rule 90"
         ],
         "changed": true,
         "terminal": "abort",
@@ -8694,7 +9088,7 @@
         "sleeps": [],
         "breakpoints": [
           {
-            "rule": "Rule 85",
+            "rule": "Rule 90",
             "stage": "response"
           }
         ]
@@ -8706,8 +9100,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0086",
-          "name": "Rule 86",
+          "id": "r_0091",
+          "name": "Rule 91",
           "enabled": true,
           "order": 1,
           "stage": "response",
@@ -8720,12 +9114,12 @@
             }
           ],
           "stop": true,
-          "createdAt": 1700000000086,
-          "updatedAt": 1700000000086
+          "createdAt": 1700000000091,
+          "updatedAt": 1700000000091
         },
         {
-          "id": "r_0087",
-          "name": "Rule 87",
+          "id": "r_0092",
+          "name": "Rule 92",
           "enabled": true,
           "order": 2,
           "stage": "response",
@@ -8738,8 +9132,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000087,
-          "updatedAt": 1700000000087
+          "createdAt": 1700000000092,
+          "updatedAt": 1700000000092
         }
       ],
       "request": {
@@ -8766,11 +9160,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0086",
-          "name": "Rule 86",
+          "id": "r_0091",
+          "name": "Rule 91",
           "order": 1,
           "enabled": true,
-          "createdAt": 1700000000086,
+          "createdAt": 1700000000091,
           "stage": "response",
           "match": {
             "methods": [],
@@ -8788,11 +9182,11 @@
           "stop": true
         },
         {
-          "id": "r_0087",
-          "name": "Rule 87",
+          "id": "r_0092",
+          "name": "Rule 92",
           "order": 2,
           "enabled": true,
-          "createdAt": 1700000000087,
+          "createdAt": 1700000000092,
           "stage": "response",
           "match": {
             "methods": [],
@@ -8813,8 +9207,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0086",
-            "name": "Rule 86",
+            "ruleId": "r_0091",
+            "name": "Rule 91",
             "matched": true,
             "reasons": [
               "No conditions; matches every exchange."
@@ -8825,7 +9219,7 @@
           }
         ],
         "matched": [
-          "Rule 86"
+          "Rule 91"
         ],
         "changed": true,
         "terminal": null,
@@ -8866,8 +9260,8 @@
       "protocol": "http/1.1",
       "rules": [
         {
-          "id": "r_0088",
-          "name": "Rule 88",
+          "id": "r_0093",
+          "name": "Rule 93",
           "enabled": true,
           "order": 10,
           "stage": "request",
@@ -8882,8 +9276,8 @@
             }
           ],
           "stop": false,
-          "createdAt": 1700000000088,
-          "updatedAt": 1700000000088
+          "createdAt": 1700000000093,
+          "updatedAt": 1700000000093
         }
       ],
       "request": {
@@ -8899,11 +9293,11 @@
       },
       "snapshot": [
         {
-          "id": "r_0088",
-          "name": "Rule 88",
+          "id": "r_0093",
+          "name": "Rule 93",
           "order": 10,
           "enabled": true,
-          "createdAt": 1700000000088,
+          "createdAt": 1700000000093,
           "stage": "request",
           "match": {
             "methods": [],
@@ -8925,8 +9319,8 @@
       "expected": {
         "trace": [
           {
-            "ruleId": "r_0088",
-            "name": "Rule 88",
+            "ruleId": "r_0093",
+            "name": "Rule 93",
             "matched": true,
             "reasons": [
               "The request body contains the configured text."
@@ -8937,7 +9331,7 @@
           }
         ],
         "matched": [
-          "Rule 88"
+          "Rule 93"
         ],
         "changed": true,
         "terminal": null,

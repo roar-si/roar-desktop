@@ -5,7 +5,8 @@ import type {
   ProwlBreakpointResumeParams,
   ProwlFlowFinish,
   ProwlFlowStart,
-  ProwlMessage
+  ProwlMessage,
+  ProwlQuicInfo
 } from '@shared/prowl'
 import type { Logger } from '../../logger'
 import { bodyFromText, prepareBody, type CapturedBody } from '../body'
@@ -134,7 +135,9 @@ export class DaemonIngest {
         transport: flow.transport,
         source: flow.source === 'device' ? 'device' : flow.source,
         inspection: flow.inspection,
-        process: processOf(flow.process)
+        process: processOf(flow.process),
+        quic: flow.quic ?? null,
+        dns: flow.dns ?? null
       })
     } catch (error) {
       this.options.log.error('A daemon flow could not be recorded', error)
@@ -145,15 +148,19 @@ export class DaemonIngest {
     this.options.emitRemoved(inserted.removed)
   }
 
-  updated(id: string, process: ProwlFlowStart['process'], messages?: ProwlMessage[]): void {
+  updated(id: string, process: ProwlFlowStart['process'], messages?: ProwlMessage[], quic?: ProwlQuicInfo, client?: { address: string; port: number }): void {
     const tracked = this.tracked.get(id)
     // A finished flow still takes its process; its messages are final.
     const storeId = tracked?.storeId ?? this.finishedIds.get(id)
     if (!storeId) return
-    const patch: { process?: NetworkProcessInfo | null; messages?: NetworkMessage[] } = {}
+    const patch: { process?: NetworkProcessInfo | null; messages?: NetworkMessage[]; quic?: ProwlQuicInfo; client?: { address: string; port: number } } = {}
     if (process) patch.process = processOf(process)
     if (messages && tracked) patch.messages = messagesOf(messages)
-    if (patch.process === undefined && patch.messages === undefined) return
+    // A QUIC client's migration updates the connection's facts and the
+    // client endpoint while the flow keeps its id.
+    if (quic && tracked) patch.quic = quic
+    if (client && tracked) patch.client = { address: client.address, port: client.port }
+    if (patch.process === undefined && patch.messages === undefined && patch.quic === undefined && patch.client === undefined) return
     try {
       const summary = this.options.store.updateLive(storeId, patch)
       if (summary) this.options.emitFlow(summary)
@@ -219,7 +226,13 @@ export class DaemonIngest {
         server,
         security,
         ...(flow.protocol ? { protocol: flow.protocol } : {}),
-        ...(flow.inspection ? { inspection: flow.inspection } : {})
+        ...(flow.inspection ? { inspection: flow.inspection } : {}),
+        // A relay has no bodies; its byte counts are what actually moved.
+        requestBytes: flow.requestBytes,
+        responseBytes: flow.responseBytes,
+        ...(flow.quic ? { quic: flow.quic } : {}),
+        ...(flow.dns ? { dns: flow.dns } : {}),
+        ...(flow.datagrams ? { datagrams: flow.datagrams } : {})
       })
       if (result.flow) this.options.emitFlow(result.flow)
       this.options.emitRemoved(result.removed)

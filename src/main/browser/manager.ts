@@ -38,6 +38,14 @@ export interface BrowserManagerOptions {
   settings: () => AppSettings
   getWindow: () => BrowserWindow | null
   emit: (event: BrowserEvent) => void
+  /**
+   * The SPKI pin every Roar leaf shares, for the Chrome Roar starts: with it
+   * Chrome accepts Roar's leaves over TLS and QUIC (HTTP/3) and nothing else.
+   * Null when the network environment has no authority yet.
+   */
+  quicPin?: () => Promise<string | null>
+  /** Told when the Chrome Roar started is running (its process) or gone (null), so its QUIC can be terminated. */
+  onManagedChrome?: (process: { pid: number; path: string } | null) => void
 }
 
 interface TabEntry {
@@ -272,11 +280,22 @@ export class BrowserManager {
     await rm(portFile, { force: true })
     // Test seam: the end-to-end tests run this Chrome headless. Never set in normal use.
     const extra = (process.env['ROAR_E2E_CHROME_ARGS'] ?? '').split(/\s+/).filter((arg) => arg.startsWith('--'))
-    const child = spawn(program, ['--remote-debugging-port=0', `--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', ...extra, 'about:blank'], { stdio: 'ignore', detached: false })
+    // Roar's leaf pin, so this Chrome — and only this one, in Roar's own
+    // profile — accepts Roar's certificates over TLS and QUIC; QUIC stays on.
+    let pin: string | null = null
+    try {
+      pin = (await this.options.quicPin?.()) ?? null
+    } catch (error) {
+      this.options.log.warn('The certificate pin for the managed Chrome is unavailable', error)
+    }
+    const trust = pin ? [`--ignore-certificate-errors-spki-list=${pin}`, '--enable-quic'] : ['--enable-quic']
+    const child = spawn(program, ['--remote-debugging-port=0', `--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', ...trust, ...extra, 'about:blank'], { stdio: 'ignore', detached: false })
     this.chrome = child
     this.chromeGeneration = this.generation
+    if (pin && child.pid) this.options.onManagedChrome?.({ pid: child.pid, path: program })
     child.once('exit', () => {
       if (this.chrome === child) this.chrome = null
+      if (pin) this.options.onManagedChrome?.(null)
     })
     const deadline = Date.now() + 20_000
     while (Date.now() < deadline) {

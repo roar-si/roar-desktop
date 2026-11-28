@@ -142,6 +142,48 @@ export type NetworkFlowSource = 'proxy' | 'transparent' | 'device'
 /** What Roar could see of a flow: everything, connection facts only, or nothing but bytes. */
 export type NetworkInspection = 'decrypted' | 'metadata-only' | 'passthrough'
 
+/** What a QUIC connection exposes: from its first packets without decryption, and its migrations. */
+export interface NetworkQuicInfo {
+  /** The QUIC version: 1, 2, or a hex value. */
+  version: string
+  /** The client's original destination and source connection IDs, hex. */
+  dcid: string
+  scid: string
+  /** The application protocol: negotiated when Roar terminated the connection, otherwise the one offered. */
+  alpn: string
+  /** The connection used 0-RTT (early data). */
+  zeroRtt: boolean
+  /** The client moved to a new address during the connection. */
+  migrated: boolean
+  migrationCount: number
+  /** Identifies the connection across its flows and migrations. */
+  connectionId: string
+}
+
+/** A DNS exchange's question and answer. */
+export interface NetworkDnsInfo {
+  qname: string
+  qtype: string
+  /** NOERROR, NXDOMAIN, SERVFAIL…; empty when there was no answer. */
+  rcode: string
+  /** One line per answer record, such as `A 192.0.2.1` or `HTTPS 1 . alpn=h3,h2 ech`. */
+  answers: string[]
+  /** The exchange was DNS over HTTPS. */
+  doh: boolean
+  /** An HTTPS record carried an Encrypted Client Hello configuration (it is never removed). */
+  echPresent: boolean
+}
+
+/** A UDP relay's datagram records. */
+export interface NetworkDatagramInfo {
+  sent: number
+  received: number
+  /** Datagrams the bounded queues dropped under load. */
+  dropped: number
+  /** The first datagram was DTLS, relayed without decryption. */
+  dtls: boolean
+}
+
 /* ───────────── Sending safely ───────────── */
 
 /**
@@ -256,6 +298,12 @@ export interface NetworkFlowSummary {
   replayOf?: string
   /** Where a sent exchange went and what it did with credentials. */
   security?: NetworkSendSecurity
+  /** QUIC connection facts, for an HTTP/3 or QUIC flow. */
+  quic?: NetworkQuicInfo
+  /** The question and answer, for a DNS flow or a DNS-over-HTTPS exchange. */
+  dns?: NetworkDnsInfo
+  /** Datagram records, for a UDP relay. */
+  datagrams?: NetworkDatagramInfo
 }
 
 export interface NetworkBodyInfo {
@@ -343,13 +391,16 @@ export type NetworkRuleAction =
   | { type: 'set_header'; name: string; value: string }
   | { type: 'remove_header'; name: string }
   | { type: 'rewrite_url'; url: string }
-  | { type: 'redirect'; to: string; status: 301 | 302 | 307 | 308 }
+  /** HTTP: `to` is an http(s) address and `status` is required. Connection rules: `to` is an IP and port (or `dns://ip` for DNS). */
+  | { type: 'redirect'; to: string; status?: 301 | 302 | 307 | 308 }
   | { type: 'block'; reason?: string }
   | { type: 'abort' }
   | { type: 'mock'; status: number; headers?: Record<string, string>; body?: string; mimeType?: string }
   | { type: 'delay'; ms: number }
   | { type: 'set_body'; body: string; mimeType?: string }
   | { type: 'breakpoint' }
+  /** Connection rules (tcp, quic): relay the connection without decryption. */
+  | { type: 'passthrough' }
 
 export type NetworkRuleStage = 'request' | 'response'
 
@@ -366,8 +417,25 @@ export interface NetworkRuleMatch {
   status?: number[]
   /** The request or response body (text) must contain this text. */
   bodyContains?: string
-  /** Which downstream protocols; empty matches both. */
-  protocols?: Array<'http/1.1' | 'http/2'>
+  /**
+   * Which protocols. HTTP protocols (empty matches all three) make an HTTP
+   * rule; connection protocols (tcp, udp, quic, dns) make a connection rule,
+   * which decides a connection or DNS query before any HTTP exists: pass it
+   * through, block or abort it, redirect it, or for DNS answer it (`mock`
+   * with the addresses in `body`). A rule names one kind, never both.
+   */
+  protocols?: NetworkRuleProtocol[]
+}
+
+/** The protocols a rule can match. */
+export type NetworkRuleProtocol = 'http/1.1' | 'http/2' | 'http/3' | 'tcp' | 'udp' | 'quic' | 'dns'
+export const NETWORK_RULE_PROTOCOLS: readonly NetworkRuleProtocol[] = ['http/1.1', 'http/2', 'http/3', 'tcp', 'udp', 'quic', 'dns']
+export const CONNECTION_RULE_PROTOCOLS: readonly NetworkRuleProtocol[] = ['tcp', 'udp', 'quic', 'dns']
+
+/** A rule that decides connections rather than HTTP exchanges. */
+export function isConnectionRule(match: Pick<NetworkRuleMatch, 'protocols'>): boolean {
+  const protocols = match.protocols ?? []
+  return protocols.length > 0 && protocols.every((protocol) => CONNECTION_RULE_PROTOCOLS.includes(protocol))
 }
 
 export interface NetworkRule {
@@ -412,7 +480,7 @@ const ruleActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('set_header'), name: z.string().trim().min(1).max(200), value: z.string().max(20_000) }),
   z.object({ type: z.literal('remove_header'), name: z.string().trim().min(1).max(200) }),
   z.object({ type: z.literal('rewrite_url'), url: z.string().trim().min(1).max(8192) }),
-  z.object({ type: z.literal('redirect'), to: z.string().trim().min(1).max(8192), status: z.union([z.literal(301), z.literal(302), z.literal(307), z.literal(308)]) }),
+  z.object({ type: z.literal('redirect'), to: z.string().trim().min(1).max(8192), status: z.union([z.literal(301), z.literal(302), z.literal(307), z.literal(308)]).optional() }),
   z.object({ type: z.literal('block'), reason: z.string().max(2000).optional() }),
   z.object({ type: z.literal('abort') }),
   z.object({
@@ -424,7 +492,8 @@ const ruleActionSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('delay'), ms: z.number().int().min(0).max(300_000) }),
   z.object({ type: z.literal('set_body'), body: z.string().max(2_000_000), mimeType: z.string().max(200).optional() }),
-  z.object({ type: z.literal('breakpoint') })
+  z.object({ type: z.literal('breakpoint') }),
+  z.object({ type: z.literal('passthrough') })
 ])
 
 const ruleMatchSchema = z.object({
@@ -434,7 +503,7 @@ const ruleMatchSchema = z.object({
   header: z.object({ name: z.string().trim().min(1).max(200), value: z.string().max(4000).optional() }).optional(),
   status: z.array(z.number().int().min(100).max(599)).max(50).optional(),
   bodyContains: z.string().max(10_000).optional(),
-  protocols: z.array(z.enum(['http/1.1', 'http/2'])).max(2).optional()
+  protocols: z.array(z.enum(['http/1.1', 'http/2', 'http/3', 'tcp', 'udp', 'quic', 'dns'])).max(7).optional()
 })
 
 /** What the UI and the agent submit to create or replace a rule. */
@@ -555,7 +624,7 @@ export interface NetworkPacketCapture {
 
 /* ───────────── Diagnostics ───────────── */
 
-export type NetworkDiagnosticKind = 'trust' | 'pinning' | 'tls-upstream' | 'proxy' | 'system-proxy' | 'capture' | 'security' | 'engine'
+export type NetworkDiagnosticKind = 'trust' | 'pinning' | 'tls-upstream' | 'mtls' | 'ech' | 'quic' | 'dns' | 'proxy' | 'system-proxy' | 'capture' | 'security' | 'engine'
 
 export interface NetworkDiagnostic {
   id: string

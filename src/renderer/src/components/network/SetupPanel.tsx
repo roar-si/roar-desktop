@@ -1,7 +1,7 @@
 import { Copy, Plus, ShieldCheck, ShieldAlert, Trash } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import type { NetworkDiagnostic } from '@shared/network'
-import { cn, formatBytes, logError, relativeTime } from '@/lib/utils'
+import { api, cn, errorMessage, formatBytes, logError, relativeTime } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useNetwork } from '@/store/network'
 import { Button, IconButton, Spinner } from '../ui'
@@ -11,11 +11,37 @@ const DIAGNOSTIC_KIND: Record<NetworkDiagnostic['kind'], string> = {
   trust: 'Trust',
   pinning: 'Pinning',
   'tls-upstream': 'Upstream TLS',
+  mtls: 'Mutual TLS',
+  ech: 'Encrypted hello',
+  quic: 'QUIC',
+  dns: 'DNS',
   proxy: 'Proxy',
   'system-proxy': 'System proxy',
   capture: 'Capture',
   security: 'Send security',
   engine: 'Engine'
+}
+
+/** Diagnostics whose fix is to stop decrypting the host: the application pins, or authenticates itself. */
+const PASSTHROUGH_KINDS = new Set<NetworkDiagnostic['kind']>(['pinning', 'mtls'])
+
+/** Creates a connection rule that relays a host without decryption, over TCP and QUIC. */
+async function passThroughHost(host: string): Promise<void> {
+  try {
+    await api.network.createRule(
+      {
+        name: `Pass through ${host}`,
+        stage: 'request',
+        match: { hosts: [host], protocols: ['tcp', 'quic'] },
+        actions: [{ type: 'passthrough' }]
+      },
+      `Pass ${host} through without decryption, from a diagnostic.`
+    )
+    useApp.getState().toast('success', `${host} is now relayed without decryption.`)
+  } catch (error) {
+    logError('network.passThroughHost', error)
+    useApp.getState().toast('error', `The passthrough rule could not be saved: ${errorMessage(error)}`)
+  }
 }
 
 function Group({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
@@ -218,6 +244,11 @@ export function SetupPanel() {
                   {entry.host ? <span className="min-w-0 truncate font-mono text-meta text-muted">{entry.host}</span> : null}
                   <span className="ml-auto shrink-0 text-meta text-subtle">{clockTime(entry.at)}</span>
                 </div>
+                {entry.host && PASSTHROUGH_KINDS.has(entry.kind) ? (
+                  <Button size="sm" variant="ghost" className="mt-0.5" onClick={() => void passThroughHost(entry.host!)}>
+                    Pass {entry.host} through
+                  </Button>
+                ) : null}
                 <p className="mt-0.5 text-meta leading-relaxed text-fg">{entry.message}</p>
                 {entry.detail ? <p className="mt-0.5 text-meta leading-relaxed text-subtle">{entry.detail}</p> : null}
               </li>
@@ -226,12 +257,24 @@ export function SetupPanel() {
         )}
       </Group>
 
-      <Group title="What Roar does not intercept">
+      <Group title="What Roar can and cannot see">
         <ul className="flex list-disc flex-col gap-1 px-6 pt-0.5 pb-2 text-meta leading-relaxed text-subtle">
-          <li>HTTP/3 over QUIC does not use the TCP proxy. Roar&rsquo;s browser negotiates HTTP/2 through the proxy, so its traffic is captured.</li>
-          <li>Transparent interception of other applications needs a kernel driver, which Roar does not install. Point an application at the proxy, or use the system proxy.</li>
-          <li>Live packet capture needs a packet driver with administrator rights. Importing pcap and pcapng files is supported instead.</li>
-          <li>An application that pins its server certificate rejects Roar&rsquo;s certificate. The failure is reported as a pinning diagnostic; it is not bypassed.</li>
+          <li>
+            With the network service installed and transparent capture on, Roar intercepts every application&rsquo;s TCP, UDP, DNS, TLS, HTTP/1.1,
+            HTTP/2, WebSocket and Server-Sent Events, whether or not the application uses a proxy. In proxy mode, only applications that use the proxy are
+            captured, and QUIC is not.
+          </li>
+          <li>
+            HTTP/3 over QUIC is decrypted for Roar&rsquo;s own browser and the Chrome that Roar starts, which trust Roar&rsquo;s certificate. Every other
+            application&rsquo;s QUIC is recorded as metadata only &mdash; version, connection IDs, server name, bytes, timing and process &mdash; and is
+            never blocked or forced to fall back.
+          </li>
+          <li>A connection that uses Encrypted Client Hello hides its real server name, so it is relayed with its metadata only.</li>
+          <li>
+            An application that pins its certificate, or a server that requires a client certificate (mutual TLS), rejects decryption. Roar reports it
+            and never bypasses it; pass the host through to let the application connect directly.
+          </li>
+          <li>Live packet capture is not available yet; importing pcap and pcapng files is supported.</li>
         </ul>
       </Group>
     </div>

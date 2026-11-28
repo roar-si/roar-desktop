@@ -25,7 +25,7 @@ function toProwlAction(action: NetworkRuleAction): ProwlRule['actions'][number] 
     case 'rewrite_url':
       return { type: action.type, url: action.url }
     case 'redirect':
-      return { type: action.type, to: action.to, status: action.status }
+      return action.status === undefined ? { type: action.type, to: action.to } : { type: action.type, to: action.to, status: action.status }
     case 'block':
       return action.reason === undefined ? { type: action.type } : { type: action.type, reason: action.reason }
     case 'abort':
@@ -42,6 +42,8 @@ function toProwlAction(action: NetworkRuleAction): ProwlRule['actions'][number] 
     case 'set_body':
       return action.mimeType === undefined ? { type: action.type, body: action.body } : { type: action.type, body: action.body, mimeType: action.mimeType }
     case 'breakpoint':
+      return { type: action.type }
+    case 'passthrough':
       return { type: action.type }
   }
 }

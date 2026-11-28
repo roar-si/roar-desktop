@@ -14,6 +14,7 @@ import { openExternalSafely, registerIpc } from './ipc'
 import { log } from './logger'
 import { runNetworkProxySelfCheck } from './network/selfcheck'
 import { NetworkService } from './network/service'
+import { leafSpkiSync, SPKI_SWITCH } from './network/quicPin'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
 import { holdQuitForCleanup } from './shutdown'
 import { SearchController, SearchService, resolveBundleRoot, searchPaths } from './search'
@@ -35,6 +36,11 @@ const NETWORK_PROXY_SELFCHECK = process.env['ROAR_NETWORK_PROXY_SELFCHECK'] === 
 // Lets the data directory be relocated (portable installs, isolated test runs).
 const customDataDir = process.env['ROAR_USER_DATA']
 if (customDataDir) app.setPath('userData', customDataDir)
+
+// Roar's own browser accepts Roar's leaves over QUIC only when they are pinned
+// on the command line, which must happen before the app is ready (quicPin.ts).
+const embeddedQuicPin = leafSpkiSync(app.getPath('userData'))
+if (embeddedQuicPin) app.commandLine.appendSwitch(SPKI_SWITCH, embeddedQuicPin)
 
 protocol.registerSchemesAsPrivileged([
   { scheme: PREVIEW_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: false } }
@@ -368,6 +374,10 @@ async function bootstrap(): Promise<void> {
     getWindow: () => mainWindow,
     emit: (event) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.browserEvent, event)
+    },
+    quicPin: async () => (network ? await network.leafSpki() : null),
+    onManagedChrome: (chrome) => {
+      void network?.setQuicTrust('managed-chrome', chrome).catch((error) => log.warn('The managed Chrome could not be trusted for QUIC', error))
     }
   })
   browser = browserManager
@@ -397,6 +407,16 @@ async function bootstrap(): Promise<void> {
     }
   })
   network = networkService
+  // The pin on this process's command line covers Roar's own browser only if
+  // it is still the current leaf key's; a replaced key leaves it stale, and
+  // the browser's QUIC is then relayed with its metadata instead.
+  void networkService
+    .leafSpki()
+    .then((current) => {
+      if (embeddedQuicPin && current === embeddedQuicPin) return networkService.setQuicTrust('roar', { pid: process.pid, path: process.execPath })
+      return undefined
+    })
+    .catch((error) => log.warn("Roar's browser could not be trusted for QUIC", error))
 
   const runtime = new AgentRuntime(
     log,

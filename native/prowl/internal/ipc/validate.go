@@ -49,6 +49,16 @@ func (p StartParams) Validate() error {
 	if !p.Transparent && p.Proxy == nil {
 		return errors.New("start needs the tunnel, the proxy listener, or both")
 	}
+	switch p.UpstreamHTTP3 {
+	case "", "auto", "always", "never":
+	default:
+		return fmt.Errorf("upstreamHttp3 %q must be auto, always or never", p.UpstreamHTTP3)
+	}
+	if len(p.QUICTrust) > 0 {
+		if err := (QUICTrustParams{Processes: p.QUICTrust}).Validate(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -447,6 +457,25 @@ func requireRunes(field, value string, min, max int) error {
 func maxRunes(field, value string, max int) error {
 	if utf8.RuneCountInString(value) > max {
 		return fmt.Errorf("%s must be at most %d characters", field, max)
+	}
+	return nil
+}
+
+// MaxQUICTrust bounds the trusted QUIC client entries.
+const MaxQUICTrust = 64
+
+// Validate checks a QUIC trust replacement.
+func (p QUICTrustParams) Validate() error {
+	if len(p.Processes) > MaxQUICTrust {
+		return fmt.Errorf("at most %d trusted processes are allowed", MaxQUICTrust)
+	}
+	for _, process := range p.Processes {
+		if process.PID <= 0 {
+			return errors.New("a trusted process needs a positive pid")
+		}
+		if err := requireRunes("path", process.Path, 1, 4096); err != nil {
+			return err
+		}
 	}
 	return nil
 }

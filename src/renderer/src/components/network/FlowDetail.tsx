@@ -1,6 +1,7 @@
 import { CirclePause, Columns2, Pencil, Play, Send, X } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import type {
+  NetworkFlowDetail,
   NetworkBodyInfo,
   NetworkBodyResult,
   NetworkCompareResult,
@@ -24,6 +25,12 @@ function Section({ title, action, children }: { title: string; action?: ReactNod
       <div className="pb-2">{children}</div>
     </section>
   )
+}
+
+const INSPECTION_LABEL: Record<NetworkFlowDetail['inspection'], string> = {
+  decrypted: 'decrypted',
+  'metadata-only': 'metadata only',
+  passthrough: 'passed through'
 }
 
 function Info({ label, children, mono }: { label: string; children: ReactNode; mono?: boolean }) {
@@ -432,7 +439,8 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
             {detail.error ? <span className="text-danger"> · {detail.error}</span> : null}
           </Info>
           <Info label="Protocol">
-            {detail.protocol} · {detail.scheme}
+            {detail.protocol}
+            {detail.scheme ? ` · ${detail.scheme}` : ''} · {detail.transport} · {INSPECTION_LABEL[detail.inspection]}
           </Info>
           <Info label="Started">
             {clockTime(detail.startedAt)} · {detail.durationMs === undefined ? 'running' : formatDuration(detail.durationMs)}
@@ -493,6 +501,67 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
                 <span className="text-danger">{detail.tls.verificationError}</span>
               </Info>
             ) : null}
+          </Section>
+        ) : null}
+
+        {detail.quic ? (
+          <Section title="QUIC">
+            <Info label="Version">{detail.quic.version}</Info>
+            <Info label="ALPN" mono>
+              {detail.quic.alpn || 'None offered'}
+            </Info>
+            <Info label="Connection" mono>
+              {detail.quic.connectionId}
+            </Info>
+            <Info label="IDs" mono>
+              dcid {detail.quic.dcid || '—'} · scid {detail.quic.scid || '—'}
+            </Info>
+            <Info label="0-RTT">{detail.quic.zeroRtt ? 'Used (early data)' : 'Not used'}</Info>
+            <Info label="Migration">
+              {detail.quic.migrated ? `The client moved ${detail.quic.migrationCount} time${detail.quic.migrationCount === 1 ? '' : 's'}` : 'None'}
+            </Info>
+            {detail.inspection === 'metadata-only' ? (
+              <Info label="Inspection">
+                Roar did not decrypt this connection; it shows what QUIC exposes without keys. The connection was relayed untouched.
+              </Info>
+            ) : null}
+          </Section>
+        ) : null}
+
+        {detail.dns ? (
+          <Section title="DNS">
+            <Info label="Question" mono>
+              {detail.dns.qname} {detail.dns.qtype}
+            </Info>
+            <Info label="Answer">{detail.dns.rcode || 'No answer'}</Info>
+            {detail.dns.answers.length > 0 ? (
+              <Info label="Records" mono>
+                {detail.dns.answers.map((answer, index) => (
+                  <span key={index} className="block">
+                    {answer}
+                  </span>
+                ))}
+              </Info>
+            ) : null}
+            {detail.dns.doh ? <Info label="Transport">DNS over HTTPS</Info> : null}
+            {detail.dns.echPresent ? <Info label="ECH">An HTTPS record carries an Encrypted Client Hello configuration (left untouched).</Info> : null}
+          </Section>
+        ) : null}
+
+        {detail.datagrams ? (
+          <Section title="Datagrams">
+            <Info label="Sent">{detail.datagrams.sent}</Info>
+            <Info label="Received">{detail.datagrams.received}</Info>
+            {detail.datagrams.dropped > 0 ? <Info label="Dropped">{detail.datagrams.dropped} under load</Info> : null}
+            {detail.datagrams.dtls ? <Info label="DTLS">The datagrams are DTLS, relayed without decryption.</Info> : null}
+          </Section>
+        ) : null}
+
+        {detail.inspection === 'passthrough' && !detail.datagrams && !detail.dns ? (
+          <Section title="Raw connection">
+            <Info label="Inspection">
+              Relayed without decryption: Roar counted its bytes and kept its timing, end and errors. Half-closes and resets passed through as they happened.
+            </Info>
           </Section>
         ) : null}
 

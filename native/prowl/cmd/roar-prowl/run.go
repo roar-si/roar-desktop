@@ -400,6 +400,7 @@ func thisBuild(sink *eventSink, journalPath string) daemonBuild {
 	return daemonBuild{
 		components: engine.Components{
 			Backend:     backendInstance,
+			QUICTrust:   backendInstance,
 			Processes:   processes,
 			Rules:       ruleEngine,
 			Breakpoints: breakpoints,
@@ -415,6 +416,8 @@ func thisBuild(sink *eventSink, journalPath string) daemonBuild {
 			ipc.CapTLS,
 			ipc.CapHTTP1,
 			ipc.CapHTTP2,
+			ipc.CapHTTP3,
+			ipc.CapDNS,
 			ipc.CapProxy,
 		},
 		backend: backendInstance,

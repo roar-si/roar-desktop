@@ -73,6 +73,12 @@ type TrustManager interface {
 }
 
 // RuleSink accepts a compiled rule snapshot.
+// QUICTruster replaces the set of clients whose QUIC the data plane may
+// terminate (managed Chrome, the app's own browser).
+type QUICTruster interface {
+	SetQUICTrust(entries []ipc.TrustedProcess) int
+}
+
 type RuleSink interface {
 	Update(ctx context.Context, params ipc.RulesUpdateParams) (ipc.RulesUpdateResult, error)
 }
@@ -120,7 +126,9 @@ type NetworkWatcher interface {
 // absent from the handshake, so the UI reports a boundary rather than a broken
 // feature.
 type Components struct {
-	Backend     Backend
+	Backend Backend
+	// QUICTrust receives the client processes whose QUIC may be terminated.
+	QUICTrust   QUICTruster
 	Trust       TrustManager
 	Rules       RuleSink
 	Breakpoints BreakpointSink

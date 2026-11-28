@@ -48,7 +48,7 @@ interface BreakpointScript {
 interface CaseInput {
   name: string
   stage: 'request' | 'response'
-  protocol: 'http/1.1' | 'http/2'
+  protocol: 'http/1.1' | 'http/2' | 'http/3'
   rules: NetworkRule[]
   request: CaseRequest
   response?: CaseResponse
@@ -149,6 +149,17 @@ function cases(): CaseInput[] {
     request('empty bodyContains fails a binary body', [rule('request', { bodyContains: '' }, [{ type: 'set_header', name: 'x-b', value: '1' }])], get(api, [], null, 'POST')),
     request('protocol h2 only', [rule('request', { protocols: ['http/2'] }, [{ type: 'set_header', name: 'x-p', value: '1' }])], get(api)),
     request('protocol h2 on h2', [rule('request', { protocols: ['http/2'] }, [{ type: 'set_header', name: 'x-p', value: '1' }])], get(api), { protocol: 'http/2' }),
+    request('protocol h3 on h3', [rule('request', { protocols: ['http/3'] }, [{ type: 'set_header', name: 'x-p', value: '3' }])], get(api), { protocol: 'http/3' }),
+    request('no protocols match h3', [rule('request', {}, [{ type: 'set_header', name: 'x-any', value: '1' }])], get(api), { protocol: 'http/3' }),
+    request(
+      'connection rules never run on exchanges',
+      [
+        rule('request', { protocols: ['tcp', 'quic'], hosts: ['api.*'] }, [{ type: 'passthrough' }]),
+        rule('request', { protocols: ['dns'] }, [{ type: 'block' }]),
+        rule('request', {}, [{ type: 'set_header', name: 'x-after', value: '1' }])
+      ],
+      get(api)
+    ),
     request('every condition, one failing', [rule('request', { methods: ['GET'], url: '*users*', hosts: ['api.*'], header: { name: 'accept' }, protocols: ['http/1.1'] }, [{ type: 'set_header', name: 'x', value: '1' }])], get(api)),
     request('every condition passing', [rule('request', { methods: ['GET'], url: '*users*', hosts: ['api.*'], header: { name: 'accept' }, protocols: ['http/1.1'] }, [{ type: 'set_header', name: 'x', value: '1' }])], get(api, [h('accept', '*/*')])),
     request('set_header replaces every value, keeps first position', [rule('request', {}, [{ type: 'set_header', name: 'X-Dup', value: 'new' }])], get(api, [h('x-dup', 'a'), h('accept', '*/*'), h('x-dup', 'b')])),

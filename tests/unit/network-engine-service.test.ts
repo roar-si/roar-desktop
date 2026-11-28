@@ -108,7 +108,7 @@ describe('transparent mode through the daemon', () => {
     expect(status.engine).toMatchObject({ connected: true, active: true, state: 'running', version: '0.1.0-test' })
     expect(status.engine?.capabilities).toContain('tun')
     expect(daemon.requests.find((request) => request.method === 'system.start')).toMatchObject({
-      params: { transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152, decrypt: true }
+      params: { transparent: true, capture: false, captureLan: false, quic: true, dns: true, bodyLimit: 2_097_152, decrypt: true, upstreamHttp3: 'auto' }
     })
     expect(daemon.requests.some((request) => request.method === 'system.heartbeat')).toBe(false)
   })

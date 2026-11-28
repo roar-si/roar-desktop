@@ -34,6 +34,9 @@ func (e *Engine) Methods(tokens *control.TokenSet) []control.Method {
 	if e.components.Rules != nil {
 		methods = append(methods, control.Method{Name: "rules.update", Handle: e.handleRules})
 	}
+	if e.components.QUICTrust != nil {
+		methods = append(methods, control.Method{Name: "quic.trust", Handle: e.handleQUICTrust})
+	}
 	if e.components.Breakpoints != nil {
 		methods = append(methods,
 			control.Method{Name: "breakpoints.resume", Handle: e.handleResumeBreakpoint},
@@ -177,6 +180,21 @@ func (e *Engine) handleTrust(ctx context.Context, params json.RawMessage) (any, 
 		return nil, wire.Errorf(wire.ErrUnavailable, "%s", err.Error())
 	}
 	return result, nil
+}
+
+// handleQUICTrust replaces the trusted QUIC clients. The entries name
+// processes the app itself started; the daemon only ever uses them to decide
+// whether terminating a client's QUIC would be accepted, never to grant
+// anything else.
+func (e *Engine) handleQUICTrust(_ context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.QUICTrustParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The QUIC trust parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return ipc.QUICTrustResult{Processes: e.components.QUICTrust.SetQUICTrust(request.Processes)}, nil
 }
 
 func (e *Engine) handleRules(ctx context.Context, params json.RawMessage) (any, *wire.Error) {

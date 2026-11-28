@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { ProwlClient } from '../../src/main/network/engine/client'
 import { ProwlLifecycle } from '../../src/main/network/engine/lifecycle'
-import { ProwlError, prowlPlatformSchema } from '../../src/shared/prowl'
+import { PROWL_PROTOCOL_VERSION, ProwlError, prowlPlatformSchema } from '../../src/shared/prowl'
 import { haveGo, startDaemon, type DaemonHandle } from './harness'
 
 /**
@@ -45,12 +45,12 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
     // The real binary's own answers, not a fake's constants. The daemon reports
     // the contract's platform name, not its GOOS: macOS is "macos", not
     // "darwin". Asserting against prowlPlatformSchema is what pins that.
-    expect(hello.protocol).toBe(2)
+    expect(hello.protocol).toBe(PROWL_PROTOCOL_VERSION)
     expect(prowlPlatformSchema.options).toContain(hello.platform)
     const expectedPlatform =
       process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform
     expect(hello.platform).toBe(expectedPlatform)
-    expect(hello.capabilities).toEqual(expect.arrayContaining(['tun', 'routes', 'netstack', 'udp']))
+    expect(hello.capabilities).toEqual(expect.arrayContaining(['tun', 'routes', 'netstack', 'udp', 'http3', 'dns']))
     expect(hello.startedAt).toBeGreaterThan(0)
 
     const status = await lifecycle.status()
@@ -117,7 +117,7 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
     const engine = new ProwlClient({ token: first.token, clientVersion: '1.0.0-test', endpoint: first.endpoint, dial: dialReal, log: silent, reconnect: true })
     const lifecycle = new ProwlLifecycle(engine)
     const hello = await lifecycle.negotiate()
-    expect(hello.protocol).toBe(2)
+    expect(hello.protocol).toBe(PROWL_PROTOCOL_VERSION)
     engine.close()
     await first.stop()
     handles.length = 0

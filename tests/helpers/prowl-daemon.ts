@@ -72,6 +72,8 @@ export class FakeProwlDaemon {
   readonly dial: (endpoint: string) => Promise<Duplex>
   /** Every request the daemon side has received, across connections, in order. */
   readonly requests: Array<{ method: string; params: any }> = []
+  /** Every QUIC trust list the client sent, in order. */
+  readonly quicTrust: Array<Array<{ pid: number; path: string }>> = []
 
   private readonly options: FakeDaemonOptions
   private readonly handlers = new Map<string, FakeHandler>()
@@ -118,6 +120,10 @@ export class FakeProwlDaemon {
       return { breakpoints: [] }
     })
     this.handlers.set('breakpoints.clear', () => ({ breakpoints: [] }))
+    this.handlers.set('quic.trust', (params) => {
+      this.quicTrust.push(params.processes)
+      return { processes: params.processes.length }
+    })
     this.handlers.set('flows.body', (params) => {
       const body = this.bodies.get(`${params.id}/${params.part}`)
       if (!body) throw new ProwlError(-32000, 'The body is no longer held.', 'E_NOT_FOUND', {})
@@ -282,7 +288,7 @@ export class FakeProwlDaemon {
       platform: this.options.platform ?? 'linux',
       arch: 'amd64',
       host: 'test-host',
-      capabilities: ['tun', 'routes', 'netstack', 'udp', 'processes', 'netmon', 'tls', 'http1', 'http2', 'proxy'],
+      capabilities: ['tun', 'routes', 'netstack', 'udp', 'processes', 'netmon', 'tls', 'http1', 'http2', 'http3', 'dns', 'proxy'],
       privilege: { elevated: true, user: 'SYSTEM' },
       executable: '/usr/lib/roar/roar-prowl',
       startedAt: this.options.startedAt ?? 1_700_000_000_000

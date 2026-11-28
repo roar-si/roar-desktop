@@ -711,3 +711,37 @@ func indexOf(haystack, needle string) int {
 	}
 	return -1
 }
+
+type fakeTruster struct{ got []ipc.TrustedProcess }
+
+func (f *fakeTruster) SetQUICTrust(entries []ipc.TrustedProcess) int {
+	f.got = entries
+	return len(entries)
+}
+
+func TestQUICTrustIsOfferedAndValidated(t *testing.T) {
+	truster := &fakeTruster{}
+	engine, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: &fakeBackend{}, QUICTrust: truster})
+	var handler control.Handler
+	for _, method := range engine.Methods(nil) {
+		if method.Name == "quic.trust" {
+			handler = method.Handle
+		}
+	}
+	if handler == nil {
+		t.Fatal("quic.trust is not offered")
+	}
+	result, werr := handler(context.Background(), json.RawMessage(`{"processes":[{"pid":4242,"path":"/opt/google/chrome/chrome"}]}`))
+	if werr != nil || result.(ipc.QUICTrustResult).Processes != 1 || truster.got[0].PID != 4242 {
+		t.Fatalf("result %+v err %v got %+v", result, werr, truster.got)
+	}
+	if _, werr := handler(context.Background(), json.RawMessage(`{"processes":[{"pid":0,"path":"x"}]}`)); werr == nil {
+		t.Fatal("a non-positive pid was accepted")
+	}
+	none, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: &fakeBackend{}})
+	for _, method := range none.Methods(nil) {
+		if method.Name == "quic.trust" {
+			t.Fatal("quic.trust offered without a data plane that uses it")
+		}
+	}
+}

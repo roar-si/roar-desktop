@@ -8,7 +8,7 @@ import {
   ProwlProtocolMismatchError,
   resolveEndpoint
 } from '../../src/main/network/engine/lifecycle'
-import { ProwlError } from '../../src/shared/prowl'
+import { PROWL_PROTOCOL_VERSION, ProwlError } from '../../src/shared/prowl'
 import { FakeProwlDaemon } from '../helpers/prowl-daemon'
 
 const silent = { debug() {}, info() {}, warn() {}, error() {} }
@@ -50,7 +50,7 @@ describe('engine lifecycle', () => {
     )
     const lifecycle = new ProwlLifecycle(client)
     const hello = await lifecycle.negotiate()
-    expect(hello.protocol).toBe(2)
+    expect(hello.protocol).toBe(PROWL_PROTOCOL_VERSION)
     expect(lifecycle.checkProtocol(hello)).toBe(hello)
 
     const started = await lifecycle.start({ transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 2_097_152 , decrypt: false})
@@ -77,7 +77,7 @@ describe('engine lifecycle', () => {
     const failure = await lifecycle.negotiate().catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(ProwlProtocolMismatchError)
     const mismatch = failure as ProwlProtocolMismatchError
-    expect(mismatch.clientProtocol).toBe(2)
+    expect(mismatch.clientProtocol).toBe(PROWL_PROTOCOL_VERSION)
     expect(mismatch.daemonProtocol).toBe(99)
     expect(mismatch.message).toMatch(/Update Roar or the Roar network service/)
   })

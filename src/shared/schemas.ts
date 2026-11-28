@@ -676,6 +676,20 @@ export const networkSettingsSchema = z.object({
   port: z.number().int().min(1024).max(65535).catch(8899),
   /** Decrypt HTTPS. With this off, CONNECT tunnels are forwarded without inspection. */
   captureHttps: z.boolean().catch(true),
+  /**
+   * Terminate QUIC (HTTP/3) for the browsers that trust Roar's certificate —
+   * Roar's managed Chrome and its own browser. Every other application's QUIC
+   * is recorded as metadata only; it is never blocked or forced to fall back.
+   */
+  quicIntercept: z.boolean().catch(true),
+  /** Intercept DNS on port 53: record every query and apply DNS rules. */
+  dnsIntercept: z.boolean().catch(true),
+  /**
+   * HTTP/3 to servers: `auto` uses it for requests that arrived over HTTP/3,
+   * `always` also for HTTP/1.1 and HTTP/2 requests to servers that advertise
+   * it, `never` uses HTTP/2 or HTTP/1.1 upstream.
+   */
+  upstreamHttp3: z.enum(['auto', 'always', 'never']).catch('auto'),
   /** Roar's own browser profile sends its traffic through the proxy. */
   browserProxy: z.boolean().catch(true),
   /** Set the operating system's proxy while the proxy runs, and restore it when it stops. */

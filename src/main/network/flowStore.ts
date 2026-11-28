@@ -1,7 +1,7 @@
 import { readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
-import type { NetworkBodyInfo, NetworkBodyRequest, NetworkBodyResult, NetworkFlowDetail, NetworkFlowPage, NetworkFlowQuery, NetworkFlowSummary, NetworkHeader, NetworkMessage, NetworkProcessInfo, NetworkRuleTrace, NetworkSendSecurity, NetworkServerInfo, NetworkSession, NetworkTlsInfo, NetworkProtocol, NetworkTransport, NetworkFlowSource, NetworkInspection } from '@shared/network'
+import type { NetworkBodyInfo, NetworkBodyRequest, NetworkBodyResult, NetworkFlowDetail, NetworkFlowPage, NetworkFlowQuery, NetworkFlowSummary, NetworkHeader, NetworkMessage, NetworkProcessInfo, NetworkRuleTrace, NetworkSendSecurity, NetworkServerInfo, NetworkSession, NetworkTlsInfo, NetworkProtocol, NetworkTransport, NetworkFlowSource, NetworkInspection, NetworkQuicInfo, NetworkDnsInfo, NetworkDatagramInfo } from '@shared/network'
 import { NETWORK_PROTOCOLS } from '@shared/network'
 import { privateDir } from '../agent/output'
 import type { Logger } from '../logger'
@@ -20,7 +20,7 @@ import { textOf, type CapturedBody } from './body'
  * agent, and uses the raw request for replay.
  */
 
-const SCHEMA_VERSION = '3'
+const SCHEMA_VERSION = '4'
 const DEFAULT_BODY_CHUNK = 64_000
 const MAX_BODY_CHUNK = 1_000_000
 const MAX_MESSAGES = 5000
@@ -63,6 +63,10 @@ export interface FlowStart {
   inspection?: NetworkInspection
   /** The process, when it was known at the start. */
   process?: NetworkProcessInfo | null
+  /** QUIC facts, for an HTTP/3 or QUIC flow. */
+  quic?: NetworkQuicInfo | null
+  /** DNS facts, for a DNS flow. */
+  dns?: NetworkDnsInfo | null
   method: string
   /** The raw address; callers mask it before showing it. */
   url: string
@@ -106,6 +110,12 @@ export interface FlowFinish {
   protocol?: NetworkProtocol
   /** What Roar ended up able to see, when it changed. */
   inspection?: NetworkInspection
+  /** Byte counts for a flow without captured bodies (a relay): what actually moved. */
+  requestBytes?: number
+  responseBytes?: number
+  quic?: NetworkQuicInfo | null
+  dns?: NetworkDnsInfo | null
+  datagrams?: NetworkDatagramInfo | null
 }
 
 export interface FlowInsertResult {
@@ -219,7 +229,10 @@ CREATE TABLE IF NOT EXISTS flows (
   process_path TEXT,
   process_user TEXT,
   process_source TEXT,
-  process_status TEXT
+  process_status TEXT,
+  quic TEXT,
+  dns TEXT,
+  datagrams TEXT
 );
 CREATE INDEX IF NOT EXISTS flows_seq ON flows(seq);
 CREATE INDEX IF NOT EXISTS flows_session ON flows(session_id, seq);
@@ -239,7 +252,7 @@ CREATE INDEX IF NOT EXISTS flows_protocol ON flows(protocol);
 const SUMMARY_COLUMNS = `id, seq, session_id, started_at, ended_at, duration_ms, protocol, scheme, method, url, host, port,
   status, status_text, request_bytes, response_bytes, mime_type, tab_id, pid, process_name, rules, error,
   mocked, websocket, sse, replay_of, security, transport, source, inspection, process_path, process_user,
-  process_source, process_status`
+  process_source, process_status, quic, dns, datagrams`
 
 const PROTOCOLS = new Set<string>(NETWORK_PROTOCOLS)
 const TRANSPORTS = new Set<string>(['tcp', 'udp', 'quic', 'icmp'])
@@ -423,7 +436,10 @@ export class FlowStore {
       ['process_path', 'TEXT'],
       ['process_user', 'TEXT'],
       ['process_source', 'TEXT'],
-      ['process_status', 'TEXT']
+      ['process_status', 'TEXT'],
+      ['quic', 'TEXT'],
+      ['dns', 'TEXT'],
+      ['datagrams', 'TEXT']
     ]
     for (const [name, type] of expected) {
       if (existing.has(name)) continue
@@ -570,8 +586,8 @@ export class FlowStore {
       this.statement(
         `INSERT INTO flows (id, seq, session_id, started_at, protocol, scheme, method, url, host, port,
           request_headers, client_address, client_port, server_address, server_port, tab_id, replay_of,
-          transport, source, inspection, pid, process_name, process_path, process_user, process_source, process_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          transport, source, inspection, pid, process_name, process_path, process_user, process_source, process_status, quic, dns)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         id,
         seq,
@@ -598,7 +614,9 @@ export class FlowStore {
         start.process?.path ?? null,
         start.process?.user ?? null,
         start.process?.source ?? null,
-        start.process?.status ?? null
+        start.process?.status ?? null,
+        start.quic ? JSON.stringify(start.quic) : null,
+        start.dns ? JSON.stringify(start.dns) : null
       )
     })
     return { flow: this.summary(id)!, removed }
@@ -625,7 +643,8 @@ export class FlowStore {
         error = ?, mocked = ?, websocket = ?, sse = ?, rewritten = ?, paused_at = ?, upstream_local_port = ?,
         server_address = COALESCE(?, server_address), server_port = COALESCE(?, server_port),
         tls = ?, bodies = ?, messages = ?, pid = COALESCE(?, pid), process_name = COALESCE(?, process_name),
-        security = COALESCE(?, security), changed = ?, protocol = COALESCE(?, protocol), inspection = COALESCE(?, inspection)
+        security = COALESCE(?, security), changed = ?, protocol = COALESCE(?, protocol), inspection = COALESCE(?, inspection),
+        quic = COALESCE(?, quic), dns = COALESCE(?, dns), datagrams = COALESCE(?, datagrams)
        WHERE id = ?`
     ).run(
       endedAt,
@@ -634,8 +653,8 @@ export class FlowStore {
       finish.statusText ?? null,
       JSON.stringify(responseHeaders),
       finish.requestHeaders ? JSON.stringify(finish.requestHeaders) : null,
-      finish.requestBody?.size ?? 0,
-      finish.responseBody?.size ?? 0,
+      finish.requestBody?.size ?? finish.requestBytes ?? 0,
+      finish.responseBody?.size ?? finish.responseBytes ?? 0,
       bodyBytes,
       contentType,
       JSON.stringify(rules),
@@ -658,6 +677,9 @@ export class FlowStore {
       rules.length > 0 || finish.mocked || finish.rewritten ? 1 : 0,
       finish.protocol ?? null,
       finish.inspection ?? null,
+      finish.quic ? JSON.stringify(finish.quic) : null,
+      finish.dns ? JSON.stringify(finish.dns) : null,
+      finish.datagrams ? JSON.stringify(finish.datagrams) : null,
       id
     )
     const removed = this.pruneBytes()
@@ -720,6 +742,9 @@ export class FlowStore {
             ...(text(row['process_status']) === 'resolved' || text(row['process_status']) === 'unresolved' ? { status: text(row['process_status']) as 'resolved' | 'unresolved' } : {})
           }
     const security = this.parse<NetworkSendSecurity | null>(row['security'], null, 'send security')
+    const quic = this.parse<NetworkQuicInfo | null>(row['quic'], null, 'QUIC facts')
+    const dns = this.parse<NetworkDnsInfo | null>(row['dns'], null, 'DNS facts')
+    const datagrams = this.parse<NetworkDatagramInfo | null>(row['datagrams'], null, 'datagram records')
     return {
       id: text(row['id']) ?? '',
       seq: num(row['seq']),
@@ -748,7 +773,10 @@ export class FlowStore {
       ...(num(row['websocket']) ? { websocket: true } : {}),
       ...(num(row['sse']) ? { sse: true } : {}),
       ...(text(row['replay_of']) ? { replayOf: text(row['replay_of'])! } : {}),
-      ...(security ? { security } : {})
+      ...(security ? { security } : {}),
+      ...(quic ? { quic } : {}),
+      ...(dns ? { dns } : {}),
+      ...(datagrams ? { datagrams } : {})
     }
   }
 
@@ -910,7 +938,23 @@ export class FlowStore {
   }
 
   /** Updates live fields of a flow without ending it, such as a resolved process or a breakpoint hold. */
-  updateLive(id: string, patch: { process?: NetworkProcessInfo | null; pausedAt?: 'request' | 'response' | null; messages?: NetworkMessage[] }): NetworkFlowSummary | null {
+  updateLive(
+    id: string,
+    patch: {
+      process?: NetworkProcessInfo | null
+      pausedAt?: 'request' | 'response' | null
+      messages?: NetworkMessage[]
+      /** A QUIC flow's facts after its client migrated, with the new client endpoint. */
+      quic?: NetworkQuicInfo
+      client?: { address: string; port: number }
+    }
+  ): NetworkFlowSummary | null {
+    if (patch.quic !== undefined) {
+      this.statement('UPDATE flows SET quic = ? WHERE id = ?').run(JSON.stringify(patch.quic), id)
+    }
+    if (patch.client !== undefined) {
+      this.statement('UPDATE flows SET client_address = ?, client_port = ? WHERE id = ?').run(patch.client.address, patch.client.port, id)
+    }
     if (patch.process !== undefined) {
       this.statement('UPDATE flows SET pid = ?, process_name = ?, process_path = ?, process_user = ?, process_source = ?, process_status = ? WHERE id = ?').run(
         patch.process?.pid ?? null,

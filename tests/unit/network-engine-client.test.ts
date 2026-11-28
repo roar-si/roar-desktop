@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { ProwlClient } from '../../src/main/network/engine/client'
-import { ProwlError, prowlStatusResultSchema } from '../../src/shared/prowl'
+import { PROWL_PROTOCOL_VERSION, ProwlError, prowlStatusResultSchema } from '../../src/shared/prowl'
 import { FakeProwlDaemon, type FakeDaemonOptions } from '../helpers/prowl-daemon'
 
 const silent = { debug() {}, info() {}, warn() {}, error() {} }
@@ -51,13 +51,13 @@ describe('engine client', () => {
     const { daemon, client } = harness()
     await eventually(() => client.connected)
     expect(client.handshake).toMatchObject({
-      protocol: 2,
+      protocol: PROWL_PROTOCOL_VERSION,
       version: '0.1.0-test',
       capabilities: expect.arrayContaining(['tun', 'netstack', 'processes'])
     })
     expect(daemon.requests[0]).toMatchObject({
       method: 'system.hello',
-      params: { protocol: 2, clientVersion: '1.0.0-test', token: 'test-token' }
+      params: { protocol: PROWL_PROTOCOL_VERSION, clientVersion: '1.0.0-test', token: 'test-token' }
     })
     client.close()
   })
@@ -78,13 +78,13 @@ describe('engine client', () => {
   })
 
   it('surfaces a protocol mismatch as E_PROTOCOL with both versions', async () => {
-    const daemon = new FakeProwlDaemon({ protocol: 3 })
+    const daemon = new FakeProwlDaemon({ protocol: PROWL_PROTOCOL_VERSION + 1 })
     const client = new ProwlClient({ ...CLIENT, dial: daemon.dial, reconnect: false }, {})
     const failure = await client.connect().catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(ProwlError)
     const prowl = failure as ProwlError
     expect(prowl.type).toBe('E_PROTOCOL')
-    expect(prowl.detail).toEqual({ client: 2, daemon: 3 })
+    expect(prowl.detail).toEqual({ client: PROWL_PROTOCOL_VERSION, daemon: PROWL_PROTOCOL_VERSION + 1 })
   })
 
   it('keeps the heartbeat cadence once connected', async () => {

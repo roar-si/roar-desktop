@@ -600,7 +600,7 @@ describe('schema history', () => {
     // And the file now says it is current, so the migration does not run again.
     const db = new DatabaseSync(join(dir, 'flows.db'))
     try {
-      expect((db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string }).value).toBe('3')
+      expect((db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string }).value).toBe('4')
       const indexes = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'flows'").all() as Array<{ name: string }>).map((row) => row.name)
       expect(indexes).toEqual(expect.arrayContaining(['flows_pid', 'flows_protocol']))
     } finally {
@@ -683,12 +683,12 @@ describe('schema history', () => {
   })
 
   it('keeps a history from a newer version aside, never reads or deletes it, and starts fresh', async () => {
-    writeHistory('4')
+    writeHistory('5')
     const store = await flowStore()
     expect(store.stats().flows).toBe(0)
     const names = await readdir(dir)
     // Not mistaken for corruption: the file is kept intact under its schema.
-    expect(names.some((name) => name.startsWith('flows.db.schema-4-'))).toBe(true)
+    expect(names.some((name) => name.startsWith('flows.db.schema-5-'))).toBe(true)
     expect(names.some((name) => name.includes('.corrupt-'))).toBe(false)
   })
 

@@ -3,7 +3,7 @@ import type { NetworkSettings } from '@shared/schemas'
 import { api, errorMessage } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useNetwork } from '@/store/network'
-import { Button, TextInput, Toggle } from '../ui'
+import { Button, Select, TextInput, Toggle } from '../ui'
 import { SettingsBanner, SettingsField, SettingsGroup, SettingsNote, SettingsPage, SettingsRow } from './layout'
 
 const MIB = 1024 * 1024
@@ -181,6 +181,30 @@ export function NetworkTab() {
           description="Inspect TLS by issuing certificates from Roar's local authority. Without it, HTTPS connections are forwarded as opaque tunnels."
         >
           <Toggle checked={net.captureHttps} onChange={(next) => void save({ captureHttps: next })} label="Decrypt HTTPS" />
+        </SettingsRow>
+        <SettingsRow
+          title="Decrypt HTTP/3"
+          description="With transparent capture, decrypt QUIC for Roar's browser and the Chrome Roar starts, which trust Roar's certificate. Other applications' QUIC is recorded as metadata only and is never blocked."
+        >
+          <Toggle checked={net.quicIntercept} onChange={(next) => void save({ quicIntercept: next })} label="Decrypt HTTP/3" />
+        </SettingsRow>
+        <SettingsRow title="Capture DNS" description="With transparent capture, record every DNS query and its answer, and apply DNS rules (block, answer, redirect).">
+          <Toggle checked={net.dnsIntercept} onChange={(next) => void save({ dnsIntercept: next })} label="Capture DNS" />
+        </SettingsRow>
+        <SettingsRow
+          title="HTTP/3 to servers"
+          description="Automatic uses HTTP/3 upstream for requests that arrived over HTTP/3. Always also uses it for HTTP/1.1 and HTTP/2 requests to servers that advertise it. Never uses HTTP/2 or HTTP/1.1."
+        >
+          <Select
+            aria-label="HTTP/3 to servers"
+            value={net.upstreamHttp3}
+            onChange={(event) => void save({ upstreamHttp3: event.target.value as NetworkSettings['upstreamHttp3'] })}
+            className="h-8"
+          >
+            <option value="auto">Automatic</option>
+            <option value="always">Always when advertised</option>
+            <option value="never">Never</option>
+          </Select>
         </SettingsRow>
         <SettingsRow title="Proxy Roar's browser" description="Send the embedded browser's traffic through the proxy, so its requests are captured and can be replayed.">
           <Toggle checked={net.browserProxy} onChange={(next) => void save({ browserProxy: next })} label="Proxy Roar's browser" />

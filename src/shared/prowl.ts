@@ -24,8 +24,11 @@ import { z } from 'zod'
  * Version 2 is the protocol stack: the daemon terminates TLS with leaves it asks
  * the control plane for (`ca.leaf`, a request the daemon sends), runs rules and
  * breakpoints, serves the explicit proxy listener, and reports full HTTP flows.
+ * Version 3 is QUIC, HTTP/3, DNS and UDP: `quic.trust`, connection rules,
+ * QUIC/DNS/datagram facts on flows, migration updates, and diagnostics that
+ * name their kind and host.
  */
-export const PROWL_PROTOCOL_VERSION = 2
+export const PROWL_PROTOCOL_VERSION = 3
 
 /** One message's maximum size, matching the daemon's frame limit. */
 export const PROWL_MAX_FRAME = 8 * 1024 * 1024
@@ -281,6 +284,41 @@ export type ProwlRulesUpdateParams = z.infer<typeof prowlRulesUpdateParamsSchema
 
 const flowId = z.string().min(1).max(64)
 
+/** What a QUIC connection exposes: from its Initial without decryption, and its migrations. */
+export const prowlQuicInfoSchema = z.object({
+  version: z.string().max(16),
+  dcid: z.string().max(64),
+  scid: z.string().max(64),
+  alpn: z.string().max(32),
+  zeroRtt: z.boolean(),
+  migrated: z.boolean(),
+  migrationCount: z.number().int().min(0),
+  connectionId: z.string().max(64)
+})
+export type ProwlQuicInfo = z.infer<typeof prowlQuicInfoSchema>
+
+/** A DNS exchange's question and answer (or a DNS-over-HTTPS exchange's). */
+export const prowlDnsInfoSchema = z.object({
+  qname: z.string().max(255),
+  qtype: z.string().max(16),
+  rcode: z.string().max(32),
+  answers: z.array(z.string().max(300)).max(64),
+  doh: z.boolean(),
+  echPresent: z.boolean()
+})
+export type ProwlDnsInfo = z.infer<typeof prowlDnsInfoSchema>
+
+/** A UDP relay's datagram records. */
+export const prowlDatagramsSchema = z.object({
+  sent: z.number().int().min(0),
+  received: z.number().int().min(0),
+  dropped: z.number().int().min(0),
+  dtls: z.boolean()
+})
+export type ProwlDatagrams = z.infer<typeof prowlDatagramsSchema>
+
+const prowlEndpointSchema = z.object({ address: z.string().max(64), port: z.number().int().min(0).max(65_535) })
+
 /**
  * A flow as the daemon first reports it. The control plane assigns the final
  * id, keeps the history and masks values; the daemon names the flow so later
@@ -317,29 +355,9 @@ export const prowlFlowStartSchema = z.object({
     })
     .optional(),
   /** QUIC connection facts, for an h3 or QUIC flow. */
-  quic: z
-    .object({
-      version: z.string().max(16),
-      dcid: z.string().max(64),
-      scid: z.string().max(64),
-      alpn: z.string().max(32),
-      zeroRtt: z.boolean(),
-      migrated: z.boolean(),
-      migrationCount: z.number().int().min(0),
-      connectionId: z.string().max(64)
-    })
-    .optional(),
+  quic: prowlQuicInfoSchema.optional(),
   /** DNS facts, for a DNS flow. */
-  dns: z
-    .object({
-      qname: z.string().max(255),
-      qtype: z.string().max(16),
-      rcode: z.string().max(32),
-      answers: z.array(z.string().max(300)).max(64),
-      doh: z.boolean(),
-      echPresent: z.boolean()
-    })
-    .optional(),
+  dns: prowlDnsInfoSchema.optional(),
   /** The request headers as the client sent them, with Roar's own tab and flow headers removed. */
   requestHeaders: z.array(z.object({ name: z.string().max(200), value: z.string().max(20_000) })).max(500).default([]),
   /** The Roar browser tab that sent the request, read from the tab header the daemon strips. */
@@ -455,7 +473,13 @@ export const prowlFlowFinishSchema = z.object({
   /** What the daemon ended up able to see, when it differs from the start. */
   inspection: z.enum(['decrypted', 'metadata-only', 'passthrough']).nullish(),
   /** The application protocol the exchange ended up speaking, when it differs from the start. */
-  protocol: z.enum(['http/1.1', 'http/2', 'http/3', 'websocket', 'sse', 'tcp', 'udp', 'dns', 'icmp']).nullish()
+  protocol: z.enum(['http/1.1', 'http/2', 'http/3', 'websocket', 'sse', 'tcp', 'udp', 'dns', 'icmp']).nullish(),
+  /** A QUIC flow's facts at its end: migration is only final then. */
+  quic: prowlQuicInfoSchema.nullish(),
+  /** A DNS exchange's answer, or a DNS-over-HTTPS exchange's. */
+  dns: prowlDnsInfoSchema.nullish(),
+  /** A UDP relay's datagram records. */
+  datagrams: prowlDatagramsSchema.nullish()
 })
 export type ProwlFlowFinish = z.infer<typeof prowlFlowFinishSchema>
 
@@ -475,10 +499,22 @@ export const prowlEventSchema = z.discriminatedUnion('type', [
     id: flowId,
     process: prowlFlowStartSchema.shape.process,
     /** A WebSocket's messages so far, while the socket is open. */
-    messages: z.array(prowlMessageSchema).max(5_000).optional()
+    messages: z.array(prowlMessageSchema).max(5_000).optional(),
+    /** A QUIC flow's facts after its client migrated, and the client's new endpoint. */
+    quic: prowlQuicInfoSchema.optional(),
+    client: prowlEndpointSchema.optional()
   }),
   z.object({ type: z.literal('state'), seq: z.number().int(), status: prowlStatusResultSchema }),
-  z.object({ type: z.literal('diagnostic'), seq: z.number().int(), level: z.enum(['info', 'warning', 'error']), message: z.string().max(4_000) }),
+  z.object({
+    type: z.literal('diagnostic'),
+    seq: z.number().int(),
+    level: z.enum(['info', 'warning', 'error']),
+    message: z.string().max(4_000),
+    /** What kind of condition this is, so the control plane can offer its fix. */
+    kind: z.enum(['pinning', 'tls-upstream', 'mtls', 'ech', 'quic', 'dns', 'trust', 'security', 'capture']).optional(),
+    /** The host it concerns. */
+    host: z.string().max(300).optional()
+  }),
   z.object({ type: z.literal('routes-changed'), seq: z.number().int(), status: prowlStatusResultSchema }),
   z.object({ type: z.literal('network-changed'), seq: z.number().int(), reason: z.string().max(200) }),
   z.object({ type: z.literal('breakpoint'), seq: z.number().int(), id: flowId, stage: z.enum(['request', 'response']), breakpoint: prowlBreakpointDetailSchema }),
@@ -518,7 +554,11 @@ export const prowlStartParamsSchema = z.object({
   /** Terminate TLS with leaves from the control plane's authority; off relays every TLS connection blind. */
   decrypt: z.boolean(),
   /** Run the explicit HTTP proxy listener, on loopback only. Null runs none. */
-  proxy: z.object({ host: z.enum(['127.0.0.1', '::1']), port: z.number().int().min(0).max(65_535) }).nullish()
+  proxy: z.object({ host: z.enum(['127.0.0.1', '::1']), port: z.number().int().min(0).max(65_535) }).nullish(),
+  /** Whether a request may use HTTP/3 upstream: `auto` only for an HTTP/3 client, `always` also for one whose origin advertised h3. */
+  upstreamHttp3: z.enum(['auto', 'always', 'never']).optional(),
+  /** The client processes whose QUIC may be terminated; every other client's QUIC is relayed with its metadata. */
+  quicTrust: z.array(z.object({ pid: z.number().int().min(1), path: z.string().min(1).max(4_096) })).max(64).optional()
 })
 export type ProwlStartParams = z.infer<typeof prowlStartParamsSchema>
 
@@ -547,6 +587,19 @@ export const prowlTrustParamsSchema = z.object({
   remove: z.boolean().default(false)
 })
 export type ProwlTrustParams = z.infer<typeof prowlTrustParamsSchema>
+
+/**
+ * Replaces the client processes whose QUIC the daemon may terminate: managed
+ * Chrome (started with Roar's SPKI pin) and the app's own browser. Every other
+ * client's QUIC is relayed blind with its metadata.
+ */
+export const prowlQuicTrustParamsSchema = z.object({
+  processes: z.array(z.object({ pid: z.number().int().min(1), path: z.string().min(1).max(4_096) })).max(64)
+})
+export type ProwlQuicTrustParams = z.infer<typeof prowlQuicTrustParamsSchema>
+
+export const prowlQuicTrustResultSchema = z.object({ processes: z.number().int().min(0) })
+export type ProwlQuicTrustResult = z.infer<typeof prowlQuicTrustResultSchema>
 
 export const prowlEventsSinceParamsSchema = z.object({
   /** The last sequence number the control plane saw; 0 means everything buffered. */
@@ -719,6 +772,7 @@ export const PROWL_METHODS = [
   'ca.installTrust',
   'ca.uninstallTrust',
   'rules.update',
+  'quic.trust',
   'breakpoints.resume',
   'breakpoints.clear',
   'capture.start',

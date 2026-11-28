@@ -81,7 +81,7 @@ const ruleMatchInput = z.object({
   header: z.object({ name: z.string().trim().min(1).max(200), value: z.string().max(4000).optional() }).optional(),
   status: z.array(z.number().int().min(100).max(599)).max(50).optional(),
   body_contains: z.string().max(10_000).optional(),
-  protocols: z.array(z.enum(['http/1.1', 'http/2'])).max(2).optional()
+  protocols: z.array(z.enum(['http/1.1', 'http/2', 'http/3', 'tcp', 'udp', 'quic', 'dns'])).max(7).optional()
 })
 
 const ruleActionInput = z.discriminatedUnion('type', [
@@ -91,7 +91,7 @@ const ruleActionInput = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('redirect'),
     to: z.string().trim().min(1).max(8192),
-    status: z.union([z.literal(301), z.literal(302), z.literal(307), z.literal(308)])
+    status: z.union([z.literal(301), z.literal(302), z.literal(307), z.literal(308)]).optional()
   }),
   z.object({ type: z.literal('block'), reason: z.string().max(2000).optional() }),
   z.object({ type: z.literal('abort') }),
@@ -104,7 +104,8 @@ const ruleActionInput = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('delay'), ms: z.number().int().min(0).max(300_000) }),
   z.object({ type: z.literal('set_body'), body: z.string().max(2_000_000), mime_type: z.string().max(200).optional() }),
-  z.object({ type: z.literal('breakpoint') })
+  z.object({ type: z.literal('breakpoint') }),
+  z.object({ type: z.literal('passthrough') })
 ])
 
 const breakpointMockInput = z.object({
@@ -336,7 +337,12 @@ export function networkDefinitions(): ToolDefinition[] {
               },
               status: { type: 'array', items: { type: 'integer' }, description: 'Response statuses; response rules only.' },
               body_contains: str('Text the request or response body must contain.'),
-              protocols: { type: 'array', items: { type: 'string', enum: ['http/1.1', 'http/2'] }, description: 'Downstream protocols; empty matches both.' }
+              protocols: {
+                type: 'array',
+                items: { type: 'string', enum: ['http/1.1', 'http/2', 'http/3', 'tcp', 'udp', 'quic', 'dns'] },
+                description:
+                  'HTTP protocols (empty matches all three) make an HTTP rule. Connection protocols (tcp, udp, quic, dns) make a connection rule, which decides a connection or DNS query before any HTTP exists: it matches only hosts (server name, DNS name or address) and url (tcp://host:port/, udp://host:port/, quic://host:port/, dns://name/TYPE), and its actions are passthrough (tcp, quic: relay without decryption), block, abort, redirect (to an IP and port, or dns://ip for DNS) and, for dns, mock (body lists the answer addresses). A rule names one kind, never both.'
+              }
             },
             required: []
           },
@@ -348,16 +354,16 @@ export function networkDefinitions(): ToolDefinition[] {
               properties: {
                 type: {
                   type: 'string',
-                  enum: ['set_header', 'remove_header', 'rewrite_url', 'redirect', 'block', 'abort', 'mock', 'delay', 'set_body', 'breakpoint']
+                  enum: ['set_header', 'remove_header', 'rewrite_url', 'redirect', 'block', 'abort', 'mock', 'delay', 'set_body', 'breakpoint', 'passthrough']
                 },
                 name: str('set_header and remove_header: the header name.'),
                 value: str('set_header: the header value.'),
                 url: str('rewrite_url: the new absolute http or https address.'),
-                to: str('redirect: where the client is sent.'),
-                status: int('redirect: 301, 302, 307 or 308. mock: the response status.'),
+                to: str('redirect: where the client is sent (HTTP), or the IP and port a connection or DNS query goes to instead (connection rules).'),
+                status: int('redirect: 301, 302, 307 or 308 (HTTP rules only). mock: the response status (ignored for DNS).'),
                 reason: str('block: the message returned to the client.'),
                 headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'mock: response headers.' },
-                body: str('mock and set_body: the body.'),
+                body: str('mock and set_body: the body. A DNS mock lists the answer IP addresses, separated by commas or spaces.'),
                 mime_type: str('mock and set_body: the content type.'),
                 ms: int('delay: milliseconds to wait (0 to 300000).')
               },
@@ -594,7 +600,7 @@ function describeAction(action: NetworkRuleAction): string {
     case 'rewrite_url':
       return `rewrite the address to ${maskUrl(action.url)}`
     case 'redirect':
-      return `redirect ${action.status} to ${maskUrl(action.to)}`
+      return action.status === undefined ? `redirect the connection to ${action.to}` : `redirect ${action.status} to ${maskUrl(action.to)}`
     case 'block':
       return `block${action.reason ? ` (${action.reason.slice(0, 80)})` : ''}`
     case 'abort':
@@ -607,6 +613,8 @@ function describeAction(action: NetworkRuleAction): string {
       return `replace the body with ${action.body.length} characters${action.mimeType ? ` (${action.mimeType})` : ''}`
     case 'breakpoint':
       return 'pause at a breakpoint'
+    case 'passthrough':
+      return 'pass the connection through without decryption'
   }
 }
 
@@ -739,7 +747,7 @@ function mapAction(action: z.infer<typeof ruleActionInput>): NetworkRuleAction {
     case 'rewrite_url':
       return { type: 'rewrite_url', url: action.url }
     case 'redirect':
-      return { type: 'redirect', to: action.to, status: action.status }
+      return { type: 'redirect', to: action.to, ...(action.status !== undefined ? { status: action.status } : {}) }
     case 'block':
       return { type: 'block', ...(action.reason !== undefined ? { reason: action.reason } : {}) }
     case 'abort':
@@ -758,6 +766,8 @@ function mapAction(action: z.infer<typeof ruleActionInput>): NetworkRuleAction {
       return { type: 'set_body', body: action.body, ...(action.mime_type ? { mimeType: action.mime_type } : {}) }
     case 'breakpoint':
       return { type: 'breakpoint' }
+    case 'passthrough':
+      return { type: 'passthrough' }
   }
 }
 

@@ -15,6 +15,10 @@ import {
   prowlFlowBodyResultSchema,
   prowlRulesUpdateParamsSchema,
   prowlRulesUpdateResultSchema,
+  prowlQuicTrustParamsSchema,
+  prowlQuicTrustResultSchema,
+  type ProwlQuicTrustParams,
+  type ProwlQuicTrustResult,
   type ProwlBreakpointResumeParams,
   type ProwlBreakpointsResult,
   type ProwlRulesUpdateParams,
@@ -114,6 +118,10 @@ export interface ProwlStartChoices {
   decrypt: boolean
   /** Run the daemon's explicit proxy listener on this loopback address. */
   proxy?: { host: '127.0.0.1' | '::1'; port: number } | null
+  /** Whether requests may use HTTP/3 upstream (`auto` by default). */
+  upstreamHttp3?: 'auto' | 'always' | 'never'
+  /** The client processes whose QUIC may be terminated. */
+  quicTrust?: Array<{ pid: number; path: string }>
 }
 
 /** The daemon's timeouts for the methods that do privileged work. */
@@ -155,7 +163,9 @@ export class ProwlLifecycle {
       bodyLimit: choices.bodyLimit,
       decrypt: choices.decrypt,
       ...(choices.proxy ? { proxy: choices.proxy } : {}),
-      ...(choices.captureDir !== undefined ? { captureDir: choices.captureDir } : {})
+      ...(choices.captureDir !== undefined ? { captureDir: choices.captureDir } : {}),
+      ...(choices.upstreamHttp3 ? { upstreamHttp3: choices.upstreamHttp3 } : {}),
+      ...(choices.quicTrust && choices.quicTrust.length > 0 ? { quicTrust: choices.quicTrust } : {})
     }
     return this.client.request('system.start', params, prowlStatusResultSchema, timeoutMs)
   }
@@ -163,6 +173,11 @@ export class ProwlLifecycle {
   /** Replaces the daemon's rule snapshot. */
   async updateRules(params: ProwlRulesUpdateParams, timeoutMs?: number): Promise<ProwlRulesUpdateResult> {
     return this.client.request('rules.update', prowlRulesUpdateParamsSchema.parse(params), prowlRulesUpdateResultSchema, timeoutMs)
+  }
+
+  /** Replaces the client processes whose QUIC the daemon may terminate. */
+  async setQuicTrust(params: ProwlQuicTrustParams, timeoutMs?: number): Promise<ProwlQuicTrustResult> {
+    return this.client.request('quic.trust', prowlQuicTrustParamsSchema.parse(params), prowlQuicTrustResultSchema, timeoutMs)
   }
 
   /** Releases a held exchange with the control plane's decision. */

@@ -1,4 +1,4 @@
-import type { NetworkHeader, NetworkRule, NetworkRuleAction, NetworkRuleTrace } from '@shared/network'
+import { isConnectionRule, type NetworkHeader, type NetworkRule, type NetworkRuleAction, type NetworkRuleTrace } from '@shared/network'
 import { headerValue, removeHeader, replaceHostHeader, setHeader } from './headers'
 import { RuleError } from './rules'
 
@@ -29,7 +29,7 @@ export interface MutableResponse {
 
 export interface RuleContext {
   stage: 'request' | 'response'
-  protocol: 'http/1.1' | 'http/2'
+  protocol: 'http/1.1' | 'http/2' | 'http/3'
   request: MutableRequest
   response?: MutableResponse
   /**
@@ -169,7 +169,8 @@ export class RuleEngine {
     let terminal: RuleTerminal | null = null
     let stopped = false
     for (const compiled of this.compiled) {
-      if (compiled.rule.stage !== context.stage) continue
+      // A connection rule decides connections, never exchanges.
+      if (compiled.rule.stage !== context.stage || isConnectionRule(compiled.rule.match)) continue
       const entry: NetworkRuleTrace = { ruleId: compiled.rule.id, name: compiled.rule.name, matched: false, reasons: [], actions: [] }
       if (!compiled.rule.enabled) {
         entry.reasons.push('Rule is disabled.')
@@ -308,13 +309,14 @@ export class RuleEngine {
           trace.actions.push('Skipped the redirect: that action belongs to the request stage.')
           return { applied: false, terminal: null }
         }
+        const status = action.status ?? 302
         context.response = {
-          status: action.status,
+          status,
           statusText: 'Redirect',
           headers: [{ name: 'location', value: action.to }],
           bodyText: ''
         }
-        trace.actions.push(`Answered with a ${action.status} redirect to ${action.to}.`)
+        trace.actions.push(`Answered with a ${status} redirect to ${action.to}.`)
         return { applied: true, terminal: 'redirect' }
       }
       case 'block': {
@@ -390,6 +392,11 @@ export class RuleEngine {
         await context.onBreakpoint(rule, trace, context)
         return { applied: true, terminal: context.terminal ?? null }
       }
+      case 'passthrough':
+        // Validation keeps passthrough on connection rules, which never reach
+        // an exchange; reaching here would be a rule the store let through.
+        trace.actions.push('Skipped the passthrough: it applies to connections, not exchanges.')
+        return { applied: false, terminal: null }
     }
   }
 }
