@@ -42,7 +42,7 @@ type session struct {
 	// transparent connection; host is empty for proxy absolute-form requests.
 	host string
 	port int
-	// protocol is the downstream protocol: http/1.1 or http/2.
+	// protocol is the downstream protocol: http/1.1, http/2 or http/3.
 	protocol string
 	// downTLS is the client handshake's facts, for a TLS session.
 	downTLS *ipc.TLSInfo
@@ -60,6 +60,8 @@ type session struct {
 	// request's authority, pinned to the address the client connected to.
 	lazyPlain bool
 	plainMu   sync.Mutex
+	// h3 is the HTTP/3 connection this session serves, for protocol http/3.
+	h3 *H3Session
 	// hijacked counts upgraded connections still running on this session: a
 	// hijack ends the HTTP server's interest in the connection, not the
 	// connection, so the session waits for them before it lets go.
@@ -113,7 +115,13 @@ func (s *session) plainTarget(r *http.Request) (*rules.URL, error) {
 // ServeHTTP turns one request into an exchange.
 func (s *session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	method := strings.ToUpper(r.Method)
-	if s.protocol == ipc.ProtoHTTP2 && method == http.MethodConnect {
+	if s.protocol == ipc.ProtoHTTP3 && method == http.MethodConnect && strings.EqualFold(r.Proto, "websocket") {
+		// RFC 9220: a WebSocket over an HTTP/3 extended CONNECT stream.
+		target := urlForTunnel(s.scheme, s.host, s.port, r.RequestURI)
+		s.webSocket(w, r, method, target, fromHTTPHeader(r.Header, r.Host))
+		return
+	}
+	if (s.protocol == ipc.ProtoHTTP2 || s.protocol == ipc.ProtoHTTP3) && method == http.MethodConnect {
 		sendPlain(w, http.StatusNotImplemented, "Roar does not support a nested CONNECT or WebSocket over HTTP/2. Use HTTP/1.1 for that tunnel.", "")
 		return
 	}
@@ -238,6 +246,9 @@ func (s *session) exchange(w http.ResponseWriter, r *http.Request, method string
 	limit := settings.BodyLimit
 	controller := http.NewResponseController(w)
 	ctx := r.Context()
+	// Whether the request arrived in 0-RTT is read before anything waits:
+	// reading the body may take long enough for the handshake to finish.
+	early := s.h3 != nil && s.h3.early(r)
 
 	initialHeaders, tab := stripRoarHeaders(rawHeaders)
 	state := &exchangeState{flowID: stack.newFlowID(), requestHeaders: initialHeaders, messages: newMessageCollector(stack.now)}
@@ -359,6 +370,19 @@ func (s *session) exchange(w http.ResponseWriter, r *http.Request, method string
 		return
 	}
 
+	// Early data that is not safe to replay is refused unless a rule took the
+	// risk explicitly (RFC 8470).
+	if early {
+		allowed, _ := rules.HeaderValue(request.Headers, "early-data")
+		if !idempotentEarly(method) && strings.TrimSpace(allowed) != "1" {
+			s.tooEarly(w, state, method, limit, finish)
+			return
+		}
+		// RFC 8470 §5.1: an intermediary forwarding a request before its
+		// client's handshake completed marks it so the origin can decide.
+		request.Headers = rules.SetHeader(request.Headers, "early-data", "1")
+	}
+
 	// Forward to the server.
 	forwarded, _ := stripRoarHeaders(request.Headers)
 	state.requestHeaders = forwarded
@@ -421,7 +445,7 @@ func (s *session) exchange(w http.ResponseWriter, r *http.Request, method string
 	responseContentType, _ := rules.HeaderValue(upstreamHeaders, "content-type")
 	responseEncoding, _ := rules.HeaderValue(upstreamHeaders, "content-encoding")
 	responseLength := contentLengthOf(upstreamHeaders)
-	if upstreamResponse.ContentLength >= 0 && responseLength < 0 && upstreamResponse.ProtoMajor == 2 {
+	if upstreamResponse.ContentLength >= 0 && responseLength < 0 && upstreamResponse.ProtoMajor >= 2 {
 		responseLength = upstreamResponse.ContentLength
 	}
 	allowsBody := func() bool { return statusHasBody(*state.status) && method != http.MethodHead }
@@ -780,11 +804,15 @@ func (s *session) flowStart(flowID, method string, target *rules.URL, headers []
 	} else {
 		server.Address = target.HostnameBare()
 	}
+	transport := ipc.TransportTCP
+	if s.h3 != nil {
+		transport = ipc.TransportQUIC
+	}
 	start := &ipc.FlowStart{
 		ID:             flowID,
 		Source:         s.conn.Source,
 		Protocol:       s.protocol,
-		Transport:      ipc.TransportTCP,
+		Transport:      transport,
 		Scheme:         target.Scheme(),
 		Method:         method,
 		URL:            target.String(),
@@ -798,6 +826,12 @@ func (s *session) flowStart(flowID, method string, target *rules.URL, headers []
 	}
 	if !s.conn.Client.IsValid() {
 		start.Client = ipc.Endpoint{}
+	}
+	if s.h3 != nil {
+		client := s.h3.currentClient()
+		start.Client = ipc.Endpoint{Address: client.Addr().Unmap().String(), Port: int(client.Port())}
+		start.QUIC = s.h3.conn.QUIC()
+		s.h3.track(flowID, true)
 	}
 	if tab != "" {
 		start.TabID = &tab
@@ -814,6 +848,9 @@ func (s *session) finish(state *exchangeState, start *ipc.FlowStart, errText str
 	}
 	state.finished = true
 	state.mu.Unlock()
+	if s.h3 != nil {
+		s.h3.track(state.flowID, false)
+	}
 	finish := ipc.FlowFinish{
 		ID:                state.flowID,
 		EndedAt:           s.stack.now().UnixMilli(),
@@ -1106,4 +1143,22 @@ func isClosed(err error) bool {
 	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) ||
 		strings.Contains(err.Error(), "connection reset") || strings.Contains(err.Error(), "broken pipe") ||
 		strings.Contains(err.Error(), "forcibly closed")
+}
+
+// tooEarly answers a non-idempotent request that arrived in 0-RTT with 425
+// Too Early, which the client retries once its handshake has completed.
+func (s *session) tooEarly(w http.ResponseWriter, state *exchangeState, method string, limit int, finish func(string)) {
+	message := "This request arrived in TLS early data (0-RTT), where it could be replayed. Roar forwards only GET, HEAD and OPTIONS from early data; retry once the handshake has completed."
+	status := http.StatusTooEarly
+	statusText := "Too Early"
+	state.mu.Lock()
+	state.status, state.statusText = &status, &statusText
+	state.responseHeaders = []ipc.Header{
+		{Name: "content-type", Value: "text/plain; charset=utf-8"},
+		{Name: "content-length", Value: strconv.Itoa(len(message))},
+	}
+	state.responseBody = textBody(message, "text/plain; charset=utf-8", limit)
+	state.mu.Unlock()
+	sendPlain(w, status, message, state.flowID)
+	finish("")
 }

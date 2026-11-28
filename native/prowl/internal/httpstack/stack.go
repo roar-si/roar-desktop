@@ -53,6 +53,9 @@ type Config struct {
 	// transparent data plane passes its dialer bound to the bypass interface
 	// so the daemon never relays its own traffic back into the tunnel.
 	Dial func(ctx context.Context, destination netip.AddrPort) (net.Conn, error)
+	// DialDatagram opens a connected upstream UDP socket for HTTP/3. Nil
+	// dials directly; the data plane passes its bypass-bound dialer.
+	DialDatagram func(ctx context.Context, destination netip.AddrPort) (net.Conn, error)
 	// Resolve looks a host name up. Nil uses the system resolver.
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	// Attribute names the process behind a flow's client endpoint, and
@@ -70,6 +73,8 @@ type Settings struct {
 	BodyLimit int
 	// Decrypt terminates TLS; off relays every TLS connection blind.
 	Decrypt bool
+	// UpstreamHTTP3 is auto, always or never (UpstreamHTTP3*). Empty is auto.
+	UpstreamHTTP3 string
 }
 
 // Stack is the protocol stack for one interception run.
@@ -87,6 +92,7 @@ type Stack struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	diagnose diagnosticLimiter
+	altSvc   altSvcCache
 }
 
 // New builds a stack.

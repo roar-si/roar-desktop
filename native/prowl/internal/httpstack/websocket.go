@@ -3,7 +3,9 @@ package httpstack
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/quic-go/quic-go/http3"
 
 	"roar.app/prowl/internal/ipc"
 	"roar.app/prowl/internal/rules"
@@ -83,7 +87,7 @@ func (s *session) webSocket(w http.ResponseWriter, r *http.Request, method strin
 	request := &rules.Request{Method: method, URL: target.Clone(), Headers: rules.CloneHeaders(initialHeaders)}
 	breakpointMocked := false
 	onBreakpoint := s.breakpointHandler(flowID, "WebSocket handshake ", func(string) bool { return false }, &breakpointMocked)
-	requestContext := &rules.Context{Stage: rules.StageRequest, Protocol: ipc.ProtoHTTP1, Request: request, OnBreakpoint: onBreakpoint}
+	requestContext := &rules.Context{Stage: rules.StageRequest, Protocol: s.protocol, Request: request, OnBreakpoint: onBreakpoint}
 	if engine.HasRules(rules.StageRequest) {
 		result, err := engine.Run(ctx, requestContext)
 		state.trace = append(state.trace, result.Trace...)
@@ -103,7 +107,7 @@ func (s *session) webSocket(w http.ResponseWriter, r *http.Request, method strin
 		if !engine.HasRules(rules.StageResponse) {
 			return true
 		}
-		result, err := engine.Run(ctx, &rules.Context{Stage: rules.StageResponse, Protocol: ipc.ProtoHTTP1, Request: request, Response: response, OnBreakpoint: onBreakpoint})
+		result, err := engine.Run(ctx, &rules.Context{Stage: rules.StageResponse, Protocol: s.protocol, Request: request, Response: response, OnBreakpoint: onBreakpoint})
 		state.trace = append(state.trace, result.Trace...)
 		state.matched = append(state.matched, result.Matched...)
 		if err != nil {
@@ -159,7 +163,20 @@ func (s *session) webSocket(w http.ResponseWriter, r *http.Request, method strin
 	}
 	state.tls, state.server, state.localPort = mergeTLS(s.downTLS, tlsInfo), server, localPort
 
-	if err := writeHandshake(upstreamConn, request, forwarded); err != nil {
+	handshake, handshakeHeaders := request, forwarded
+	if s.h3 != nil {
+		// The client spoke RFC 9220 over HTTP/3; the server is asked with the
+		// classic HTTP/1.1 upgrade, which needs a key and a version the
+		// extended CONNECT does not carry. The frames are the same bytes.
+		handshake = &rules.Request{Method: http.MethodGet, URL: request.URL, Headers: request.Headers}
+		if _, ok := rules.HeaderValue(handshakeHeaders, "sec-websocket-key"); !ok {
+			handshakeHeaders = rules.SetHeader(handshakeHeaders, "sec-websocket-key", newWebSocketKey())
+		}
+		if _, ok := rules.HeaderValue(handshakeHeaders, "sec-websocket-version"); !ok {
+			handshakeHeaders = rules.SetHeader(handshakeHeaders, "sec-websocket-version", "13")
+		}
+	}
+	if err := writeHandshake(upstreamConn, handshake, handshakeHeaders); err != nil {
 		fail(http.StatusBadGateway, fmt.Sprintf("Roar could not reach %s: %s", request.URL.Host(), err), err.Error())
 		return
 	}
@@ -245,6 +262,11 @@ func (s *session) webSocket(w http.ResponseWriter, r *http.Request, method strin
 		state.responseBody = textBody(text, contentType, limit)
 		state.rewritten = response.BodyText != nil
 		s.writeBuffered(w, state, method, []byte(text), statusHasBody(response.Status) && method != http.MethodHead, finish)
+		return
+	}
+
+	if s.h3 != nil {
+		s.upgradeH3(w, response, state, flowID, finish, upstreamConn, upstreamReader, &closeUpstream)
 		return
 	}
 
@@ -423,3 +445,96 @@ func splice(ctx context.Context, client net.Conn, clientReader *bufio.Reader, up
 }
 
 var _ = tls.VersionTLS12
+
+// newWebSocketKey is a fresh Sec-WebSocket-Key (RFC 6455 §4.1).
+func newWebSocketKey() string {
+	key := make([]byte, 16)
+	_, _ = rand.Read(key)
+	return base64.StdEncoding.EncodeToString(key)
+}
+
+// upgradeH3 completes an RFC 9220 WebSocket: the client is answered 200 on
+// its extended CONNECT stream, which then carries the frames, spliced with
+// the server's upgraded connection through the same frame tap.
+func (s *session) upgradeH3(w http.ResponseWriter, response *rules.Response, state *exchangeState, flowID string, finish func(string), upstreamConn net.Conn, upstreamReader *bufio.Reader, closeUpstream *bool) {
+	streamer, ok := w.(http3.HTTPStreamer)
+	if !ok {
+		finish("the HTTP/3 stream cannot be taken over")
+		return
+	}
+	headers := stripHopByHop(response.Headers, true)
+	for _, name := range []string{"content-length", "transfer-encoding", "sec-websocket-accept", "sec-websocket-extensions", "upgrade", "connection"} {
+		headers, _ = rules.RemoveHeader(headers, name)
+	}
+	headers = rules.SetHeader(headers, FlowHeader, flowID)
+	writeHeaders(w.Header(), headers)
+	status := http.StatusOK
+	statusText := "OK"
+	state.status, state.statusText = &status, &statusText
+	w.WriteHeader(http.StatusOK)
+	stream, err := streamer.HTTPStream()
+	if err != nil {
+		finish(err.Error())
+		return
+	}
+	client := &h3StreamConn{stream: stream}
+	defer client.Close()
+	state.messages.push(ipc.DirectionDown, ipc.MessageOpen, "WebSocket open", 0, false)
+	tap := s.liveFrameTap(state, flowID)
+	*closeUpstream = false
+	splice(s.stack.ctx, client, bufio.NewReader(client), upstreamConn, upstreamReader, tap, state)
+	finish("")
+}
+
+// liveFrameTap taps WebSocket frames and publishes the messages so far at
+// most every messageFlushInterval while the socket is open.
+func (s *session) liveFrameTap(state *exchangeState, flowID string) *frameTap {
+	stack := s.stack
+	var flushMu sync.Mutex
+	flushPending := false
+	return newFrameTap(func(direction, kind, text string, bytes int64, truncated bool) {
+		state.messages.push(direction, kind, text, bytes, truncated)
+		flushMu.Lock()
+		schedule := !flushPending
+		flushPending = true
+		flushMu.Unlock()
+		if schedule {
+			time.AfterFunc(messageFlushInterval, func() {
+				flushMu.Lock()
+				flushPending = false
+				flushMu.Unlock()
+				state.mu.Lock()
+				done := state.finished
+				state.mu.Unlock()
+				if !done {
+					stack.emit(ipc.Event{Type: ipc.EventFlowUpdated, ID: flowID, Messages: state.messages.snapshot()})
+				}
+			})
+		}
+	}, func(message string) {
+		stack.logger.Debug("httpstack: WebSocket capture", "flow", flowID, "detail", message)
+	})
+}
+
+// h3StreamConn presents a taken-over HTTP/3 stream as the connection the
+// splice relays: CloseWrite ends the send side (a FIN), Close abandons both.
+type h3StreamConn struct {
+	stream *http3.Stream
+	once   sync.Once
+}
+
+func (c *h3StreamConn) Read(b []byte) (int, error)  { return c.stream.Read(b) }
+func (c *h3StreamConn) Write(b []byte) (int, error) { return c.stream.Write(b) }
+func (c *h3StreamConn) CloseWrite() error           { return c.stream.Close() }
+func (c *h3StreamConn) Close() error {
+	c.once.Do(func() {
+		c.stream.CancelRead(0x10c) // H3_REQUEST_CANCELLED
+		_ = c.stream.Close()
+	})
+	return nil
+}
+func (c *h3StreamConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
+func (c *h3StreamConn) RemoteAddr() net.Addr               { return &net.UDPAddr{} }
+func (c *h3StreamConn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
+func (c *h3StreamConn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
+func (c *h3StreamConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }

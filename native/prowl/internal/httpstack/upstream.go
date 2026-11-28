@@ -51,6 +51,44 @@ type upstream struct {
 	firstRaw  net.Conn
 	allowH2   bool
 	transport *http.Transport
+	// h3 is the HTTP/3 path to the origin, for an https origin; downstreamH3
+	// marks a session whose client spoke HTTP/3, which tries it first.
+	h3           *h3Upstream
+	downstreamH3 bool
+}
+
+// enableH3 gives the upstream its HTTP/3 path to the original origin.
+func (u *upstream) enableH3(serverName string, downstreamH3 bool) {
+	u.h3 = newH3Upstream(u.stack, u.origin, serverName, u.pinnedUDP())
+	u.downstreamH3 = downstreamH3
+}
+
+// pinnedUDP is the pinned address for QUIC: the address the client chose,
+// on the origin's port.
+func (u *upstream) pinnedUDP() netip.AddrPort {
+	return u.pinned
+}
+
+// useH3 decides whether a request goes over HTTP/3, by the plan's rules.
+func (u *upstream) useH3(request *http.Request) bool {
+	if u.h3 == nil || !u.h3.available() || request.URL.Scheme != "https" {
+		return false
+	}
+	authority := request.URL.Host
+	if request.URL.Port() == "" {
+		authority = net.JoinHostPort(request.URL.Hostname(), "443")
+	}
+	if !strings.EqualFold(authority, u.origin) {
+		return false
+	}
+	switch u.stack.Settings().UpstreamHTTP3 {
+	case UpstreamHTTP3Never:
+		return false
+	case UpstreamHTTP3Always:
+		return u.downstreamH3 || u.stack.AdvertisesH3(u.origin)
+	default:
+		return u.downstreamH3
+	}
 }
 
 func newUpstream(stack *Stack, origin string, pinned netip.AddrPort, firstRaw net.Conn, firstTLS *tls.Conn, allowH2 bool) *upstream {
@@ -86,6 +124,9 @@ func (u *upstream) close() {
 	}
 	u.mu.Unlock()
 	u.transport.CloseIdleConnections()
+	if u.h3 != nil {
+		u.h3.close()
+	}
 }
 
 func (u *upstream) takeFirstRaw(address string) net.Conn {
@@ -214,6 +255,27 @@ type upstreamResult struct {
 // roundTrip sends one request upstream and returns once the response headers
 // arrived. The response body stays open for the exchange to stream.
 func (u *upstream) roundTrip(ctx context.Context, request *http.Request) (*upstreamResult, error) {
+	if u.useH3(request) {
+		result, err := u.h3.roundTrip(ctx, request)
+		if err == nil {
+			u.stack.noteAltSvc(u.origin, result.response.Header.Values("Alt-Svc"))
+			return result, nil
+		}
+		if !errors.Is(err, errH3Unavailable) {
+			return nil, err
+		}
+		// Nothing was sent: the request falls back to HTTP/2, then HTTP/1.1.
+		u.stack.logger.Debug("httpstack: HTTP/3 upstream unavailable; falling back", "origin", u.origin, "error", err)
+	}
+	result, err := u.roundTripTCP(ctx, request)
+	if err == nil && result.response != nil {
+		u.stack.noteAltSvc(u.origin, result.response.Header.Values("Alt-Svc"))
+	}
+	return result, err
+}
+
+// roundTripTCP sends one request over the HTTP/2 or HTTP/1.1 transport.
+func (u *upstream) roundTripTCP(ctx context.Context, request *http.Request) (*upstreamResult, error) {
 	requestCtx, cancel := context.WithCancel(ctx)
 	result := &upstreamResult{cancel: cancel}
 	var mu sync.Mutex

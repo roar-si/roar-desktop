@@ -504,6 +504,23 @@ type FlowFinish struct {
 	// when it differs from the start: a TLS flow is reported as http/1.1 until
 	// ALPN says h2.
 	Protocol *string `json:"protocol,omitempty"`
+	// QUIC is a QUIC flow's connection facts at its end: byte counts and
+	// migration are only final then.
+	QUIC *QUICInfo `json:"quic,omitempty"`
+	// DNS is a DNS exchange's answer, or a DNS-over-HTTPS exchange's.
+	DNS *DNSInfo `json:"dns,omitempty"`
+	// Datagrams counts a UDP relay's datagrams in each direction.
+	Datagrams *DatagramCounts `json:"datagrams,omitempty"`
+}
+
+// DatagramCounts are a UDP flow's datagram records: how many moved in each
+// direction, how many the bounded queues dropped, and whether the first
+// client datagram was a DTLS record (relayed blind).
+type DatagramCounts struct {
+	Sent     int64 `json:"sent"`
+	Received int64 `json:"received"`
+	Dropped  int64 `json:"dropped"`
+	DTLS     bool  `json:"dtls"`
 }
 
 // BreakpointDetail is what a held exchange looks like, so the person or the
@@ -549,7 +566,28 @@ type Event struct {
 	// Messages are a flow's WebSocket messages so far, for a flow-updated
 	// event while the socket is open.
 	Messages []Message `json:"messages,omitempty"`
+	// QUIC is a QUIC flow's current connection facts, for a flow-updated
+	// event when the client migrated; Client is its new endpoint.
+	QUIC   *QUICInfo `json:"quic,omitempty"`
+	Client *Endpoint `json:"client,omitempty"`
+	// Kind classifies a diagnostic (DiagnosticKind*), and Host names the host
+	// it concerns, so the control plane can offer the fix — a passthrough
+	// rule for a pinned or mutually authenticated host.
+	Kind string `json:"kind,omitempty"`
+	Host string `json:"host,omitempty"`
 }
+
+// Diagnostic kinds the daemon reports with a host the person can act on.
+const (
+	DiagnosticPinning     = "pinning"
+	DiagnosticTLSUpstream = "tls-upstream"
+	DiagnosticMTLS        = "mtls"
+	DiagnosticECH         = "ech"
+	DiagnosticQUIC        = "quic"
+	DiagnosticDNS         = "dns"
+	DiagnosticLeaf        = "trust"
+	DiagnosticRuleOrigin  = "security"
+)
 
 // MarshalJSON folds the finish payload into the wire's single `flow` field for
 // flow-finished events, so one struct serves both event shapes without the
@@ -570,10 +608,18 @@ func (e Event) MarshalJSON() ([]byte, error) {
 		Path       *string           `json:"path,omitempty"`
 		Breakpoint *BreakpointDetail `json:"breakpoint,omitempty"`
 		Messages   []Message         `json:"messages,omitempty"`
+		QUIC       *QUICInfo         `json:"quic,omitempty"`
+		Client     *Endpoint         `json:"client,omitempty"`
+		Kind       string            `json:"kind,omitempty"`
+		Host       string            `json:"host,omitempty"`
 	}
 	out := alias{
 		Breakpoint: e.Breakpoint,
 		Messages:   e.Messages,
+		QUIC:       e.QUIC,
+		Client:     e.Client,
+		Kind:       e.Kind,
+		Host:       e.Host,
 		Type:       e.Type,
 		Seq:        e.Seq,
 		ID:         e.ID,
@@ -641,6 +687,15 @@ type StartParams struct {
 	QUIC        bool    `json:"quic"`
 	DNS         bool    `json:"dns"`
 	BodyLimit   int     `json:"bodyLimit"`
+	// UpstreamHTTP3 is auto, always or never: whether a request that did not
+	// arrive over HTTP/3 may use HTTP/3 to an origin that advertised it, and
+	// whether one that did may. Empty is auto.
+	UpstreamHTTP3 string `json:"upstreamHttp3,omitempty"`
+	// QUICTrust names the client processes that trust Roar's leaf for QUIC
+	// (managed Chrome, the app's own browser): only their QUIC is terminated;
+	// every other client's QUIC is relayed blind with its metadata, never
+	// blocked and never forced to fall back. quic.trust replaces it later.
+	QUICTrust []TrustedProcess `json:"quicTrust,omitempty"`
 	// Decrypt terminates TLS with leaves from the control plane's authority.
 	// Off, every TLS connection is relayed blind and recorded as passthrough —
 	// the person chose not to decrypt HTTPS.
@@ -648,6 +703,25 @@ type StartParams struct {
 	// Proxy runs the explicit HTTP proxy listener, for proxy mode or beside
 	// the tunnel. Nil runs none.
 	Proxy *ProxyParams `json:"proxy,omitempty"`
+}
+
+// TrustedProcess is a process tree whose QUIC the daemon may terminate: the
+// root process and its descendants that run the same executable (a browser's
+// network service). A descendant running another program — a tool the app
+// started — is not trusted, since it never received Roar's pin.
+type TrustedProcess struct {
+	PID  int    `json:"pid"`
+	Path string `json:"path"`
+}
+
+// QUICTrustParams replaces the set of trusted QUIC clients.
+type QUICTrustParams struct {
+	Processes []TrustedProcess `json:"processes"`
+}
+
+// QUICTrustResult reports how many trust entries the daemon holds.
+type QUICTrustResult struct {
+	Processes int `json:"processes"`
 }
 
 // ProxyParams places the explicit proxy listener. It only ever listens on
