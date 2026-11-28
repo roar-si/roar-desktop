@@ -49,9 +49,10 @@ ingestion of daemon flows into the flow history, which belongs with FlowStore
 v2 (Phase 2). **Phase 2 is implemented** (§4I): every check that runs without
 privilege passes on this machine, and the two privileged levels — the data
 plane with the protocol stack in it, and real Chrome through transparent mode —
-run in the `dataplane` CI job. **Phase 3 is implemented** (§4J): every
-unprivileged check passes on this machine, and its privileged end-to-end check
-(`tests/e2e/http3.mjs`) runs in the `dataplane` CI job. Phases 4 through 7 are
+run in the `dataplane` CI job. **Phase 3 is complete and proven** (§4J): every
+unprivileged check passes on this machine, and the privileged data-plane suite
+and the HTTP/3 end-to-end check (`tests/e2e/http3.mjs`) pass on Windows, Linux
+and macOS runners (`validation.md` §12). Phases 4 through 7 are
 not started.
 
 | Phase | Scope | State |
@@ -59,7 +60,7 @@ not started.
 | 0 | `network_send()` credential/SSRF fix | **Complete** (§3) |
 | 1 | Native Go foundation | **Complete** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend`, `internal/netmon`, `internal/procattr` and the TypeScript engine client are done (§4, §4A–§4G) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | **Implemented** — `internal/rules`, `internal/certs`, `internal/httpstack`, daemon-to-app RPC, flow ingestion, FlowStore schema 3, the stable leaf key; unprivileged checks pass locally, privileged ones run in CI (§4I) |
-| 3 | QUIC/HTTP-3, DNS, UDP | **Implemented** — `internal/quic`, `internal/dns`, connection rules, HTTP/3 down/upstream, 0-RTT, migration, UDP classification, ECH/mTLS/pinning, QUIC trust, FlowStore schema 4, protocol 3; unprivileged checks pass locally, privileged ones run in CI (§4J) |
+| 3 | QUIC/HTTP-3, DNS, UDP | **Implemented** — `internal/quic`, `internal/dns`, connection rules, HTTP/3 down/upstream, 0-RTT, migration, UDP classification, ECH/mTLS/pinning, QUIC trust, FlowStore schema 4, protocol 3; unprivileged checks pass locally; the privileged suite and `tests/e2e/http3.mjs` pass 7/7 on Windows, Linux and macOS (§4J, `validation.md` §12) |
 | 4 | Live capture and visibility | Not started |
 | 5 | Security enforcement in the engine | Not started |
 | 6 | Packaging, signing, CI, updater | **Partial** — daemon CI matrix (§5), third-party acquisition and the signing gate (§8) |
@@ -1508,12 +1509,41 @@ What the daemon gained:
   datagram counts) — never blocked, never forced to fall back; plain UDP with
   block/redirect rules, DTLS detection and datagram records.
 - **QUIC trust** (`internal/backend/trust.go`, `quic.trust`) — the control
-  plane names process trees (managed Chrome, the app); a client is trusted
-  when its socket's process is the root or a descendant running the root's
-  executable (or, on macOS, one inside the root's `.app` bundle). A trusted
-  client that refuses the leaf anyway is remembered for ten minutes and its
-  next connections are relayed blind. Process ancestry: toolhelp (Windows),
-  `/proc/<pid>/stat` (Linux), `ps` (macOS, cgo-free like the lsof source).
+  plane names process trees; a client is trusted when its socket's process is
+  the root or a descendant running the root's executable (its current one,
+  symbolic links resolved — Linux's `google-chrome` launcher execs the browser
+  under the same pid) or, on macOS, one inside the root's `.app` bundle. A
+  trusted client that refuses the leaf with a certificate-class alert is
+  remembered for ten minutes and its next connections are relayed blind; any
+  other handshake failure is reported but changes nothing. Process ancestry:
+  toolhelp (Windows), `/proc/<pid>/stat` (Linux), `ps` (macOS, cgo-free like
+  the lsof source).
+- **Which clients are trusted, and why** — the first privileged runs showed
+  that Chromium accepts a certificate from a non-public root over QUIC only
+  for origins forced onto QUIC (`--origin-to-force-quic-on`), whatever the
+  SPKI pin says; every other host failed with `CERTIFICATE_VERIFY_FAILED`.
+  So the Chrome Roar starts is launched with QUIC forced for all origins, and
+  registered as trusted, only while the daemon terminates QUIC (transparent
+  mode with QUIC and HTTPS decryption on); every QUIC connection it makes then
+  lands on Roar's HTTP/3 server, which reaches the origin over h3, h2 or h1.
+  When that state changes the managed Chrome is restarted with the matching
+  flags. Roar's own (Electron) browser cannot be restarted, and forcing QUIC
+  app-wide would break sites while interception is off, so **its QUIC is not
+  terminated**: it is relayed untouched with its metadata, and its HTTPS over
+  TCP is decrypted through the session's trust of Roar's leaves (which
+  transparent mode previously never applied — fixed). This is a measured
+  boundary of Chromium, not a missing feature, and the end-to-end check
+  asserts exactly this behaviour.
+- **DNS resolvers** (`internal/routes/resolvers*.go`) — with DNS interception
+  on, the machine's resolvers (adapter DNS servers on Windows, resolv.conf and
+  systemd-resolved's upstream file on Linux and macOS) get host routes through
+  the tunnel, taking over an existing host route (a cloud host's resolver) and
+  restoring it exactly. Loopback, link-local, Windows' `fec0::ffff:` placeholders
+  and any resolver that is a route's gateway (it would take the default
+  route's next hop with it — the macOS runner's case) stay direct; queries to
+  such a resolver are a boundary. On Windows the tunnel interface now has a
+  fixed metric of 1, without which every takeover (LAN or resolver) lost to the
+  machine's own route.
 - **TLS side** — real ECH (outer name a known public name, or a learned
   `ech_required` refusal) is relayed blind as metadata-only with a diagnostic;
   Chrome's GREASE ECH is intercepted normally. A non-HTTP ALPN, or no ALPN on
@@ -1527,9 +1557,9 @@ What the control plane gained: the wire schemas (QUIC/DNS/datagram facts,
 migration updates, diagnostic kind and host, `quic.trust`), FlowStore schema 4
 (`quic`, `dns`, `datagrams`; relays keep their real byte counts), settings
 `quicIntercept`, `dnsIntercept`, `upstreamHttp3`, managed Chrome started with
-the leaf SPKI pin and `--enable-quic` and registered as a trusted QUIC client,
-Roar's own browser pinned on its command line before ready (read synchronously
-from the shared leaf key, trusted only while the pin is current), the rule
+the leaf SPKI pin and `--enable-quic` (and forced QUIC plus QUIC trust while
+the daemon terminates QUIC, restarted when that changes), Roar's own browser
+trusting Roar's leaves in transparent mode, the rule
 editor and agent tool for connection rules, the flow detail's QUIC, DNS,
 datagram and raw-connection sections, a one-click passthrough for pinning and
 mutual-TLS diagnostics, and an honest coverage list in the Setup panel.
@@ -1544,8 +1574,10 @@ mutual-TLS diagnostics, and an honest coverage list in the Setup panel.
 | Rules | `internal/rules/connection_test.go`, conformance corpus (83 cases, h3 and connection rules) | decisions and refusals, both engines |
 | TLS | `internal/httpstack/phase3_test.go` | real ECH vs GREASE, non-HTTP ALPN, passthrough rule, mTLS on TLS 1.2/1.3 h1/h2, DoH |
 | Data plane | `internal/backend/phase3_test.go` (through the gVisor bridge) | DNS, UDP block/redirect/DTLS, trusted QUIC terminated as h3, untrusted QUIC blind with metadata, blind migration correlated |
-| Control plane | `tests/unit/network-phase3.test.ts` | QUIC/DNS/datagram ingestion and migration, diagnostics, QUIC trust pushes, settings, embedded pin, connection rules |
-| End to end, privileged | `tests/e2e/http3.mjs` (CI `dataplane`) | managed Chrome h3 decrypted, Roar's browser h3 decrypted, unmanaged Chrome metadata-only and loading, DNS recorded, DNS rule answering |
+| Routes | `internal/routes/resolvers_test.go` | resolver host routes, takeover of a host-routed resolver, gateway and loopback/link-local/site-local exclusions, resolv.conf |
+| Trust | `internal/backend/trust_test.go`, `internal/quic` | same program, symlinks, macOS bundles; only certificate alerts count as refusals |
+| Control plane | `tests/unit/network-phase3.test.ts` | QUIC/DNS/datagram ingestion and migration, diagnostics, QUIC trust pushes, transparent-mode browser trust and QUIC termination, settings, connection rules |
+| End to end, privileged | `tests/e2e/http3.mjs` (CI `dataplane`) | managed Chrome's QUIC decrypted (h3 both ways, attributed), Roar's browser decrypted over TLS and relayed over QUIC, unmanaged Chrome metadata-only and loading, DNS recorded, DNS rule answering — **7/7 on Windows, Linux and macOS** |
 
 Results: `docs/validation.md` §12.
 

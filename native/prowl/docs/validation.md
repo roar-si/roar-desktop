@@ -609,3 +609,37 @@ with every product defect these runs exposed fixed at its root under a test that
 the fix. The test-harness deadlock is fixed in both harnesses and passed 20 repeated backend runs
 locally and every CI run since. The one cause not established is the single Windows hang above.
 Its log is gone, and it has not recurred in six runs.
+
+## 12. GitHub Actions, 2026-11-28 — Phase 3: QUIC, HTTP/3, DNS, UDP
+
+Unprivileged, on this machine (Windows): `go test ./...` and `go vet ./...`
+(and `GOOS=linux|darwin go vet ./...`) pass, `npm run typecheck`, `npx vitest
+run` (68 files, 1059 tests) and `npm run test:integration` (93 passed, the 17
+privileged ones skipped here) pass. `npm run test:http3` refuses to run
+without privilege, by design.
+
+Privileged, on the runners: run 46193695896 (app) and 46193695771 (prowl),
+commit `2eb3628`, every job green on Windows, Linux and macOS — the race
+tests, the kernel integration jobs, the privileged data-plane suite (15 + 3
+tests) and the HTTP/3 end-to-end check:
+
+| Check | Windows | Linux | macOS |
+|---|---|---|---|
+| transparent interception with QUIC and DNS | ok | ok | ok |
+| managed Chrome's QUIC decrypted (downstream h3, upstream h3, attributed) | ok — chrome.exe | ok — chrome | ok — Google Chrome Helper |
+| Roar's browser: TLS decrypted, QUIC relayed with metadata and loading | ok | ok | ok |
+| unmanaged Chrome: QUIC metadata-only (v1, DCID, SNI) and the page loads | ok | ok | ok |
+| DNS through the tunnel recorded with its answer | ok | ok | ok |
+| a DNS rule answers a name (192.0.2.123) | ok | ok | ok |
+
+What the runs before it found, each fixed at its root and re-verified:
+a control-server use-after-close (Windows race detector); every Chrome
+connection relayed blind because GREASE ECH was read as real ECH; Chromium's
+refusal of non-public roots over QUIC unless the origin is forced (the trust
+design in status.md §4J); the managed Chrome's path on Linux being a launcher
+script; resolvers bypassing the tunnel through more specific routes, the
+Windows tunnel losing every takeover on metric, and a resolver that is the
+gateway breaking the route set on macOS; a rejected 0-RTT attempt counted as a
+certificate refusal; HTTP/3 exchanges attributed by TCP; an upstream race in
+the test bridge's client netstack; a migration test that read the address
+before quic-go switched paths.
