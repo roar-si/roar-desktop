@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,25 @@ import { EmbeddingError, LocalEmbedder, normalize, type Embedder } from '../../s
 import { IndexStore } from '../../src/main/codebase/store'
 import { WorkspaceIndex, type EmbedderChoice } from '../../src/main/codebase/workspaceIndex'
 import type { Logger } from '../../src/main/logger'
+
+/** The absolute path whose readdir should fail for the unreadable-folder tests, or null for a normal file system. */
+const readdirFailure = vi.hoisted(() => ({ path: null as string | null }))
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    readdir: (path: Parameters<typeof actual.readdir>[0], options: Parameters<typeof actual.readdir>[1]) => {
+      if (readdirFailure.path !== null && String(path) === readdirFailure.path) {
+        const denied = new Error(`EACCES: permission denied, scandir '${String(path)}'`) as NodeJS.ErrnoException
+        denied.code = 'EACCES'
+        denied.errno = -13
+        return Promise.reject(denied)
+      }
+      return actual.readdir(path, options)
+    }
+  }
+})
 
 const log: Logger = { debug() {}, info() {}, warn() {}, error() {} }
 
@@ -452,6 +471,72 @@ describe('WorkspaceIndex: fixes from review', () => {
     workspace.handleEvents([{ path: join(root, '..cache', 'tool.ts'), type: 'update' }])
     await pause(700)
     expect((await workspace.findSymbol('renamedTool', { references: false, limit: 5, offset: 0 })).definitions.map((symbol) => symbol.path)).toEqual(['..cache/tool.ts'])
+  })
+})
+
+describe('WorkspaceIndex: unreadable folders keep the index', () => {
+  it('keeps the whole index and reports an error when the workspace folder cannot be read', async () => {
+    const workspace = open(async () => ({ embedder: null, reason: 'off' }))
+    await workspace.open()
+    await workspace.sync()
+    const away = `${root}-away`
+    await rename(root, away)
+    try {
+      // As when the volume the workspace lives on is unmounted or locked.
+      await workspace.sync()
+      const store = new IndexStore(join(data, 'index.db'))
+      const kept = [...store.files().keys()].sort()
+      store.close()
+      expect(kept).toEqual(['.gitignore', 'docs/guide.md', 'src/auth/session.ts', 'src/billing/invoice.ts', 'src/settings.ts', 'src/util.ts'])
+      const status = await workspace.status()
+      expect(status.state).toBe('error')
+      expect(status.error).toContain('could not be read')
+    } finally {
+      await rename(away, root)
+    }
+    await workspace.sync()
+    expect((await workspace.status()).state).toBe('ready')
+  })
+
+  it('keeps the indexed files of a folder it cannot read and still updates the rest', async () => {
+    const workspace = open(async () => ({ embedder: null, reason: 'off' }))
+    await workspace.open()
+    await workspace.sync()
+    readdirFailure.path = join(root, 'src', 'billing')
+    try {
+      await put('src/util.ts', "import { createInvoice } from './billing/invoice'\nexport const second = createInvoice('b')\n")
+      await workspace.sync()
+      const store = new IndexStore(join(data, 'index.db'))
+      const invoice = store.file('src/billing/invoice.ts')
+      const paths = [...store.files().keys()]
+      store.close()
+      expect(invoice?.state).toBe('indexed')
+      expect(paths).toContain('src/billing/invoice.ts')
+      const status = await workspace.status()
+      expect(status.state).toBe('ready')
+      expect(status.excluded).toMatchObject({ 'unreadable files': 1 })
+      const result = await workspace.search('second createInvoice')
+      expect(result.hits.some((hit) => hit.path === 'src/util.ts')).toBe(true)
+      expect(result.hits.some((hit) => hit.path === 'src/billing/invoice.ts')).toBe(true)
+    } finally {
+      readdirFailure.path = null
+    }
+    await workspace.sync()
+    expect((await workspace.status()).state).toBe('ready')
+  })
+
+  it('still removes genuinely deleted files when the scan is healthy', async () => {
+    const workspace = open(async () => ({ embedder: null, reason: 'off' }))
+    await workspace.open()
+    await workspace.sync()
+    await rm(join(root, 'src', 'util.ts'))
+    await workspace.sync()
+    const store = new IndexStore(join(data, 'index.db'))
+    const paths = [...store.files().keys()]
+    store.close()
+    expect(paths).not.toContain('src/util.ts')
+    expect(paths).toContain('src/billing/invoice.ts')
+    expect((await workspace.status()).state).toBe('ready')
   })
 })
 

@@ -83,6 +83,12 @@ const aborted = (signal: AbortSignal): never => {
 
 const isAbort = (error: unknown): boolean => error instanceof DOMException && error.name === 'AbortError'
 
+/** Whether a filesystem error says the path is gone, rather than unreadable right now. */
+const pathMissing = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
 /**
  * The index of one workspace: keeps itself in step with the files on disk
  * (incrementally, from the manifest and file events), embeds chunks in the
@@ -283,10 +289,19 @@ export class WorkspaceIndex {
     })
     this.excluded = scan.excluded
     this.limited = scan.limited
+    if (scan.unverified.includes('')) {
+      // The workspace folder itself could not be read (an unmounted or locked
+      // volume, say): keep the whole index and report the failure instead of
+      // treating every indexed file as deleted.
+      throw new Error(`the workspace folder could not be read (${this.root})`)
+    }
     const store = this.db
     const manifest = store.files()
     const onDisk = new Set(scan.files.map((file) => file.rel))
-    const deleted = [...manifest.keys()].filter((path) => !onDisk.has(path))
+    // What the scan could not look at keeps its indexed copy; only files a
+    // healthy enumeration no longer sees are deleted.
+    const preserved = (path: string): boolean => scan.unverified.some((unreadable) => path === unreadable || path.startsWith(`${unreadable}/`))
+    const deleted = [...manifest.keys()].filter((path) => !onDisk.has(path) && !preserved(path))
     this.forgetFiles(deleted)
     // A file changed in the same instant it was indexed can keep its size and
     // time stamp; such files are re-hashed rather than trusted ("racy" files).
@@ -365,8 +380,11 @@ export class WorkspaceIndex {
     let info
     try {
       info = await lstat(absolute)
-    } catch {
-      this.forgetFiles([rel])
+    } catch (error) {
+      // A path that is really gone is removed; one that cannot be read right
+      // now keeps its indexed copy until the next pass can look at it.
+      if (pathMissing(error)) this.forgetFiles([rel])
+      else this.options.log.warn(`codebase: could not read ${rel} in ${this.root}; keeping the indexed copy`, error instanceof Error ? error.message : String(error))
       return false
     }
     if (!info.isFile()) {
@@ -585,8 +603,10 @@ export class WorkspaceIndex {
     let info
     try {
       info = await lstat(join(this.root, ...rel.split('/')))
-    } catch {
-      this.forgetFiles([rel, ...this.db.pathsUnder(rel)])
+    } catch (error) {
+      // A path that is really gone is removed; one that cannot be read right now keeps its indexed copy.
+      if (pathMissing(error)) this.forgetFiles([rel, ...this.db.pathsUnder(rel)])
+      else this.options.log.warn(`codebase: could not read ${rel} in ${this.root}; keeping the indexed copy`, error instanceof Error ? error.message : String(error))
       return
     }
     if (info.isDirectory()) {
@@ -612,10 +632,15 @@ export class WorkspaceIndex {
       let info
       try {
         info = await lstat(join(this.root, ...rel.split('/')))
-      } catch {
-        info = null
+      } catch (error) {
+        // A path that cannot be read right now keeps its indexed copy; only a really missing one counts as deleted.
+        if (known && pathMissing(error)) {
+          this.forgetFiles([rel])
+          refreshed++
+        }
+        continue
       }
-      if (!info || !info.isFile()) {
+      if (!info.isFile()) {
         if (known) {
           this.forgetFiles([rel])
           refreshed++

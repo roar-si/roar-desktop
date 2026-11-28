@@ -16,6 +16,8 @@ export interface ScanResult {
   excluded: Partial<Record<ExclusionReason, number>>
   /** The scan stopped at `maxFiles`. */
   limited: boolean
+  /** Directories that could not be read ('' is the root) and listed files that could not be stat'ed. The index keeps what it holds there instead of calling it deleted. */
+  unverified: string[]
 }
 
 export interface ScanOptions {
@@ -41,6 +43,7 @@ export async function scanWorkspace(root: string, rules: ExclusionRules, options
   }
   let limited = false
   let visited = 0
+  const unverified: string[] = []
   const pending: string[] = ['']
   while (pending.length > 0) {
     if (options.signal.aborted) throw options.signal.reason ?? new Error('aborted')
@@ -51,6 +54,7 @@ export async function scanWorkspace(root: string, rules: ExclusionRules, options
       entries = await readdir(relDir === '' ? root : join(root, ...relDir.split('/')), { withFileTypes: true })
     } catch {
       count('unreadable')
+      unverified.push(relDir)
       continue
     }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
@@ -74,6 +78,7 @@ export async function scanWorkspace(root: string, rules: ExclusionRules, options
         info = await lstat(join(root, ...rel.split('/')))
       } catch {
         count('unreadable')
+        unverified.push(rel)
         continue
       }
       const reason = rules.file(rel, info.size)
@@ -91,5 +96,5 @@ export async function scanWorkspace(root: string, rules: ExclusionRules, options
     for (const sub of subdirs.reverse()) pending.push(sub)
   }
   options.onProgress?.(files.length)
-  return { files, excluded, limited }
+  return { files, excluded, limited, unverified }
 }
