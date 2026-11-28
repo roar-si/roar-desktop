@@ -124,13 +124,23 @@ func newEndpoint(mux *Mux, destination netip.AddrPort) (*Endpoint, error) {
 		},
 	}
 	listener, err := e.transport.ListenEarly(http3.ConfigureTLSConfig(tlsConfig), &quicgo.Config{
-		Allow0RTT:             true,
-		MaxIdleTimeout:        mux.config.IdleTimeout,
-		KeepAlivePeriod:       0,
-		MaxIncomingStreams:    256,
-		MaxIncomingUniStreams: 16,
-		EnableDatagrams:       true,
-		Tracer:                earlyTracer,
+		Allow0RTT:       true,
+		MaxIdleTimeout:  mux.config.IdleTimeout,
+		KeepAlivePeriod: 0,
+		// The limits are generous on purpose. A client resuming with 0-RTT
+		// remembers the limits of whichever server issued its ticket — the
+		// real origin, when its first connection was relayed — and Chromium
+		// aborts a rejected 0-RTT attempt whose new limits are lower than the
+		// remembered ones instead of retrying in 1-RTT. Limits at least as
+		// high as the large public servers' keep that retry possible.
+		MaxIncomingStreams:             1000,
+		MaxIncomingUniStreams:          1000,
+		InitialStreamReceiveWindow:     6 << 20,
+		MaxStreamReceiveWindow:         16 << 20,
+		InitialConnectionReceiveWindow: 15 << 20,
+		MaxConnectionReceiveWindow:     24 << 20,
+		EnableDatagrams:                true,
+		Tracer:                         earlyTracer,
 	})
 	if err != nil {
 		_ = e.conn.Close()
@@ -194,6 +204,7 @@ func (e *Endpoint) connContext(ctx context.Context, conn *quicgo.Conn) context.C
 		ServerName: conn.ConnectionState().TLS.ServerName,
 		Conn:       conn,
 		QUIC:       state.info,
+		Observe:    state.observe,
 		Early:      earlyRequest(conn),
 	})
 	e.conns.Add(1)

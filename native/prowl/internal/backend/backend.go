@@ -1183,6 +1183,12 @@ func (b *Backend) newUDPServices(params ipc.StartParams, stack *httpstack.Stack,
 				if hello == nil {
 					return
 				}
+				if !quic.CertificateRefusal(cause) {
+					// Not the leaf: a transport failure is not a reason to
+					// stop terminating this client's QUIC for the host.
+					stack.Diagnostic(ipc.LevelInfo, "quic", host, fmt.Sprintf("A QUIC connection for %s ended during its handshake (%v).", host, cause))
+					return
+				}
 				b.trust.noteRejected(hello.OwnerPID, host)
 				if httpstack.IsECHRequired(cause) {
 					stack.NoteECHRequired(host)

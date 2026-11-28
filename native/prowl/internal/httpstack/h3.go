@@ -41,6 +41,10 @@ type H3Conn struct {
 	// QUIC returns the connection's current facts: version, IDs, 0-RTT and
 	// migration, as the QUIC layer tracks them.
 	QUIC func() *ipc.QUICInfo
+	// Observe re-reads the connection's client address and reports a
+	// migration it finds; it is called when an exchange finishes, since
+	// quic-go may switch paths only after a request was already handed on.
+	Observe func()
 	// Early reports whether a request's bytes arrived in 0-RTT. The QUIC
 	// layer answers exactly, from the packets; nil falls back to whether
 	// the handshake had completed when the request was handled.

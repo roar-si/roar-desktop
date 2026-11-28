@@ -682,13 +682,23 @@ func TestHTTP3ClientMigrationKeepsTheFlowAndCountsIt(t *testing.T) {
 	if !strings.Contains(body, "/after") {
 		t.Fatalf("after migration: %q", body)
 	}
-	start, _ := i.recorder.exchange(t, "/after")
-	if start.QUIC == nil || !start.QUIC.Migrated || start.QUIC.MigrationCount < 1 {
-		t.Fatalf("the migration was not recorded: %+v", start.QUIC)
+	start, finish := i.recorder.exchange(t, "/after")
+	// quic-go may hand the request on before it switches the connection to
+	// the new path, so the move shows on the start or, at the latest, on
+	// the finish.
+	facts, endpoint := start.QUIC, start.Client
+	if facts == nil || !facts.Migrated {
+		if finish.QUIC == nil || finish.Client == nil {
+			t.Fatalf("the migration was not recorded: start %+v finish %+v", start.QUIC, finish.QUIC)
+		}
+		facts, endpoint = finish.QUIC, *finish.Client
+	}
+	if !facts.Migrated || facts.MigrationCount < 1 {
+		t.Fatalf("the migration was not recorded: %+v", facts)
 	}
 	movedPort := moved.LocalAddr().(*net.UDPAddr).Port
-	if start.Client.Port != movedPort || firstStart.Client.Port == movedPort {
-		t.Fatalf("client endpoints before %d after %d (moved socket %d)", firstStart.Client.Port, start.Client.Port, movedPort)
+	if endpoint.Port != movedPort || firstStart.Client.Port == movedPort {
+		t.Fatalf("client endpoints before %d after %d (moved socket %d)", firstStart.Client.Port, endpoint.Port, movedPort)
 	}
 	if start.QUIC.ConnectionID != firstStart.QUIC.ConnectionID {
 		t.Fatal("the migrated exchange does not name the same connection")
@@ -842,5 +852,25 @@ func TestCorrelationNeverGuessesBetweenTwoConnections(t *testing.T) {
 	second.Leave(BlindTotals{})
 	if router.Correlate(netip.MustParseAddrPort("10.0.0.2:6000"), server, short) != first {
 		t.Fatal("the ended connection still made the tuple ambiguous")
+	}
+}
+
+func TestOnlyCertificateAlertsCountAsRefusals(t *testing.T) {
+	refusal := func(alert uint64) error {
+		return &quicgo.TransportError{ErrorCode: quicgo.TransportErrorCode(0x100 + alert), Remote: true}
+	}
+	for _, alert := range []uint64{42, 46, 48, 116, 121} {
+		if !CertificateRefusal(refusal(alert)) {
+			t.Errorf("alert %d is a certificate refusal", alert)
+		}
+	}
+	if CertificateRefusal(refusal(40)) {
+		t.Error("a handshake failure alert is not about the certificate")
+	}
+	if CertificateRefusal(&quicgo.TransportError{ErrorCode: quicgo.InternalError, Remote: true}) {
+		t.Error("an internal error (a rejected 0-RTT attempt) is not a certificate refusal")
+	}
+	if CertificateRefusal(context.Canceled) {
+		t.Error("a cancelled handshake is not a certificate refusal")
 	}
 }

@@ -203,6 +203,10 @@ export class DaemonIngest {
           verificationError: flow.tls.verificationError ?? null
         }
       : null
+    if (flow.client) {
+      // A QUIC client that migrated while the exchange ran ends on its new endpoint.
+      this.options.store.updateLive(tracked.storeId, { client: { address: flow.client.address, port: flow.client.port } })
+    }
     try {
       const result = await this.options.store.finish(tracked.storeId, {
         ...(flow.status !== undefined && flow.status !== null ? { status: flow.status } : {}),

@@ -511,6 +511,9 @@ type FlowFinish struct {
 	DNS *DNSInfo `json:"dns,omitempty"`
 	// Datagrams counts a UDP relay's datagrams in each direction.
 	Datagrams *DatagramCounts `json:"datagrams,omitempty"`
+	// Client is a QUIC flow's client endpoint at its end, when the client
+	// migrated while the exchange ran.
+	Client *Endpoint `json:"client,omitempty"`
 }
 
 // DatagramCounts are a UDP flow's datagram records: how many moved in each

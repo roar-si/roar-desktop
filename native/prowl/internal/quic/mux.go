@@ -1,11 +1,14 @@
 package quic
 
 import (
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
 	"time"
+
+	quicgo "github.com/quic-go/quic-go"
 
 	"roar.app/prowl/internal/certs"
 	"roar.app/prowl/internal/httpstack"
@@ -335,4 +338,25 @@ func (b *BlindConn) Leave(totals BlindTotals) {
 	if b.OnEnd != nil {
 		b.OnEnd(final)
 	}
+}
+
+// CertificateRefusal reports a handshake the client ended because of the
+// certificate: a TLS alert (carried as QUIC crypto error 0x100 plus the alert)
+// about the certificate, its authority, a missing client certificate, or
+// Encrypted Client Hello. Any other handshake failure says nothing about
+// whether the client accepts Roar's leaf.
+func CertificateRefusal(err error) bool {
+	var transport *quicgo.TransportError
+	if !errors.As(err, &transport) {
+		return false
+	}
+	code := uint64(transport.ErrorCode)
+	if code < 0x100 || code > 0x1ff {
+		return false
+	}
+	switch code - 0x100 {
+	case 42, 43, 44, 45, 46, 48, 116, 121: // bad, unsupported, revoked, expired, unknown certificate; unknown CA; certificate required; ECH required
+		return true
+	}
+	return false
 }

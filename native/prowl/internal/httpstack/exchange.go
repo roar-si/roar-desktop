@@ -898,7 +898,13 @@ func (s *session) finish(state *exchangeState, start *ipc.FlowStart, errText str
 	finish.Bodies.Response = s.describeBody(state.flowID, PartResponse, state.responseBody)
 	finish.DNS = dnsOverHTTPS(state.responseBody)
 	if s.h3 != nil {
+		if s.h3.conn.Observe != nil {
+			s.h3.conn.Observe()
+		}
 		finish.QUIC = s.h3.conn.QUIC()
+		if client := s.h3.currentClient(); client.IsValid() {
+			finish.Client = &ipc.Endpoint{Address: client.Addr().Unmap().String(), Port: int(client.Port())}
+		}
 	}
 	s.stack.emit(ipc.Event{Type: ipc.EventFlowFinished, Finish: &finish})
 }

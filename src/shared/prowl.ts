@@ -479,7 +479,9 @@ export const prowlFlowFinishSchema = z.object({
   /** A DNS exchange's answer, or a DNS-over-HTTPS exchange's. */
   dns: prowlDnsInfoSchema.nullish(),
   /** A UDP relay's datagram records. */
-  datagrams: prowlDatagramsSchema.nullish()
+  datagrams: prowlDatagramsSchema.nullish(),
+  /** A QUIC flow's client endpoint at its end, when the client migrated while it ran. */
+  client: prowlEndpointSchema.nullish()
 })
 export type ProwlFlowFinish = z.infer<typeof prowlFlowFinishSchema>
 
