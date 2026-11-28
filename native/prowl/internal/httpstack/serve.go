@@ -68,7 +68,7 @@ func (s *Stack) serveTLS(ctx context.Context, conn net.Conn, peek []byte, connec
 		outcome.Rules, outcome.Trace = verdict.Matched, verdict.Trace
 		return outcome, ErrPassthrough
 	}
-	if hello.ECH {
+	if hello.ECH && s.RealECH(serverName) {
 		// The real server name is encrypted to the server's ECH key; only the
 		// outer, public name is visible. Terminating would present a leaf for
 		// the public name, which the client treats as an ECH rejection, so the
@@ -144,7 +144,15 @@ func (s *Stack) serveTLS(ctx context.Context, conn net.Conn, peek []byte, connec
 			_ = upstreamTLS.Close()
 		}
 		message := fmt.Sprintf("The client did not accept Roar's certificate for %s. The application may pin certificates; Roar diagnoses that and does not bypass the pin.", authorityHost)
-		s.diagnostic(ipc.LevelWarning, "pinning", authorityHost, message+" ("+err.Error()+")")
+		if isECHRequired(err) {
+			// The client used real ECH: its outer name is a public name. The
+			// next connection to it is relayed blind with its metadata.
+			s.NoteECHRequired(serverName)
+			message = fmt.Sprintf("The client used Encrypted Client Hello with the public name %s and refused a connection without it. Its next connections are relayed with their metadata only.", authorityHost)
+			s.diagnostic(ipc.LevelInfo, "ech", authorityHost, message)
+		} else {
+			s.diagnostic(ipc.LevelWarning, "pinning", authorityHost, message+" ("+err.Error()+")")
+		}
 		s.recordConnectionFailure(connection, authorityHost, port, message)
 		return outcome, nil
 	}

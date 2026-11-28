@@ -93,6 +93,7 @@ type Stack struct {
 	cancel   context.CancelFunc
 	diagnose diagnosticLimiter
 	altSvc   altSvcCache
+	ech      echNames
 
 	clientCertMu    sync.Mutex
 	clientCertHosts map[string]time.Time

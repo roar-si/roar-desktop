@@ -173,7 +173,7 @@ func (b *Backend) decideQUIC(ctx context.Context, state liveState, session *nets
 		return false, "HTTPS decryption is off.", ipc.ProcessInfo{}
 	case verdict.Action == rules.VerdictPassthrough:
 		return false, "A network rule passes this host through without decryption.", ipc.ProcessInfo{}
-	case hello.ECH:
+	case hello.ECH && state.http.RealECH(host):
 		state.http.Diagnostic(ipc.LevelInfo, "ech", host, fmt.Sprintf("A QUIC connection to %s used Encrypted Client Hello. Roar cannot recover the inner server name, so it relayed the connection with its metadata only.", describeQUICHost(host, session.Destination)))
 		return false, "The client used Encrypted Client Hello; the real server name is encrypted.", ipc.ProcessInfo{}
 	case !containsString(hello.ALPN, "h3"):

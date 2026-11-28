@@ -235,7 +235,7 @@ func (s *Server) Serve(ctx context.Context, listener Listener) error {
 			sc := newServerConn(conn, peer, s)
 			if !s.promote(conn, sc) {
 				// The server shut down while the peer was being identified;
-				// the shutdown already closed the connection.
+				// the shutdown claimed the connection and leaves closing it here.
 				conn.Close()
 				return
 			}
@@ -292,17 +292,15 @@ func (s *Server) closeAll() {
 		conns = append(conns, conn)
 	}
 	s.conns = make(map[*serverConn]struct{})
-	pending := make([]net.Conn, 0, len(s.pending))
-	for conn := range s.pending {
-		pending = append(pending, conn)
-	}
+	// A pending connection is claimed, not closed: its identification is
+	// still reading the connection's handle on another goroutine, and closing
+	// it underneath would be a use after close. Claimed, it can no longer be
+	// promoted, and that goroutine closes it as soon as identification ends —
+	// which never waits on the peer, only on the operating system.
 	s.pending = make(map[net.Conn]struct{})
 	s.mu.Unlock()
 	for _, conn := range conns {
 		conn.close()
-	}
-	for _, conn := range pending {
-		conn.Close()
 	}
 }
 

@@ -1172,6 +1172,9 @@ func (b *Backend) newUDPServices(params ipc.StartParams, stack *httpstack.Stack,
 					return
 				}
 				b.trust.noteRejected(hello.OwnerPID, host)
+				if httpstack.IsECHRequired(cause) {
+					stack.NoteECHRequired(host)
+				}
 				stack.Diagnostic(ipc.LevelWarning, "pinning", host, fmt.Sprintf("A QUIC client did not accept Roar's certificate for %s (%v). Its next connections to the host are relayed with their metadata only; Roar does not bypass the pin.", host, cause))
 			},
 		})
@@ -1203,6 +1206,7 @@ func (b *Backend) newUDPServices(params ipc.StartParams, stack *httpstack.Stack,
 			Dial:         dial,
 			DialDatagram: dialDatagram,
 			Discovery:    stack.NoteHTTPSRecord,
+			ECHConfigs:   stack.NoteECHConfigs,
 			Attribute: func(id string, client netip.AddrPort) {
 				b.attributeDatagram(id, client)
 			},

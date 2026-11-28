@@ -87,16 +87,31 @@ func serveHello(t *testing.T, h *harness, hello []byte, destination string) (Out
 
 func TestEncryptedClientHelloIsRelayedAsMetadataOnly(t *testing.T) {
 	h := newHarness(t, harnessOptions{})
+	list := echConfigList(t, "public.test")
 	hello := helloWith(t, func(c *tls.Config) {
 		c.MinVersion = tls.VersionTLS13
 		c.NextProtos = []string{"h2", "http/1.1"}
-		c.EncryptedClientHelloConfigList = echConfigList(t, "public.test")
+		c.EncryptedClientHelloConfigList = list
 	})
 	parsed, err := ParseClientHello(hello)
 	if err != nil || !parsed.ECH {
 		t.Fatalf("the client did not send ECH: %+v %v", parsed, err)
 	}
-	outcome, err := serveHello(t, h, hello, "192.0.2.10:443")
+	if names := ECHPublicNames(list); len(names) != 1 || names[0] != "public.test" {
+		t.Fatalf("public names %v", names)
+	}
+	// The extension alone is indistinguishable from GREASE, which Chrome sends
+	// on every hello: without knowing the public name, the connection is
+	// intercepted like any other (here it falls to the missing leaf).
+	h.certs.SetDegraded(true)
+	outcome, _ := serveHello(t, h, hello, "192.0.2.10:443")
+	if outcome.Inspection == ipc.InspectionMetadataOnly {
+		t.Fatalf("an unknown outer name was treated as real ECH: %+v", outcome)
+	}
+	h.certs.SetDegraded(false)
+	// The ECH configuration an HTTPS record carried names public.test.
+	h.stack.NoteECHConfigs(list)
+	outcome, err = serveHello(t, h, hello, "192.0.2.10:443")
 	if !errors.Is(err, ErrPassthrough) || outcome.Inspection != ipc.InspectionMetadataOnly || outcome.Host != "public.test" {
 		t.Fatalf("outcome %+v err %v", outcome, err)
 	}
@@ -244,5 +259,20 @@ func TestDNSOverHTTPSIsDescribed(t *testing.T) {
 	_, finish := h.recorder.finishedURL(t, "/dns-query")
 	if finish.DNS == nil || !finish.DNS.DoH || finish.DNS.QName != "doh.example.test" || finish.DNS.Answers[0] != "A 203.0.113.9" {
 		t.Fatalf("dns %+v", finish.DNS)
+	}
+}
+
+func TestGREASEECHFromARealClientIsStillDecrypted(t *testing.T) {
+	// A Go client without an ECH configuration sends no ECH extension; a
+	// GREASE hello is simulated by learning an unrelated public name and
+	// checking that a hello for a real host is not affected by it.
+	h := newHarness(t, harnessOptions{})
+	h.stack.NoteECHConfigs(echConfigList(t, "cover.test"))
+	if h.stack.RealECH("www.example.test") || !h.stack.RealECH("cover.test") || h.stack.RealECH("") {
+		t.Fatal("real ECH is judged by anything but a known public name")
+	}
+	h.stack.NoteECHRequired("insisted.test")
+	if !h.stack.RealECH("insisted.test") {
+		t.Fatal("an ech_required refusal was not remembered")
 	}
 }

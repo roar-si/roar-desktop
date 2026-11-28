@@ -259,6 +259,12 @@ func TestHTTPSRecordsFeedDiscoveryAndRecordECH(t *testing.T) {
 			t.Errorf("discovery port %d ttl %s", port, ttl)
 		}
 	})
+	var echLists [][]byte
+	server.config.ECHConfigs = func(list []byte) {
+		mu.Lock()
+		echLists = append(echLists, append([]byte(nil), list...))
+		mu.Unlock()
+	}
 	answer := ask(t, server, r.udpAddr(), query(t, "h3.example.test", dnsmessage.TypeHTTPS))
 	if len(answer.Answers) != 1 {
 		t.Fatalf("answers %+v", answer.Answers)
@@ -274,6 +280,9 @@ func TestHTTPSRecordsFeedDiscoveryAndRecordECH(t *testing.T) {
 	defer mu.Unlock()
 	if len(noted) != 1 || noted[0] != "h3.example.test" {
 		t.Fatalf("discovery %v", noted)
+	}
+	if len(echLists) != 1 || string(echLists[0]) != string([]byte{0, 4, 1, 2, 3, 4}) {
+		t.Fatalf("the ECH configuration was not handed on: %v", echLists)
 	}
 }
 

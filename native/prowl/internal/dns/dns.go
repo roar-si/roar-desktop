@@ -49,6 +49,9 @@ type Config struct {
 	Dial         func(ctx context.Context, destination netip.AddrPort) (net.Conn, error)
 	// Discovery receives every name an HTTPS/SVCB answer says offers h3.
 	Discovery func(host string, port int, ttl time.Duration)
+	// ECHConfigs receives every ECHConfigList an HTTPS/SVCB answer carries,
+	// so the HTTP stack can tell real Encrypted Client Hello from GREASE.
+	ECHConfigs func(list []byte)
 	// Attribute names a flow's process. Nil attributes nothing.
 	Attribute func(flowID string, client netip.AddrPort)
 	// Now is the clock.
@@ -360,12 +363,18 @@ func (s *Server) describe(answer []byte, base *ipc.DNSInfo) *ipc.DNSInfo {
 		return &copied
 	}
 	info.QName, info.QType = base.QName, base.QType
-	if s.config.Discovery != nil {
+	if s.config.Discovery != nil || s.config.ECHConfigs != nil {
 		var message dnsmessage.Message
 		if message.Unpack(answer) == nil {
 			for _, resource := range message.Answers {
 				https, ok := resource.Body.(*dnsmessage.HTTPSResource)
 				if !ok {
+					continue
+				}
+				if list, ok := https.GetParam(dnsmessage.SVCParamECH); ok && s.config.ECHConfigs != nil {
+					s.config.ECHConfigs(list)
+				}
+				if s.config.Discovery == nil {
 					continue
 				}
 				if alpn, ok := https.GetParam(dnsmessage.SVCParamALPN); ok && alpnHasH3(alpn) {
