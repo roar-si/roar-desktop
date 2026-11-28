@@ -443,16 +443,17 @@ describe('flow store', () => {
   })
 
   it('moves a history written for a different schema aside and starts fresh', async () => {
-    // What a build with another SCHEMA_VERSION leaves behind: a sound file
-    // this one must not read, and must not lose the launch over.
+    // What a newer build leaves behind: a sound file whose schema this one
+    // cannot know, must not read, and must not lose the launch over. (Older
+    // schemas are migrated forward instead; see the migration tests.)
     const foreign = new DatabaseSync(join(dir, 'flows.db'))
     foreign.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-    foreign.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema', '2')
+    foreign.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema', '99')
     foreign.close()
 
     const store = await flowStore()
     expect(store.stats().flows).toBe(0)
-    expect((await readdir(dir)).some((name) => name.startsWith('flows.db.schema-2-'))).toBe(true)
+    expect((await readdir(dir)).some((name) => name.startsWith('flows.db.schema-99-'))).toBe(true)
 
     // The fresh history it started is a normal one: it reopens cleanly.
     const reopened = await flowStore()
@@ -681,18 +682,21 @@ describe('schema history', () => {
     expect(store.summary(flow.id)).toMatchObject({ protocol: 'http/1.1', transport: 'tcp' })
   })
 
-  it('refuses a history from a newer version and leaves the file in place', async () => {
+  it('keeps a history from a newer version aside, never reads or deletes it, and starts fresh', async () => {
     writeHistory('4')
-    await expect(flowStore()).rejects.toBeInstanceOf(FlowStoreError)
-    await expect(flowStore()).rejects.toThrow(/schema 4.*schema 3/s)
-    // Refusing must not be mistaken for corruption: the history is evidence.
-    expect((await readdir(dir)).some((name) => name.includes('.corrupt-'))).toBe(false)
+    const store = await flowStore()
+    expect(store.stats().flows).toBe(0)
+    const names = await readdir(dir)
+    // Not mistaken for corruption: the file is kept intact under its schema.
+    expect(names.some((name) => name.startsWith('flows.db.schema-4-'))).toBe(true)
+    expect(names.some((name) => name.includes('.corrupt-'))).toBe(false)
   })
 
-  it('refuses a version marker that is not a number', async () => {
+  it('keeps a history with a version marker that is not a number aside', async () => {
     writeHistory('current')
-    await expect(flowStore()).rejects.toBeInstanceOf(FlowStoreError)
-    await expect(flowStore()).rejects.toThrow(/schema current/)
+    const store = await flowStore()
+    expect(store.stats().flows).toBe(0)
+    expect((await readdir(dir)).some((name) => name.startsWith('flows.db.schema-current-'))).toBe(true)
   })
 
   it('starts fresh when a history has no version marker', async () => {
