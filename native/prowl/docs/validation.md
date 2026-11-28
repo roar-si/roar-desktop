@@ -576,6 +576,7 @@ Defects the new levels found, each fixed with a test that fails without the fix:
 | [46102690047](https://github.com/roar-si/roar-desktop/actions/runs/46102690047) `app`, [46102689979](https://github.com/roar-si/roar-desktop/actions/runs/46102689979) `prowl` (rerun once billing was restored) | `6b69f40` (contains `5fabd00`) | `prowl`: **all 12 jobs passed**, including the root/administrator kernel-integration jobs on Linux, macOS and Windows. `app`: **every job passed**; privileged data plane plus real Chrome **17/17, 0 skipped on Windows, Linux and macOS** (the job asserts no skip) — the macOS starts that were refused `E_VPN_DETECTED` now succeed. The Windows privileged job was run **twice** (attempts 1 and 2): 17/17 both times, the suite step finishing in about 3½ minutes |
 | [46164641586](https://github.com/roar-si/roar-desktop/actions/runs/46164641586) `app`, [46164641714](https://github.com/roar-si/roar-desktop/actions/runs/46164641714) `prowl` | `f971057` | `prowl`: **every job passed**. `app`: Windows and Linux privileged **17/17**; macOS **16/17** — "reports an unreachable destination" saw the flow start but never its finish. The daemon log shows the dial failing at 16:22:02 and nothing wrong after it: the finish was emitted and then lost on the way (next row of the defect table) |
 | [46166158772](https://github.com/roar-si/roar-desktop/actions/runs/46166158772) `app`, [46166158804](https://github.com/roar-si/roar-desktop/actions/runs/46166158804) `prowl` | `85a3568` | `app`: **every job passed**; privileged data plane plus real Chrome **17/17 on Windows, Linux and macOS**. `prowl`: 11/12 — `run tests on darwin/amd64` timed out in a backend test's teardown (test-harness deadlock, defect table) |
+| [46167528979](https://github.com/roar-si/roar-desktop/actions/runs/46167528979) `app`, [46167528974](https://github.com/roar-si/roar-desktop/actions/runs/46167528974) `prowl`, attempts 1 and 2 | `39c0dd1` | **both attempts: every job in both workflows passed** — `prowl` 12/12 (unit, race, cross-architecture and the root/administrator kernel-integration jobs on all three platforms); `app` unit/typecheck, integration and packaged daemon on all three, and the privileged data plane plus real Chrome **17/17, 0 skipped, on Windows, Linux and macOS**, twice. No teardown bound stepped in |
 
 Defects these runs found, each fixed with a test that fails without the fix:
 
@@ -597,4 +598,14 @@ the test process — and the step — alive, which matches a step that never end
 at 15 s each, and bounds the suite step at 15 minutes so any hang still uploads
 the daemon log. The teardown now prints a warning whenever either bound has to
 step in, so a recurrence is visible in the job output rather than masked. With
-those in place the Windows privileged job passed in both attempts since (above).
+those in place the Windows privileged job has passed in every run since: six, across
+6b69f40, f971057, 85a3568 and 39c0dd1, each in about 3½ minutes, with no bound reported
+stepping in.
+
+Phase 2 is proven on real runners: from `39c0dd1` on, every level the plan specifies —
+unit, conformance, integration against the real daemon, packaged daemon, the privileged
+data plane and real Chromium through transparent mode — passes on Windows, Linux and macOS,
+with every product defect these runs exposed fixed at its root under a test that fails without
+the fix. The test-harness deadlock is fixed in both harnesses and passed 20 repeated backend runs
+locally and every CI run since. The one cause not established is the single Windows hang above.
+Its log is gone, and it has not recurred in six runs.
