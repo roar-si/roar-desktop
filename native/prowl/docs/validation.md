@@ -565,3 +565,24 @@ Defects the new levels found, each fixed with a test that fails without the fix:
 |---|---|
 | The privileged data plane with the protocol stack in it (`npm run test:dataplane`) | this shell is not elevated (`net session` fails); the suite refuses to run rather than half-run. The `dataplane` job in `.github/workflows/app.yml` runs it as administrator/root on Windows, Linux and macOS and fails on any skip |
 | Real Chromium through transparent mode (`npm run test:transparent`) | needs the same privilege; the `dataplane` job runs it beside the data-plane suite, with Google Chrome from the hosted images |
+
+### 11.1 GitHub Actions, 2026-11-28 — the privileged Phase 2 levels on real runners
+
+| Run | Commit | Result |
+|---|---|---|
+| [46098871812](https://github.com/roar-si/roar-desktop/actions/runs/46098871812) `app`, [46098871825](https://github.com/roar-si/roar-desktop/actions/runs/46098871825) `prowl` | `53479d8` | `prowl`: **every job passed**. `app`: unit/typecheck and integration on all three **passed**; privileged data plane **15/15 on Windows, Linux and macOS**; real Chrome through transparent mode **passed on Windows (3/3)**, and on Linux and macOS failed one assertion — the browser's process attribution never reached the history |
+| [46099432402](https://github.com/roar-si/roar-desktop/actions/runs/46099432402) `app` | `d19971b` | Linux privileged: **17/17** (data plane and Chrome). macOS: 15/17 — two starts refused `E_VPN_DETECTED` naming the daemon's own just-closed `utun4`. Windows: the suite step hung until the job was cancelled at its 35-minute limit, which leaves no log |
+| `app`/`prowl` for `5fabd00` | `5fabd00` | **not run**: GitHub refused to start any job ("recent account payments have failed or your spending limit needs to be increased") |
+
+Defects these runs found, each fixed with a test that fails without the fix:
+
+| Defect | Effect | Fix |
+|---|---|---|
+| A process attribution landing after a short exchange finished was dropped (`d19971b`) | on Linux and macOS, where the socket lookup is slower than a page request, history rows lost their process; Windows' faster lookup hid it | finished flows keep their mapping (bounded) for late process updates (`network-engine-ingest.test.ts`) |
+| The daemon's own departing tunnel read as a full-tunnel VPN (`5fabd00`) | macOS still lists a closed utun's splits for a moment; a classification then vetoed the next start | tunnels the backend opened are excluded while open and for 30 s after close (`TestDetectVPNNeverMistakesTheDaemonsOwnDepartingTunnel`, `owntunnel_test.go`) |
+
+**Still to be shown on a runner (or an elevated local shell):** the macOS
+privileged job after `5fabd00`, and whether the Windows hang in
+46099432402 recurs. `5fabd00` bounds the suite step at 15 minutes so a hang
+still uploads the daemon log, and the Chrome suite now launches through a
+killable server so a browser that will not close cannot hold the job open.
