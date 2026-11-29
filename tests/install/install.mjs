@@ -310,6 +310,9 @@ async function main() {
     await step(`a previous helper (${PREVIOUS}) is installed and idle`, () => {
       previousBinary = installPrevious()
       waitFor(() => running(serviceState()), 30_000, 'the previous helper to run')
+      // A service manager reports the service running as soon as it starts the
+      // process (systemd's Type=simple), a moment before it listens.
+      waitFor(() => client('hello').code === 0, 30_000, 'the previous helper to answer')
       const hello = client('hello')
       check(hello.code === 0, `the previous helper did not answer: ${hello.raw}`)
       check(hello.report.hello.version === PREVIOUS, `it reported ${hello.report.hello.version}`)
@@ -321,6 +324,7 @@ async function main() {
   await step(`the ${FORMAT} package installs silently${FORMAT !== 'appimage' ? ' over it' : ''}`, () => ({ artifact: installPackage() }))
 
   await step('the service runs as the system account, at boot, from the protected location', () => {
+    waitFor(() => running(serviceState()) && client('hello').code === 0, 60_000, 'the installed helper to answer')
     const state = serviceState()
     check(running(state), `the service is ${JSON.stringify(state)}`)
     if (WINDOWS) {
@@ -415,6 +419,7 @@ async function main() {
     const token = sha256Of(tokenPath)
     installPackage()
     waitFor(() => running(serviceState()), 60_000, 'the service after the reinstall')
+    waitFor(() => client('hello').code === 0, 30_000, 'the helper to answer after the reinstall')
     check(sha256Of(tokenPath) === token, 'the reinstall replaced the token')
     check(JSON.parse(readRoot(recordPath)).version === VERSION, 'the record changed version')
     const hello = client('hello')
