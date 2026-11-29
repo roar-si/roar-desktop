@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "A desktop AI workspace that connects to any model provider.",
   "author": "Roar",
+  "homepage": "https://github.com/roar-si/roar-desktop",
   "license": "UNLICENSED",
   "private": true,
   "main": "./out/main/index.js",

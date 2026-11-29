@@ -2200,6 +2200,136 @@ both are fixed at the root (`validation.md` §16):
 
 ---
 
+## 4O. Phase 6 — packaging, signing, CI, updater
+
+The helper is now installed per machine by every installer, kept in step with
+the app, and placed, upgraded and removed with its service. Commits `6ea553f`
+(daemon), `e7226ca` (installers and the control plane) and `b9bb1c7` (CI).
+
+### 4O.1 Installers
+
+| Platform | Artifact | What installs the helper | Where it runs from |
+|---|---|---|---|
+| Windows | `Roar-Setup-<v>.exe`, per-machine NSIS (`perMachine: true`) | `build/installer.nsh`: `customInit` stops a running service, `customInstall` runs `roar-prowl install --peer-account S-1-5-4 --policy-file …`, `customUnInstall` runs `roar-prowl uninstall` except on an update | `C:\Program Files\Roar\resources\prowl\roar-prowl.exe` (administrators only), service `RoarProwl`, LocalSystem, automatic, restart-on-failure |
+| macOS | `Roar-<v>.pkg` (plus dmg and zip) | `build/pkg-scripts/postinstall`: `install --copy-to /Library/PrivilegedHelperTools/app.roar.prowl`, admitting `SUDO_UID` or the console user | `/Library/PrivilegedHelperTools/app.roar.prowl`, root:wheel 0755, LaunchDaemon `app.roar.prowl` |
+| Linux | `roar_<v>_amd64.deb`, `roar-<v>.x86_64.rpm`, `Roar-<v>.AppImage` | `build/linux/after-install.sh` / `after-remove.sh` (electron-builder's template body kept verbatim): install on every configure/upgrade, remove only on `remove`/`purge`/rpm `0`; the AppImage through the app's Setup (pkexec) | `/usr/lib/roar/roar-prowl`, root:root 0755, systemd `roar-prowl.service` |
+
+Decisions recorded here because the plan left them open or said otherwise:
+
+- **The app itself stays `asInvoker`.** The plan wrote
+  `requestedExecutionLevel: requireAdministrator`; in electron-builder that
+  sets the *app's* manifest, which would run all of Roar elevated and undo the
+  privilege split the helper exists for. `perMachine: true` is what makes the
+  installer elevate.
+- **The helper runs from `resources\prowl`**, not `$INSTDIR\prowl`: that is
+  where electron-builder places extra resources, and it is equally
+  administrator-only.
+- **Who is admitted.** Windows: INTERACTIVE (S-1-5-4) — every account signed in
+  at the machine, which is who a per-machine install serves — plus SYSTEM and
+  Administrators. macOS and Linux: the installing account by uid, and the
+  `roar-prowl` group. A reinstall widens and never narrows this
+  (`install.json`, §4O.2).
+- **A per-user install is migrated, not duplicated.** electron-builder's
+  per-machine installer runs an existing per-user install's uninstaller
+  (`uninstallOldVersion HKEY_CURRENT_USER`); the person's data in AppData is
+  untouched.
+- **Artifact names carry no spaces** (`Roar-Setup-<v>.exe`): GitHub rewrites
+  spaces in asset names, so the old name could never match the update feed's
+  `latest.yml`.
+
+### 4O.2 The helper's install contract (`cmd/roar-prowl`)
+
+- `install.json` in the state directory records version, binary, peers,
+  signature policy and prior versions. A reinstall merges peers from it, keeps
+  the token, and reports `Upgraded from A to B`.
+- `--policy-file install-policy.json`: the peer-signature policy written at
+  packaging time by `scripts/stage-prowl.mjs` from
+  `ROAR_PEER_SIGNER_THUMBPRINT` / `ROAR_PEER_SIGNER_TEAM_ID`; strict JSON, and
+  a policy that requires a signature must name an identity.
+- `--copy-to`: a root-owned copy written beside the target and renamed over
+  it, so a running service keeps its inode.
+- `uninstall --for-upgrade` stops the service and keeps everything;
+  `uninstall` removes the service, token, record, socket and the system trust
+  Roar placed; `--remove-binary` deletes the helper copy only at the
+  platform's helper location; `--purge` adds captures.
+- `trust install|uninstall|list` (`internal/trust`): Roar's authority in
+  LocalMachine Root (crypt32), the System keychain with admin trust settings,
+  or the Linux system bundle (Debian, Fedora, openSUSE and Arch layouts). Only a
+  self-signed CA named `Roar Network CA` is accepted; every placement is
+  recorded and removal acts on the record, never on names. It is an elevated
+  command rather than a control-channel method, because the channel admits
+  standard accounts and a machine-wide root is an administrator's decision.
+- `--result-file` before any command copies its output and exit code to a
+  file, for an elevated run whose stdout the app cannot read.
+- Linux: per-uid POSIX ACLs on the token and socket, so an account admitted by
+  the installer reaches the helper without signing in again (verified with a
+  session started before the install, §4O.6); the unit grants `CAP_NET_ADMIN
+  CAP_NET_RAW CAP_CHOWN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH`, exactly what the
+  daemon now exercises (AF_PACKET capture; attribution across accounts).
+
+Defects fixed on the way, each with a test:
+
+1. Linux peer admission checked only SO_PEERCRED's primary gid, so the install
+   group admitted nobody (`TestPermitsUnionsKernelAndDatabaseGroups`).
+2. macOS install called `groupadd`, which macOS does not have, and `chmod`ed a
+   log file that did not yet exist — every fresh macOS install failed.
+3. Windows: `UpdateConfig` sent a zero service type, which ChangeServiceConfig
+   refuses, so every install over an existing service — every upgrade — failed
+   (`TestServiceConfigStatesItsType`).
+4. Windows: an update over a running service never restarted it, so the
+   previous binary kept serving.
+
+Defects 3 and 4 were found by the packaged-install test's upgrade step.
+
+### 4O.3 Version policy and the app's Setup
+
+- `src/main/network/engine/helper.ts`: transparent interception runs only with
+  the helper of the app's own version (`expectedHelperVersion`, set in a
+  packaged build). Older, newer or unversioned is refused with the remedy; an
+  explicit transparent choice fails, auto mode falls back visibly to the
+  helper's proxy listener, which needs only the negotiated protocol.
+- Setup (`network.setupHelper`) installs or updates the bundled helper through
+  the platform's elevation prompt — UAC via `Start-Process -Verb RunAs` with
+  the file and command line base64-embedded, `osascript … with administrator
+  privileges` with every argument `quoted form of`, or `pkexec` (from a private
+  copy for an AppImage, whose FUSE mount root cannot read) — then reconnects
+  and restarts capture that was running. Machine-wide trust
+  (`network.setSystemTrust`) runs `roar-prowl trust` the same way.
+- `NetworkStatus.helper` reports bundled, installed, connected, version,
+  expected, compatibility, remedy and machine-wide trust; the Setup tab shows
+  it with Install/Update and Trust-for-all-accounts actions.
+
+### 4O.4 Updates
+
+`src/main/updater.ts` runs electron-updater against the GitHub releases feed
+(`build.publish`), in packaged builds only and never with
+`ROAR_DISABLE_UPDATES=1`. Updates download automatically and install on quit
+or on request (About → Updates). The helper follows the app: the Windows
+installer and the Linux packages update the service in place; on macOS and
+for an AppImage the version check reports the older helper and Setup updates
+it.
+
+### 4O.5 Signing and CI
+
+`.github/workflows/packaging.yml` signs every run — with the release
+identities when configured, otherwise with a throwaway identity generated on
+the runner — then `scripts/verify-artifacts.mjs --require-signed` and the
+install suite. It replaces app.yml's dispatch-only release job, whose
+signature check was informational. `docs/release-secrets.md` lists the
+inputs, including the macOS installer certificate the pkg needs.
+
+### 4O.6 Tests
+
+| Level | What | Where it ran |
+|---|---|---|
+| Go | trust store (fake and real), install record and policy, ACL encoding and filesystem grant, binary copy and guarded removal, `--result-file`, the unit's exact capabilities, peer admission, service type | Windows (all, LocalMachine Root as administrator); WSL Ubuntu 24.04 as root (Linux suites, the real system CA bundle) |
+| systemd | real install, reinstall, `--for-upgrade`, uninstall; a session started before the install reaches the daemon through the ACL; `CapEff` = exactly the five capabilities | WSL Ubuntu 24.04 with systemd |
+| TS unit | version order and policy, install/trust arguments, Windows argv quoting round-tripped through the real parser, the PowerShell script decoded by real PowerShell, elevation outcomes, the updater's state machine | Windows, 1222/1222 |
+| Integration | `helper-version.test.ts`: the service against real helpers at the app's, an older and a newer version | Windows |
+| Packaged install | `tests/install/install.mjs` | see `validation.md` §17 |
+
+---
+
 ## 6. Remaining work
 
 Ordered so each item is independently testable and the security posture never

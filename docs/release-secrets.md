@@ -55,6 +55,8 @@ from that one certificate rather than a second one.
 | `APPLE_API_KEY` | base64 of the App Store Connect API key (`.p8`) | notarization (`notarytool`) |
 | `APPLE_API_KEY_ID` | the API key's id | notarization |
 | `APPLE_API_ISSUER` | the API issuer UUID | notarization |
+| `MACOS_INSTALLER_CSC_LINK` | base64 of the Developer ID **Installer** certificate and key (`.p12`) | decoded and passed as `CSC_INSTALLER_LINK`; signs the `.pkg` |
+| `MACOS_INSTALLER_CSC_KEY_PASSWORD` | its password | `CSC_INSTALLER_KEY_PASSWORD` |
 | `MACOS_TEAM_ID` | the Developer ID team identifier | `ROAR_PEER_SIGNER_TEAM_ID`, the identity the daemon's peer-signature policy names |
 
 Notarization needs one complete group: either the three `APPLE_API_*` values or
@@ -70,24 +72,45 @@ still produced — signed if a certificate is present, just not notarized.
 
 ## What the workflow does with them
 
-1. **Decode, when present.** Each secret is decoded to a file under
-   `$RUNNER_TEMP` and exported through `CSC_LINK` / `CSC_KEY_PASSWORD` (or
-   imported for GPG). A missing secret produces an informational warning and the
-   step succeeds, leaving that signing input unset.
-2. **Fetch the pinned third-party binaries.** `npm run prowl:deps` fetches
-   Wintun from `wintun.net` (its only supported channel) and WinDivert from its
-   GitHub release, both pinned by size and SHA-256. A host that cannot be reached
-   warns and the build continues; a **checksum or size mismatch is fatal**,
-   because that is a corrupted artifact rather than a missing prerequisite
-   (`docs/third-party.md` §1, `native/prowl/docs/status.md` §8 item 5).
-3. **Build the daemon** with `npm run prowl:build`, then package with the
-   platform's `dist` script and `ROAR_RELEASE=1`.
-4. **Report the produced signature.** `Get-AuthenticodeSignature` on Windows and
-   `codesign --verify` / `stapler validate` on macOS report whether the artifact
-   is signed, as `::warning::` annotations when it is not. This step is
-   informational and never fails the job.
-5. **Upload the artifacts.** Unconditionally: an unsigned artifact is a
-   successful build under this policy.
+`.github/workflows/packaging.yml` builds, signs, verifies and installs the
+packages on Windows, macOS and Linux runners.
+
+1. **Choose the identity.** When a platform's secrets are configured they are
+   decoded under `$RUNNER_TEMP` and passed to electron-builder (`CSC_LINK`,
+   `CSC_KEY_PASSWORD`, `CSC_INSTALLER_LINK` for the macOS package) or imported
+   (GPG). When they are not, the job generates a **throwaway CI identity** on
+   the runner — a self-signed Authenticode certificate trusted only on that
+   runner, a self-signed "Developer ID Application/Installer" pair, a GPG key —
+   so the signing path, the required verification and the helper's
+   peer-signature enforcement run on every push. A CI-signed build is internal
+   and is never uploaded as an installer.
+2. **Stage the helper.** `npm run prowl:stage` builds `roar-prowl` at the app's
+   version and writes `install-policy.json` from `ROAR_PEER_SIGNER_THUMBPRINT` /
+   `ROAR_PEER_SIGNER_TEAM_ID`; every installer passes that file to
+   `roar-prowl install --policy-file`. Windows also fetches the pinned
+   third-party binaries (`npm run prowl:deps`; a checksum mismatch is fatal).
+3. **Package** with the platform's `dist` script and `ROAR_RELEASE=1`. Linux
+   runs `scripts/sign-linux.mjs` afterwards: `SHA256SUMS` always, detached
+   `.asc` signatures when `ROAR_GPG_KEY_ID` is set.
+4. **Verify, required.** `scripts/verify-artifacts.mjs --require-signed` fails
+   the job if any artifact is unsigned or invalid: Authenticode on the
+   installer, `Roar.exe` and `roar-prowl.exe` by the expected thumbprint, with
+   `wintun.dll` and WinDivert keeping their vendor signatures; `codesign
+   --verify --deep --strict`, the helper signed by the app's identity with the
+   hardened runtime, `pkgutil --check-signature` on the pkg, and stapled
+   tickets when notarization credentials are present; `gpg --verify` of every
+   Linux signature against the expected key.
+5. **Install for real** (`tests/install/install.mjs`): silent install over a
+   previous helper, idle until enabled, a tunnel cycle, the update path,
+   machine-wide trust, the peer-signature check on Windows, and a silent
+   uninstall — NSIS, the macOS pkg, and the Linux deb, rpm and AppImage.
+6. **Upload.** Reports always; installers only on a manual dispatch with
+   `upload_installers` and release (not CI) identities.
+
+Signing stays optional for the product (§ "Signing is optional" above): a
+local `npm run dist` without credentials still produces a working, unsigned
+installer and says so. Only the CI job insists on a signature, because it
+signs every run itself.
 
 ## Why the peer-signature identity is the release signer
 
