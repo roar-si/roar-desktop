@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -20,6 +21,13 @@ import (
 // 0660 root:<group> and the token is 0640 root:<group>, and membership in the
 // group is what distinguishes Roar's app from every other local account.
 const installGroup = "roar-prowl"
+
+// runtimeHasInstallGroup is true: macOS and Linux admit the install group.
+const runtimeHasInstallGroup = true
+
+// errACLUnsupported marks a filesystem that cannot carry the per-uid grant.
+// The install group still admits the account, after its next sign-in.
+var errACLUnsupported = errors.New("POSIX ACLs are not supported")
 
 // isRoot reports whether this process may change the service.
 func isRoot() bool { return os.Geteuid() == 0 }
@@ -117,7 +125,10 @@ func secureCaptureDir(install Install) error {
 
 // secureToken gives the token to root and the install group at 0640. That is the
 // only shape that is both readable by the app and unreadable by every other
-// local account: 0600 would lock the app out, and 0644 would publish it.
+// local account: 0600 would lock the app out, and 0644 would publish it. Each
+// admitted uid is granted read on top, where the platform supports it, so an
+// account the installer just admitted does not have to sign in again before
+// its group membership reaches its processes.
 func secureToken(install Install) error {
 	if install.TokenPath == "" {
 		return nil
@@ -129,19 +140,114 @@ func secureToken(install Install) error {
 	if err := os.Chown(install.TokenPath, 0, group); err != nil {
 		return fmt.Errorf("setting the owner of %s: %w", install.TokenPath, err)
 	}
-	return os.Chmod(install.TokenPath, 0o640)
+	if err := os.Chmod(install.TokenPath, 0o640); err != nil {
+		return err
+	}
+	if err := grantPeerUIDs(install.TokenPath, install.PeerUIDs, 0o4); err != nil && !errors.Is(err, errACLUnsupported) {
+		return err
+	}
+	return nil
 }
 
-// ensureInstallGroup creates the helper's group when it is missing. It does not
-// add members: macOS resolves group membership through Directory Services, and
-// each platform's installer decides whether to change an account's groups.
-func ensureInstallGroup() error {
-	if _, err := lookupGroupID(installGroup); err == nil {
+// admitInstallGroup creates the install group if needed and adds its gid to the
+// peers the endpoint admits.
+func admitInstallGroup(install *Install) error {
+	if !install.AdmitInstallGroup {
 		return nil
 	}
-	if _, err := runCommand("groupadd", "--system", installGroup); err != nil {
-		return fmt.Errorf("creating the %s group: %w", installGroup, err)
+	if err := ensureInstallGroup(); err != nil {
+		return err
 	}
+	gid, err := lookupGroupID(installGroup)
+	if err != nil {
+		return fmt.Errorf("resolving the %s group: %w", installGroup, err)
+	}
+	install.PeerGroups = unionUint32(install.PeerGroups, []uint32{uint32(gid)})
+	return nil
+}
+
+// installBinaryCopy places a root-owned copy of the helper at dst and returns
+// dst. The copy is written beside the destination and renamed over it, so a
+// running service keeps the inode it has and the next start gets the new one.
+func installBinaryCopy(src, dst string) (string, error) {
+	if !filepath.IsAbs(dst) {
+		return "", fmt.Errorf("--copy-to %q is not an absolute path", dst)
+	}
+	if src == "" {
+		executable, err := os.Executable()
+		if err != nil {
+			return "", fmt.Errorf("finding this executable: %w", err)
+		}
+		src = executable
+	}
+	src, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return "", fmt.Errorf("resolving %s: %w", src, err)
+	}
+	if resolved, err := filepath.EvalSymlinks(dst); err == nil && resolved == src {
+		// Already running from the destination: a repair, nothing to copy.
+		return dst, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return "", fmt.Errorf("creating %s: %w", filepath.Dir(dst), err)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return "", fmt.Errorf("opening %s: %w", src, err)
+	}
+	defer in.Close()
+	temp := dst + ".new"
+	_ = os.Remove(temp)
+	out, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		return "", fmt.Errorf("creating %s: %w", temp, err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(temp)
+		return "", fmt.Errorf("copying the helper to %s: %w", temp, err)
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		_ = os.Remove(temp)
+		return "", fmt.Errorf("flushing %s: %w", temp, err)
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(temp)
+		return "", err
+	}
+	if err := os.Chown(temp, 0, 0); err != nil {
+		_ = os.Remove(temp)
+		return "", fmt.Errorf("handing %s to root: %w", temp, err)
+	}
+	if err := os.Chmod(temp, 0o755); err != nil {
+		_ = os.Remove(temp)
+		return "", err
+	}
+	if err := os.Rename(temp, dst); err != nil {
+		_ = os.Remove(temp)
+		return "", fmt.Errorf("placing %s: %w", dst, err)
+	}
+	return dst, nil
+}
+
+// removeInstalledBinary deletes the installed helper copy, but only at this
+// platform's helper location: the path comes from a record on disk, and an
+// uninstall must not become a way to delete an arbitrary file as root.
+func removeInstalledBinary(path string, stdout io.Writer) error {
+	if path == "" {
+		path = helperBinaryPath
+	}
+	if filepath.Clean(path) != helperBinaryPath {
+		fmt.Fprintf(stdout, "The helper runs from %s, not %s; leaving it for its installer to remove.\n", path, helperBinaryPath)
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing %s: %w", path, err)
+	}
+	// The directory goes too when the helper was its only file.
+	_ = os.Remove(filepath.Dir(path))
+	fmt.Fprintf(stdout, "Removed %s.\n", path)
 	return nil
 }
 
@@ -157,7 +263,15 @@ func chownSocket(path string, install Install) error {
 	if err := os.Chown(path, 0, group); err != nil {
 		return fmt.Errorf("handing %s to group %d: %w", path, group, err)
 	}
-	return os.Chmod(path, 0o660)
+	if err := os.Chmod(path, 0o660); err != nil {
+		return err
+	}
+	// A socket on a filesystem without ACLs still admits the install group;
+	// the daemon must start either way, and doctor reports the boundary.
+	if err := grantPeerUIDs(path, install.PeerUIDs, 0o6); err != nil && !errors.Is(err, errACLUnsupported) {
+		return err
+	}
+	return nil
 }
 
 // statUIDGID reads a file's owner, for the daemon's startup report.

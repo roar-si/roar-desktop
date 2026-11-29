@@ -23,15 +23,31 @@ const unitPath = "/etc/systemd/system/" + unitName
 // defaultStateDir is the daemon's state on Linux.
 func defaultStateDir() string { return "/var/lib/roar-prowl" }
 
+// helperBinaryPath is where the packages and the AppImage's setup place the
+// root-owned helper (`install --copy-to`). It is outside /opt/Roar so the
+// service survives the app being replaced, and so the AppImage — whose files
+// live on a FUSE mount that disappears — has somewhere durable to run from.
+const helperBinaryPath = "/usr/lib/roar/roar-prowl"
+
+// unitCapabilities is exactly what the daemon exercises:
+//
+//   - CAP_NET_ADMIN creates the TUN device and changes routes.
+//   - CAP_NET_RAW opens the AF_PACKET socket of the device capture source.
+//   - CAP_CHOWN hands the control socket to the install group after Listen.
+//   - CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH let process attribution read
+//     another account's /proc/<pid>/fd and /proc/<pid>/exe: even uid 0 is
+//     refused both once the bounding set drops them, and without them every
+//     flow from another account's process would be unattributed.
+//
+// CAP_BPF and CAP_PERFMON are absent because the eBPF attribution feed they
+// would serve is not implemented (status.md §4M.4); a capability granted before
+// the code that uses it is privilege the daemon does not need.
+const unitCapabilities = "CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"
+
 // systemdUnit renders the unit file. The directives are chosen for what the
 // daemon actually does, not copied from a template:
 //
-//   - CAP_NET_ADMIN is what creating a TUN device and changing routes requires.
-//     CAP_CHOWN is what handing the control socket to the install group requires
-//     after Listen creates it. CAP_NET_RAW, CAP_BPF and CAP_PERFMON are
-//     deliberately absent: the packet-capture and eBPF sources that will need
-//     them do not exist yet, and granting a capability before the code that uses
-//     it is privilege the daemon does not need to hold.
+//   - The capabilities are unitCapabilities, and nothing else.
 //   - ProtectSystem=strict makes everything read-only except the paths below, so
 //     a defect in the daemon cannot rewrite the system's configuration.
 //   - ReadWritePaths names exactly the state directory and /run, where the
@@ -52,8 +68,8 @@ func systemdUnit(install Install) string {
 	builder.WriteString("Restart=on-failure\n")
 	builder.WriteString("RestartSec=2\n")
 	builder.WriteString("NoNewPrivileges=true\n")
-	builder.WriteString("CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN\n")
-	builder.WriteString("AmbientCapabilities=CAP_NET_ADMIN CAP_CHOWN\n")
+	builder.WriteString("CapabilityBoundingSet=" + unitCapabilities + "\n")
+	builder.WriteString("AmbientCapabilities=" + unitCapabilities + "\n")
 	builder.WriteString("ProtectSystem=strict\n")
 	builder.WriteString("ProtectHome=true\n")
 	builder.WriteString("PrivateTmp=true\n")
@@ -104,10 +120,10 @@ func quoteSystemdArg(arg string) string {
 }
 
 // addAccountToInstallGroup puts each admitted account in the helper's group, so
-// a normal app process can open a 0660 socket and read a 0640 token without
-// being root. It is a membership change to an existing account, which is why the
-// installer does it explicitly and prints what it changed rather than doing it
-// silently at daemon start.
+// its access also holds as ordinary group membership (the per-uid ACL is what
+// makes it immediate). It is a membership change to an existing account, which
+// is why the installer does it explicitly and prints what it changed rather
+// than doing it silently at daemon start.
 func addAccountToInstallGroup(install Install, stdout io.Writer) error {
 	for _, uid := range install.PeerUIDs {
 		account, err := accountForUID(uid)
@@ -117,16 +133,47 @@ func addAccountToInstallGroup(install Install, stdout io.Writer) error {
 		if _, err := runCommand("usermod", "--append", "--groups", installGroup, account.Username); err != nil {
 			return fmt.Errorf("adding %s to the %s group: %w", account.Username, installGroup, err)
 		}
-		fmt.Fprintf(stdout, "Added %s to the %s group; they must sign in again for it to take effect.\n", account.Username, installGroup)
+		fmt.Fprintf(stdout, "Added %s to the %s group.\n", account.Username, installGroup)
 	}
 	return nil
 }
 
+// ensureInstallGroup creates the helper's system group when it is missing.
+func ensureInstallGroup() error {
+	if _, err := lookupGroupID(installGroup); err == nil {
+		return nil
+	}
+	if _, err := runCommand("groupadd", "--system", installGroup); err != nil {
+		return fmt.Errorf("creating the %s group: %w", installGroup, err)
+	}
+	return nil
+}
+
+// reportImmediateAccess checks that each admitted uid holds its ACL grant on
+// the token, and says plainly when it does not, because that account then
+// reaches the helper only after signing in again.
+func reportImmediateAccess(install Install, stdout io.Writer) {
+	if len(install.PeerUIDs) == 0 {
+		return
+	}
+	granted, err := readACLUsers(install.TokenPath)
+	for _, uid := range install.PeerUIDs {
+		if err == nil && granted[uid]&0o4 != 0 {
+			continue
+		}
+		fmt.Fprintf(stdout, "Note: uid %d reaches the helper through the %s group, which takes effect at its next sign-in (this filesystem did not accept a per-account grant).\n", uid, installGroup)
+	}
+}
+
 // installService writes the unit, creates the group and starts the service.
-func installService(install Install, start bool, stdout io.Writer) error {
+func installService(target *Install, start bool, stdout io.Writer) error {
 	if !isRoot() {
 		return errors.New("installing the service needs root: run this command with sudo")
 	}
+	if err := admitInstallGroup(target); err != nil {
+		return err
+	}
+	install := *target
 	if err := ensureInstallGroup(); err != nil {
 		return err
 	}
@@ -137,11 +184,12 @@ func installService(install Install, start bool, stdout io.Writer) error {
 	if err := secureToken(install); err != nil {
 		return err
 	}
+	reportImmediateAccess(install, stdout)
 	unit := systemdUnit(install)
 	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
 		return fmt.Errorf("writing %s: %w", unitPath, err)
 	}
-	fmt.Fprintf(stdout, "Wrote %s (CAP_NET_ADMIN and CAP_CHOWN, nothing else).\n", unitPath)
+	fmt.Fprintf(stdout, "Wrote %s (%s, nothing else).\n", unitPath, unitCapabilities)
 	if _, err := runCommand("systemctl", "daemon-reload"); err != nil {
 		return fmt.Errorf("reloading systemd: %w", err)
 	}
@@ -186,6 +234,21 @@ func uninstallService(install Install, purge bool, stdout io.Writer) error {
 	}
 	if err := removeInstallState(install, purge); err != nil {
 		return err
+	}
+	return nil
+}
+
+// stopService stops the unit and leaves it installed and enabled.
+func stopService(stdout io.Writer) error {
+	if !isRoot() {
+		return errors.New("stopping the service needs root: run this command with sudo")
+	}
+	if _, err := os.Stat(unitPath); errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stdout, "%s is not installed.\n", unitName)
+		return nil
+	}
+	if _, err := runCommand("systemctl", "stop", unitName); err != nil {
+		return fmt.Errorf("stopping %s: %w", unitName, err)
 	}
 	return nil
 }

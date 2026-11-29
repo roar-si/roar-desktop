@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,8 +10,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"roar.app/prowl/internal/control"
+	"roar.app/prowl/internal/trust"
 )
 
 // serviceName is the service manager's name for the helper. It is fixed because
@@ -52,6 +55,11 @@ type Install struct {
 	// Version is the build being installed, recorded in the service definition
 	// so an upgrade is visible rather than inferred.
 	Version string
+	// AdmitInstallGroup admits the Unix install group (roar-prowl) at the
+	// endpoint, alongside any named uids. The socket and token are already
+	// root:roar-prowl, so the group's members passing the file check is the
+	// design; admitting them at the daemon makes the two layers agree.
+	AdmitInstallGroup bool
 }
 
 // runArgs is the command line the service starts the helper with: `run` plus
@@ -114,6 +122,15 @@ type installOptions struct {
 	// identity that signed the app, and the daemon then verifies it.
 	peerSignature control.SignaturePolicy
 	start         bool
+	// policyFile is the packaging-time signing policy (install-policy.json).
+	policyFile string
+	// copyTo installs a root-owned copy of the binary at this path and points
+	// the service at the copy. The macOS package, the Linux packages and the
+	// AppImage's setup use it: the binary they carry lives somewhere a person
+	// can write (an app bundle) or somewhere that disappears (a FUSE mount).
+	copyTo string
+	// installGroup admits the Unix install group; ignored on Windows.
+	installGroup bool
 }
 
 // uninstallOptions are the flags uninstall shares.
@@ -122,6 +139,13 @@ type uninstallOptions struct {
 	// purge removes the capture directory too. Without it, uninstall leaves
 	// captures alone: they are the person's data, not the install's.
 	purge bool
+	// forUpgrade only stops the service so its files can be replaced, leaving
+	// the definition, the token and the trust in place for the install that
+	// follows. The Windows installer's update path uses it.
+	forUpgrade bool
+	// removeBinary deletes the installed helper copy after the service is gone,
+	// when it is at this platform's helper location.
+	removeBinary bool
 }
 
 // installCommand resolves the install and hands it to the platform.
@@ -139,27 +163,67 @@ func installCommand(args []string, stdout, stderr io.Writer) int {
 	set.Var(&stringSliceFlag{values: &options.peerSignature.Thumbprints}, "peer-signer-thumbprint", "an allowed Windows signer certificate thumbprint (repeatable)")
 	set.Var(&stringSliceFlag{values: &options.peerSignature.TeamIDs}, "peer-signer-team-id", "an allowed macOS signing team identifier (repeatable)")
 	set.BoolVar(&options.start, "start", true, "start the service after installing it")
+	set.StringVar(&options.policyFile, "policy-file", "", "the packaging-time signing policy (install-policy.json)")
+	set.StringVar(&options.copyTo, "copy-to", "", "install a root-owned copy of the binary at this path and run the service from it (macOS, Linux)")
+	set.BoolVar(&options.installGroup, "peer-install-group", runtimeHasInstallGroup, "admit members of the roar-prowl group (macOS, Linux)")
 	if err := parseFlags(set, args, stderr); err != nil {
 		if errors.Is(err, errHelp) {
 			return exitOK
 		}
 		return exitUsage
 	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "roar-prowl install: %v\n", err)
+		return exitFailure
+	}
+	if options.policyFile != "" {
+		loaded, err := loadPolicyFile(options.policyFile)
+		if err != nil {
+			return fail(err)
+		}
+		options.peerSignature.Require = options.peerSignature.Require || loaded.RequirePeerSignature
+		options.peerSignature.Thumbprints = normalizeIdentities(append(options.peerSignature.Thumbprints, loaded.Thumbprints...), strings.ToUpper)
+		options.peerSignature.TeamIDs = normalizeIdentities(append(options.peerSignature.TeamIDs, loaded.TeamIDs...), func(s string) string { return s })
+	}
+	if options.copyTo != "" {
+		if !isElevated() {
+			return fail(errors.New("installing the helper needs administrator rights: run this command elevated"))
+		}
+		copied, err := installBinaryCopy(options.binary, options.copyTo)
+		if err != nil {
+			return fail(err)
+		}
+		options.binary = copied
+	}
 	install, err := resolveInstall(options)
 	if err != nil {
-		fmt.Fprintf(stderr, "roar-prowl install: %v\n", err)
-		return exitFailure
+		return fail(err)
+	}
+	previous, existed, err := loadRecord(install.StateDir)
+	if err != nil {
+		return fail(err)
+	}
+	if existed {
+		mergePeers(&install, previous)
+	}
+	if err := install.validate(); err != nil {
+		return fail(err)
 	}
 	if err := prepareState(install); err != nil {
-		fmt.Fprintf(stderr, "roar-prowl install: %v\n", err)
-		return exitFailure
+		return fail(err)
 	}
-	if err := installService(install, options.start, stdout); err != nil {
-		fmt.Fprintf(stderr, "roar-prowl install: %v\n", err)
-		return exitFailure
+	if err := installService(&install, options.start, stdout); err != nil {
+		return fail(err)
 	}
-	fmt.Fprintf(stdout, "Installed %s.\n  binary:   %s\n  state:    %s\n  endpoint: %s\n  token:    %s\n",
-		serviceName, install.Binary, install.StateDir, install.Endpoint, install.TokenPath)
+	if err := saveRecord(install.StateDir, recordFor(install, previous, existed, time.Now())); err != nil {
+		return fail(err)
+	}
+	verb := "Installed"
+	if existed && previous.Version != "" && previous.Version != install.Version {
+		verb = fmt.Sprintf("Upgraded from %s to %s:", previous.Version, install.Version)
+	}
+	fmt.Fprintf(stdout, "%s %s.\n  binary:   %s\n  state:    %s\n  endpoint: %s\n  token:    %s\n",
+		verb, serviceName, install.Binary, install.StateDir, install.Endpoint, install.TokenPath)
 	return exitOK
 }
 
@@ -169,6 +233,8 @@ func uninstallCommand(args []string, stdout, stderr io.Writer) int {
 	set := flag.NewFlagSet(cmdUninstall, flag.ContinueOnError)
 	set.StringVar(&options.stateDir, "state-dir", "", "the daemon's state directory (default: the platform's)")
 	set.BoolVar(&options.purge, "purge", false, "also delete captures and the state directory")
+	set.BoolVar(&options.forUpgrade, "for-upgrade", false, "only stop the service so an upgrade can replace its files; keep the definition, token and trust")
+	set.BoolVar(&options.removeBinary, "remove-binary", false, "also delete the installed helper copy at this platform's helper location")
 	if err := parseFlags(set, args, stderr); err != nil {
 		if errors.Is(err, errHelp) {
 			return exitOK
@@ -190,8 +256,62 @@ func uninstallCommand(args []string, stdout, stderr io.Writer) int {
 		CaptureDir: filepath.Join(stateDir, "captures"),
 		Endpoint:   control.DefaultEndpoint(),
 	}
-	if err := uninstallService(install, options.purge, stdout); err != nil {
+	if options.forUpgrade {
+		if options.purge || options.removeBinary {
+			fmt.Fprintln(stderr, "roar-prowl uninstall: --for-upgrade keeps the install; it cannot be combined with --purge or --remove-binary")
+			return exitUsage
+		}
+		if err := stopService(stdout); err != nil {
+			fmt.Fprintf(stderr, "roar-prowl uninstall: %v\n", err)
+			return exitFailure
+		}
+		fmt.Fprintf(stdout, "Stopped %s for an upgrade; its definition, token and trust are kept.\n", serviceName)
+		return exitOK
+	}
+	if !isElevated() {
+		fmt.Fprintln(stderr, "roar-prowl uninstall: removing the helper needs administrator rights: run this command elevated")
+		return exitFailure
+	}
+	record, _, recordErr := loadRecord(stateDir)
+	// Every step runs even when an earlier one fails, so an uninstall removes
+	// as much as it can; the exit code reports that something was left.
+	failed := false
+	if recordErr != nil {
+		fmt.Fprintf(stderr, "roar-prowl uninstall: %v\n", recordErr)
+		failed = true
+	}
+	// The service stops first: it must finish restoring the network before
+	// anything it depends on is removed.
+	if err := uninstallService(install, false, stdout); err != nil {
 		fmt.Fprintf(stderr, "roar-prowl uninstall: %v\n", err)
+		failed = true
+	}
+	removed, err := trust.New(stateDir).RemoveAll(context.Background())
+	for _, entry := range removed {
+		fmt.Fprintf(stdout, "Removed Roar's certificate authority %s from %s.\n", entry.Thumbprint, entry.Store)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "roar-prowl uninstall: removing the system trust: %v\n", err)
+		failed = true
+	}
+	if err := os.Remove(recordPath(stateDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "roar-prowl uninstall: removing %s: %v\n", recordPath(stateDir), err)
+		failed = true
+	}
+	if options.purge {
+		if err := purgeState(install); err != nil {
+			fmt.Fprintf(stderr, "roar-prowl uninstall: %v\n", err)
+			failed = true
+		}
+	}
+	if options.removeBinary {
+		if err := removeInstalledBinary(record.Binary, stdout); err != nil {
+			fmt.Fprintf(stderr, "roar-prowl uninstall: %v\n", err)
+			failed = true
+		}
+	}
+	if failed {
+		fmt.Fprintf(stderr, "roar-prowl uninstall: %s was removed incompletely; run the command again or see `roar-prowl doctor`\n", serviceName)
 		return exitFailure
 	}
 	fmt.Fprintf(stdout, "Removed %s.\n", serviceName)
@@ -253,11 +373,11 @@ func resolveInstall(options installOptions) (Install, error) {
 		PeerAccounts:  append([]string(nil), options.peerAccounts...),
 		PeerSignature: options.peerSignature,
 		Version:       version,
+		// The group exists only where the platform has one; Windows names
+		// accounts in the pipe's ACL instead.
+		AdmitInstallGroup: options.installGroup && runtimeHasInstallGroup,
 	}
 	install.LogFile = logFileFor(stateDir)
-	if err := install.validate(); err != nil {
-		return Install{}, err
-	}
 	return install, nil
 }
 
@@ -275,7 +395,7 @@ func (i Install) validate() error {
 	if i.Endpoint == "" {
 		return errors.New("the control endpoint is empty")
 	}
-	if len(i.PeerAccounts) == 0 && len(i.PeerUIDs) == 0 && len(i.PeerGroups) == 0 {
+	if len(i.PeerAccounts) == 0 && len(i.PeerUIDs) == 0 && len(i.PeerGroups) == 0 && !i.AdmitInstallGroup {
 		return errors.New("no account is allowed to use the control channel: pass --peer-uid, --peer-gid or --peer-account so the endpoint admits the app and nobody else")
 	}
 	if i.PeerSignature.Require && len(i.PeerSignature.Thumbprints) == 0 && len(i.PeerSignature.TeamIDs) == 0 {
@@ -338,9 +458,16 @@ func removeInstallState(install Install, purge bool) error {
 		return fmt.Errorf("removing %s: %w", install.TokenPath, err)
 	}
 	if purge {
-		if err := os.RemoveAll(install.StateDir); err != nil {
-			return fmt.Errorf("removing %s: %w", install.StateDir, err)
-		}
+		return purgeState(install)
+	}
+	return nil
+}
+
+// purgeState deletes the state directory: captures, logs and records. Only an
+// explicit --purge does this; captures are the person's data.
+func purgeState(install Install) error {
+	if err := os.RemoveAll(install.StateDir); err != nil {
+		return fmt.Errorf("removing %s: %w", install.StateDir, err)
 	}
 	return nil
 }

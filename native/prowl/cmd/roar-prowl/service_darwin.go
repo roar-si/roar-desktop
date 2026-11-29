@@ -20,6 +20,66 @@ const plistPath = "/Library/LaunchDaemons/" + serviceLabel + ".plist"
 // per-machine application's persistent data belongs on this platform.
 func defaultStateDir() string { return "/Library/Application Support/Roar/prowl" }
 
+// helperBinaryPath is where the package and the app's setup place the
+// root-owned helper (`install --copy-to`). PrivilegedHelperTools is the
+// platform's location for a daemon's executable; the copy in the app bundle is
+// writable by any administrator and replaced by every app update, so the
+// LaunchDaemon never runs it directly.
+const helperBinaryPath = "/Library/PrivilegedHelperTools/app.roar.prowl"
+
+// ensureInstallGroup creates the helper's group in the local Directory
+// Services node. macOS has no groupadd; dseditgroup is the supported tool, and
+// it assigns a free gid itself.
+func ensureInstallGroup() error {
+	if _, err := lookupGroupID(installGroup); err == nil {
+		return nil
+	}
+	if _, err := runCommand("/usr/sbin/dseditgroup", "-o", "create", "-r", "Roar network helper", installGroup); err != nil {
+		return fmt.Errorf("creating the %s group: %w", installGroup, err)
+	}
+	return nil
+}
+
+// addAccountToInstallGroup puts each admitted account in the helper's group.
+// macOS resolves membership at the time of each file check, so the account's
+// running session reaches the socket and the token without signing in again.
+func addAccountToInstallGroup(install Install, stdout io.Writer) error {
+	for _, uid := range install.PeerUIDs {
+		account, err := accountForUID(uid)
+		if err != nil {
+			return fmt.Errorf("resolving uid %d: %w", uid, err)
+		}
+		if _, err := runCommand("/usr/sbin/dseditgroup", "-o", "edit", "-a", account.Username, "-t", "user", installGroup); err != nil {
+			return fmt.Errorf("adding %s to the %s group: %w", account.Username, installGroup, err)
+		}
+		fmt.Fprintf(stdout, "Added %s to the %s group.\n", account.Username, installGroup)
+	}
+	return nil
+}
+
+// prepareLogFile creates the daemon's log if it does not exist yet, owned by
+// root and readable by the install group, so launchd can append to it.
+func prepareLogFile(install Install) error {
+	if install.LogFile == "" {
+		return nil
+	}
+	file, err := os.OpenFile(install.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		return fmt.Errorf("preparing %s: %w", install.LogFile, err)
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	group, err := tokenGroup(install)
+	if err != nil {
+		return err
+	}
+	if err := os.Chown(install.LogFile, 0, group); err != nil {
+		return fmt.Errorf("preparing %s: %w", install.LogFile, err)
+	}
+	return os.Chmod(install.LogFile, 0o640)
+}
+
 // launchdJob renders the daemon's plist. The keys are chosen for what the
 // daemon does:
 //
@@ -83,18 +143,25 @@ func xmlEscape(value string) string {
 
 // installService writes the plist, gives the token to the install group and
 // loads the daemon.
-func installService(install Install, start bool, stdout io.Writer) error {
+func installService(target *Install, start bool, stdout io.Writer) error {
 	if !isRoot() {
 		return errors.New("installing the daemon needs root: run this command with sudo")
 	}
+	if err := admitInstallGroup(target); err != nil {
+		return err
+	}
+	install := *target
 	if err := ensureInstallGroup(); err != nil {
+		return err
+	}
+	if err := addAccountToInstallGroup(install, stdout); err != nil {
 		return err
 	}
 	if err := secureToken(install); err != nil {
 		return err
 	}
-	if err := os.Chmod(install.LogFile, 0o640); err != nil {
-		return fmt.Errorf("preparing %s: %w", install.LogFile, err)
+	if err := prepareLogFile(install); err != nil {
+		return err
 	}
 	plist := launchdJob(install)
 	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
@@ -142,5 +209,19 @@ func uninstallService(install Install, purge bool, stdout io.Writer) error {
 			return fmt.Errorf("removing %s: %w", install.LogFile, err)
 		}
 	}
+	return nil
+}
+
+// stopService unloads the daemon and leaves its definition in place; the
+// install that follows bootstraps it again.
+func stopService(stdout io.Writer) error {
+	if !isRoot() {
+		return errors.New("stopping the daemon needs root: run this command with sudo")
+	}
+	if _, err := os.Stat(plistPath); errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stdout, "%s is not installed.\n", plistPath)
+		return nil
+	}
+	_, _ = runCommand("launchctl", "bootout", "system/"+serviceLabel)
 	return nil
 }
