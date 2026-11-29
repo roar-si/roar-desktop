@@ -1,6 +1,6 @@
 import { Copy, Plus, ShieldCheck, ShieldAlert, Trash } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
-import type { NetworkDiagnostic } from '@shared/network'
+import type { NetworkDiagnostic, NetworkHelperStatus, NetworkStatus } from '@shared/network'
 import { api, cn, errorMessage, formatBytes, logError, relativeTime } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useNetwork } from '@/store/network'
@@ -65,6 +65,90 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
+const COMPATIBILITY_LABEL: Record<NonNullable<NetworkHelperStatus['compatibility']>, string> = {
+  compatible: 'Matches this version of Roar',
+  outdated: 'Older than Roar',
+  newer: 'Newer than Roar',
+  unversioned: 'Not a release build'
+}
+
+/**
+ * The privileged helper: installed or not, its version against Roar's, and the
+ * two administrator actions — installing or updating it, and making every
+ * account on the machine trust Roar's authority.
+ */
+function HelperGroup({ status }: { status: NetworkStatus }) {
+  const helper = status.helper
+  const [busy, setBusy] = useState<'setup' | 'trust' | null>(null)
+
+  const setup = async (): Promise<void> => {
+    setBusy('setup')
+    try {
+      await api.network.setupHelper()
+      useApp.getState().toast('success', 'The network helper is installed.')
+    } catch (error) {
+      logError('network.setupHelper', error)
+      useApp.getState().toast('error', errorMessage(error))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const setSystemTrust = async (trusted: boolean): Promise<void> => {
+    setBusy('trust')
+    try {
+      await api.network.setSystemTrust(trusted)
+      useApp.getState().toast('success', trusted ? 'Every account on this computer now trusts Roar’s certificate.' : 'Roar’s certificate is no longer trusted machine-wide.')
+    } catch (error) {
+      logError('network.setSystemTrust', error)
+      useApp.getState().toast('error', errorMessage(error))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  if (!helper.bundled && !helper.installed) return null
+  const needsUpdate = helper.compatibility !== null && helper.compatibility !== 'compatible'
+  const label = !helper.installed ? 'Install helper' : needsUpdate ? 'Update helper' : 'Reinstall helper'
+
+  return (
+    <Group title="Network helper">
+      <Row label="State">
+        {!helper.installed ? (
+          <span className="text-warning">Not installed</span>
+        ) : helper.connected ? (
+          <span className={cn(needsUpdate ? 'text-warning' : 'text-ok')}>{needsUpdate ? 'Needs an update' : 'Installed and reachable'}</span>
+        ) : (
+          <span className="text-warning">Installed, not reachable</span>
+        )}
+      </Row>
+      {helper.version ? (
+        <Row label="Version">
+          <span className="font-mono">{helper.version}</span>
+          {helper.compatibility ? <span className="text-subtle"> · {COMPATIBILITY_LABEL[helper.compatibility]}</span> : null}
+        </Row>
+      ) : null}
+      {helper.systemTrust !== null ? (
+        <Row label="All accounts">{helper.systemTrust ? 'Trust Roar’s certificate' : 'Do not trust Roar’s certificate'}</Row>
+      ) : null}
+      {helper.remedy ? <p className="px-2.5 pt-0.5 text-meta leading-relaxed text-subtle">{helper.remedy}</p> : null}
+      <div className="flex flex-wrap gap-1.5 px-2.5 pt-1.5 pb-2">
+        {helper.bundled ? (
+          <Button size="sm" variant={!helper.installed || needsUpdate ? 'primary' : 'secondary'} loading={busy === 'setup'} disabled={busy !== null} onClick={() => void setup()}>
+            {label}
+          </Button>
+        ) : null}
+        {helper.bundled && helper.systemTrust !== null ? (
+          <Button size="sm" loading={busy === 'trust'} disabled={busy !== null} onClick={() => void setSystemTrust(!helper.systemTrust)}>
+            {helper.systemTrust ? 'Remove machine-wide trust' : 'Trust for all accounts'}
+          </Button>
+        ) : null}
+      </div>
+      <p className="px-2.5 pb-2 text-meta leading-relaxed text-subtle">Both ask for an administrator’s approval. The helper stays idle until capture is turned on.</p>
+    </Group>
+  )
+}
+
 /** Capture, trust, sessions, limits and diagnostics: the evidence that the environment is working. */
 export function SetupPanel() {
   const status = useNetwork((state) => state.status)
@@ -108,6 +192,7 @@ export function SetupPanel() {
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
+      <HelperGroup status={status} />
       <Group title="Capture">
         <Row label="State">
           <span className={cn(status.state === 'running' && 'text-ok', status.state === 'failed' && 'text-danger')}>

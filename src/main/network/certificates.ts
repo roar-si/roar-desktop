@@ -1,6 +1,6 @@
 import 'reflect-metadata'
 import { execFile } from 'node:child_process'
-import { createHash, randomBytes, type webcrypto } from 'node:crypto'
+import { createHash, randomBytes, X509Certificate, type webcrypto } from 'node:crypto'
 import { chmod, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -40,6 +40,10 @@ const CA_DAYS = 3650
 const LEAF_DAYS = 365
 const MAX_LEAVES = 2000
 const TRUST_CACHE_MS = 5000
+/** Machine-wide trust changes only through Roar's own elevated command, which invalidates this; a minute bounds a change made by hand. */
+const SYSTEM_TRUST_CACHE_MS = 60_000
+/** The Linux system anchor directories the helper's trust command writes to (native/prowl/internal/trust). */
+const SYSTEM_ANCHOR_DIRS = ['/usr/local/share/ca-certificates', '/etc/pki/ca-trust/source/anchors', '/etc/pki/trust/anchors', '/etc/ca-certificates/trust-source/anchors']
 
 /** A certificate operation that could not be completed, with a message meant for the person. */
 export class CertificateError extends Error {}
@@ -147,6 +151,7 @@ export class CertificateAuthority {
   /** SHA-256 of the leaf's DER -> host, for the browser's verify procedure. */
   private readonly issued = new Map<string, string>()
   private trustCache: { value: { trusted: boolean; store: NetworkCertificateInfo['trustStore'] }; at: number } | null = null
+  private systemTrustCache: { value: boolean | null; at: number } | null = null
   private leafKey: LeafKey | null = null
 
   private readonly runner: CommandRunner
@@ -396,6 +401,61 @@ export class CertificateAuthority {
   async certificatePem(): Promise<string> {
     await this.ensure()
     return readFile(this.certPath, 'utf8')
+  }
+
+  /**
+   * Whether Roar's authority is trusted machine-wide — LocalMachine Root, the
+   * System keychain, or the system CA bundle — which the elevated
+   * `roar-prowl trust` command places (native/prowl/internal/trust). Null when
+   * the platform cannot be asked. Matched by the certificate's own hash,
+   * never by name.
+   */
+  async systemTrustStatus(force = false): Promise<boolean | null> {
+    const now = Date.now()
+    if (!force && this.systemTrustCache && now - this.systemTrustCache.at < SYSTEM_TRUST_CACHE_MS) return this.systemTrustCache.value
+    let value: boolean | null
+    try {
+      value = await this.checkSystemTrust()
+    } catch (error) {
+      this.options.log.debug('Machine-wide certificate trust could not be read', error)
+      value = null
+    }
+    this.systemTrustCache = { value, at: now }
+    return value
+  }
+
+  /** Forgets the cached machine-wide trust, after an install or removal. */
+  invalidateSystemTrust(): void {
+    this.systemTrustCache = null
+  }
+
+  private async checkSystemTrust(): Promise<boolean | null> {
+    let pem: string
+    try {
+      pem = await readFile(this.certPath, 'utf8')
+    } catch {
+      return false
+    }
+    const certificate = new X509Certificate(pem)
+    const thumbprint = certificate.fingerprint.replace(/:/g, '').toLowerCase()
+    const fingerprint = certificate.fingerprint256.replace(/:/g, '').toLowerCase()
+    if (this.platform === 'win32') {
+      // No -user: the LocalMachine store, which certutil can read unelevated.
+      const result = await this.runner.run('certutil.exe', ['-store', 'Root', thumbprint])
+      return result.code === 0 && result.stdout.replace(/\s+/g, '').toLowerCase().includes(thumbprint)
+    }
+    if (this.platform === 'darwin') {
+      const result = await this.runner.run('security', ['find-certificate', '-a', '-Z', '-c', 'Roar Network CA', '/Library/Keychains/System.keychain'])
+      return result.code === 0 && result.stdout.toLowerCase().includes(`sha-1 hash: ${thumbprint}`)
+    }
+    if (this.platform === 'linux') {
+      const name = `roar-network-ca-${fingerprint.slice(0, 16)}.crt`
+      for (const dir of SYSTEM_ANCHOR_DIRS) {
+        if (await exists(join(dir, name))) return true
+      }
+      return false
+    }
+    return null
   }
 
   async trustStatus(force = false): Promise<{ trusted: boolean; store: NetworkCertificateInfo['trustStore'] }> {

@@ -1,0 +1,38 @@
+#!/bin/sh
+# Roar's macOS package: installs the network helper as a LaunchDaemon.
+#
+# Installer runs this as root after copying Roar.app; $2 is the install
+# location (/Applications). The helper is copied out of the bundle to
+# /Library/PrivilegedHelperTools/app.roar.prowl, root-owned — the bundle is
+# writable by any administrator and replaced by every app update, so the
+# LaunchDaemon never runs it in place. It starts idle and does nothing on the
+# network until the Roar app asks it to start interception.
+#
+# The account that ran the installer is admitted: SUDO_UID for
+# `sudo installer -pkg`, otherwise whoever owns the console (the person
+# double-clicking the package). Other accounts are added by running setup from
+# Roar, which widens the install rather than replacing it.
+set -eu
+
+APP="${2:-/Applications}/Roar.app"
+RESOURCES="$APP/Contents/Resources/prowl"
+HELPER="$RESOURCES/roar-prowl"
+POLICY="$RESOURCES/install-policy.json"
+
+if [ ! -x "$HELPER" ]; then
+  echo "roar: $HELPER is missing; the network helper was not installed" >&2
+  exit 1
+fi
+
+uid="${SUDO_UID:-}"
+if [ -z "$uid" ] || [ "$uid" = "0" ]; then
+  uid="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || echo 0)"
+fi
+
+if [ -n "$uid" ] && [ "$uid" != "0" ]; then
+  "$HELPER" install --copy-to /Library/PrivilegedHelperTools/app.roar.prowl --policy-file "$POLICY" --peer-uid "$uid"
+else
+  # Nobody is signed in (a deployment at the login window): the install group
+  # is admitted, and each account joins it through Roar's setup.
+  "$HELPER" install --copy-to /Library/PrivilegedHelperTools/app.roar.prowl --policy-file "$POLICY"
+fi

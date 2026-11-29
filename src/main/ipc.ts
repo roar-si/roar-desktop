@@ -31,6 +31,7 @@ import {
   toMarkdown
 } from './export'
 import { log } from './logger'
+import type { Updater } from './updater'
 import type { PreviewRegistry } from './preview'
 import { SearchServiceError } from './search/service'
 import { AttachmentError, type AttachmentStore } from './store/attachments'
@@ -96,6 +97,8 @@ export interface IpcDependencies {
   browser?: BrowserManager
   /** Roar's local network environment: proxy, flows, rules, breakpoints and packet captures. */
   network?: NetworkService
+  /** Application updates; absent in tests that do not exercise them. */
+  updater?: Updater
   /** The agent's output folder: verification logs and screenshots can be opened from there. */
   agentOutputs?: string
   /** Called after settings are saved so dependent services can react. */
@@ -154,6 +157,13 @@ export function registerIpc(deps: IpcDependencies): void {
 
   const none = z.tuple([])
   const oneId = z.tuple([idSchema])
+
+  const updater = deps.updater
+  if (updater) {
+    handle(IPC.updatesStatus, none, () => updater.state())
+    handle(IPC.updatesCheck, none, () => updater.check())
+    handle(IPC.updatesInstall, none, () => updater.install())
+  }
 
   handle(IPC.appInfo, none, (): AppInfo => ({
     version: app.getVersion(),
@@ -599,6 +609,8 @@ function registerNetwork(on: Handle, deps: IpcDependencies): void {
   })
   on(IPC.networkInstallCertificate, none, () => network.installCertificateTrust())
   on(IPC.networkUninstallCertificate, none, () => network.uninstallCertificateTrust())
+  on(IPC.networkSystemTrust, z.tuple([z.boolean()]), ([trusted]) => network.setSystemTrust(trusted))
+  on(IPC.networkSetupHelper, none, () => network.setupHelper())
   on(IPC.networkResetCertificate, none, () => network.resetCertificateAuthority())
 
   on(IPC.networkPackets, none, () => network.packets())

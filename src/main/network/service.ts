@@ -9,7 +9,7 @@ import { maskHeaders, maskUrl } from '../browser/policy'
 import type { Logger } from '../logger'
 import { newId, writeFileAtomic } from '../store/atomic'
 import type { AppSettings, NetworkSettings } from '../../shared/schemas'
-import type { NetworkEngineStatus } from '../../shared/network'
+import type { NetworkEngineStatus, NetworkHelperStatus } from '../../shared/network'
 import {
   NETWORK_PROXY_HOST,
   parseNetworkUrl,
@@ -55,7 +55,7 @@ import {
 import { bodyFromText, emptyBody, prepareBody, textOf, type CapturedBody } from './body'
 import { BreakpointController, BreakpointError } from './breakpoints'
 import { CaptureStore } from './captureStore'
-import { CertificateAuthority, CertificateError, type CommandRunner } from './certificates'
+import { CertificateAuthority, CertificateError, systemRunner, type CommandRunner } from './certificates'
 import { FlowStore, FlowStoreError, type FlowFinish, type FlowStart } from './flowStore'
 import { contentTypeOf, headerValue, removeHeader, replaceHostHeader, setHeader, statusHasBody, stripRoarHeaders } from './headers'
 import { PacketError, PacketStore, type ParsedConnection } from './packets'
@@ -82,6 +82,17 @@ import { SystemProxyController } from './systemProxy'
 import { closeUpstreamAgents, executeUpstream, type UpstreamResponse, type UpstreamTls } from './upstream'
 import { ProwlClient, type ProwlDial } from './engine/client'
 import { DaemonIngest } from './engine/ingest'
+import {
+  bundledHelperAvailable,
+  describeHelperMismatch,
+  ElevationCancelledError,
+  helperCompatibility,
+  helperInstallArgs,
+  runElevated,
+  trustArgs,
+  type BundledHelper,
+  type HelperCompatibility
+} from './engine/helper'
 import { loadToken, ProwlLifecycle, resolveEndpoint } from './engine/lifecycle'
 import { ProwlRequestRefusal } from './engine/rpc'
 import { toProwlRules } from './engine/rules'
@@ -156,6 +167,15 @@ export interface NetworkEngineOptions {
   dial?: ProwlDial
   /** Test seam: how long a lost daemon has to return before capture is rewritten. */
   lostGraceMs?: number
+  /**
+   * The helper version transparent interception requires — the app's own in a
+   * packaged build. Unset (development, tests) applies no version policy.
+   */
+  expectedHelperVersion?: string
+  /** The helper this app carries, which Setup installs or updates. */
+  helper?: BundledHelper
+  /** Run the helper from a private copy when elevating (an AppImage's mount is unreadable to root). */
+  stageHelper?: boolean
 }
 
 export interface NetworkServiceOptions {
@@ -599,6 +619,12 @@ export class NetworkService {
 
   private engineClient: ProwlClient | null = null
   private engineLifecycle: ProwlLifecycle | null = null
+  /** The engine options the service was opened with, kept so Setup can attach after installing the helper. */
+  private engineOptions: NetworkEngineOptions | null = null
+  /** How the connected helper's version relates to the one transparent mode requires. */
+  private helperCompat: HelperCompatibility | null = null
+  /** Setup is installing or updating the helper. */
+  private helperBusy = false
   /** Interception is running through the daemon rather than the local proxy. */
   private engineActive = false
   private engineHello: ProwlHelloResult | null = null
@@ -806,6 +832,7 @@ export class NetworkService {
   private onEngineConnect(hello: ProwlHelloResult): void {
     if (this.disposed) return
     this.engineHello = hello
+    this.helperCompat = helperCompatibility(this.engineOptions?.expectedHelperVersion, hello.version)
     if (this.daemonRun !== hello.startedAt) {
       // A different daemon run numbers its flows afresh.
       this.daemonRun = hello.startedAt
@@ -969,6 +996,14 @@ export class NetworkService {
     if (!lifecycle) return false
     await lifecycle.negotiate()
     this.engineHello = this.engineClient?.handshake ?? null
+    if (this.engineHello) this.helperCompat = helperCompatibility(this.engineOptions?.expectedHelperVersion, this.engineHello.version)
+    // Transparent interception puts the whole machine's traffic through the
+    // helper, so it runs only with the helper this app was released with. The
+    // proxy listener speaks the negotiated protocol and serves only clients
+    // that choose it, so a mismatched helper may still serve proxy mode.
+    if (transparent && this.helperCompat && this.helperCompat.state !== 'compatible') {
+      throw new NetworkServiceError(describeHelperMismatch(this.helperCompat))
+    }
     const settings = this.currentSettings()
     // Exchanges an earlier app instance left paused have nobody to answer
     // them; they are released rather than held to their timeout.
@@ -1065,6 +1100,7 @@ export class NetworkService {
       service = new NetworkService(options, store, ruleStore, packetStore, captureStore, certificates, systemProxy, processes, exportsDir)
       packetStore.setCorrelator(service.correlate)
       if (options.engine) {
+        service.engineOptions = options.engine
         const token = await loadToken(options.engine.token, options.platform)
         if (token) {
           service.attachEngine({ ...options.engine, token })
@@ -1619,7 +1655,8 @@ export class NetworkService {
         agent: settings.agent,
         error: null,
         engine: null,
-        liveCapture: null
+        liveCapture: null,
+        helper: { bundled: false, installed: false, connected: false, version: null, expected: null, compatibility: null, remedy: null, systemTrust: null }
       }
     }
     let ca: NetworkCertificateInfo | null = null
@@ -1660,12 +1697,164 @@ export class NetworkService {
       agent: settings.agent,
       error: this.error,
       engine,
-      liveCapture: this.engineClient ? this.captureStore.state() : null
+      liveCapture: this.engineClient ? this.captureStore.state() : null,
+      helper: await this.helperStatus()
     }
   }
 
   diagnostics(): NetworkDiagnostic[] {
     return this.diagnosticLog.map((diagnostic) => ({ ...diagnostic }))
+  }
+
+  private get platform(): NodeJS.Platform {
+    return this.options.platform ?? process.platform
+  }
+
+  private get runner(): CommandRunner {
+    return this.options.runner ?? systemRunner
+  }
+
+  /** The helper as an installed component, for Setup and the agent. */
+  private async helperStatus(): Promise<NetworkHelperStatus> {
+    const options = this.engineOptions
+    const bundled = options?.helper ? await bundledHelperAvailable(options.helper, this.platform) : false
+    const compatibility = this.helperCompat
+    let remedy: string | null = null
+    if (!this.engineClient) {
+      remedy = bundled
+        ? 'Install the network helper to capture every application on this machine, including traffic that ignores proxies, and HTTP/3.'
+        : null
+    } else if (compatibility && compatibility.state !== 'compatible') {
+      remedy = describeHelperMismatch(compatibility)
+    }
+    return {
+      bundled,
+      installed: this.engineClient !== null,
+      connected: this.engineClient?.connected ?? false,
+      version: this.engineHello?.version ?? null,
+      expected: options?.expectedHelperVersion ?? null,
+      compatibility: compatibility?.state ?? null,
+      remedy,
+      systemTrust: await this.certificates.systemTrustStatus()
+    }
+  }
+
+  /**
+   * Connects to an installed helper that nothing has connected to yet, so
+   * Setup can show its version before interception is ever started. A helper
+   * that was just installed may need a moment to open its endpoint.
+   */
+  async probeHelper(attempts = 1): Promise<void> {
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const lifecycle = this.engineLifecycle
+      if (!lifecycle || this.disposed) return
+      if (this.engineClient?.connected && this.engineHello) break
+      try {
+        const hello = await lifecycle.negotiate()
+        this.engineHello = hello
+        this.helperCompat = helperCompatibility(this.engineOptions?.expectedHelperVersion, hello.version)
+        break
+      } catch (error) {
+        this.options.log.debug('The network helper did not answer a probe', error)
+        if (attempt + 1 < attempts) await new Promise((resolve) => setTimeout(resolve, 1_000))
+      }
+    }
+    await this.emitStatus()
+  }
+
+  /** Replaces the engine client after the helper was installed: the token may be new. */
+  private async reattachEngine(): Promise<void> {
+    const options = this.engineOptions
+    if (!options) return
+    const token = await loadToken(options.token, this.options.platform)
+    if (!token) {
+      throw new NetworkServiceError(
+        'The helper was installed, but this account cannot read its token yet. Sign out and back in, then open Setup again.'
+      )
+    }
+    this.engineClient?.close()
+    this.engineClient = null
+    this.engineLifecycle = null
+    this.engineHello = null
+    this.helperCompat = null
+    this.attachEngine({ ...options, token })
+    await this.probeHelper(15)
+  }
+
+  /**
+   * Installs or updates the network helper through the platform's
+   * administrator prompt, then connects to it. Interception that was running
+   * is stopped first — the service restarts under the new binary — and
+   * started again afterwards.
+   */
+  async setupHelper(): Promise<NetworkStatus> {
+    const options = this.engineOptions
+    const helper = options?.helper
+    if (!options || !helper || !(await bundledHelperAvailable(helper, this.platform))) {
+      throw new NetworkServiceError('This build of Roar does not carry the network helper for this platform.')
+    }
+    if (this.helperBusy) throw new NetworkServiceError('The network helper is already being set up.')
+    this.helperBusy = true
+    const wasRunning = this.state === 'running'
+    try {
+      if (wasRunning) await this.stop()
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null
+      const output = await runElevated({
+        platform: this.platform,
+        runner: this.runner,
+        binary: helper.binary,
+        args: helperInstallArgs(helper, this.platform, uid),
+        stageBinary: options.stageHelper === true
+      })
+      this.options.log.info(`The network helper was installed: ${output.trim().split(/\r?\n/).slice(0, 3).join(' | ')}`)
+      await this.reattachEngine()
+      this.diagnose({ kind: 'engine', severity: 'info', message: `The network helper ${helper.version} is installed and running idle.` })
+    } catch (error) {
+      if (error instanceof NetworkServiceError) throw error
+      if (error instanceof ElevationCancelledError) throw new NetworkServiceError(error.message)
+      throw new NetworkServiceError(`The network helper could not be installed: ${redactSecrets(errorMessage(error))}`)
+    } finally {
+      this.helperBusy = false
+    }
+    if (wasRunning) {
+      try {
+        await this.start()
+      } catch (error) {
+        this.options.log.warn('Capture did not restart after the helper was set up', error)
+      }
+    }
+    await this.emitStatus()
+    return this.status()
+  }
+
+  /**
+   * Makes every account on this machine trust Roar's authority, through the
+   * administrator prompt (`roar-prowl trust install`), or removes it.
+   */
+  async setSystemTrust(trusted: boolean): Promise<NetworkCertificateInfo> {
+    const helper = this.engineOptions?.helper
+    if (!helper || !(await bundledHelperAvailable(helper, this.platform))) {
+      throw new NetworkServiceError('Machine-wide trust needs the network helper, which this build of Roar does not carry for this platform.')
+    }
+    try {
+      await this.certificates.ensure()
+      await runElevated({
+        platform: this.platform,
+        runner: this.runner,
+        binary: helper.binary,
+        args: trustArgs(trusted ? 'install' : 'uninstall', this.certificates.certPath),
+        stageBinary: this.engineOptions?.stageHelper === true
+      })
+    } catch (error) {
+      if (error instanceof ElevationCancelledError) throw new NetworkServiceError(error.message)
+      throw new NetworkServiceError(
+        `${trusted ? 'Machine-wide trust could not be installed' : 'Machine-wide trust could not be removed'}: ${redactSecrets(errorMessage(error))}`
+      )
+    } finally {
+      this.certificates.invalidateSystemTrust()
+    }
+    await this.emitStatus()
+    return this.certificateInfo()
   }
 
   private emitEvent = (event: NetworkEvent): void => {

@@ -187,6 +187,8 @@ export const IPC = {
   networkSaveCertificate: 'network:save-certificate',
   networkInstallCertificate: 'network:install-certificate',
   networkUninstallCertificate: 'network:uninstall-certificate',
+  networkSystemTrust: 'network:system-trust',
+  networkSetupHelper: 'network:setup-helper',
   networkResetCertificate: 'network:reset-certificate',
   networkPackets: 'network:packets',
   networkPacket: 'network:packet',
@@ -201,6 +203,10 @@ export const IPC = {
   networkRemoveLiveCapture: 'network:remove-live-capture',
   networkExportLiveCapture: 'network:export-live-capture',
   networkEvent: 'network:event',
+  updatesStatus: 'updates:status',
+  updatesCheck: 'updates:check',
+  updatesInstall: 'updates:install',
+  updatesEvent: 'updates:event',
   menuCommand: 'menu:command'
 } as const
 
@@ -285,8 +291,30 @@ export interface BackupStatus {
   lastBackupAt: number | null
 }
 
+/**
+ * Where application updates stand. `current`: the latest release is
+ * installed. `ready`: an update is downloaded and installs on quit or at once.
+ * `disabled` carries the reason in `error`.
+ */
+export interface AppUpdateState {
+  state: 'idle' | 'disabled' | 'checking' | 'current' | 'downloading' | 'ready' | 'error'
+  currentVersion: string
+  /** The version being downloaded or ready to install. */
+  version: string | null
+  /** Download progress, 0–100. */
+  progress: number | null
+  error: string | null
+}
+
 /** The surface exposed to the renderer as `window.roar`. */
 export interface RoarApi {
+  updates: {
+    status(): Promise<AppUpdateState>
+    check(): Promise<AppUpdateState>
+    /** Quits and installs a downloaded update. */
+    install(): Promise<void>
+    onEvent(listener: (state: AppUpdateState) => void): () => void
+  }
   app: {
     info(): Promise<AppInfo>
     openExternal(url: string): Promise<void>
@@ -516,6 +544,10 @@ export interface RoarApi {
     saveCertificate(): Promise<string | null>
     installCertificateTrust(): Promise<NetworkCertificateInfo>
     uninstallCertificateTrust(): Promise<NetworkCertificateInfo>
+    /** Makes every account on this machine trust the authority, or removes that, through the administrator prompt. */
+    setSystemTrust(trusted: boolean): Promise<NetworkCertificateInfo>
+    /** Installs or updates the network helper through the administrator prompt, then connects to it. */
+    setupHelper(): Promise<NetworkStatus>
     resetCertificateAuthority(): Promise<NetworkCertificateInfo>
     packets(): Promise<NetworkPacketSummary[]>
     packet(id: string): Promise<NetworkPacketCapture>

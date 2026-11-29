@@ -16,6 +16,9 @@ import { runNetworkProxySelfCheck } from './network/selfcheck'
 import { http3Origin, prepareHttp3SelfCheck, runHttp3SelfCheck } from './network/http3check'
 import { runExfiltrationSelfCheck } from './network/exfilcheck'
 import { NetworkService } from './network/service'
+import { bundledHelper } from './network/engine/helper'
+import { Updater } from './updater'
+import { autoUpdater } from 'electron-updater'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
 import { holdQuitForCleanup } from './shutdown'
 import { SearchController, SearchService, resolveBundleRoot, searchPaths } from './search'
@@ -430,10 +433,19 @@ async function bootstrap(): Promise<void> {
     // The privileged daemon, when its service is installed; the endpoint and
     // token resolve to the platform's install paths unless overridden.
     engine: {
-      clientVersion: app.getVersion()
+      clientVersion: app.getVersion(),
+      // The helper ships inside the app at the app's version; a packaged build
+      // runs transparent interception only with that version installed. A
+      // development build stamps the same version but is not held to it.
+      expectedHelperVersion: app.isPackaged ? app.getVersion() : undefined,
+      helper: bundledHelper(app.isPackaged ? join(process.resourcesPath, 'prowl') : join(app.getAppPath(), 'resources', 'prowl', 'bin'), app.getVersion()),
+      // An AppImage's files live on a FUSE mount root cannot read.
+      stageHelper: process.platform === 'linux' && typeof process.env['APPIMAGE'] === 'string'
     }
   })
   network = networkService
+  // Show the installed helper's version in Setup before capture ever starts.
+  void networkService.probeHelper()
 
   const runtime = new AgentRuntime(
     log,
@@ -476,7 +488,19 @@ async function bootstrap(): Promise<void> {
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
 
+  const updater = new Updater({
+    updater: autoUpdater,
+    packaged: app.isPackaged,
+    env: process.env,
+    log,
+    currentVersion: app.getVersion(),
+    emit: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.updatesEvent, state)
+    }
+  })
+
   registerIpc({
+    updater,
     config: store,
     conversations: conversationsStore,
     backups: sessionBackups,
@@ -509,6 +533,8 @@ async function bootstrap(): Promise<void> {
   // Capture resumes after the window exists, so the first events reach the UI.
   void networkService.startIfEnabled()
   void searchController.sync()
+  // Look for an update once the window is up, so its state reaches the UI.
+  void mainWindowShown.then(() => updater.start())
 }
 
 process.on('uncaughtException', (error) => log.error('Uncaught exception in main process', error))

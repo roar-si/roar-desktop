@@ -81,6 +81,30 @@ export interface NetworkEngineStatus {
   flows: number
 }
 
+/**
+ * The network helper as an installed component: whether this app carries one,
+ * whether one is installed and reachable, and whether its version is the one
+ * transparent interception requires (the app's own).
+ */
+export interface NetworkHelperStatus {
+  /** This app carries a helper it can install on this platform. */
+  bundled: boolean
+  /** An install token was found, so a helper is installed for this machine. */
+  installed: boolean
+  /** The control channel to it is up. */
+  connected: boolean
+  /** Its version, from the handshake, when connected. */
+  version: string | null
+  /** The version transparent interception requires; null when no policy applies (a development build). */
+  expected: string | null
+  /** How the two versions relate; null until a handshake. */
+  compatibility: 'compatible' | 'outdated' | 'newer' | 'unversioned' | null
+  /** What the person should do, when anything. */
+  remedy: string | null
+  /** Roar's authority is trusted machine-wide (every account), when that can be read. */
+  systemTrust: boolean | null
+}
+
 export interface NetworkStatus {
   state: NetworkState
   proxy: { host: string; port: number } | null
@@ -101,6 +125,7 @@ export interface NetworkStatus {
   engine: NetworkEngineStatus | null
   /** The daemon's live packet captures, when it has any. Null without a daemon. */
   liveCapture: NetworkLiveCaptureState | null
+  helper: NetworkHelperStatus
 }
 
 export interface NetworkLiveCaptureState {

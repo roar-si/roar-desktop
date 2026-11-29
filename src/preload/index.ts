@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
-import { IPC, type RoarApi, type SearchServiceStatus } from '@shared/ipc'
+import { IPC, type AppUpdateState, type RoarApi, type SearchServiceStatus } from '@shared/ipc'
 import type { ChatEvent, CodebaseStatus } from '@shared/schemas'
 import type { BrowserEvent } from '@shared/browser'
 import type { NetworkEvent } from '@shared/network'
@@ -11,6 +11,16 @@ import type { NetworkEvent } from '@shared/network'
  * make the calls listed here.
  */
 const api: RoarApi = {
+  updates: {
+    status: () => ipcRenderer.invoke(IPC.updatesStatus),
+    check: () => ipcRenderer.invoke(IPC.updatesCheck),
+    install: () => ipcRenderer.invoke(IPC.updatesInstall),
+    onEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, payload: AppUpdateState): void => listener(payload)
+      ipcRenderer.on(IPC.updatesEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.updatesEvent, handler)
+    }
+  },
   app: {
     info: () => ipcRenderer.invoke(IPC.appInfo),
     openExternal: (url) => ipcRenderer.invoke(IPC.appOpenExternal, url),
@@ -195,6 +205,8 @@ const api: RoarApi = {
     saveCertificate: () => ipcRenderer.invoke(IPC.networkSaveCertificate),
     installCertificateTrust: () => ipcRenderer.invoke(IPC.networkInstallCertificate),
     uninstallCertificateTrust: () => ipcRenderer.invoke(IPC.networkUninstallCertificate),
+    setSystemTrust: (trusted: boolean) => ipcRenderer.invoke(IPC.networkSystemTrust, trusted),
+    setupHelper: () => ipcRenderer.invoke(IPC.networkSetupHelper),
     resetCertificateAuthority: () => ipcRenderer.invoke(IPC.networkResetCertificate),
     packets: () => ipcRenderer.invoke(IPC.networkPackets),
     packet: (id) => ipcRenderer.invoke(IPC.networkPacket, id),

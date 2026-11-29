@@ -47,6 +47,22 @@ export function buildDaemon(): string {
 }
 
 /**
+ * Builds the daemon stamped with another version, to a separate path, for the
+ * helper-version policy tests: an older or newer helper the app must refuse
+ * for transparent interception.
+ */
+export function buildDaemonAt(version: string): string {
+  if (!haveGo()) throw new Error('Go is not on PATH, so the prowl daemon cannot be built for the integration tests.')
+  const out = join(tmpdir(), `roar-prowl-${version.replace(/[^0-9A-Za-z.-]/g, '_')}${process.platform === 'win32' ? '.exe' : ''}`)
+  const build = spawnSync('go', ['build', '-trimpath', '-ldflags', `-X main.version=${version}`, '-o', out, './cmd/roar-prowl'], {
+    cwd: moduleDir,
+    encoding: 'utf8'
+  })
+  if (build.status !== 0) throw new Error(`The prowl daemon did not build at ${version}:\n${build.stderr || build.stdout}`)
+  return out
+}
+
+/**
  * A copy of the daemon beside the runtime it loads (wintun.dll, and the
  * WinDivert device-capture runtime when it is staged), for the suites that
  * open a real tunnel or a real packet capture.

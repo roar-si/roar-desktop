@@ -38,10 +38,13 @@
     "embeddings:check": "node scripts/prepare-embeddings.mjs --check",
     "prowl:deps": "node scripts/prepare-prowl-deps.mjs",
     "prowl:deps:check": "node scripts/prepare-prowl-deps.mjs --check",
-    "dist": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:deps && node scripts/require-signing.mjs win && electron-vite build && electron-builder --win --publish never",
-    "dist:mac": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs mac && electron-vite build && electron-builder --mac --publish never",
-    "dist:linux": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs linux && electron-vite build && electron-builder --linux --publish never",
-    "icon": "electron build/make-icon.cjs"
+    "dist": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:deps && npm run prowl:stage && node scripts/require-signing.mjs win && electron-vite build && electron-builder --win --publish never",
+    "dist:mac": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:stage && node scripts/require-signing.mjs mac && electron-vite build && electron-builder --mac --publish never",
+    "dist:linux": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:stage && node scripts/require-signing.mjs linux && electron-vite build && electron-builder --linux --publish never && node scripts/sign-linux.mjs",
+    "icon": "electron build/make-icon.cjs",
+    "prowl:stage": "node scripts/stage-prowl.mjs",
+    "verify:artifacts": "node scripts/verify-artifacts.mjs",
+    "test:install": "node tests/install/install.mjs"
   },
   "build": {
     "appId": "app.roar.desktop",
@@ -92,6 +95,14 @@
       "icon": "build/icon.png",
       "extraResources": [
         {
+          "from": "resources/prowl/bin",
+          "to": "prowl",
+          "filter": [
+            "roar-prowl.exe",
+            "install-policy.json"
+          ]
+        },
+        {
           "from": "resources/prowl/win",
           "to": "prowl",
           "filter": [
@@ -109,35 +120,90 @@
     },
     "nsis": {
       "oneClick": false,
-      "perMachine": false,
+      "perMachine": true,
+      "allowElevation": true,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "include": "build/installer.nsh",
+      "artifactName": "${productName}-Setup-${version}.${ext}"
     },
     "mac": {
       "target": [
-        "dmg"
+        "dmg",
+        "zip",
+        "pkg"
       ],
       "category": "public.app-category.productivity",
       "icon": "build/icon.png",
       "files": [
         "!node_modules/onnxruntime-node/bin/napi-v*/{win32,linux}/**"
+      ],
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extraResources": [
+        {
+          "from": "resources/prowl/bin",
+          "to": "prowl",
+          "filter": [
+            "roar-prowl",
+            "install-policy.json"
+          ]
+        }
       ]
     },
     "linux": {
       "target": [
-        "AppImage"
+        "AppImage",
+        "deb",
+        "rpm"
       ],
       "category": "Utility",
       "icon": "build/icon.png",
       "files": [
         "!node_modules/onnxruntime-node/bin/napi-v*/{win32,darwin}/**"
-      ]
+      ],
+      "maintainer": "Roar <support@roar.app>",
+      "extraResources": [
+        {
+          "from": "resources/prowl/bin",
+          "to": "prowl",
+          "filter": [
+            "roar-prowl",
+            "install-policy.json"
+          ]
+        }
+      ],
+      "executableName": "roar"
     },
     "asarUnpack": [
       "node_modules/onnxruntime-node/**",
       "node_modules/@parcel/watcher*/**"
-    ]
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "roar-si",
+        "repo": "roar-desktop"
+      }
+    ],
+    "pkg": {
+      "scripts": "pkg-scripts",
+      "installLocation": "/Applications",
+      "isRelocatable": false,
+      "allowAnywhere": false,
+      "allowCurrentUserHome": false
+    },
+    "deb": {
+      "afterInstall": "build/linux/after-install.sh",
+      "afterRemove": "build/linux/after-remove.sh"
+    },
+    "rpm": {
+      "afterInstall": "build/linux/after-install.sh",
+      "afterRemove": "build/linux/after-remove.sh"
+    }
   },
   "devDependencies": {
     "@codemirror/autocomplete": "^6.20.4",
@@ -182,12 +248,13 @@
     "@joplin/turndown-plugin-gfm": "^1.0.71",
     "@mozilla/readability": "^0.6.0",
     "@parcel/watcher": "^2.6.0",
-    "asn1js": "^4.0.0",
     "@peculiar/asn1-schema": "^3.0.0",
     "@peculiar/x509": "^3.1.0",
     "@vscode/tree-sitter-wasm": "^0.3.1",
+    "asn1js": "^4.0.0",
     "cheerio": "^1.2.0",
     "domhandler": "^5.0.3",
+    "electron-updater": "^6.8.11",
     "ignore": "^7.0.16",
     "jsonc-parser": "^3.3.1",
     "linkedom": "^0.18.15",

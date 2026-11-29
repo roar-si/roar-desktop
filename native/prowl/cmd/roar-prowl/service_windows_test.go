@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc/mgr"
 )
 
 // serviceInstall is an install rendered into a command line the service control
@@ -120,5 +121,18 @@ func TestDefaultStateDirIsUnderProgramData(t *testing.T) {
 	}
 	if filepath.Base(dir) != "prowl" {
 		t.Fatalf("defaultStateDir = %q, want it to end in prowl", dir)
+	}
+}
+
+// TestServiceConfigStatesItsType pins the upgrade fix: ChangeServiceConfig
+// refuses a zero service type, so a definition that leaves it zero installs
+// once and then fails every update.
+func TestServiceConfigStatesItsType(t *testing.T) {
+	config := serviceConfig()
+	if config.ServiceType != windows.SERVICE_WIN32_OWN_PROCESS {
+		t.Fatalf("service type %#x, want SERVICE_WIN32_OWN_PROCESS", config.ServiceType)
+	}
+	if config.StartType != mgr.StartAutomatic || config.ServiceStartName != "LocalSystem" {
+		t.Fatalf("config %+v", config)
 	}
 }
