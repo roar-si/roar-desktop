@@ -30,6 +30,126 @@ const maxDNSAnswers = 16
 // maxDNSName bounds a decoded name; DNS names are at most 255 octets.
 const maxDNSName = 255
 
+// ReadEndpoints reads a packet's transport addresses without the full decode:
+// the transport ("tcp" or "udp"), the source and destination endpoints. The
+// capture's tap uses it to name the flow a tunnel packet belongs to, so it
+// walks the same headers the decoder walks and refuses what the decoder
+// refuses — a non-first fragment has no ports to read.
+func ReadEndpoints(packet []byte) (transport string, source, destination netip.AddrPort, ok bool) {
+	if len(packet) < 1 {
+		return "", netip.AddrPort{}, netip.AddrPort{}, false
+	}
+	switch packet[0] >> 4 {
+	case 4:
+		return endpoints4(packet)
+	case 6:
+		return endpoints6(packet)
+	}
+	return "", netip.AddrPort{}, netip.AddrPort{}, false
+}
+
+// endpoints4 reads an IPv4 packet's transport endpoints.
+func endpoints4(packet []byte) (string, netip.AddrPort, netip.AddrPort, bool) {
+	if len(packet) < 20 || packet[0]>>4 != 4 {
+		return "", netip.AddrPort{}, netip.AddrPort{}, false
+	}
+	headerLength := int(packet[0]&0x0f) * 4
+	if headerLength < 20 || headerLength > len(packet) {
+		return "", netip.AddrPort{}, netip.AddrPort{}, false
+	}
+	if fragment := binary.BigEndian.Uint16(packet[6:8]); fragment&0x1fff != 0 {
+		return "", netip.AddrPort{}, netip.AddrPort{}, false
+	}
+	source := netip.AddrPortFrom(netip.AddrFrom4([4]byte(packet[12:16])), 0)
+	destination := netip.AddrPortFrom(netip.AddrFrom4([4]byte(packet[16:20])), 0)
+	return transportEndpoints(packet[9], packet[headerLength:], source, destination)
+}
+
+// endpoints6 reads an IPv6 packet's transport endpoints, walking the same
+// extension headers the decoder walks.
+func endpoints6(packet []byte) (string, netip.AddrPort, netip.AddrPort, bool) {
+	if len(packet) < 40 || packet[0]>>4 != 6 {
+		return "", netip.AddrPort{}, netip.AddrPort{}, false
+	}
+	payloadLength := int(binary.BigEndian.Uint16(packet[4:6]))
+	end := 40 + payloadLength
+	if end > len(packet) {
+		end = len(packet)
+	}
+	source := netip.AddrPortFrom(netip.AddrFrom16([16]byte(packet[8:24])), 0)
+	destination := netip.AddrPortFrom(netip.AddrFrom16([16]byte(packet[24:40])), 0)
+	next := packet[6]
+	position := 40
+	for headers := 0; headers < 8; headers++ {
+		if next == 6 || next == 17 {
+			break
+		}
+		switch next {
+		case 0, 43, 60, 135:
+			if position+2 > end {
+				return "", netip.AddrPort{}, netip.AddrPort{}, false
+			}
+			length := (int(packet[position+1]) + 1) * 8
+			next = packet[position]
+			position += length
+		case 51:
+			if position+2 > end {
+				return "", netip.AddrPort{}, netip.AddrPort{}, false
+			}
+			length := (int(packet[position+1]) + 2) * 4
+			next = packet[position]
+			position += length
+		case 44:
+			if position+8 > end {
+				return "", netip.AddrPort{}, netip.AddrPort{}, false
+			}
+			offset := binary.BigEndian.Uint16(packet[position+2 : position+4]) >> 3
+			if offset != 0 {
+				return "", netip.AddrPort{}, netip.AddrPort{}, false
+			}
+			next = packet[position]
+			position += 8
+		default:
+			return "", netip.AddrPort{}, netip.AddrPort{}, false
+		}
+		if position > end {
+			return "", netip.AddrPort{}, netip.AddrPort{}, false
+		}
+	}
+	if position >= end || (next != 6 && next != 17) {
+		return "", netip.AddrPort{}, netip.AddrPort{}, false
+	}
+	return transportEndpoints(next, packet[position:end], source, destination)
+}
+
+// transportEndpoints reads the ports from a TCP or UDP header.
+func transportEndpoints(protocol byte, payload []byte, source, destination netip.AddrPort) (string, netip.AddrPort, netip.AddrPort, bool) {
+	switch protocol {
+	case 6:
+		if len(payload) < 4 {
+			return "", netip.AddrPort{}, netip.AddrPort{}, false
+		}
+		source = netip.AddrPortFrom(source.Addr(), binary.BigEndian.Uint16(payload[0:2]))
+		destination = netip.AddrPortFrom(destination.Addr(), binary.BigEndian.Uint16(payload[2:4]))
+		return "tcp", source, destination, true
+	case 17:
+		if len(payload) < 4 {
+			return "", netip.AddrPort{}, netip.AddrPort{}, false
+		}
+		source = netip.AddrPortFrom(source.Addr(), binary.BigEndian.Uint16(payload[0:2]))
+		destination = netip.AddrPortFrom(destination.Addr(), binary.BigEndian.Uint16(payload[2:4]))
+		return "udp", source, destination, true
+	}
+	return "", netip.AddrPort{}, netip.AddrPort{}, false
+}
+
+// ClassifyProtocol is the packet's own classification, the way a read reports
+// it: tcp, udp, dns, quic or icmp. The tap records it in the packet's comment
+// so the file names its own protocols.
+func ClassifyProtocol(packet []byte) string {
+	return DecodePacket(Outbound, 0, packet).Protocol
+}
+
 // DecodePacket reads one whole IP packet into the shape a capture read returns.
 // It understands IPv4 and IPv6, walks IPv6 extension headers, and reads the
 // TCP/UDP header, a DNS question and answer summary, and a QUIC long header.
@@ -161,6 +281,7 @@ func decodeTransport(out *ipc.CapturePacket, protocol byte, payload []byte) {
 		out.Protocol = CaptureProtoTCP
 		out.SourcePort = int(binary.BigEndian.Uint16(payload[0:2]))
 		out.DestinationPort = int(binary.BigEndian.Uint16(payload[2:4]))
+		out.Flags = tcpFlags(payload[13])
 		// DNS over TCP is length-prefixed; parse it when port 53 is involved.
 		if out.SourcePort == 53 || out.DestinationPort == 53 {
 			if dns := decodeDNS(payload[dataOffset:], true); dns != nil {
@@ -375,6 +496,30 @@ func readDNSName(message []byte, offset int) (string, int, bool) {
 			walked += 1 + length
 		}
 	}
+}
+
+// tcpFlags names the flags a TCP header's flag byte carries, in the order an
+// analyst reads them. A byte with no flag set names none.
+func tcpFlags(flags byte) []string {
+	var out []string
+	for _, flag := range []struct {
+		bit  byte
+		name string
+	}{
+		{0x01, "FIN"},
+		{0x02, "SYN"},
+		{0x04, "RST"},
+		{0x08, "PSH"},
+		{0x10, "ACK"},
+		{0x20, "URG"},
+		{0x40, "ECE"},
+		{0x80, "CWR"},
+	} {
+		if flags&flag.bit != 0 {
+			out = append(out, flag.name)
+		}
+	}
+	return out
 }
 
 func dnsTypeName(recordType uint16) string {

@@ -321,10 +321,18 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 	if err != nil {
 		return engine.BackendStatus{}, tunnelRefusal(err)
 	}
+	// The flow table exists before the tap is installed, so the tap's
+	// comments can name the flow behind each packet from the first one.
+	flows, err := flow.NewManager(b.config.Flow)
+	if err != nil {
+		_ = device.Close()
+		return engine.BackendStatus{}, engine.Refuse(wire.ErrInvalidArgument, "%s", err)
+	}
 	// The tap sees exactly what the stack sees, in both directions; it is in
 	// place from the first packet, so a capture started at any moment of this
-	// run has the tunnel's whole traffic from then on.
-	device = tapDevice(device, b.config.Packets)
+	// run has the tunnel's whole traffic from then on. It is also handed the
+	// flow table, so each packet's comment can name the flow it belonged to.
+	device = tapDevice(device, b.config.Packets, flows)
 	b.recordTunnel(device.Name(), false)
 	defer func() {
 		// A start that did not complete closed the tunnel again.
@@ -366,6 +374,10 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 		}
 		dialer = &flow.Dialer{Interface: bypass, Index: index}
 	}
+	// The upstream tee: the daemon's own sockets bypass the tunnel, so its
+	// upstream leg is captured through synthesised packets rather than the
+	// tap on the device.
+	dialer = withTap(dialer, b.config.Packets)
 
 	manager := routes.NewManager(system)
 	resolvers := b.dnsResolvers(params.DNS, device.Name())
@@ -373,12 +385,6 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 	if err != nil {
 		_ = device.Close()
 		return engine.BackendStatus{}, engine.Refuse(wire.ErrRouteConflict, "%s", err)
-	}
-
-	flows, err := flow.NewManager(b.config.Flow)
-	if err != nil {
-		_ = device.Close()
-		return engine.BackendStatus{}, engine.Refuse(wire.ErrInvalidArgument, "%s", err)
 	}
 
 	state := liveState{
@@ -627,7 +633,7 @@ func (b *Backend) reinstall(ctx context.Context, state liveState) error {
 	if err != nil {
 		return ErrNoBypass
 	}
-	dialer := &flow.Dialer{Interface: bypass, Index: index}
+	dialer := withTap(&flow.Dialer{Interface: bypass, Index: index}, b.config.Packets)
 
 	// The old route set comes out before the new one goes in; the manager
 	// then builds a fresh plan against the table just read. A restore that
@@ -826,9 +832,14 @@ func (b *Backend) handleTCP(request *netstack.TCPRequest) {
 	}
 	// A client that spoke first, in TLS or HTTP, goes to the protocol stack
 	// with its upstream already connected. The stack declines what it does
-	// not terminate, and the relay below carries it blind.
+	// not terminate, and the relay below carries it blind. The connection's
+	// process is named quietly — the stack reports this connection as its
+	// exchanges, so a flow-updated event for it would name a flow the
+	// control plane never saw start, but the capture's packet comments still
+	// want the process.
 	var outcome httpstack.Outcome
 	if stack != nil && len(first.Upstream) == 0 && (httpstack.IsTLSClientHello(first.Client) || httpstack.IsHTTPRequest(first.Client)) {
+		b.attributeQuiet(handle, ipc.ProtoTCP, request.Source)
 		connection := httpstack.Connection{
 			Source:      ipc.SourceTransparent,
 			Client:      request.Source,
@@ -893,6 +904,9 @@ func (b *Backend) emitStartFor(handle *flow.Handle, protocol, transport string, 
 	if b.emitter == nil {
 		return
 	}
+	// From here the flow is one the control plane saw, which is what makes
+	// it one a capture's packet comment may name.
+	handle.SetAnnounced()
 	host := destination.Addr().String()
 	if outcome.Host != "" {
 		host = outcome.Host
@@ -1020,9 +1034,11 @@ func (b *Backend) newStack(params ipc.StartParams) *httpstack.Stack {
 }
 
 // startProxyOnly runs the explicit proxy listener without the tunnel: proxy
-// mode, which needs no privilege beyond a loopback port.
+// mode, which needs no privilege beyond a loopback port. Its upstream dials
+// go through an unbound dialer — proxy mode installs no route set to escape —
+// and the capture's tee wraps it like any other.
 func (b *Backend) startProxyOnly(ctx context.Context, params ipc.StartParams) (engine.BackendStatus, error) {
-	state := liveState{active: true}
+	state := liveState{active: true, dialer: withTap(&flow.Dialer{}, b.config.Packets)}
 	if b.config.Processes != nil {
 		runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		state.processesCtx = runCtx
@@ -1080,7 +1096,31 @@ func (b *Backend) attribute(handle *flow.Handle, protocol string, client netip.A
 			}
 			info = b.config.Processes.Lookup(lookupCtx, protocol, client)
 		}
+		handle.SetProcess(info)
 		b.emitUpdate(handle.ID, info)
+	}()
+}
+
+// attributeQuiet names a flow's process without reporting it: the packets a
+// capture taps belong to this flow's tuple, and their comments carry the
+// process once it is known, but the flow itself is one the protocol stack
+// reports as its exchanges — a flow-updated event for the connection would
+// name a flow the control plane never saw start.
+func (b *Backend) attributeQuiet(handle *flow.Handle, protocol string, client netip.AddrPort) {
+	if b.config.Processes == nil {
+		return
+	}
+	go func() {
+		lookupCtx := context.WithoutCancel(handle.Context())
+		info := b.config.Processes.Lookup(lookupCtx, protocol, client)
+		if info.Status != ipc.StatusResolved {
+			select {
+			case <-handle.Context().Done():
+			case <-time.After(attributionRetryDelay):
+			}
+			info = b.config.Processes.Lookup(lookupCtx, protocol, client)
+		}
+		handle.SetProcess(info)
 	}()
 }
 

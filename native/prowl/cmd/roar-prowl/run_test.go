@@ -172,7 +172,7 @@ func TestServeAnswersTheHandshake(t *testing.T) {
 	// This build carries an interception backend, and the handshake names
 	// exactly the capabilities it was built with — the list the method table
 	// was built from, and the list the UI reports as coverage.
-	want := []string{ipc.CapTun, ipc.CapRoutes, ipc.CapNetstack, ipc.CapUDP, ipc.CapProcesses, ipc.CapNetmon, ipc.CapTLS, ipc.CapHTTP1, ipc.CapHTTP2, ipc.CapHTTP3, ipc.CapDNS, ipc.CapProxy, ipc.CapCapture}
+	want := []string{ipc.CapTun, ipc.CapRoutes, ipc.CapNetstack, ipc.CapUDP, ipc.CapProcesses, ipc.CapNetmon, ipc.CapTLS, ipc.CapHTTP1, ipc.CapHTTP2, ipc.CapHTTP3, ipc.CapDNS, ipc.CapProxy, ipc.CapCapture, ipc.CapDevice}
 	if !slices.Equal(hello.Capabilities, want) {
 		t.Fatalf("capabilities = %v, want %v", hello.Capabilities, want)
 	}

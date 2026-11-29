@@ -62,6 +62,7 @@ func readCapturedPackets(t *testing.T, path string) []capturedPacket {
 // tcpSegment is the part of an IPv4 TCP packet the test checks.
 type tcpSegment struct {
 	source, destination netip.AddrPort
+	sequence            uint32
 	syn, ack            bool
 	payload             []byte
 }
@@ -72,7 +73,7 @@ func parseTCP(packet []byte) (tcpSegment, bool) {
 	}
 	ihl := int(packet[0]&0x0f) * 4
 	total := int(binary.BigEndian.Uint16(packet[2:]))
-	if total > len(packet) || len(packet) < ihl+20 {
+	if total == 0 || total > len(packet) || len(packet) < ihl+20 {
 		return tcpSegment{}, false
 	}
 	tcp := packet[ihl:total]
@@ -85,6 +86,7 @@ func parseTCP(packet []byte) (tcpSegment, bool) {
 	return tcpSegment{
 		source:      source,
 		destination: destination,
+		sequence:    binary.BigEndian.Uint32(tcp[4:8]),
 		syn:         tcp[13]&0x02 != 0,
 		ack:         tcp[13]&0x10 != 0,
 		payload:     tcp[offset:],
@@ -172,7 +174,7 @@ func TestTheTapCapturesTheTunnelsPacketsInBothDirections(t *testing.T) {
 
 func TestWithoutATapTheTunnelIsHandedOverUnwrapped(t *testing.T) {
 	bridge := newClientBridge(t)
-	if got := tapDevice(bridge, nil); got != bridge {
+	if got := tapDevice(bridge, nil, nil); got != bridge {
 		t.Fatalf("a nil tap wrapped the device: %T", got)
 	}
 }

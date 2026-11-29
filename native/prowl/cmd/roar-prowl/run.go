@@ -233,6 +233,13 @@ func serveWithBuild(ctx context.Context, config runConfig, logger *slog.Logger, 
 	}
 
 	available := build
+	// The capture recorder reads the flow events out of the shared sink, so
+	// its flows sidecar records what the capture saw. A build without a
+	// recorder leaves the sink's observer unset, and Emit costs a load.
+	if recorder, ok := available.components.Captures.(interface{ Observe(ipc.Event) }); ok {
+		observe := recorder.Observe
+		sink.observe.Store(&observe)
+	}
 	liveness := control.NewLiveness(control.DefaultHeartbeatLost, control.DefaultDegradedGrace)
 	hostname, _ := os.Hostname()
 	executable, _ := os.Executable()
@@ -396,6 +403,7 @@ func thisBuild(sink *eventSink, journalPath, captureDir string) daemonBuild {
 		Dir:         captureDir,
 		Application: "roar-prowl " + version,
 		Tunnel:      func() string { return backendInstance.TunnelName() },
+		Device:      capture.OpenDevice,
 	})
 	backendInstance = backend.New(backend.Config{
 		Tunnel:      tun.Config{},
@@ -434,6 +442,7 @@ func thisBuild(sink *eventSink, journalPath, captureDir string) daemonBuild {
 			ipc.CapDNS,
 			ipc.CapProxy,
 			ipc.CapCapture,
+			ipc.CapDevice,
 		},
 		backend: backendInstance,
 	}
@@ -442,17 +451,26 @@ func thisBuild(sink *eventSink, journalPath, captureDir string) daemonBuild {
 // eventSink forwards engine events to the control server once it exists. The
 // engine must be constructed before the server (the server's method table is
 // the engine's) and the server must exist before anything can be published, so
-// the emitter is an indirection rather than a constructor argument.
+// the emitter is an indirection rather than a constructor argument. A build
+// whose capture recorder wants the flow events for its own sidecar observes
+// them here, so every flow event — the backend's relays and the protocol
+// stack's exchanges alike — reaches the running capture exactly once.
 type eventSink struct {
 	server atomic.Pointer[control.Server]
 	// early counts events published before the server existed. Nothing should
 	// emit during construction, so a non-zero count is a defect the daemon
 	// reports rather than a loss it hides.
 	early atomic.Int64
+	// observe is the capture recorder's Observe, set by serveWithBuild once
+	// the build exists. Nil until then, and nil in builds without a recorder.
+	observe atomic.Pointer[func(ipc.Event)]
 }
 
 // Emit publishes an event, or counts it if the channel is not open yet.
 func (s *eventSink) Emit(event ipc.Event) {
+	if observe := s.observe.Load(); observe != nil {
+		(*observe)(event)
+	}
 	if server := s.server.Load(); server != nil {
 		server.Emit(event)
 		return

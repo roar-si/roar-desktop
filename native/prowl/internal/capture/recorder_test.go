@@ -51,8 +51,15 @@ func tunParams(dir string) ipc.CaptureStartParams {
 
 func liveTunnel() string { return "roar0" }
 
-// readPackets decodes a capture file's packets.
+// readPackets decodes a capture file's packets, expecting the tunnel's name.
 func readPackets(t *testing.T, path string) []decodedPacket {
+	t.Helper()
+	return readPacketsOf(t, path, liveTunnel())
+}
+
+// readPacketsOf decodes a capture file's packets and checks the interface it
+// names.
+func readPacketsOf(t *testing.T, path, iface string) []decodedPacket {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -62,7 +69,7 @@ func readPackets(t *testing.T, path string) []decodedPacket {
 	if len(blocks) < 2 || blocks[0].kind != blockSectionHeader || blocks[1].kind != blockInterface {
 		t.Fatalf("%s does not begin with a section and an interface", path)
 	}
-	if name := string(decodeOptions(t, blocks[1].body[8:])[optIfName][0]); name != "roar0" {
+	if name := string(decodeOptions(t, blocks[1].body[8:])[optIfName][0]); name != iface {
 		t.Fatalf("%s names interface %q", path, name)
 	}
 	var packets []decodedPacket
@@ -133,7 +140,7 @@ func TestCaptureRecordsBothDirectionsAndDescribesItsFile(t *testing.T) {
 	ctx := context.Background()
 
 	// A packet before the capture is not recorded anywhere.
-	r.Tap(Outbound, ipPacket(60, 9))
+	r.Tap(Outbound, ipPacket(60, 9), PacketMeta{})
 
 	started, err := r.Start(ctx, tunParams(dir))
 	if err != nil {
@@ -154,7 +161,7 @@ func TestCaptureRecordsBothDirectionsAndDescribesItsFile(t *testing.T) {
 		if i%3 == 0 {
 			direction = Inbound
 		}
-		r.Tap(direction, packet)
+		r.Tap(direction, packet, PacketMeta{})
 		// The tap copies: scribbling over the caller's buffer afterwards
 		// must not reach the file.
 		original := append([]byte(nil), packet...)
@@ -171,7 +178,7 @@ func TestCaptureRecordsBothDirectionsAndDescribesItsFile(t *testing.T) {
 	if r.Active() {
 		t.Fatal("the capture is still active after Stop")
 	}
-	r.Tap(Outbound, ipPacket(60, 1)) // after the stop: recorded nowhere
+	r.Tap(Outbound, ipPacket(60, 1), PacketMeta{}) // after the stop: recorded nowhere
 
 	if len(stopped.Captures) != 1 {
 		t.Fatalf("the stopped list is %+v", stopped.Captures)
@@ -236,7 +243,7 @@ func TestListShowsTheOpenFileWhileItIsWritten(t *testing.T) {
 	}
 	defer r.Stop(ctx)
 	for i := 0; i < 5; i++ {
-		r.Tap(Outbound, ipPacket(100, byte(i)))
+		r.Tap(Outbound, ipPacket(100, byte(i)), PacketMeta{})
 	}
 	waitFor(t, "five packets in the open file", func() bool {
 		list, _ := r.List(ctx)
@@ -266,9 +273,9 @@ func TestQueueBoundsDropAndCount(t *testing.T) {
 	if _, err := r.Start(ctx, tunParams(dir)); err != nil {
 		t.Fatal(err)
 	}
-	r.Tap(Outbound, ipPacket(1001, 1)) // over the byte budget: dropped
-	r.Tap(Outbound, ipPacket(500, 2))  // fits
-	r.Tap(Outbound, nil)               // not a packet: dropped
+	r.Tap(Outbound, ipPacket(1001, 1), PacketMeta{}) // over the byte budget: dropped
+	r.Tap(Outbound, ipPacket(500, 2), PacketMeta{})  // fits
+	r.Tap(Outbound, nil, PacketMeta{})               // not a packet: dropped
 	result, err := r.Stop(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -291,7 +298,7 @@ func TestQueueDropsWhenTheWriterFallsBehind(t *testing.T) {
 	// either in the file or counted as dropped is not.
 	const pushed = 20000
 	for i := 0; i < pushed; i++ {
-		r.Tap(Outbound, ipPacket(40, byte(i)))
+		r.Tap(Outbound, ipPacket(40, byte(i)), PacketMeta{})
 	}
 	result, err := r.Stop(ctx)
 	if err != nil {
@@ -319,7 +326,7 @@ func TestRotationBySize(t *testing.T) {
 	}
 	const packets, size = 40, 60000 // 2.4 MB: three files of at most 1 MiB
 	for i := 0; i < packets; i++ {
-		r.Tap(Outbound, ipPacket(size, byte(i)))
+		r.Tap(Outbound, ipPacket(size, byte(i)), PacketMeta{})
 		// Keep within the queue's byte budget; the test is about rotation.
 		waitFor(t, "the writer", func() bool { return r.live.Load().queued.Load() == 0 })
 	}
@@ -389,7 +396,7 @@ func TestRotationByTime(t *testing.T) {
 	}
 	// The limit counts from the first packet: traffic resuming after a quiet
 	// spell goes into the open file, which is not closed at once.
-	r.Tap(Outbound, ipPacket(80, 1))
+	r.Tap(Outbound, ipPacket(80, 1), PacketMeta{})
 	waitFor(t, "the first packet", func() bool {
 		got := files()
 		return len(got) == 1 && got[0].Packets == 1
@@ -402,7 +409,7 @@ func TestRotationByTime(t *testing.T) {
 	// Past the limit, a flush tick rotates even with no new packet.
 	now.Advance(2 * time.Second)
 	waitFor(t, "the rotation", func() bool { return len(files()) == 2 })
-	r.Tap(Outbound, ipPacket(80, 2))
+	r.Tap(Outbound, ipPacket(80, 2), PacketMeta{})
 	result, err := r.Stop(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -504,7 +511,7 @@ func TestAWriteFailureEndsTheCaptureAndSaysSo(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r.Tap(Outbound, ipPacket(100, 1))
+	r.Tap(Outbound, ipPacket(100, 1), PacketMeta{})
 	waitFor(t, "the capture to end", func() bool { return !r.Active() })
 	select {
 	case <-s.finished:
@@ -556,7 +563,7 @@ func TestConcurrentTapsAndStopAccountForEveryPacket(t *testing.T) {
 				default:
 				}
 				if r.Active() {
-					r.Tap(Direction(1+g%2), ipPacket(64, byte(i)))
+					r.Tap(Direction(1+g%2), ipPacket(64, byte(i)), PacketMeta{})
 					tapped.Add(1)
 				}
 			}
@@ -587,7 +594,7 @@ func TestStopWithAnExpiredContextLetsTheWriterFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := r.live.Load()
-	r.Tap(Outbound, ipPacket(64, 1))
+	r.Tap(Outbound, ipPacket(64, 1), PacketMeta{})
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
 	// Whether the writer beat the cancelled context is a race; both answers

@@ -60,6 +60,7 @@ const (
 	CapDNS       = "dns"
 	CapUDP       = "udp"
 	CapCapture   = "capture"
+	CapDevice    = "device"
 	CapProcesses = "processes"
 	CapNetmon    = "netmon"
 	CapProxy     = "proxy"
@@ -842,9 +843,12 @@ type CapturesResult struct {
 // Offset is a packet index, not a byte offset: a capture's packets are decoded
 // server-side so the control plane never reads an unbounded file into memory.
 type CaptureReadParams struct {
-	ID     string `json:"id"`
-	Offset int    `json:"offset"`
-	Limit  int    `json:"limit"`
+	ID string `json:"id"`
+	// Offset is a packet index and Limit a packet count; Raw asks each packet
+	// in the window to carry its first bytes, bounded by MaxCaptureRawBytes.
+	Offset int  `json:"offset"`
+	Limit  int  `json:"limit"`
+	Raw    bool `json:"raw,omitempty"`
 }
 
 // CaptureDNS is a DNS exchange as decoded from one packet: the first question
@@ -884,14 +888,50 @@ type CapturePacket struct {
 	DestinationPort int          `json:"destinationPort"`
 	DNS             *CaptureDNS  `json:"dns,omitempty"`
 	QUIC            *CaptureQUIC `json:"quic,omitempty"`
+	// FlowID, PID and Flags carry what the capture's own EPB comment recorded
+	// when the packet was written: the flow the tunnel's packet belonged to,
+	// the process the flow was attributed to, and a TCP segment's flags. A
+	// packet the daemon could not join to a flow leaves FlowID empty and PID
+	// zero rather than guessing.
+	FlowID string `json:"flowId,omitempty"`
+	PID    int    `json:"pid,omitempty"`
+	Flags  []string `json:"flags,omitempty"`
+	// Raw is the packet's first bytes, base64, when a read or query asked for
+	// them. It is bounded by MaxCaptureRawBytes and exists so the app can
+	// show a hex/ASCII view of the exact evidence without exporting the file.
+	Raw string `json:"raw,omitempty"`
+}
+
+// CaptureFlow is one flow a capture recorded in its flows sidecar. It is the
+// file's own record of what it captured, so a capture read remains meaningful
+// after the flows that produced it have left the flow history. Type says what
+// the line recorded — a start, an attribution update or a finish — and is
+// empty on a read result, where the lines have been merged.
+type CaptureFlow struct {
+	Type       string `json:"type,omitempty"`
+	ID         string `json:"id"`
+	Protocol   string `json:"protocol"`
+	Transport  string `json:"transport,omitempty"`
+	Client     string `json:"client,omitempty"`
+	Server     string `json:"server,omitempty"`
+	Host       string `json:"host,omitempty"`
+	PID        int    `json:"pid,omitempty"`
+	Process    string `json:"process,omitempty"`
+	StartedAt  int64  `json:"startedAt"`
+	EndedAt    int64  `json:"endedAt,omitempty"`
+	SentBytes  int64  `json:"sentBytes,omitempty"`
+	RecvBytes  int64  `json:"receivedBytes,omitempty"`
+	Inspection string `json:"inspection,omitempty"`
 }
 
 // CaptureReadResult is one window of a capture. Done means the window reached
-// the end of the file's readable blocks.
+// the end of the file's readable blocks. Flows is the file's own flow record,
+// read once from its sidecar; a capture without one reports an empty list.
 type CaptureReadResult struct {
 	Packets    []CapturePacket `json:"packets"`
 	NextOffset int             `json:"nextOffset"`
 	Done       bool            `json:"done"`
+	Flows      []CaptureFlow   `json:"flows"`
 }
 
 // PacketsQueryParams filters a capture's packets. Every filter is optional;
@@ -905,11 +945,16 @@ type PacketsQueryParams struct {
 	Port      int    `json:"port,omitempty"`
 	Direction string `json:"direction,omitempty"`
 	// SinceMs and UntilMs bound the packet's wall-clock time in milliseconds.
-	SinceMs   int64 `json:"sinceMs,omitempty"`
-	UntilMs   int64 `json:"untilMs,omitempty"`
-	MinLength int   `json:"minLength,omitempty"`
-	Offset    int   `json:"offset"`
-	Limit     int   `json:"limit"`
+	SinceMs   int64  `json:"sinceMs,omitempty"`
+	UntilMs   int64  `json:"untilMs,omitempty"`
+	MinLength int    `json:"minLength,omitempty"`
+	// FlowID matches the flow id the packet's EPB comment recorded.
+	FlowID string `json:"flowId,omitempty"`
+	// Raw asks each matching packet to carry its first bytes, bounded by
+	// MaxCaptureRawBytes, so the control plane can show the exact evidence.
+	Raw    bool `json:"raw,omitempty"`
+	Offset int  `json:"offset"`
+	Limit  int  `json:"limit"`
 }
 
 // PacketsQueryResult is one window of a filtered query. Scanned is how many

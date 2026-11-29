@@ -32,6 +32,7 @@
 package capture
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -47,6 +48,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,11 +79,23 @@ const sidecarLimit = 16 << 10
 // ErrRunning, ErrNoTunnel and ErrDeviceUnavailable are the refusals Start
 // gives; the engine reports each as E_CAPTURE with its message.
 var (
-	ErrRunning           = errors.New("a capture is already running; stop it before starting another")
-	ErrNoTunnel          = errors.New("interception is not running through the tunnel, so there are no tunnel packets to capture; turn on transparent interception first")
-	ErrDeviceUnavailable = errors.New("capturing from the network device (WinDivert, pf or AF_PACKET) is not in this build; capture through the tunnel instead")
+	ErrRunning  = errors.New("a capture is already running; stop it before starting another")
+	ErrNoTunnel = errors.New("interception is not running through the tunnel, so there are no tunnel packets to capture; turn on transparent interception first")
+	// ErrDeviceUnavailable is what a build without a device packet source —
+	// or one whose platform source refused to open, WinDivert's driver
+	// absent among them — answers a device capture with. The message names
+	// the platform's own cause when there is one; a device capture that
+	// cannot open never pretends to capture nothing.
+	ErrDeviceUnavailable = errors.New("capturing from the network device is not available in this build; capture through the tunnel instead")
 	ErrNoDirectory       = errors.New("no capture directory was given")
 )
+
+// DeviceOpener opens the platform's device packet source: WinDivert on
+// Windows, BPF on macOS, AF_PACKET on Linux. The source delivers every packet
+// it reads to deliver from its own goroutines until the returned closer is
+// closed; deliver must not block. A nil Device in Config means this build has
+// no device capture, and Start refuses the mode rather than capturing nothing.
+type DeviceOpener func(ctx context.Context, deliver func(Direction, []byte)) (io.Closer, error)
 
 // Emitter receives the capture's events: a file started or stopped, and a
 // diagnostic when writing fails.
@@ -111,6 +125,9 @@ type Config struct {
 	FlushInterval time.Duration
 	// Now is the clock. Nil is time.Now.
 	Now func() time.Time
+	// Device opens the platform's device packet source for a device capture.
+	// Nil means this build has none, and device capture is refused by name.
+	Device DeviceOpener
 }
 
 func (c Config) withDefaults() Config {
@@ -165,17 +182,81 @@ func New(config Config) *Recorder {
 
 // Tap records one packet in the running capture, if there is one. It never
 // blocks and never retains packet: the bytes are copied before it returns.
-// It is safe to call from every goroutine that moves packets.
-func (r *Recorder) Tap(direction Direction, packet []byte) {
+// It is safe to call from every goroutine that moves packets. The meta rides
+// in the packet block's comment, which is what makes the file self-describing.
+func (r *Recorder) Tap(direction Direction, packet []byte, meta PacketMeta) {
 	s := r.live.Load()
 	if s == nil {
 		return
 	}
-	s.push(r.config.Now().UnixNano(), direction, packet)
+	s.push(r.config.Now().UnixNano(), direction, packet, meta)
 }
 
 // Active reports whether a capture is running.
 func (r *Recorder) Active() bool { return r.live.Load() != nil }
+
+// Observe turns a flow event into the running capture's flows sidecar. It is
+// what the daemon's event sink calls for every flow-started, flow-updated and
+// flow-finished event, so a capture file records the flows it saw even after
+// they have left the flow history. Without a running capture it does nothing.
+func (r *Recorder) Observe(event ipc.Event) {
+	s := r.live.Load()
+	if s == nil {
+		return
+	}
+	switch event.Type {
+	case ipc.EventFlowStarted:
+		if event.Flow == nil {
+			return
+		}
+		flow := event.Flow
+		s.recordFlow(ipc.CaptureFlow{
+			Type:       "started",
+			ID:         flow.ID,
+			Protocol:   flow.Protocol,
+			Transport:  flow.Transport,
+			Client:     endpointString(flow.Client.Address, flow.Client.Port),
+			Server:     endpointString(flow.Server.Address, flow.Server.Port),
+			Host:       flow.Host,
+			StartedAt:  flow.StartedAt,
+			Inspection: flow.Inspection,
+		})
+	case ipc.EventFlowUpdated:
+		if event.Process == nil {
+			return
+		}
+		s.recordFlow(ipc.CaptureFlow{
+			Type:    "updated",
+			ID:      event.ID,
+			PID:     event.Process.PID,
+			Process: event.Process.Name,
+		})
+	case ipc.EventFlowFinished:
+		if event.Finish == nil {
+			return
+		}
+		finish := event.Finish
+		s.recordFlow(ipc.CaptureFlow{
+			Type:      "finished",
+			ID:        finish.ID,
+			EndedAt:   finish.EndedAt,
+			SentBytes: finish.RequestBytes,
+			RecvBytes: finish.ResponseBytes,
+		})
+	}
+}
+
+// endpointString renders an event's endpoint as address:port. A port of zero
+// — ICMP has none — leaves the address alone.
+func endpointString(address string, port int) string {
+	if address == "" {
+		return ""
+	}
+	if port == 0 {
+		return address
+	}
+	return address + ":" + strconv.Itoa(port)
+}
 
 // Start begins a capture and returns the list with its first file in it.
 func (r *Recorder) Start(ctx context.Context, params ipc.CaptureStartParams) (ipc.CapturesResult, error) {
@@ -188,12 +269,21 @@ func (r *Recorder) Start(ctx context.Context, params ipc.CaptureStartParams) (ip
 	if r.live.Load() != nil {
 		return ipc.CapturesResult{}, ErrRunning
 	}
-	if params.Mode == ipc.CaptureModeDevice {
-		return ipc.CapturesResult{}, ErrDeviceUnavailable
-	}
-	tunnel := r.config.Tunnel()
-	if tunnel == "" {
-		return ipc.CapturesResult{}, ErrNoTunnel
+	iface := ""
+	switch params.Mode {
+	case ipc.CaptureModeDevice:
+		if r.config.Device == nil {
+			return ipc.CapturesResult{}, ErrDeviceUnavailable
+		}
+		iface = "device:" + deviceDescription()
+	case ipc.CaptureModeTun:
+		tunnel := r.config.Tunnel()
+		if tunnel == "" {
+			return ipc.CapturesResult{}, ErrNoTunnel
+		}
+		iface = tunnel
+	default:
+		return ipc.CapturesResult{}, fmt.Errorf("mode %q must be %q or %q", params.Mode, ipc.CaptureModeTun, ipc.CaptureModeDevice)
 	}
 	if params.Dir == nil || *params.Dir == "" {
 		return ipc.CapturesResult{}, ErrNoDirectory
@@ -211,7 +301,7 @@ func (r *Recorder) Start(ctx context.Context, params ipc.CaptureStartParams) (ip
 		recorder:   r,
 		id:         id,
 		dir:        dir,
-		iface:      tunnel,
+		iface:      iface,
 		rotateSize: int64(params.RotateMb) << 20,
 		rotateAge:  time.Duration(params.RotateMinutes) * time.Minute,
 		queue:      make(chan record, r.config.QueuePackets),
@@ -226,15 +316,52 @@ func (r *Recorder) Start(ctx context.Context, params ipc.CaptureStartParams) (ip
 		return ipc.CapturesResult{}, err
 	}
 
+	if params.Mode == ipc.CaptureModeDevice {
+		// The writer runs before the source opens, so a source that refuses
+		// — WinDivert's driver missing, BPF without privilege — can end the
+		// capture it opened for, and the capture that opened leaves nothing
+		// behind.
+		source, err := r.config.Device(ctx, func(direction Direction, packet []byte) {
+			s.push(r.config.Now().UnixNano(), direction, packet, PacketMeta{Source: SourceDevice})
+		})
+		if err != nil {
+			r.live.Store(s)
+			go s.run()
+			s.stop()
+			<-s.finished
+			r.live.CompareAndSwap(s, nil)
+			r.discardCapture(dir, id)
+			return ipc.CapturesResult{}, fmt.Errorf("%w: %s", ErrDeviceUnavailable, err)
+		}
+		s.device = source
+	}
+
 	r.dirsMu.Lock()
 	r.dirs[dir] = struct{}{}
 	r.dirsMu.Unlock()
 
 	r.live.Store(s)
 	go s.run()
-	r.logger.Info("capture: started", "id", id, "dir", dir, "interface", tunnel,
-		"rotateMb", params.RotateMb, "rotateMinutes", params.RotateMinutes)
+	r.logger.Info("capture: started", "id", id, "dir", dir, "interface", iface,
+		"mode", params.Mode, "rotateMb", params.RotateMb, "rotateMinutes", params.RotateMinutes)
 	return r.listLocked(), nil
+}
+
+// discard ends a capture that opened its first file and then failed, taking
+// every file it created with it: a capture the caller never saw must not
+// appear in the list.
+func (r *Recorder) discardCapture(dir, id string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix := "roar-capture-" + id + "-"
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, prefix) && (strings.HasSuffix(name, ".pcapng") || strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".flows.jsonl")) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 // Stop ends the running capture, waits for its last file to be closed, and
@@ -296,9 +423,40 @@ func (r *Recorder) captureFile(id string) (string, bool) {
 	return "", false
 }
 
+// Capture read limits, matching the ipc package's own bounds.
+const (
+	// maxRawPacket is the most of one packet a read returns as raw bytes.
+	maxRawPacket = ipc.MaxCaptureRawBytes
+)
+
+// applyComment fills one decoded packet from its block's comment: the flow
+// and process the packet was captured with.
+func applyComment(packet *ipc.CapturePacket, scanned scannedPacket) {
+	if scanned.comment == "" {
+		return
+	}
+	meta := parseComment(scanned.comment)
+	packet.FlowID = meta.FlowID
+	packet.PID = meta.PID
+}
+
+// applyRaw adds the packet's first bytes, base64, when the read asked for
+// them.
+func applyRaw(packet *ipc.CapturePacket, scanned scannedPacket) {
+	if len(scanned.data) == 0 {
+		return
+	}
+	data := scanned.data
+	if len(data) > maxRawPacket {
+		data = data[:maxRawPacket]
+	}
+	packet.Raw = base64.StdEncoding.EncodeToString(data)
+}
+
 // Read returns one window of a capture's decoded packets, newest data first
 // only as the file records it. A file still being written is readable up to
-// its last whole block; it is never locked against the writer.
+// its last whole block; it is never locked against the writer. The result
+// carries the file's own flow record, read from its flows sidecar.
 func (r *Recorder) Read(ctx context.Context, params ipc.CaptureReadParams) (ipc.CaptureReadResult, error) {
 	if err := params.Validate(); err != nil {
 		return ipc.CaptureReadResult{}, err
@@ -313,7 +471,14 @@ func (r *Recorder) Read(ctx context.Context, params ipc.CaptureReadParams) (ipc.
 	}
 	defer file.Close()
 
-	result := ipc.CaptureReadResult{Packets: []ipc.CapturePacket{}, NextOffset: params.Offset}
+	result := ipc.CaptureReadResult{
+		Packets:    []ipc.CapturePacket{},
+		NextOffset: params.Offset,
+		Flows:      []ipc.CaptureFlow{},
+	}
+	if flows := readFlows(flowsPath(filepath.Dir(path), params.ID)); flows != nil {
+		result.Flows = flows
+	}
 	more := false
 	err = scanPackets(file, func(packet scannedPacket) error {
 		if err := ctx.Err(); err != nil {
@@ -328,6 +493,10 @@ func (r *Recorder) Read(ctx context.Context, params ipc.CaptureReadParams) (ipc.
 		}
 		decoded := DecodePacket(packet.direction, packet.at, packet.data)
 		decoded.Index = packet.index
+		applyComment(&decoded, packet)
+		if params.Raw {
+			applyRaw(&decoded, packet)
+		}
 		result.Packets = append(result.Packets, decoded)
 		result.NextOffset = int(packet.index) + 1
 		return nil
@@ -369,6 +538,7 @@ func (r *Recorder) Query(ctx context.Context, params ipc.PacketsQueryParams) (ip
 		result.Scanned++
 		decoded := DecodePacket(packet.direction, packet.at, packet.data)
 		decoded.Index = packet.index
+		applyComment(&decoded, packet)
 		if !matchesQuery(decoded, params) {
 			return nil
 		}
@@ -379,6 +549,9 @@ func (r *Recorder) Query(ctx context.Context, params ipc.PacketsQueryParams) (ip
 		if len(result.Packets) >= params.Limit {
 			more = true
 			return errStopScan
+		}
+		if params.Raw {
+			applyRaw(&decoded, packet)
 		}
 		result.Packets = append(result.Packets, decoded)
 		matched++
@@ -403,6 +576,9 @@ func matchesQuery(packet ipc.CapturePacket, params ipc.PacketsQueryParams) bool 
 		return false
 	}
 	if params.Direction != "" && packet.Direction != params.Direction {
+		return false
+	}
+	if params.FlowID != "" && packet.FlowID != params.FlowID {
 		return false
 	}
 	if params.Address != "" && packet.Source != params.Address && packet.Destination != params.Address {
@@ -498,6 +674,9 @@ func (r *Recorder) Remove(ctx context.Context, params ipc.CaptureRemoveParams) (
 	if err := os.Remove(sidecarPath(filepath.Dir(path), params.ID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		r.logger.Warn("capture: removing a capture's sidecar", "id", params.ID, "error", err)
 	}
+	if err := os.Remove(flowsPath(filepath.Dir(path), params.ID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		r.logger.Warn("capture: removing a capture's flows sidecar", "id", params.ID, "error", err)
+	}
 	return ipc.CaptureRemoveResult{Removed: true}, nil
 }
 
@@ -507,6 +686,71 @@ func capturePath(dir, id string) string {
 
 func sidecarPath(dir, id string) string {
 	return filepath.Join(dir, "roar-capture-"+id+".json")
+}
+
+// flowsPath is where one segment's flow records live, beside its pcapng.
+func flowsPath(dir, id string) string {
+	return filepath.Join(dir, "roar-capture-"+id+".flows.jsonl")
+}
+
+// flowsLimit bounds a flows sidecar a read will parse; 50,000 lines of the
+// daemon's own records are well under it.
+const flowsLimit = 32 << 20
+
+// readFlows reads one segment's flows sidecar and merges its lines into one
+// record per flow, in first-seen order: a started line creates the flow, an
+// updated line fills its process, a finished line fills its end and counts.
+// A sidecar that is not this package's is reported as absent, not as empty.
+func readFlows(path string) []ipc.CaptureFlow {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	stat, err := file.Stat()
+	if err != nil || !stat.Mode().IsRegular() || stat.Size() > flowsLimit {
+		return nil
+	}
+	order := []*ipc.CaptureFlow{}
+	byID := map[string]*ipc.CaptureFlow{}
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64<<10), 64<<10)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var record ipc.CaptureFlow
+		if err := json.Unmarshal(line, &record); err != nil || record.ID == "" {
+			continue
+		}
+		switch record.Type {
+		case "started":
+			if _, seen := byID[record.ID]; seen {
+				continue
+			}
+			record.Type = ""
+			fresh := record
+			order = append(order, &fresh)
+			byID[record.ID] = &fresh
+		case "updated":
+			if flow, seen := byID[record.ID]; seen {
+				flow.PID = record.PID
+				flow.Process = record.Process
+			}
+		case "finished":
+			if flow, seen := byID[record.ID]; seen {
+				flow.EndedAt = record.EndedAt
+				flow.SentBytes = record.SentBytes
+				flow.RecvBytes = record.RecvBytes
+			}
+		}
+	}
+	out := make([]ipc.CaptureFlow, 0, len(order))
+	for _, flow := range order {
+		out = append(out, *flow)
+	}
+	return out
 }
 
 // listLocked builds the list under opMu: the running capture's open file from
@@ -727,13 +971,21 @@ func newSessionID(now time.Time) (string, error) {
 
 /* ───────────── One running capture ───────────── */
 
-// record is one queued packet: its time in nanoseconds, its direction and a
-// copy of its bytes.
+// record is one queued item: a packet (its time in nanoseconds, its
+// direction, its meta and a copy of its bytes) or a flow record for the
+// capture's flows sidecar.
 type record struct {
 	at        int64
 	direction Direction
+	meta      PacketMeta
 	data      []byte
+	flow      *ipc.CaptureFlow
 }
+
+// maxFlowLines bounds one file's flows sidecar. A capture of a very busy
+// machine stops recording flows rather than growing the file without bound;
+// the packets themselves are the evidence and remain complete.
+const maxFlowLines = 50_000
 
 // session is one capture from Start to Stop. Its files are segments: the
 // first opens at Start, rotation closes one and opens the next.
@@ -742,6 +994,10 @@ type session struct {
 	id       string
 	dir      string
 	iface    string
+	// device is the platform packet source a device capture reads from. It
+	// is closed by stop, before the queue is drained, so no packet is
+	// delivered after the capture refused them.
+	device io.Closer
 
 	rotateSize int64
 	rotateAge  time.Duration
@@ -756,8 +1012,8 @@ type session struct {
 	queue     chan record
 	queued    atomic.Int64
 	maxQueued int64
-	// drops counts packets refused since the current file was opened; the
-	// file takes them when it closes.
+	// drops counts packets and flow records refused since the current file
+	// was opened; the file takes them when it closes.
 	drops atomic.Int64
 
 	done     chan struct{}
@@ -773,7 +1029,7 @@ type session struct {
 	failed bool
 }
 
-// segment is one open file.
+// segment is one open file and its flows sidecar.
 type segment struct {
 	id      string
 	path    string
@@ -785,10 +1041,17 @@ type segment struct {
 	firstPacket time.Time
 	packets     atomic.Int64
 	bytes       atomic.Int64
+
+	// flows is the segment's flows.jsonl, owned by the writer goroutine like
+	// the pcapng itself. Nil when it could not be opened, which is a logged
+	// warning and a capture without a flow record — never a failed capture.
+	flowsFile *os.File
+	flows     *bufio.Writer
+	flowLines int
 }
 
 // push queues one packet or counts it as dropped.
-func (s *session) push(at int64, direction Direction, packet []byte) {
+func (s *session) push(at int64, direction Direction, packet []byte, meta PacketMeta) {
 	size := int64(len(packet))
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -807,19 +1070,40 @@ func (s *session) push(at int64, direction Direction, packet []byte) {
 	data := make([]byte, len(packet))
 	copy(data, packet)
 	select {
-	case s.queue <- record{at: at, direction: direction, data: data}:
+	case s.queue <- record{at: at, direction: direction, meta: meta, data: data}:
 	default:
 		s.queued.Add(-size)
 		s.drops.Add(1)
 	}
 }
 
-// stop refuses further packets and asks the writer to finish.
+// recordFlow queues one flow record for the flows sidecar. It shares the
+// packet queue — the writer goroutine owns every file this capture writes —
+// and a record that does not fit is counted as dropped like a packet.
+func (s *session) recordFlow(flow ipc.CaptureFlow) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return
+	}
+	select {
+	case s.queue <- record{flow: &flow}:
+	default:
+		s.drops.Add(1)
+	}
+}
+
+// stop refuses further packets and asks the writer to finish. The device
+// source goes first: a packet it delivers after this point is refused by the
+// closed flag, and its own goroutines unblock and exit on their own.
 func (s *session) stop() {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
 		s.mu.Unlock()
+		if s.device != nil {
+			_ = s.device.Close()
+		}
 		close(s.done)
 	})
 }
@@ -878,8 +1162,13 @@ func (s *session) run() {
 	}
 }
 
-// write appends one packet, rotating first when the file has reached a limit.
+// write appends one queued item: a flow record to the flows sidecar, or a
+// packet to the pcapng, rotating first when the file has reached a limit.
 func (s *session) write(rec record) {
+	if rec.flow != nil {
+		s.appendFlow(rec.flow)
+		return
+	}
 	s.queued.Add(-int64(len(rec.data)))
 	if s.failed {
 		s.drops.Add(1)
@@ -887,7 +1176,7 @@ func (s *session) write(rec record) {
 	}
 	seg := s.segment
 	if seg != nil && seg.packets.Load() > 0 {
-		full := s.rotateSize > 0 && seg.writer.Written()+packetBlockSize(len(rec.data)) > s.rotateSize
+		full := s.rotateSize > 0 && seg.writer.Written()+packetBlockSize(len(rec.data), len(rec.meta.comment(rec.direction))) > s.rotateSize
 		if full || s.aged(seg) {
 			s.rotate()
 			seg = s.segment
@@ -897,7 +1186,7 @@ func (s *session) write(rec record) {
 		s.drops.Add(1)
 		return
 	}
-	if err := seg.writer.writePacket(rec.at, rec.direction, rec.data); err != nil {
+	if err := seg.writer.writePacket(rec.at, rec.direction, rec.data, rec.meta.comment(rec.direction)); err != nil {
 		s.fail(fmt.Errorf("writing to %s: %w", seg.path, err))
 		s.drops.Add(1)
 		return
@@ -906,6 +1195,28 @@ func (s *session) write(rec record) {
 		seg.firstPacket = s.recorder.config.Now()
 	}
 	seg.bytes.Store(seg.writer.Written())
+}
+
+// appendFlow writes one flow record line. The writer goroutine is the only
+// caller, so the sidecar needs no lock of its own.
+func (s *session) appendFlow(flow *ipc.CaptureFlow) {
+	seg := s.segment
+	if seg == nil || seg.flows == nil || s.failed {
+		return
+	}
+	if seg.flowLines >= maxFlowLines {
+		return
+	}
+	line, err := json.Marshal(flow)
+	if err != nil {
+		return
+	}
+	if _, err := seg.flows.Write(line); err != nil {
+		s.recorder.logger.Warn("capture: writing a flow record", "path", seg.path, "error", err)
+		return
+	}
+	seg.flows.WriteByte('\n')
+	seg.flowLines++
 }
 
 // aged reports whether a file has held packets for the time limit. An empty
@@ -946,7 +1257,8 @@ func (s *session) flush() {
 	}
 }
 
-// openSegment opens the capture's next file and writes its headers.
+// openSegment opens the capture's next file and writes its headers, then the
+// flows sidecar the segment's flow records go to.
 func (s *session) openSegment() error {
 	s.sequence++
 	id := fmt.Sprintf("%s-%03d", s.id, s.sequence)
@@ -963,6 +1275,13 @@ func (s *session) openSegment() error {
 	}
 	seg := &segment{id: id, path: path, file: file, writer: writer, started: s.recorder.config.Now().UnixMilli()}
 	seg.bytes.Store(writer.Written())
+	flowsPath := flowsPath(s.dir, id)
+	if flowsFile, err := os.OpenFile(flowsPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		seg.flowsFile = flowsFile
+		seg.flows = bufio.NewWriterSize(flowsFile, 64<<10)
+	} else {
+		s.recorder.logger.Warn("capture: opening a capture's flows sidecar", "path", flowsPath, "error", err)
+	}
 	s.segMu.Lock()
 	s.segment = seg
 	s.segMu.Unlock()
@@ -989,6 +1308,14 @@ func (s *session) closeSegment() {
 	}
 	if err := seg.file.Close(); err != nil {
 		failures = append(failures, err)
+	}
+	if seg.flows != nil {
+		if err := seg.flows.Flush(); err != nil {
+			failures = append(failures, err)
+		}
+		if err := seg.flowsFile.Close(); err != nil {
+			failures = append(failures, err)
+		}
 	}
 	ended := s.recorder.config.Now().UnixMilli()
 	if ended < seg.started {
@@ -1038,6 +1365,10 @@ func (s *session) fail(err error) {
 		s.segment = nil
 		s.segMu.Unlock()
 		_ = seg.file.Close()
+		if seg.flows != nil {
+			_ = seg.flows.Flush()
+			_ = seg.flowsFile.Close()
+		}
 		path := seg.path
 		s.emit(ipc.Event{Type: ipc.EventCapture, ID: seg.id, State: "stopped", Path: &path})
 	}

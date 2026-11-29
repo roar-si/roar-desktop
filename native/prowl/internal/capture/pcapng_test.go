@@ -128,7 +128,7 @@ func TestWriterProducesSectionInterfaceAndPackets(t *testing.T) {
 	directions := []Direction{Outbound, Inbound}
 	base := int64(1_764_380_000_123_456_789)
 	for i, size := range sizes {
-		if err := writer.writePacket(base+int64(i), directions[i%2], ipPacket(size, byte(i))); err != nil {
+		if err := writer.writePacket(base+int64(i), directions[i%2], ipPacket(size, byte(i)), ""); err != nil {
 			t.Fatalf("writePacket(%d): %v", size, err)
 		}
 	}
@@ -204,8 +204,8 @@ func TestWriterProducesSectionInterfaceAndPackets(t *testing.T) {
 		if !p.hasFlags || Direction(p.flags&0x3) != directions[i%2] || p.flags&^0x3 != 0 {
 			t.Fatalf("packet %d flags %#x (present %v), want direction %s", i, p.flags, p.hasFlags, directions[i%2])
 		}
-		if packetBlockSize(size) != int64(len(block.body)+12) {
-			t.Fatalf("packetBlockSize(%d) = %d, the block is %d", size, packetBlockSize(size), len(block.body)+12)
+		if packetBlockSize(size, 0) != int64(len(block.body)+12) {
+			t.Fatalf("packetBlockSize(%d) = %d, the block is %d", size, packetBlockSize(size, 0), len(block.body)+12)
 		}
 	}
 }
@@ -217,7 +217,7 @@ func TestWriterOmitsEmptyNamesAndRefusesImpossiblePackets(t *testing.T) {
 		t.Fatalf("newPcapngWriter: %v", err)
 	}
 	for _, size := range []int{0, maxPacket + 1} {
-		if err := writer.writePacket(1, Outbound, make([]byte, size)); err == nil {
+		if err := writer.writePacket(1, Outbound, make([]byte, size), ""); err == nil {
 			t.Fatalf("a %d-byte packet was written", size)
 		}
 	}
@@ -244,7 +244,7 @@ func writeCapture(t *testing.T, stamps []int64) []byte {
 		t.Fatal(err)
 	}
 	for i, at := range stamps {
-		if err := writer.writePacket(at, Outbound, ipPacket(40+i, 0)); err != nil {
+		if err := writer.writePacket(at, Outbound, ipPacket(40+i, 0), ""); err != nil {
 			t.Fatal(err)
 		}
 	}

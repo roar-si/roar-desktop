@@ -34,7 +34,7 @@ func writeTestCapture(t *testing.T, dir string) (string, [][]byte) {
 	packets := [][]byte{tcp, dns, quic}
 	directions := []Direction{Inbound, Outbound, Outbound}
 	for index, packet := range packets {
-		if err := writer.writePacket(int64(index+1)*int64(time.Millisecond), directions[index], packet); err != nil {
+		if err := writer.writePacket(int64(index+1)*int64(time.Millisecond), directions[index], packet, ""); err != nil {
 			t.Fatalf("writing packet %d: %v", index, err)
 		}
 	}

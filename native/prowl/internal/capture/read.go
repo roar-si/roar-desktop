@@ -13,12 +13,14 @@ var errStopScan = errors.New("capture: scan complete")
 
 // scannedPacket is one packet a scan handed to its callback. data aliases the
 // scanner's buffer, which is reused for the next block; a caller that keeps it
-// copies it.
+// copies it. comment is the packet block's opt_comment option, which is where
+// this package records a packet's flow and process.
 type scannedPacket struct {
 	index     int64
 	at        int64
 	direction Direction
 	data      []byte
+	comment   string
 }
 
 // scanPackets reads the whole blocks of a little-endian pcapng capture this
@@ -91,12 +93,13 @@ func scanPackets(r io.Reader, visit func(scannedPacket) error) error {
 				return nil
 			}
 			direction := Direction(0)
+			comment := ""
 			options := content[enhancedFixed+pad4(captured):]
-			if d := epbDirection(options); d != 0 {
-				direction = d
-			}
+			d, c := epbOptions(options)
+			direction = d
+			comment = c
 			packet := content[enhancedFixed : enhancedFixed+captured]
-			if err := visit(scannedPacket{index: index, at: at, direction: direction, data: packet}); err != nil {
+			if err := visit(scannedPacket{index: index, at: at, direction: direction, data: packet, comment: comment}); err != nil {
 				if errors.Is(err, errStopScan) {
 					return nil
 				}
@@ -108,20 +111,31 @@ func scanPackets(r io.Reader, visit func(scannedPacket) error) error {
 	}
 }
 
-// epbDirection reads the epb_flags option's direction. The writer stores the
-// capture direction there (inbound 1, outbound 2), which is how an analyser
-// reads a tunnel capture.
-func epbDirection(options []byte) Direction {
+// epbOptions reads the packet block's options this package writes: the
+// epb_flags direction and the opt_comment JSON. An option block another
+// tool wrote is skipped, not mistaken for one of ours.
+func epbOptions(options []byte) (Direction, string) {
+	var (
+		direction Direction
+		comment   string
+	)
 	for len(options) >= 4 {
 		code := binary.LittleEndian.Uint16(options[0:2])
 		length := int(binary.LittleEndian.Uint16(options[2:4]))
 		if code == optEndOfOptions || 4+length > len(options) {
-			return 0
+			break
 		}
-		if code == optEPBFlags && length >= 4 {
-			return Direction(binary.LittleEndian.Uint32(options[4:8]) & 0x3)
+		switch code {
+		case optEPBFlags:
+			if length >= 4 {
+				direction = Direction(binary.LittleEndian.Uint32(options[4:8]) & 0x3)
+			}
+		case optEPBComment:
+			if length <= maxComment {
+				comment = string(options[4 : 4+length])
+			}
 		}
 		options = options[4+pad4(length):]
 	}
-	return 0
+	return direction, comment
 }

@@ -42,6 +42,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"roar.app/prowl/internal/ipc"
 )
 
 // Defaults for every Config field a caller leaves at zero.
@@ -194,7 +196,9 @@ func (k Key) String() string {
 type Manager struct {
 	config Config
 
-	mu   sync.Mutex
+	// mu guards the live table. It is a RWMutex because the capture's tap
+	// reads it on the packet path while handlers register and finish flows.
+	mu   sync.RWMutex
 	live map[Key]*Handle
 	seq  atomic.Uint64
 
@@ -252,6 +256,18 @@ func (m *Manager) Start(key Key) (*Handle, error) {
 	m.live[key] = handle
 	m.started.Add(1)
 	return handle, nil
+}
+
+// Lookup answers with the live flow under key, or nil. The capture's tap uses
+// it to join a packet to the flow it belongs to; the read is shared with the
+// table's other readers and never blocks the packet path for long.
+func (m *Manager) Lookup(key Key) *Handle {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.live == nil {
+		return nil
+	}
+	return m.live[key]
 }
 
 // Finish ends a flow: it leaves the table, its context is cancelled, and
@@ -323,10 +339,41 @@ type Handle struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
+	// process is the attribution that has landed for this flow, stored when
+	// the resolver answers so a capture's tap can name the process behind a
+	// packet without a second lookup.
+	process atomic.Pointer[ipc.ProcessInfo]
+	// announced records that the flow published its flow-started event. A
+	// connection the protocol stack serves is reported as its exchanges, so
+	// its connection-level handle is never announced — and a capture's
+	// packet comment names only flows the control plane really saw, never a
+	// handle that exists to bound the relay.
+	announced atomic.Bool
+
 	mu      sync.Mutex
 	closers []io.Closer
 	closed  bool
 }
+
+// SetProcess records the attribution that landed for this flow. The latest
+// answer wins: a retry that resolves replaces an unresolved first answer.
+func (h *Handle) SetProcess(info ipc.ProcessInfo) { h.process.Store(&info) }
+
+// Process is the flow's attribution, or the zero value while it is
+// unresolved.
+func (h *Handle) Process() ipc.ProcessInfo {
+	if info := h.process.Load(); info != nil {
+		return *info
+	}
+	return ipc.ProcessInfo{}
+}
+
+// SetAnnounced records that the flow's start event was published.
+func (h *Handle) SetAnnounced() { h.announced.Store(true) }
+
+// Announced reports whether the flow's start event was published, which is
+// what makes the flow one a capture's packet comment may name.
+func (h *Handle) Announced() bool { return h.announced.Load() }
 
 // Context is cancelled when the flow ends — by Finish, by Manager.Close, or by
 // the manager's own context. A dial that runs under it cannot outlive the flow.

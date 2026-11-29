@@ -29,6 +29,7 @@ const (
 	linkTypeRaw = 101
 
 	optEndOfOptions = 0
+	optEPBComment   = 1
 	optSHBOS        = 3
 	optSHBUserAppl  = 4
 	optIfName       = 2
@@ -49,10 +50,13 @@ const (
 
 	// maxPacket is the largest packet a block carries: the tunnel's own limit.
 	maxPacket = 65535
+	// maxComment bounds a packet comment; the meta's JSON is a few hundred
+	// bytes, and the ipc package's own raw-bytes bound is the ceiling.
+	maxComment = 4096
 	// maxBlock bounds a block a reader accepts, so a corrupt length cannot ask
 	// for gigabytes. The largest block this writer produces is an EPB around a
-	// maxPacket packet.
-	maxBlock = blockOverhead + enhancedFixed + maxPacket + 3 + flagsOption + 1024
+	// maxPacket packet with a maxComment comment.
+	maxBlock = blockOverhead + enhancedFixed + maxPacket + 3 + flagsOption + maxComment + 8
 )
 
 // Direction is which way a packet crossed the tunnel, from the host's side of
@@ -124,16 +128,25 @@ func newPcapngWriter(w io.Writer, application, system, iface string) (*pcapngWri
 }
 
 // packetBlockSize is the size of the block writePacket produces for a packet
-// of length n, which is what rotation compares against its limit.
-func packetBlockSize(n int) int64 {
-	return int64(blockOverhead + enhancedFixed + pad4(n) + flagsOption)
+// of length n with a comment of c bytes, which is what rotation compares
+// against its limit.
+func packetBlockSize(n, comment int) int64 {
+	size := int64(blockOverhead + enhancedFixed + pad4(n) + flagsOption)
+	if c := pad4(comment); c > 0 {
+		size += int64(4 + c) // the option header plus its padded value
+	}
+	return size
 }
 
 // writePacket appends one Enhanced Packet Block. at is the packet's time in
-// nanoseconds since the Unix epoch.
-func (p *pcapngWriter) writePacket(at int64, direction Direction, packet []byte) error {
+// nanoseconds since the Unix epoch; comment, when not empty, rides in the
+// block's opt_comment option as the JSON the packet's meta renders.
+func (p *pcapngWriter) writePacket(at int64, direction Direction, packet []byte, comment string) error {
 	if len(packet) == 0 || len(packet) > maxPacket {
 		return fmt.Errorf("capture: a packet of %d bytes cannot be written; packets are 1 to %d bytes", len(packet), maxPacket)
+	}
+	if len(comment) > maxComment {
+		comment = comment[:maxComment]
 	}
 	if at < 0 {
 		at = 0
@@ -150,6 +163,7 @@ func (p *pcapngWriter) writePacket(at int64, direction Direction, packet []byte)
 	var flags [4]byte
 	binary.LittleEndian.PutUint32(flags[:], uint32(direction&0x3))
 	body = appendOption(body, optEPBFlags, flags[:])
+	body = appendStringOption(body, optEPBComment, comment)
 	body = appendEndOfOptions(body)
 	p.block = body[:0]
 	return p.writeBlock(blockEnhanced, body)

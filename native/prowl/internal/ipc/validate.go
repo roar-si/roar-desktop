@@ -434,6 +434,13 @@ const (
 	MaxCaptureOffset = 100_000_000
 	// MaxExportChunk is the most raw file bytes one export chunk returns.
 	MaxExportChunk = 1 << 20
+	// MaxCaptureRawBytes is the most of one packet a read or query returns
+	// as raw bytes. The hex/ASCII view needs the headers and a sample of the
+	// payload, not the whole frame.
+	MaxCaptureRawBytes = 4_096
+	// MaxFlowIDLength bounds a flow id in a query; the daemon's own ids are
+	// "tcp-<n>" and "udp-<n>".
+	MaxFlowIDLength = 64
 )
 
 // captureIDPattern is exactly how this package names capture files: a UTC
@@ -501,6 +508,14 @@ func (p PacketsQueryParams) Validate() error {
 	}
 	if p.MinLength < 0 || p.MinLength > 65_535 {
 		return errors.New("minLength must be between 0 and 65535 bytes")
+	}
+	if utf8.RuneCountInString(p.FlowID) > MaxFlowIDLength {
+		return fmt.Errorf("flowId must be at most %d characters", MaxFlowIDLength)
+	}
+	for _, r := range p.FlowID {
+		if r != '-' && (r < 'a' || r > 'z') && (r < '0' || r > '9') {
+			return fmt.Errorf("flowId %q is not a flow id this daemon writes", p.FlowID)
+		}
 	}
 	return validateCaptureWindow(p.Offset, p.Limit)
 }

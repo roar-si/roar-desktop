@@ -236,6 +236,9 @@ func (b *Backend) relayBlindQUIC(handle *flow.Handle, session *netstack.UDPSessi
 		copied := owner
 		start.Process = &copied
 	}
+	// From here the flow is one the control plane saw, which is what makes
+	// it one a capture's packet comment may name.
+	handle.SetAnnounced()
 	b.emitEvent(ipc.Event{Type: ipc.EventFlowStarted, Flow: start})
 	if owner.Status == "" {
 		b.attribute(handle, ipc.ProtoUDP, session.Source)
@@ -358,6 +361,7 @@ func (b *Backend) recordBlocked(handle *flow.Handle, session *netstack.UDPSessio
 	if host == "" {
 		host = session.Destination.Addr().Unmap().String()
 	}
+	handle.SetAnnounced()
 	b.emitEvent(ipc.Event{Type: ipc.EventFlowStarted, Flow: &ipc.FlowStart{
 		ID: handle.ID, Source: ipc.SourceTransparent, Protocol: protocol, Transport: transport,
 		Host: host, Port: int(session.Destination.Port()),
