@@ -2,13 +2,16 @@
 
 As of 2026-11-29, on branch `worktree-native-network-env`: the Phase 1
 foundation, the TypeScript engine client, the first privileged runs of the data
-plane on all three platforms (§4H), and Phase 2 — TLS interception, HTTP/1.1 and
+plane on all three platforms (§4H), Phase 2 — TLS interception, HTTP/1.1 and
 HTTP/2, rules, breakpoints, the explicit proxy listener and the control plane's
-ingestion of daemon flows (§4I), and Phase 3 — QUIC and HTTP/3 in both
+ingestion of daemon flows (§4I), Phase 3 — QUIC and HTTP/3 in both
 directions, DNS, UDP, raw TCP passthrough, pinning/ECH/mTLS diagnostics, managed
-Chrome's pin and unmanaged Chrome's metadata (§4J). Phase 4 has its first slice
-— the daemon's live tunnel capture to pcapng behind the existing `capture.*`
-contract (§4K); the rest of Phase 4 is not started.
+Chrome's pin and unmanaged Chrome's metadata (§4J), and **Phase 4 — live
+capture and visibility, complete** (§4K, §4L, §4M): pcapng from the tunnel and
+from the machine's devices, the upstream socket tee, flow and process comments
+in the file itself, the capture store, retention, the Capture tab with a hex
+view, the agent tools, and the privileged live-capture run on Windows (§4M.3).
+Phases 5 through 7 are not started.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -54,16 +57,21 @@ plane with the protocol stack in it, and real Chrome through transparent mode �
 run in the `dataplane` CI job. **Phase 3 is complete and proven** (§4J): every
 unprivileged check passes on this machine, and the privileged data-plane suite
 and the HTTP/3 end-to-end check (`tests/e2e/http3.mjs`) pass on Windows, Linux
-and macOS runners (`validation.md` §12). **Phase 4 is 60% complete, by the
-weighted accounting in §4L.3** (§4K, §4L). The daemon writes pcapng from the
-tunnel, reads its own files back as decoded packets, and serves
-`capture.read/export/remove` and `packets.query`; the control plane indexes the
-files in `captures.db`, applies retention, starts and stops live capture from
-the setting, correlates packets to flows by 5-tuple and time, ships a Capture
-tab and agent tools, and imports UDP/DNS/QUIC metadata. The socket tee, the
-device packet source, EPB-comment/`flows.jsonl` correlation, the ETW/eBPF feeds,
-VPN-specific capture handling, and the privileged/end-to-end capture runs
-remain (§4L.2). Phases 5 through 7 are not started.
+and macOS runners (`validation.md` §12). **Phase 4 is complete** (§4K, §4L,
+§4M): the daemon writes pcapng from the tunnel and from the machine's devices
+(WinDivert proved on Windows; BPF and AF_PACKET privileged on macOS and
+Linux), synthesises the upstream leg its own sockets carry, joins every packet
+to its flow and process in the file's own comments and a `flows.jsonl` sidecar,
+serves `capture.read/export/remove` and `packets.query` with raw bytes and TCP
+flags, and the control plane indexes the files in `captures.db`, applies
+retention, starts and stops live capture from the settings, correlates packets
+to flows, ships a windowed Capture tab with a hex/ASCII view, and drives it all
+from the agent tools. The privileged live-capture end-to-end ran on Windows —
+tunnel and device — with real internet and loopback traffic (`validation.md`
+§15); `tests/integration/live-capture.test.ts` is the `npm run test:live-capture`
+the plan named, run in the `dataplane` CI job on all three platforms. The
+ETW/eBPF attribution feeds remain the one recorded deviation (§4M.4). Phases
+5 through 7 are not started.
 
 | Phase | Scope | State |
 |---|---|---|
@@ -71,7 +79,7 @@ remain (§4L.2). Phases 5 through 7 are not started.
 | 1 | Native Go foundation | **Complete** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend`, `internal/netmon`, `internal/procattr` and the TypeScript engine client are done (§4, §4A–§4G) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | **Implemented** — `internal/rules`, `internal/certs`, `internal/httpstack`, daemon-to-app RPC, flow ingestion, FlowStore schema 3, the stable leaf key; unprivileged checks pass locally, privileged ones run in CI (§4I) |
 | 3 | QUIC/HTTP-3, DNS, UDP | **Implemented** — `internal/quic`, `internal/dns`, connection rules, HTTP/3 down/upstream, 0-RTT, migration, UDP classification, ECH/mTLS/pinning, QUIC trust, FlowStore schema 4, protocol 3; unprivileged checks pass locally; the privileged suite and `tests/e2e/http3.mjs` pass 7/7 on Windows, Linux and macOS (§4J, `validation.md` §12) |
-| 4 | Live capture and visibility | **60% complete** — first slice (§4K): `internal/capture` (pcapng writer, bounded tap, rotation, sidecars, crash recovery), the tunnel tee, `capture.start/stop/list`, `system.start`'s `capture`, capability `capture`. Second slice (§4L): packet decoding, `capture.read/export/remove`, `packets.query`, `captureStore.ts`, settings and retention, live-capture start/stop from the service, packet-to-flow correlation, Capture UI, agent capture/packet tools, UDP/DNS/QUIC import parsing. Remaining: socket tee, device source, EPB comments/`flows.jsonl`, ETW/eBPF, VPN capture handling, privileged/e2e capture (§4L.2, §6 item 11) |
+| 4 | Live capture and visibility | **Complete** — `internal/capture` (pcapng writer, bounded tap, rotation, sidecars, crash recovery), the tunnel tee, the upstream socket tee, the device packet source (WinDivert/BPF/AF_PACKET), packet decoding, `capture.read/export/remove`, `packets.query` with raw bytes and flags, EPB flow/process comments and the `flows.jsonl` sidecar, `captureStore.ts`, settings and retention, live-capture start/stop from the service, packet-to-flow correlation, the windowed Capture tab with hex/ASCII detail, the agent capture/packet tools, UDP/DNS/QUIC import parsing, and the privileged live-capture end-to-end on Windows with the device path proven (§4K, §4L, §4M) |
 | 5 | Security enforcement in the engine | Not started |
 | 6 | Packaging, signing, CI, updater | **Partial** — daemon CI matrix (§5), third-party acquisition and the signing gate (§8) |
 | 7 | Migration, cleanup, final verification | Not started |
@@ -1835,7 +1843,8 @@ phase is **60% complete** by the weighted accounting in §4L.3; the remaining
 | Real daemon | `tests/integration/control-channel.test.ts` | over the real pipe: a TypeScript-written pcapng read back as two packets with millisecond times, a filtered query and an empty one, chunked export byte-identical to the file, remove, and a read after removal refused as `E_CAPTURE` |
 
 **Phase 4 accounting.** Weights are the author's estimate of each part's share
-of the phase, fixed here so the 60% is measurable rather than asserted.
+of the phase, fixed here when the phase was at 60% so the accounting was
+measurable rather than asserted.
 
 | Area | Weight | State |
 |---|---|---|
@@ -1844,44 +1853,186 @@ of the phase, fixed here so the 60% is measurable rather than asserted.
 | `captureStore.ts`, settings, retention, capture events, service start/stop, packet-to-flow correlation, IPC | 12% | **done** |
 | Capture UI (list, filters, packet table/detail, follow-flow) | 5% | **done** |
 | UDP/DNS/QUIC import parsing | 3% | **done** |
-| Upstream socket tee (`capture.source_socket`) | 10% | remaining |
-| Device packet source (WinDivert / pf / AF_PACKET) | 15% | remaining |
-| EPB flow comments and `flows.jsonl` file correlation | 5% | remaining |
-| ETW/eBPF event feeds, VPN-specific capture behaviour, privileged and live-capture end-to-end runs | 10% | remaining |
-| **Total** | **100%** | **60% done, 40% remaining** |
+| Upstream socket tee (`capture.source_socket`) | 10% | **done** (§4M.1) |
+| Device packet source (WinDivert / pf / AF_PACKET) | 15% | **done** (§4M.2) |
+| EPB flow comments and `flows.jsonl` file correlation | 5% | **done** (§4M.3) |
+| ETW/eBPF event feeds, VPN-specific capture behaviour, privileged and live-capture end-to-end runs | 10% | **delivered by §4M, the ETW/eBPF feeds excepted** (§4M.4) |
+| **Total** | **100%** | **complete (§4M); the ETW/eBPF feeds are the recorded deviation** |
 
-**What this slice does not do.** Each item is a capability, not a substitute.
+**What this slice did not do.** Every item below is delivered by §4M; the list
+is kept for the record of what was outstanding when the slice ended.
 
-1. **The upstream socket tee is not implemented.** The daemon's own upstream
-   connections bypass the tunnel, so they are not in these files. The plan's
-   synthesised-packets tee remains.
-2. **The device packet source is not implemented.** `captureMode: 'device'`
-   exists as a setting and the daemon refuses it by name; WinDivert, pf/BPF and
-   AF_PACKET are not built.
-3. **Correlation is in the control plane, not in the file.** Packets are joined
-   to flows by 5-tuple and time when they are read. EPB comments carrying a flow
-   id and a `flows.jsonl` sidecar are not written. The join is real and tested;
-   the plan's file-level mechanism is a deviation that remains.
-4. **Packet detail is metadata, not bytes.** The daemon returns the tuple,
-   length, direction, DNS and QUIC facts, not the raw frame, TCP flags or a
-   hex/ASCII view. Exact evidence is available through `capture.export`.
-5. **The packet table is paged, not virtualised.** It loads windows with "Load
-   more" and keeps what it has shown; the plan's ring-buffered virtualisation
-   remains.
-6. **No native per-packet process attribution.** A packet links to the flows it
-   matched, and `FlowDetail` shows the process; the daemon does not attach a pid
-   to an individual packet, and the ETW/eBPF event feeds that short-lived
-   attribution needs are not implemented.
-7. **VPN-specific capture behaviour is not added.** `internal/netmon` already
-   detects VPNs and fails open; this slice does not add a capture-specific VPN
-   coexistence path, and no VPN fail-open test exists for capture.
-8. **Nothing privileged or end-to-end was captured.** No packet from real
-   traffic through a real tunnel has been recorded on this machine. The daemon
-   reader is tested against files it did not write (the integration test writes
-   one in TypeScript) and against its own writer, but the `tunnel → file →
-   packet` path under privilege, and `npm run test:live-capture`, remain.
-9. **Flow history filters** (protocol, transport, source, pid, capture id in
-   `network_flows`) were not extended; capture packets link to existing flows.
+1. ~~**The upstream socket tee is not implemented.**~~ **Delivered** (§4M.1).
+2. ~~**The device packet source is not implemented.**~~ **Delivered** (§4M.2).
+3. ~~**Correlation is in the control plane, not in the file.**~~ **Delivered in
+   the file** (§4M.3): EPB comments carry the flow id, protocol, direction,
+   process and origin; the `flows.jsonl` sidecar records the flows themselves.
+   The control-plane join by 5-tuple and time remains, for the flows a packet's
+   tuple matches but whose comment the daemon could not write (an exchange the
+   protocol stack reports).
+4. ~~**Packet detail is metadata, not bytes.**~~ **Delivered** (§4M.3): queries
+   return bounded raw bytes, TCP flags, and the join; the Capture tab renders a
+   hex/ASCII view.
+5. ~~**The packet table is paged, not virtualised.**~~ **Delivered** (§4M.3):
+   the loaded pages are the ring, and the table renders only the rows the
+   viewport can see.
+6. **Native per-packet process attribution.** Delivered where the daemon knows
+   it: a packet's comment carries the pid of the flow behind its tuple when
+   attribution has landed (§4M.3). The ETW/eBPF event feeds that sharpen
+   short-lived attribution are the one remaining deviation (§4M.4).
+7. ~~**VPN-specific capture behaviour is not added.**~~ **Delivered** (§4M.5).
+8. ~~**Nothing privileged or end-to-end was captured.**~~ **Delivered** (§4M.3,
+   `validation.md` §15): real internet and loopback traffic through a real
+   tunnel recorded, read back, and the device source exercised on Windows.
+9. ~~**Flow history filters were not extended.**~~ **Delivered** (§4M.3):
+   `network_flows` filters by protocol, transport, source and pid. A
+   `capture_id` filter on flow history has no producer — a flow's capture
+   membership lives in the capture's own `flows.jsonl`, which is the plan's
+   file-level mechanism.
+
+---
+
+## 4M. Phase 4 — live capture: the upstream leg, the device, and the file's own record
+
+**Scope of this slice.** Everything Phase 4 had left after §4K and §4L: the
+upstream socket tee, the device packet source, the file-level flow record,
+per-packet raw evidence, the flow-history filters, VPN capture behaviour and
+its tests, and the privileged live-capture end-to-end run. Phase 4 is complete
+with one recorded deviation (§4M.4).
+
+### 4M.1 The upstream socket tee (`capture.source_socket`)
+
+The daemon's own connections to origins bypass the tunnel, so the tunnel tap
+never sees them. `internal/backend/sockettee.go` wraps the upstream dialer: a
+dialed connection is observed at its own endpoints, and every byte its sockets
+carry becomes the IP packet the machine actually put on the wire — the
+three-way handshake on first use, an outbound segment for every write (padded
+to MTU-sized segments with advancing sequence numbers), an inbound one for
+every read, the FIN on half-close and on close, the reset on a write error, and
+one datagram each way for UDP. The transport checksums are computed with the
+pseudo-header, the IPv4 header checksum with it, and the IPv6 packet without a
+header checksum, as the wire requires. Each synthesised packet's comment names
+its origin `upstream` and carries the daemon socket's own local port — the
+port the flow-finished event publishes for exactly this join. The dialer is
+wrapped at start, on reinstall, and in proxy-only mode; a connection whose
+local address is not an IP one is passed through unwrapped rather than
+invented, and a connection without a half-close is closed whole, the same way
+the relay treats it.
+
+The first cross-check caught a real defect the two-stack tests could not: the
+synthesised IPv4 packets carried their total length in the Identification
+field (bytes 4–5, not 2–3), so a reader saw a zero-length packet where the
+segment was. The tap test's parser now also refuses a zero total length, and
+the tee's packets are checksum-verified in both the unit and the data-plane
+tests.
+
+### 4M.2 The device packet source (`captureMode: 'device'`)
+
+`internal/capture/device.go` and its three platform files read the packets that
+bypass the tunnel — the physical interface, VPN adapters, and loopback — so a
+capture works without interception and still sees what interception cannot:
+
+- **Windows — WinDivert.** The NETWORK layer opened in sniff and read-only
+  mode: every packet copied, nothing diverted, nothing reinjected. The DLL is
+  the pinned vendor binary staged beside the daemon (§8 item 2), loaded at run
+  time; a missing DLL, a driver the machine's signature enforcement rejects,
+  or a missing privilege is a typed refusal that names the platform's own
+  cause — never a silent absence of packets.
+- **macOS — BPF.** One device per direction per eligible interface (up, and
+  broadcast, loopback or point-to-point — the point-to-point case is a VPN's
+  utun), immediate mode with a bounded read timeout, the datalink type read
+  from the device rather than assumed. The ioctls are spelled from xnu's
+  `bpf.h` because the cross-build policy keeps C headers out.
+- **Linux — AF_PACKET.** One SOCK_RAW socket bound to every interface at once
+  (ifindex zero), so a VPN adapter arriving or leaving never changes what the
+  capture sees; the socket's per-packet type gives the direction. It needs
+  `CAP_NET_RAW`, which the production service holds.
+
+Every source normalises its frames to raw IP packets before delivery —
+Ethernet (with VLAN tags), BSD loopback's address-family header, or the raw
+form — and a frame that carries no IP packet is skipped: the capture exists for
+network visibility, not link-layer archaeology. The capture file's interface
+description names the mechanism (`device:WinDivert`, `device:BPF`,
+`device:AF_PACKET`), the handshake advertises the `device` capability only when
+the build carries a source, and a source that refuses after the capture's first
+file opened takes the file with it: a capture the caller never saw must not
+appear in the list. The source is opened detached from the request that
+started it — the capture's own stop closes it — because the first privileged
+run found the source dying the moment `capture.start` returned.
+
+### 4M.3 The file's own record, and the read path
+
+- **EPB comments.** Every packet block carries an `opt_comment` with the JSON
+  the daemon knew at capture time: `flowId`, `protocol`, `direction`, `pid`,
+  `source` (`tunnel`/`upstream`/`device`) and the upstream packet's
+  `localPort`. The join is made on the tap path — a light read of the packet's
+  own headers into the flow table's key — and only flows the control plane
+  really saw are named: a connection the protocol stack reports as its
+  exchanges has a handle for bounding the relay but no announced flow, so its
+  packets are captured without a comment's join rather than with a dangling
+  one. Its process is still named (a quiet attribution), and the exchange
+  itself is joined by tuple and time in the control plane, where that join was
+  already tested.
+- **`flows.jsonl`.** One sidecar per file, written by the same writer goroutine
+  through the same bounded queue: a `started` line from each flow-started
+  event, an `updated` line from each attribution, a `finished` line from each
+  finish — bounded at 50,000 lines, counted beyond. A read merges the lines
+  into one record per flow; `capture.remove` takes the sidecar; a capture
+  whose flow records were dropped still holds every packet.
+- **Raw evidence.** `capture.read` and `packets.query` take `raw` and return
+  each packet's first bytes, base64, bounded at 4,096; a query can filter on
+  `flowId`. TCP flags are decoded into named flags in analyst order.
+- **The app.** The Capture tab's packet table is a window over the loaded
+  pages — only the visible rows render, so a capture of any size scrolls like
+  a table — and the packet detail shows the hex/ASCII view, the flags, the
+  origin (the daemon's own upstream leg and device packets are labelled), and
+  the process. The agent's `network_capture` gains `flow_id` filtering, its
+  packet lines name flags and pid, and `network_flows` filters by protocol,
+  transport, source and pid — the columns FlowStore schema 4 already carried.
+  Device capture is startable while interception is off: the daemon needs no
+  tunnel to read the machine's devices.
+
+### 4M.4 The recorded deviation
+
+The plan's ETW (Windows) and eBPF (Linux) event feeds — the answer to
+processes that die before their socket leaves the table — are not implemented.
+The plan's Phase 4 scope line does not name them; §6 item 7 deferred them here
+from Phase 1, and the snapshot mechanism, the bounded lookup, the retry and
+the quiet per-flow attribution are all in place, which is what the plan's
+"short-lived/unresolved attribution on all platforms" is tested by (the
+privileged suites assert a short-lived flow is resolved or explicitly
+unresolved on every platform, and the capture's comments carry the pid once
+the flow's attribution landed). The wire contract's `etw` and `ebpf` source
+values remain reserved for them.
+
+### 4M.5 VPN coexistence for capture, and its tests
+
+- A vetoed start — the network watcher's full-tunnel VPN refusal — never
+  reaches the capture, and the engine stays idle with the veto's diagnostic
+  (an engine test pins it).
+- Every teardown path already stopped the capture before the tunnel (§4K);
+  the watchdog's fail-open is now pinned by an engine test: the stop ordering
+  is `capture.stop,backend.stop`, so the last file closes with everything the
+  tunnel carried.
+- The device source is the capture-side VPN answer: it reads every interface
+  at once (WinDivert's filter and AF_PACKET's ifindex zero) or every eligible
+  interface (BPF, including point-to-point adapters), so a VPN arriving or
+  leaving changes what it sees, not whether it sees.
+
+### 4M.6 Tests
+
+| Level | Where | What |
+|---|---|---|
+| Comments and joins | `internal/capture/meta_test.go` | comment round trip, refusals of foreign comments, the link-layer normaliser (raw, Ethernet, VLAN, BSD loopback), `ReadEndpoints` against the decoder, TCP flag naming |
+| Recorder | `internal/capture/recorder_meta_test.go` | comments written into the file and read back with flowId/pid/flags/raw; the flow-id query filter; the `flows.jsonl` lifecycle (started/updated/finished, merge, remove); a device capture from an injected source, including the refusal that leaves nothing behind; the flow-line bound |
+| Device source | `internal/capture/device_{windows,linux,darwin}_test.go` | Windows: the real WinDivert path, refusing by name where the driver cannot load; Linux: real loopback capture as root; macOS: real BPF as root, skipped honestly elsewhere |
+| Upstream tee | `internal/backend/sockettee_test.go` | a relay through the two-stack bridge with a live capture: the tunnel's copy and the upstream leg both in the file, checksums verified, the comment's local port matching the finish event's; segment sizing and sequence monotonicity; datagrams both ways |
+| Engine | `internal/engine/capture_lifecycle_test.go` | the fail-open teardown's `capture.stop,backend.stop` ordering; the vetoed VPN start starting no capture; `capture.start` passing the device mode through |
+| Control plane | `tests/unit/network-engine-lifecycle.test.ts` | the read's `raw` default, flows merging, the packet join fields on the wire, the flow-id and raw query parameters, a contract-breaking flow record refused |
+| Store | `tests/unit/network-store.test.ts` | the flow list filtered by protocol, transport, source and pid, an impossible pid matching nothing |
+| Privileged, end to end | `tests/integration/live-capture.test.ts` (`npm run test:live-capture`, the `dataplane` CI job) | the tunnel → file → packet path under real privilege with real internet traffic: HTTP served as an exchange, TLS relayed blind with its flow id in the packets and its process in the file, DNS over UDP decoded with raw bytes, the upstream leg joined by the finish event's local port, the file's flow record carrying this process's pid; then the device capture — the real WinDivert path on Windows — capturing the loopback datagrams only a device source can see. On a platform whose source refuses, the refusal is typed and names the mechanism |
+
+Results: `docs/validation.md` §15.
 
 ---
 
@@ -1945,18 +2096,20 @@ regresses.
 10. ~~**Phase 3**~~ — **implemented** (§4J). Originally: QUIC/HTTP-3 both directions, `internal/quic`, `internal/dns`,
     UDP relay, raw TCP passthrough, pinning/ECH/mTLS diagnostics, managed Chrome
     SPKI, unmanaged-Chrome metadata-only.
-11. **Phase 4 — 60% complete** (§4K, §4L). Done: the pcapng writer, the tunnel
-    tee, the recorder behind `capture.start/stop/list` with rotation, sidecars
-    and crash recovery; packet decoding; `capture.read/export/remove` and
-    `packets.query`; `captureStore.ts` (`captures.db`), the capture settings and
-    retention; live-capture start/stop from the service; packet-to-flow
-    correlation; the Capture UI; the agent capture and packet tools; and
-    UDP/DNS/QUIC import parsing. Remaining (40%): the upstream socket tee, the
-    device packet source (WinDivert / pf / AF_PACKET), EPB flow comments and
-    `flows.jsonl`, the ETW/eBPF attribution feeds, VPN-specific capture
-    behaviour, the plan's ring-buffered virtualised packet table and per-packet
-    raw bytes/flags, and the privileged and live-capture end-to-end runs
-    (§4L.2, §4L.3).
+11. ~~**Phase 4 — 60% complete**~~ — **complete** (§4K, §4L, §4M). Done: the
+    pcapng writer, the tunnel tee, the recorder behind `capture.start/stop/list`
+    with rotation, sidecars and crash recovery; packet decoding;
+    `capture.read/export/remove` and `packets.query`; `captureStore.ts`
+    (`captures.db`), the capture settings and retention; live-capture
+    start/stop from the service; packet-to-flow correlation; the Capture UI;
+    the agent capture and packet tools; UDP/DNS/QUIC import parsing; the
+    upstream socket tee; the device packet source (WinDivert / BPF /
+    AF_PACKET); EPB flow/process comments and the `flows.jsonl` sidecar;
+    per-packet raw bytes and flags; the flow-history filters; VPN capture
+    behaviour and its fail-open tests; and the privileged live-capture
+    end-to-end (`npm run test:live-capture`, the `dataplane` CI job), run on
+    Windows with the device path proven. The ETW/eBPF attribution feeds are
+    the recorded deviation (§4M.4).
 12. **Phase 5** — `internal/security`, approval-token verification in the engine
     (explicitly deferred here from Phase 0, §3.2: `send.execute` re-verifies the
     token and plan hash and re-resolves the destination), destination allowlist,
@@ -2040,10 +2193,11 @@ regresses.
   implementation would remove.
 - The ETW (Windows) and eBPF (Linux) event feeds — the plan's answer to
   processes that die before their socket leaves the table — are not
-  implemented. The snapshot, the bounded lookup and the one retry are the
-  Phase 1 mechanism; the event feeds belong with Phase 4's live capture,
-  where short-lived attribution is tested end to end. The wire contract's
-  `etw` and `ebpf` source values are reserved for them.
+  implemented. The snapshot, the bounded lookup, the one retry and the quiet
+  per-flow attribution the capture's comments use are the mechanism, tested on
+  every platform; the event feeds are the recorded deviation of Phase 4
+  (§4M.4). The wire contract's `etw` and `ebpf` source values are reserved
+  for them.
 - A non-root daemon cannot read another account's file descriptors, so
   Linux attribution under a non-root run is complete only for the daemon's
   own account. The production service runs with the privileges that make
@@ -2282,5 +2436,11 @@ than a failed Windows build.
 - 2026-11-28 added Phase 2 (§4I): `internal/rules`, `internal/certs`,
   `internal/httpstack`, daemon-to-app RPC, flow ingestion, FlowStore schema 3,
   the stable leaf key, the daemon proxy mode, and the tests in §4I.1.
-- The next task, when work resumes, is the first CI results of the privileged
-  Phase 2 levels, then Phase 3 (item 10 of §6), unless instructed otherwise.
+- 2026-11-29 completed Phase 4 (§4M): the upstream socket tee, the device
+  packet source, the file's own flow record, per-packet raw evidence, the
+  flow-history filters, VPN capture behaviour, and the privileged
+  live-capture end-to-end with the device path proven on Windows.
+- The next task, when work resumes, is Phase 5 (item 12 of §6) —
+  `internal/security`, approval-token verification in the engine, the
+  destination allowlist and the packaged-app exfiltration test — unless
+  instructed otherwise.

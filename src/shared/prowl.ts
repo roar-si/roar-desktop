@@ -62,6 +62,8 @@ export const prowlCapabilitySchema = z.enum([
   'udp',
   /** Live packet capture to pcapng. */
   'capture',
+  /** Device packet capture: WinDivert, BPF or AF_PACKET. */
+  'device',
   /** Native process attribution for a flow. */
   'processes',
   /** Watches interface, route, VPN and sleep changes. */
@@ -734,7 +736,9 @@ export const PROWL_CAPTURE_EXPORT_CHUNK = 1024 * 1024
 export const prowlCaptureReadParamsSchema = z.object({
   id: z.string().min(1).max(64),
   offset: z.number().int().min(0).max(100_000_000).default(0),
-  limit: z.number().int().min(1).max(PROWL_CAPTURE_READ_LIMIT).default(200)
+  limit: z.number().int().min(1).max(PROWL_CAPTURE_READ_LIMIT).default(200),
+  /** Ask each packet in the window to carry its first bytes, base64. */
+  raw: z.boolean().default(false)
 })
 export type ProwlCaptureReadParams = z.infer<typeof prowlCaptureReadParamsSchema>
 
@@ -765,14 +769,46 @@ export const prowlCapturePacketSchema = z.object({
   destination: z.string().max(64),
   destinationPort: z.number().int().min(0).max(65_535),
   dns: prowlCaptureDnsSchema.optional(),
-  quic: prowlCaptureQuicSchema.optional()
+  quic: prowlCaptureQuicSchema.optional(),
+  /** The flow the packet's own EPB comment named, when the daemon knew one. */
+  flowId: z.string().max(64).optional(),
+  /** The process the flow was attributed to, when the comment carried one. */
+  pid: z.number().int().min(0).optional(),
+  /** A TCP segment's flags, in the order an analyst reads them. */
+  flags: z.array(z.string().max(8)).max(8).optional(),
+  /** Which packet source captured this: tunnel, upstream or device. */
+  origin: z.enum(['tunnel', 'upstream', 'device']).optional(),
+  /** The daemon socket's own port on an upstream packet. */
+  localPort: z.number().int().min(0).max(65_535).optional(),
+  /** The packet's first bytes, base64, when the read or query asked for them. */
+  raw: z.string().max(8_192).optional()
 })
 export type ProwlCapturePacket = z.infer<typeof prowlCapturePacketSchema>
+
+/** One flow a capture recorded in its flows.jsonl sidecar. */
+export const prowlCaptureFlowSchema = z.object({
+  id: z.string().max(64),
+  protocol: z.string().max(16),
+  transport: z.string().max(16).optional(),
+  client: z.string().max(80).optional(),
+  server: z.string().max(80).optional(),
+  host: z.string().max(255).optional(),
+  pid: z.number().int().min(0).optional(),
+  process: z.string().max(255).optional(),
+  startedAt: z.number().int(),
+  endedAt: z.number().int().optional(),
+  sentBytes: z.number().int().min(0).optional(),
+  receivedBytes: z.number().int().min(0).optional(),
+  inspection: z.string().max(16).optional()
+})
+export type ProwlCaptureFlow = z.infer<typeof prowlCaptureFlowSchema>
 
 export const prowlCaptureReadResultSchema = z.object({
   packets: z.array(prowlCapturePacketSchema).max(PROWL_CAPTURE_READ_LIMIT),
   nextOffset: z.number().int().min(0),
-  done: z.boolean()
+  done: z.boolean(),
+  /** The file's own flow record, merged from its flows sidecar. */
+  flows: z.array(prowlCaptureFlowSchema).max(50_000).default([])
 })
 export type ProwlCaptureReadResult = z.infer<typeof prowlCaptureReadResultSchema>
 
@@ -787,6 +823,10 @@ export const prowlPacketsQueryParamsSchema = z.object({
   sinceMs: z.number().int().min(0).optional(),
   untilMs: z.number().int().min(0).optional(),
   minLength: z.number().int().min(0).max(65_535).optional(),
+  /** Match the flow id the packet's own EPB comment recorded. */
+  flowId: z.string().max(64).optional(),
+  /** Ask each matching packet to carry its first bytes, base64. */
+  raw: z.boolean().optional(),
   offset: z.number().int().min(0).max(100_000_000).default(0),
   limit: z.number().int().min(1).max(PROWL_CAPTURE_READ_LIMIT).default(200)
 })

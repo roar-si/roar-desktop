@@ -180,7 +180,7 @@ describe('engine lifecycle', () => {
     const read = await lifecycle.readCapture({ id })
     expect(read.packets[0]).toMatchObject({ protocol: 'tcp', dns: { qname: 'example.com' }, quic: { version: '1' } })
     // Defaults are applied before the request leaves.
-    expect(daemon.requests.find((request) => request.method === 'capture.read')?.params).toEqual({ id, offset: 0, limit: 200 })
+    expect(daemon.requests.find((request) => request.method === 'capture.read')?.params).toEqual({ id, offset: 0, limit: 200, raw: false })
 
     const query = await lifecycle.queryPackets({ captureId: id, protocol: 'dns', limit: 50 })
     expect(query).toMatchObject({ done: true, scanned: 3 })
@@ -197,6 +197,65 @@ describe('engine lifecycle', () => {
     await expect(lifecycle.queryPackets({ captureId: id, port: 70_000 })).rejects.toThrow()
     await expect(lifecycle.exportCapture(id, 0, 0)).rejects.toThrow()
     expect(daemon.requests.filter((request) => request.method === 'capture.read')).toHaveLength(1)
+    client.close()
+  })
+
+  it("carries the capture file's own flow record, packet joins, flags and raw bytes", async () => {
+    const daemon = new FakeProwlDaemon()
+    const packet = {
+      index: 4,
+      at: 1_764_411_300_000,
+      direction: 'outbound',
+      length: 74,
+      transport: 'tcp',
+      protocol: 'tcp',
+      source: '10.0.0.5',
+      sourcePort: 50_123,
+      destination: '93.184.216.34',
+      destinationPort: 443,
+      flowId: 'tcp-9',
+      pid: 4242,
+      flags: ['SYN', 'ACK'],
+      raw: Buffer.from('raw bytes').toString('base64')
+    }
+    const flow = {
+      id: 'tcp-9',
+      protocol: 'tcp',
+      transport: 'tcp',
+      client: '10.0.0.5:50123',
+      server: '93.184.216.34:443',
+      pid: 4242,
+      process: 'app.exe',
+      startedAt: 1_764_411_290_000,
+      endedAt: 1_764_411_310_000,
+      sentBytes: 74,
+      receivedBytes: 1_024
+    }
+    daemon.handle('capture.read', () => ({ packets: [packet], nextOffset: 5, done: true, flows: [flow] }))
+    daemon.handle('packets.query', () => ({ packets: [{ ...packet, flowId: undefined, pid: 0 }], nextOffset: 5, done: true, scanned: 9 }))
+    const client = new ProwlClient(
+      { token: 'test-token', clientVersion: '1.0.0-test', endpoint: 'test://daemon', dial: daemon.dial, log: silent, reconnect: false },
+      {}
+    )
+    const lifecycle = new ProwlLifecycle(client)
+    await lifecycle.negotiate()
+    const id = '20261129T101500Z-abcdef-001'
+
+    const read = await lifecycle.readCapture({ id, offset: 4, limit: 10, raw: true })
+    expect(read.packets[0]).toMatchObject({ flowId: 'tcp-9', pid: 4242, flags: ['SYN', 'ACK'] })
+    expect(Buffer.from(read.packets[0]!.raw ?? '', 'base64').toString()).toBe('raw bytes')
+    expect(read.flows).toHaveLength(1)
+    expect(read.flows[0]).toMatchObject({ id: 'tcp-9', pid: 4242, process: 'app.exe', sentBytes: 74 })
+    expect(daemon.requests.find((request) => request.method === 'capture.read')?.params).toEqual({ id, offset: 4, limit: 10, raw: true })
+
+    // A query can narrow to one flow's own packets and ask for raw bytes.
+    const query = await lifecycle.queryPackets({ captureId: id, flowId: 'tcp-9', raw: true })
+    expect(daemon.requests.find((request) => request.method === 'packets.query')?.params).toMatchObject({ captureId: id, flowId: 'tcp-9', raw: true })
+    expect(query.packets[0]!.flowId).toBeUndefined()
+
+    // A flow record the daemon did not write is refused, not merged.
+    daemon.handle('capture.read', () => ({ packets: [], nextOffset: 0, done: true, flows: [{ id: '' }] }))
+    await expect(lifecycle.readCapture({ id })).rejects.toThrow()
     client.close()
   })
 })

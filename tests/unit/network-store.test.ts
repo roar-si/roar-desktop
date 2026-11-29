@@ -352,6 +352,28 @@ describe('flow store', () => {
     expect(store.flowsForUpstream(0, 443)).toEqual([])
   })
 
+  it('filters the flow list by protocol, transport, source and process', async () => {
+    const store = await flowStore()
+    const session = store.startSession('Filters')
+    const web = store.insert(flowStart(session.id)).flow
+    const dns = store.insert(
+      flowStart(session.id, { protocol: 'dns', transport: 'udp', source: 'transparent', url: 'dns://resolver.test', host: 'resolver.test' })
+    ).flow
+    store.updateLive(dns.id, { process: { pid: 4242, name: 'resolver' } })
+    store.updateLive(web.id, { process: { pid: 9181, name: 'app' } })
+
+    const byProtocol = store.list({ protocol: 'dns' })
+    expect(byProtocol.flows.map((entry) => entry.id)).toEqual([dns.id])
+    const byTransport = store.list({ transport: 'udp' })
+    expect(byTransport.flows.map((entry) => entry.id)).toEqual([dns.id])
+    const bySource = store.list({ source: 'transparent' })
+    expect(bySource.flows.map((entry) => entry.id)).toEqual([dns.id])
+    const byPid = store.list({ pid: 9181 })
+    expect(byPid.flows.map((entry) => entry.id)).toEqual([web.id])
+    // An impossible process id matches nothing rather than everything.
+    expect(store.list({ pid: -1 })).toEqual({ flows: [], latest: expect.any(Number), total: 0 })
+  })
+
   it('removes body files no flow references', async () => {
     const store = await flowStore()
     const session = store.startSession('Cleanup')

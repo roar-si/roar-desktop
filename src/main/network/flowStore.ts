@@ -1040,6 +1040,25 @@ export class FlowStore {
       params.push(query.tabId)
     }
     if (query.changed) where.push('changed = 1')
+    if (query.protocol) {
+      where.push('protocol = ?')
+      params.push(query.protocol)
+    }
+    if (query.transport) {
+      where.push('transport = ?')
+      params.push(query.transport)
+    }
+    if (query.source) {
+      where.push('source = ?')
+      params.push(query.source)
+    }
+    if (query.pid !== undefined) {
+      if (!Number.isInteger(query.pid) || query.pid < 0) {
+        return { flows: [], latest: Number(this.meta('seq') ?? '0'), total: 0 }
+      }
+      where.push('pid = ?')
+      params.push(query.pid)
+    }
     const status = query.status ?? 'all'
     if (status === 'success') where.push('status BETWEEN 200 AND 299')
     else if (status === 'redirect') where.push('status BETWEEN 300 AND 399')

@@ -139,6 +139,7 @@ export function NetworkTab() {
 
   const ca = status?.ca ?? null
   const unsupportedSystemProxy = status !== null && !status.systemProxy.supported
+  const deviceCaptureAvailable = status?.engine?.capabilities?.includes('device') ?? false
 
   return (
     <SettingsPage
@@ -245,7 +246,7 @@ export function NetworkTab() {
         </SettingsRow>
         <SettingsRow
           title="Packet source"
-          description="Tunnel reads the daemon's own interception. Device reads the physical interface and loopback through WinDivert, pf or AF_PACKET; this build has no device source, so the daemon refuses it rather than capturing nothing."
+          description="Tunnel reads the daemon's own interception. Device reads the physical interface, VPN adapters and loopback through WinDivert, BPF or AF_PACKET, and works while interception is off; where the platform's driver is missing the daemon refuses it by name rather than capturing nothing."
         >
           <SelectMenu
             label="Packet source"
@@ -254,7 +255,7 @@ export function NetworkTab() {
             onChange={(value) => void save({ captureMode: value as NetworkSettings['captureMode'] })}
             options={[
               { value: 'tun', label: 'Tunnel' },
-              { value: 'device', label: 'Network device (unavailable)' }
+              { value: 'device', label: deviceCaptureAvailable ? 'Network device' : 'Network device (needs the daemon)' }
             ]}
           />
         </SettingsRow>

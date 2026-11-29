@@ -320,8 +320,9 @@ func (r *Recorder) Start(ctx context.Context, params ipc.CaptureStartParams) (ip
 		// The writer runs before the source opens, so a source that refuses
 		// — WinDivert's driver missing, BPF without privilege — can end the
 		// capture it opened for, and the capture that opened leaves nothing
-		// behind.
-		source, err := r.config.Device(ctx, func(direction Direction, packet []byte) {
+		// behind. The source outlives the request that started it: the
+		// capture's own Stop closes it, not the RPC's return.
+		source, err := r.config.Device(context.WithoutCancel(ctx), func(direction Direction, packet []byte) {
 			s.push(r.config.Now().UnixNano(), direction, packet, PacketMeta{Source: SourceDevice})
 		})
 		if err != nil {
@@ -430,7 +431,7 @@ const (
 )
 
 // applyComment fills one decoded packet from its block's comment: the flow
-// and process the packet was captured with.
+// and process the packet was captured with, and which source delivered it.
 func applyComment(packet *ipc.CapturePacket, scanned scannedPacket) {
 	if scanned.comment == "" {
 		return
@@ -438,6 +439,8 @@ func applyComment(packet *ipc.CapturePacket, scanned scannedPacket) {
 	meta := parseComment(scanned.comment)
 	packet.FlowID = meta.FlowID
 	packet.PID = meta.PID
+	packet.Origin = meta.Source
+	packet.LocalPort = meta.LocalPort
 }
 
 // applyRaw adds the packet's first bytes, base64, when the read asked for

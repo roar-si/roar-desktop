@@ -1,5 +1,5 @@
 import { Download, Radio, Trash } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { NetworkCapturePacket, NetworkLiveCapture } from '@shared/network'
 import { api, cn, errorMessage, formatBytes, logError, relativeTime } from '@/lib/utils'
 import { useApp } from '@/store/app'
@@ -9,6 +9,15 @@ import { clockTime } from './format'
 import { PaneBack } from './PaneBack'
 
 const PAGE = 200
+
+// The packet list is rendered as a window over the loaded pages: only the
+// rows the viewport can see exist in the DOM, so a capture with thousands of
+// packets scrolls like a table rather than growing a document.
+const ROW_HEIGHT = 30
+const ROW_OVERSCAN = 10
+// The hex view shows the packet's first bytes; the daemon bounds what it
+// returns, and the view bounds what it draws.
+const HEX_BYTES = 512
 
 interface Filters {
   protocol: string
@@ -28,6 +37,119 @@ function captureState(capture: NetworkLiveCapture): string {
 function packetName(packet: NetworkCapturePacket): string {
   if (packet.protocol) return packet.protocol
   return packet.transport || 'raw'
+}
+
+/** The hex/ASCII view of a packet's first bytes. */
+function HexView({ raw }: { raw: string }) {
+  const rows = useMemo(() => hexRows(raw, HEX_BYTES), [raw])
+  if (rows === null) return null
+  return (
+    <div className="mt-2">
+      <p className="text-subtle">Bytes</p>
+      <div className="mt-0.5 max-h-56 overflow-y-auto font-mono text-[11px] leading-4">
+        {rows.map((row) => (
+          <p key={row.offset} className="whitespace-pre text-muted">
+            <span className="text-subtle">{row.offset}</span> {row.hex}
+            <span className="text-fg">  {row.ascii}</span>
+          </p>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+interface HexRow {
+  offset: string
+  hex: string
+  ascii: string
+}
+
+function hexRows(raw: string, limit: number): HexRow[] | null {
+  try {
+    const bytes = Uint8Array.from(atob(raw), (character) => character.charCodeAt(0))
+    const out: HexRow[] = []
+    const end = Math.min(bytes.length, limit)
+    for (let start = 0; start < end; start += 16) {
+      const slice = bytes.subarray(start, Math.min(start + 16, end))
+      const hex = Array.from(slice, (byte) => byte.toString(16).padStart(2, '0'))
+      const text = Array.from(slice, (byte) => (byte >= 0x20 && byte < 0x7f ? String.fromCharCode(byte) : '·')).join('')
+      out.push({
+        offset: start.toString(16).padStart(4, '0'),
+        hex: hex.join(' ').padEnd(16 * 3 - 1, ' '),
+        ascii: text
+      })
+    }
+    if (bytes.length > end) out.push({ offset: '…', hex: '', ascii: `${formatBytes(bytes.length)} total` })
+    return out
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The windowed packet table: only the rows the scroll position can see are
+ * rendered, so a loaded capture of any size scrolls like a table. The pages
+ * already loaded stay in memory — the ring the window slides over.
+ */
+function PacketWindow({
+  packets,
+  selected,
+  onSelect
+}: {
+  packets: NetworkCapturePacket[]
+  selected: number | null
+  onSelect: (index: number | null) => void
+}) {
+  const container = useRef<HTMLDivElement | null>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewport, setViewport] = useState(480)
+
+  const measure = useCallback(() => {
+    if (container.current) setViewport(container.current.clientHeight)
+  }, [])
+  useEffect(() => {
+    measure()
+    const observer = new ResizeObserver(measure)
+    if (container.current) observer.observe(container.current)
+    return () => observer.disconnect()
+  }, [measure])
+
+  const first = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - ROW_OVERSCAN)
+  const visible = Math.ceil(viewport / ROW_HEIGHT) + 2 * ROW_OVERSCAN
+  const slice = packets.slice(first, first + visible)
+
+  return (
+    <div
+      ref={container}
+      className="min-h-0 flex-1 overflow-y-auto"
+      onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+    >
+      <div className="relative" style={{ height: packets.length * ROW_HEIGHT }}>
+        {slice.map((entry, position) => (
+          <button
+            key={entry.index}
+            type="button"
+            onClick={() => onSelect(entry.index === selected ? null : entry.index)}
+            style={{ top: (first + position) * ROW_HEIGHT, height: ROW_HEIGHT }}
+            className={cn(
+              'absolute left-0 right-0 flex items-center gap-2 border-b border-line px-2 text-left font-mono text-meta transition-colors duration-150 hover:bg-hover',
+              entry.index === selected ? 'bg-active' : ''
+            )}
+          >
+            <span className="w-10 shrink-0 text-subtle">#{entry.index}</span>
+            <span className="w-16 shrink-0 text-subtle">{clockTime(entry.at)}</span>
+            <span className={cn('w-14 shrink-0 uppercase', entry.direction === 'inbound' ? 'text-info-accent' : 'text-muted')}>{entry.direction.slice(0, 7)}</span>
+            <span className="w-12 shrink-0 text-fg">{packetName(entry)}</span>
+            <span className="min-w-0 flex-1 truncate text-fg">
+              {entry.source}:{entry.sourcePort} → {entry.destination}:{entry.destinationPort}
+            </span>
+            <span className="w-14 shrink-0 text-right text-subtle">{formatBytes(entry.length)}</span>
+            {entry.dns ? <span className="hidden max-w-40 shrink-0 truncate text-muted min-[520px]:inline">{entry.dns.qname}</span> : null}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
 }
 
 /** Live pcapng captures the daemon wrote, their packets, and the flows they carried. */
@@ -59,6 +181,7 @@ export function CapturePanel({ onOpenFlow }: { onOpenFlow: (flowId: string) => v
   const queryOf = (offset: number): Parameters<typeof api.network.capturePackets>[1] => ({
     offset,
     limit: PAGE,
+    raw: true,
     ...(filters.protocol ? { protocol: filters.protocol } : {}),
     ...(filters.direction ? { direction: filters.direction as 'inbound' | 'outbound' } : {}),
     ...(filters.address.trim() ? { address: filters.address.trim() } : {}),
@@ -113,6 +236,7 @@ export function CapturePanel({ onOpenFlow }: { onOpenFlow: (flowId: string) => v
         const page = await api.network.capturePackets(openId, {
           offset: 0,
           limit: PAGE,
+          raw: true,
           ...(next.protocol ? { protocol: next.protocol } : {}),
           ...(next.direction ? { direction: next.direction as 'inbound' | 'outbound' } : {}),
           ...(next.address.trim() ? { address: next.address.trim() } : {}),
@@ -233,7 +357,7 @@ export function CapturePanel({ onOpenFlow }: { onOpenFlow: (flowId: string) => v
           </span>
         </div>
         <div className="flex min-h-0 flex-1">
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className="min-h-0 flex-1">
             {loading && packets.length === 0 ? (
               <div className="flex h-full items-center justify-center">
                 <Spinner />
@@ -242,27 +366,7 @@ export function CapturePanel({ onOpenFlow }: { onOpenFlow: (flowId: string) => v
               <p className="p-4 text-secondary text-muted">No packets match these filters.</p>
             ) : (
               <>
-                {packets.map((entry) => (
-                  <button
-                    key={entry.index}
-                    type="button"
-                    onClick={() => setSelected(entry.index === selected ? null : entry.index)}
-                    className={cn(
-                      'flex w-full items-center gap-2 border-b border-line px-2 py-1 text-left font-mono text-meta transition-colors duration-150 hover:bg-hover',
-                      entry.index === selected ? 'bg-active' : ''
-                    )}
-                  >
-                    <span className="w-10 shrink-0 text-subtle">#{entry.index}</span>
-                    <span className="w-16 shrink-0 text-subtle">{clockTime(entry.at)}</span>
-                    <span className={cn('w-14 shrink-0 uppercase', entry.direction === 'inbound' ? 'text-info-accent' : 'text-muted')}>{entry.direction.slice(0, 7)}</span>
-                    <span className="w-12 shrink-0 text-fg">{packetName(entry)}</span>
-                    <span className="min-w-0 flex-1 truncate text-fg">
-                      {entry.source}:{entry.sourcePort} → {entry.destination}:{entry.destinationPort}
-                    </span>
-                    <span className="w-14 shrink-0 text-right text-subtle">{formatBytes(entry.length)}</span>
-                    {entry.dns ? <span className="hidden max-w-40 shrink-0 truncate text-muted min-[520px]:inline">{entry.dns.qname}</span> : null}
-                  </button>
-                ))}
+                <PacketWindow packets={packets} selected={selected} onSelect={setSelected} />
                 {!done ? (
                   <div className="p-2">
                     <Button size="sm" variant="ghost" loading={loading} onClick={() => openId && void load(openId, nextOffset, false)}>
@@ -283,6 +387,7 @@ export function CapturePanel({ onOpenFlow }: { onOpenFlow: (flowId: string) => v
               </p>
               <p className="mt-0.5 text-subtle">
                 {clockTime(packet.at)} · {packet.direction} · {formatBytes(packet.length)}
+                {packet.origin === 'upstream' ? ' · daemon origin leg' : packet.origin === 'device' ? ' · device' : ''}
               </p>
               {packet.dns ? (
                 <div className="mt-2">
@@ -304,6 +409,18 @@ export function CapturePanel({ onOpenFlow }: { onOpenFlow: (flowId: string) => v
                   <p className="text-subtle">scid {packet.quic.scid}</p>
                 </div>
               ) : null}
+              {packet.flags?.length ? (
+                <div className="mt-2">
+                  <p className="text-subtle">TCP flags</p>
+                  <p className="mt-0.5 font-mono text-fg">{packet.flags.join(' · ')}</p>
+                </div>
+              ) : null}
+              {packet.pid ? (
+                <p className="mt-2 text-subtle">
+                  Process <span className="font-mono text-fg">pid {packet.pid}</span>
+                </p>
+              ) : null}
+              {packet.raw ? <HexView raw={packet.raw} /> : null}
               {packet.flowIds.length > 0 ? (
                 <div className="mt-2">
                   <p className="text-subtle">Flows</p>

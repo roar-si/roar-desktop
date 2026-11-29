@@ -47,18 +47,26 @@ export function buildDaemon(): string {
 }
 
 /**
- * A copy of the daemon beside the runtime it loads (wintun.dll on Windows),
- * for the suites that open a real tunnel.
+ * A copy of the daemon beside the runtime it loads (wintun.dll, and the
+ * WinDivert device-capture runtime when it is staged), for the suites that
+ * open a real tunnel or a real packet capture.
  */
 export function daemonBesideItsRuntime(): string {
   const built = buildDaemon()
   if (process.platform !== 'win32') return built
-  const wintun = join(root, 'resources', 'prowl', 'win', 'wintun.dll')
+  const staged = join(root, 'resources', 'prowl', 'win')
+  const wintun = join(staged, 'wintun.dll')
   if (!existsSync(wintun)) throw new Error(`${wintun} is missing; run \`npm run prowl:deps\` to stage the pinned Wintun runtime.`)
   const dir = mkdtempSync(join(tmpdir(), 'roar-prowl-priv-'))
   const binary = join(dir, 'roar-prowl.exe')
   copyFileSync(built, binary)
   copyFileSync(wintun, join(dir, 'wintun.dll'))
+  // The device capture's runtime is optional: staged or not, the daemon's
+  // answer to a device capture is a real open or a typed refusal.
+  for (const name of ['WinDivert.dll', 'WinDivert64.sys']) {
+    const file = join(staged, name)
+    if (existsSync(file)) copyFileSync(file, join(dir, name))
+  }
   return binary
 }
 

@@ -132,6 +132,7 @@ export const networkInputs = {
     address: z.string().trim().max(64).optional(),
     port: z.number().int().min(0).max(65_535).optional(),
     direction: z.enum(['inbound', 'outbound']).optional(),
+    flow_id: idField.optional(),
     offset: z.number().int().min(0).max(100_000_000).optional(),
     limit: z.number().int().min(1).max(500).optional()
   }),
@@ -145,6 +146,10 @@ export const networkInputs = {
     session_id: idField.optional(),
     tab_id: idField.optional(),
     changed: z.boolean().optional(),
+    protocol: z.string().trim().max(16).optional(),
+    transport: z.string().trim().max(16).optional(),
+    source: z.string().trim().max(16).optional(),
+    pid: z.number().int().min(0).optional(),
     limit: z.number().int().min(1).max(MAX_FLOWS).optional()
   }),
   network_body: z.object({
@@ -234,7 +239,7 @@ export function networkDefinitions(): ToolDefinition[] {
     {
       name: 'network_capture',
       description:
-        "Control local capture. start begins the proxy, starts a session and routes Roar's browser through it (the system proxy only when the user enabled it in Settings); stop keeps every captured flow. new_session ends the current session and starts another while capture continues; sessions lists them; delete_session removes one and its flows and needs confirm: true. clear removes flows: session_id clears that session, while clearing every session needs confirm: true. export_har writes the captured flows to a HAR file in Roar's exports folder with credential-shaped values hidden. start_live begins a live pcapng capture of the tunnel through the privileged daemon (it needs transparent interception running), stop_live ends it, list_captures lists the files, read_capture returns a filtered window of a capture's decoded packets correlated to flows, and export_capture writes the raw pcapng. Everything stays on this computer.",
+        "Control local capture. start begins the proxy, starts a session and routes Roar's browser through it (the system proxy only when the user enabled it in Settings); stop keeps every captured flow. new_session ends the current session and starts another while capture continues; sessions lists them; delete_session removes one and its flows and needs confirm: true. clear removes flows: session_id clears that session, while clearing every session needs confirm: true. export_har writes the captured flows to a HAR file in Roar's exports folder with credential-shaped values hidden. start_live begins a live pcapng capture through the privileged daemon — of the tunnel when transparent interception runs, or of the machine's devices (with captureMode set to device in Settings) even without it; stop_live ends it, list_captures lists the files, read_capture returns a filtered window of a capture's decoded packets correlated to flows (flow_id narrows to one flow's own packets), and export_capture writes the raw pcapng. Everything stays on this computer.",
       parameters: object(
         {
           action: {
@@ -252,6 +257,7 @@ export function networkDefinitions(): ToolDefinition[] {
           address: str('read_capture: only packets whose source or destination is this address.'),
           port: int('read_capture: only packets whose source or destination port matches.'),
           direction: { type: 'string', enum: ['inbound', 'outbound'], description: 'read_capture: only packets in this direction.' },
+          flow_id: str('read_capture: only packets the capture joined to this flow.'),
           offset: int('read_capture: the matching packet index to start at.'),
           limit: int('read_capture: packets to return (default 100, at most 500).')
         },
@@ -261,7 +267,7 @@ export function networkDefinitions(): ToolDefinition[] {
     {
       name: 'network_flows',
       description:
-        'Captured HTTP flows. Without flow_id: a list of matching flows, oldest first, with number, id, method, status, duration, size, protocol and address, plus flags for rules, mocks, WebSocket, SSE, replays, the browser tab and the process that made the request. Filters: search (text the address contains, or /regex/), methods, status, host, since (a sequence number), session_id, tab_id, changed (only flows a rule changed or mocked), limit (default 50, at most 200). With flow_id: one flow in full — request and response headers, TLS, connection, process, body sizes, rule match trace and WebSocket/SSE messages. Addresses and credential header values are hidden. Use network_body for body content.',
+        'Captured HTTP flows. Without flow_id: a list of matching flows, oldest first, with number, id, method, status, duration, size, protocol and address, plus flags for rules, mocks, WebSocket, SSE, replays, the browser tab and the process that made the request. Filters: search (text the address contains, or /regex/), methods, status, host, since (a sequence number), session_id, tab_id, changed (only flows a rule changed or mocked), protocol, transport (tcp, udp, quic or icmp), source (proxy, transparent or device), pid (only flows of one process), limit (default 50, at most 200). With flow_id: one flow in full — request and response headers, TLS, connection, process, body sizes, rule match trace and WebSocket/SSE messages. Addresses and credential header values are hidden. Use network_body for body content.',
       parameters: object(
         {
           flow_id: str('A flow id from the list, for that flow in full.'),
@@ -273,6 +279,10 @@ export function networkDefinitions(): ToolDefinition[] {
           session_id: str('Only flows of this session.'),
           tab_id: str("Only requests from this Roar browser tab."),
           changed: bool('Only flows a rule changed or mocked.'),
+          protocol: str('Only flows speaking this application protocol, such as http/2, http/3 or dns.'),
+          transport: str('Only flows on this transport: tcp, udp, quic or icmp.'),
+          source: str('Only flows from this source: proxy, transparent or device.'),
+          pid: int('Only flows attributed to this process id.'),
           limit: int('Most flows to list (default 50, at most 200).')
         },
         []
@@ -775,8 +785,10 @@ function capturePacketLine(packet: NetworkCapturePacket): string {
     ? ` · DNS ${packet.dns.qtype} ${packet.dns.qname} ${packet.dns.rcode}${packet.dns.answers.length > 0 ? ` [${packet.dns.answers.join(', ')}]` : ''}`
     : ''
   const quic = packet.quic ? ` · QUIC v${packet.quic.version} dcid ${packet.quic.dcid}` : ''
+  const flags = packet.flags?.length ? ` · ${packet.flags.join('/')}` : ''
+  const process = packet.pid ? ` · pid ${packet.pid}` : ''
   const flows = packet.flowIds.length > 0 ? ` · flows ${packet.flowIds.join(', ')}` : ''
-  return `#${packet.index} ${formatTime(packet.at)} ${packet.direction} ${packet.protocol || packet.transport || 'raw'} ${tuple} ${formatBytes(packet.length)}${dns}${quic}${flows}`
+  return `#${packet.index} ${formatTime(packet.at)} ${packet.direction} ${packet.protocol || packet.transport || 'raw'} ${tuple} ${formatBytes(packet.length)}${flags}${dns}${quic}${process}${flows}`
 }
 
 function formatCapturePackets(page: NetworkCapturePage, limit: number): string {
@@ -987,6 +999,7 @@ export class NetworkTools {
           ...(args.address ? { address: args.address } : {}),
           ...(args.port ? { port: args.port } : {}),
           ...(args.direction ? { direction: args.direction } : {}),
+          ...(args.flow_id ? { flowId: args.flow_id } : {}),
           ...(args.offset !== undefined ? { offset: args.offset } : {}),
           limit: Math.min(args.limit ?? 100, 500)
         })
@@ -1011,6 +1024,10 @@ export class NetworkTools {
       ...(args.session_id ? { sessionId: args.session_id } : {}),
       ...(args.tab_id ? { tabId: args.tab_id } : {}),
       ...(args.changed !== undefined ? { changed: args.changed } : {}),
+      ...(args.protocol ? { protocol: args.protocol } : {}),
+      ...(args.transport ? { transport: args.transport } : {}),
+      ...(args.source ? { source: args.source } : {}),
+      ...(args.pid !== undefined ? { pid: args.pid } : {}),
       limit: Math.min(args.limit ?? DEFAULT_FLOWS, MAX_FLOWS)
     }
     const page = this.service.listFlows(query)

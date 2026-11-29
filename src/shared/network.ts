@@ -689,6 +689,21 @@ export interface NetworkCapturePacket {
   destinationPort: number
   dns?: NetworkCaptureDns
   quic?: NetworkCaptureQuic
+  /**
+   * The flow the packet's own EPB comment named, when the daemon knew one at
+   * capture time. The rest of `flowIds` comes from the 5-tuple and time join.
+   */
+  flowId?: string
+  /** The process the flow was attributed to, when the comment carried one. */
+  pid?: number
+  /** A TCP segment's flags, in the order an analyst reads them. */
+  flags?: string[]
+  /** Which packet source captured this: tunnel, upstream or device. */
+  origin?: 'tunnel' | 'upstream' | 'device'
+  /** The daemon socket's own port on an upstream packet. */
+  localPort?: number
+  /** The packet's first bytes, base64, when the query asked for them. */
+  raw?: string
   flowIds: string[]
 }
 
@@ -710,6 +725,10 @@ export interface NetworkCaptureQuery {
   sinceMs?: number
   untilMs?: number
   minLength?: number
+  /** Match the flow id the packet's own EPB comment recorded. */
+  flowId?: string
+  /** Ask each matching packet to carry its first bytes, base64. */
+  raw?: boolean
   offset?: number
   limit?: number
 }
@@ -723,6 +742,8 @@ export const networkCaptureQuerySchema = z.object({
   sinceMs: z.number().int().min(0).optional(),
   untilMs: z.number().int().min(0).optional(),
   minLength: z.number().int().min(0).max(65_535).optional(),
+  flowId: z.string().max(64).optional(),
+  raw: z.boolean().optional(),
   offset: z.number().int().min(0).max(100_000_000).optional(),
   limit: z.number().int().min(1).max(500).optional()
 })
@@ -765,6 +786,14 @@ export interface NetworkFlowQuery {
   tabId?: string
   /** Only flows a rule changed or mocked. */
   changed?: boolean
+  /** Only flows speaking this application protocol. */
+  protocol?: string
+  /** Only flows on this transport: tcp, udp, quic or icmp. */
+  transport?: string
+  /** Only flows from this source: proxy, transparent or device. */
+  source?: string
+  /** Only flows attributed to this process id. */
+  pid?: number
   limit?: number
 }
 

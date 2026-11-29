@@ -896,6 +896,13 @@ type CapturePacket struct {
 	FlowID string `json:"flowId,omitempty"`
 	PID    int    `json:"pid,omitempty"`
 	Flags  []string `json:"flags,omitempty"`
+	// Origin says which packet source captured this packet: tunnel (the
+	// daemon's interception), upstream (the socket tee, for the daemon's own
+	// connections to origins) or device (the platform's packet source).
+	Origin string `json:"origin,omitempty"`
+	// LocalPort is the daemon socket's own port on an upstream packet, which
+	// joins it to the flow-finished event's upstream local port.
+	LocalPort int `json:"localPort,omitempty"`
 	// Raw is the packet's first bytes, base64, when a read or query asked for
 	// them. It is bounded by MaxCaptureRawBytes and exists so the app can
 	// show a hex/ASCII view of the exact evidence without exporting the file.

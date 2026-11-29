@@ -786,3 +786,96 @@ flow while decrypted http/3 flows existed. It is a cold-start race — the first
 navigation can precede the QUIC trust install, or be answered from cache. The
 probe is now a cache-busted request with one bounded retry after the first wait;
 the check still requires a decrypted flow, h3 ALPN and process attribution.
+
+## 15. Windows, this machine, 2026-11-29 — Phase 4 complete: the upstream leg, the device, and the file's own record
+
+Scope: `status.md` §4M — the upstream socket tee, the device packet source
+(WinDivert/BPF/AF_PACKET), EPB flow/process comments and the `flows.jsonl`
+sidecar, per-packet raw bytes and flags, the flow-history filters, VPN capture
+behaviour and its fail-open tests, and the privileged live-capture end-to-end.
+This closes Phase 4; the ETW/eBPF attribution feeds are the recorded deviation
+(`status.md` §4M.4).
+
+**Machine.** Windows 11 (amd64), Go 1.27.4 `GOTOOLCHAIN=local`, Node 26.12.1,
+TypeScript 7.0.2, vitest 5.1.0, branch `worktree-native-network-env` at `338f6f6`
+(based on the current `origin/main`, `777e43c`). The shell was **elevated**
+(administrator), which is what the privileged suites require. The pinned
+third-party runtimes were staged (`npm run prowl:deps`: wintun 0.14.1,
+WinDivert 2.2.2-A).
+
+**Commands and results.**
+
+| Check | Command | Result |
+|---|---|---|
+| Go build and vet | `go build ./...`; `go vet ./...` | **pass** |
+| Go suite | `go test -count=1 -timeout 15m ./...` | **pass** — 19 packages, `internal/capture` and `internal/backend` extended by this slice |
+| Race detector | `go test -race ./internal/capture/ ./internal/backend/ ./internal/engine/ ./internal/flow/` | **pass** |
+| Cross builds | `CGO_ENABLED=0` builds for linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | **pass** |
+| Cross vet (tests included) | `GOOS=linux go vet ./...`; `GOOS=darwin go vet ./...` | **pass** — caught `SockaddrLinklayer.Pkttype` (a field name that compiles on neither Linux nor darwin) and an unused binding in the BPF source |
+| TypeScript typecheck | `npm run typecheck` | **pass** |
+| Unit suite | `npm test` | **1,080 passed, 0 failed** — including the new capture-contract, flow-filter and lifecycle cases. One first run failed `verify-session.test.ts`'s completion-gate cycle under load; it passes alone and in the following full run — the load sensitivity already recorded in §13–§14. |
+| Real-daemon integration | `npm run test:integration` | **94 passed** (19 skipped: the privileged suites), daemon-proxy 13/13 against the real binary |
+| Security | `npm run test:security` | **70 passed** |
+| Control channel | `npm run test:control-channel` | **6 passed** |
+| Privileged live capture | `ROAR_E2E_ALLOW_PRIVILEGED=1 npm run test:live-capture` | **2/2 passed** — see below |
+| Privileged data plane | `ROAR_E2E_ALLOW_PRIVILEGED=1 npx vitest run tests/integration/dataplane-privileged.test.ts` | **passed** (exit 0) — the whole §4H suite on the tree with the tee in the dial path |
+
+**What the privileged live-capture run proves.** The real daemon opened the
+real Wintun tunnel and installed the split routes; this process then generated
+real internet traffic — an HTTP exchange the protocol stack served, a TLS
+handshake relayed blind, a DNS query over UDP with DNS interception on — under
+a live `capture.start`. After `capture.stop`:
+
+- the file listed with its packet count and zero drops;
+- `capture.read` returned packets in both directions, each with its decoded
+  facts, **raw bytes** (base64, verified to decode), TCP flags (SYN among
+  them), and its EPB comment's join;
+- the TLS relay's packets carried `flowId` equal to the flow-started event's
+  id, and the file's `flows.jsonl` record of that flow carried this process's
+  own pid — native attribution into the file;
+- the **upstream leg** was in the file: synthesised packets with
+  `origin: "upstream"` whose `localPort` equals the flow-finished event's
+  upstream local port, exactly the join the plan's `capture.source_socket` is
+  for;
+- a filtered `packets.query` (`protocol: "dns"`, `raw: true`) answered from
+  the same file with its `scanned` accounting.
+
+The second test then started a **device capture**. On this machine the pinned
+WinDivert driver loaded: the capture recorded the machine's interfaces, and the
+loopback UDP exchange the test generated — traffic that bypasses every tunnel —
+came back with `origin: "device"`, the right tuples, and `transport: "udp"`.
+This is the plan's device/loopback source working end to end under privilege,
+not a refusal. On a platform whose driver cannot load, the same test asserts
+the typed refusal names the platform's own mechanism instead.
+
+**Defects these runs found, each fixed at the root.**
+
+- **The device source died when `capture.start` returned.** The source was
+  opened under the RPC request's context; the first device capture recorded
+  zero packets because the context completed the moment the method answered.
+  The recorder now opens the source detached from the request
+  (`context.WithoutCancel`), and the capture's own stop closes it.
+- **The synthesised IPv4 packets carried their total length in the
+  Identification field.** The upstream tee wrote bytes 4–5 where 2–3 belong,
+  so a reader saw a zero-length packet; the two-stack tap test panicked on
+  exactly that, which is how it was found. Fixed in the tee, and the test's
+  parser refuses a zero total length besides.
+- **Cross-compile vet caught what the Windows build could not.** The Linux
+  packet source read `PktType`; the field is `Pkttype` (`PktType` exists only
+  in the imagination of a Windows compile). `GOOS=linux`/`GOOS=darwin` vet is
+  now part of the check above.
+
+**Not run, and why.**
+
+| Not run | Reason |
+|---|---|
+| The full device path on macOS and Linux | This machine is Windows. The AF_PACKET and BPF sources have privileged tests (`internal/capture/device_linux_test.go`, `device_darwin_test.go`) that run as root in the `dataplane` CI job, and the Windows refusal path is what a machine without the driver exercises. |
+| The full unit of `test:transparent` | Not touched by this slice; the `dataplane` CI job runs it on all three platforms. |
+| A packaged-app capture run | Packaging is Phase 6. |
+
+### 15.1 CI on the pushed branch
+
+This slice was pushed as one commit on top of the recorded `c59404a` state; the
+next `app.yml` run on `origin/worktree-native-network-env` carries the
+live-capture suite in the `dataplane` job on Windows (administrator), Linux and
+macOS (root), failing the job if anything skips.

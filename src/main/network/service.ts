@@ -2734,13 +2734,20 @@ export class NetworkService {
     return this.captureStore.list()
   }
 
-  /** Starts a live pcapng capture of the tunnel. */
+  /** Starts a live pcapng capture of the tunnel, or of the device. */
   async startLiveCapture(options: NetworkLiveCaptureStart = {}): Promise<NetworkLiveCapture[]> {
     const lifecycle = this.engineLifecycle
-    if (!lifecycle || !this.engineActive || this.engineProxyMode) {
-      throw new NetworkServiceError('Live packet capture needs the network daemon intercepting through its tunnel. Enable the network environment in transparent mode first.')
+    if (!lifecycle) {
+      throw new NetworkServiceError('Live packet capture needs the network daemon. Enable the network environment first.')
     }
     const settings = this.currentSettings()
+    // Device capture reads the machine's interfaces through the daemon's own
+    // packet source, which does not need interception; a tunnel capture
+    // needs the tunnel to exist.
+    const deviceMode = settings.captureMode === 'device'
+    if (!deviceMode && (!this.engineActive || this.engineProxyMode)) {
+      throw new NetworkServiceError('Live packet capture needs the network daemon intercepting through its tunnel. Enable the network environment in transparent mode first.')
+    }
     try {
       const result = await lifecycle.startCapture({
         mode: settings.captureMode,
@@ -2844,7 +2851,9 @@ export class NetworkService {
         ...(query.direction ? { direction: query.direction } : {}),
         ...(query.sinceMs ? { sinceMs: query.sinceMs } : {}),
         ...(query.untilMs ? { untilMs: query.untilMs } : {}),
-        ...(query.minLength ? { minLength: query.minLength } : {})
+        ...(query.minLength ? { minLength: query.minLength } : {}),
+        ...(query.flowId ? { flowId: query.flowId } : {}),
+        ...(query.raw ? { raw: true } : {})
       })
       return {
         packets: result.packets.map((packet) => this.capturePacket(packet)),
@@ -2873,7 +2882,18 @@ export class NetworkService {
     }
     if (packet.dns) mapped.dns = { ...packet.dns, answers: [...packet.dns.answers] }
     if (packet.quic) mapped.quic = { ...packet.quic }
-    mapped.flowIds = this.correlatePacket(mapped)
+    if (packet.flowId) mapped.flowId = packet.flowId
+    if (packet.pid) mapped.pid = packet.pid
+    if (packet.flags?.length) mapped.flags = [...packet.flags]
+    if (packet.origin) mapped.origin = packet.origin
+    if (packet.localPort) mapped.localPort = packet.localPort
+    if (packet.raw) mapped.raw = packet.raw
+    // A packet the daemon joined to a flow at capture time keeps that flow
+    // ahead of anything the 5-tuple join finds now.
+    mapped.flowIds = [
+      ...(packet.flowId ? [packet.flowId] : []),
+      ...this.correlatePacket(mapped).filter((id) => id !== packet.flowId)
+    ].slice(0, MAX_CORRELATED_FLOWS)
     return mapped
   }
 

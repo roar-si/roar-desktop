@@ -176,7 +176,7 @@ jobs:
           ROAR_E2E_ALLOW_PRIVILEGED: '1'
         run: |
           mkdir -p "$RUNNER_TEMP/dataplane"
-          args=(npx vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts tests/integration/transparent-chromium.test.ts
+          args=(npx vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts tests/integration/live-capture.test.ts tests/integration/transparent-chromium.test.ts
                 --reporter=verbose --reporter=json --outputFile.json="$RUNNER_TEMP/dataplane/results.json")
           if [ "$RUNNER_OS" = "Windows" ]; then
             ROAR_E2E_SAVE_DIR="$RUNNER_TEMP/dataplane" "${args[@]}"
