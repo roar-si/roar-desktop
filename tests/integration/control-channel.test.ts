@@ -154,7 +154,7 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
     expect(read.packets).toHaveLength(2)
     expect(read.done).toBe(true)
     expect(read.packets[0]).toMatchObject({ index: 0, length: 20, at: first, direction: 'unknown' })
-    expect(read.packets[1].at).toBe(first + 1_000)
+    expect(read.packets.map((packet) => packet.at)).toEqual([first, first + 1_000])
 
     const filtered = await lifecycle.queryPackets({ captureId: id, minLength: 10, limit: 10 })
     expect(filtered.packets).toHaveLength(2)

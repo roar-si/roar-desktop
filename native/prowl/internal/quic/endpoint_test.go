@@ -678,30 +678,46 @@ func TestHTTP3ClientMigrationKeepsTheFlowAndCountsIt(t *testing.T) {
 	if err := path.Switch(); err != nil {
 		t.Fatal(err)
 	}
-	_, body := get(t, client, http.MethodGet, "/after", "")
-	if !strings.Contains(body, "/after") {
-		t.Fatalf("after migration: %q", body)
-	}
-	start, finish := i.recorder.exchange(t, "/after")
-	// quic-go may hand the request on before it switches the connection to
-	// the new path, so the move shows on the start or, at the latest, on
-	// the finish.
-	facts, endpoint := start.QUIC, start.Client
-	if facts == nil || !facts.Migrated {
-		if finish.QUIC == nil || finish.Client == nil {
-			t.Fatalf("the migration was not recorded: start %+v finish %+v", start.QUIC, finish.QUIC)
+	// `Switch` asks the client to move, but the server only learns of the move
+	// from the first packet it receives on the new path. On a loaded runner the
+	// request that follows `Switch` can still leave on the old path, so fresh
+	// paths are requested until an exchange reports the move, bounded by a
+	// deadline. This asserts the behaviour rather than one packet schedule.
+	var migrated *ipc.QUICInfo
+	var endpoint ipc.Endpoint
+	deadline := time.Now().Add(10 * time.Second)
+	for attempt := 0; migrated == nil; attempt++ {
+		if time.Now().After(deadline) {
+			t.Fatalf("the client did not migrate after %d requests", attempt)
 		}
-		facts, endpoint = finish.QUIC, *finish.Client
+		requestPath := fmt.Sprintf("/after/%d", attempt)
+		_, body := get(t, client, http.MethodGet, requestPath, "")
+		if !strings.Contains(body, requestPath) {
+			t.Fatalf("after migration %s: %q", requestPath, body)
+		}
+		// quic-go may hand the request on before it switches the connection to
+		// the new path, so the move shows on the start or, at the latest, on
+		// the finish.
+		start, finish := i.recorder.exchange(t, requestPath)
+		switch {
+		case start.QUIC != nil && start.QUIC.Migrated:
+			migrated, endpoint = start.QUIC, start.Client
+		case finish.QUIC != nil && finish.QUIC.Migrated && finish.Client != nil:
+			migrated, endpoint = finish.QUIC, *finish.Client
+		}
+		if migrated == nil {
+			time.Sleep(25 * time.Millisecond)
+		}
 	}
-	if !facts.Migrated || facts.MigrationCount < 1 {
-		t.Fatalf("the migration was not recorded: %+v", facts)
+	if migrated.MigrationCount < 1 {
+		t.Fatalf("the migration count is %d", migrated.MigrationCount)
+	}
+	if firstStart.QUIC == nil || migrated.ConnectionID != firstStart.QUIC.ConnectionID {
+		t.Fatal("the migrated exchange does not name the same connection")
 	}
 	movedPort := moved.LocalAddr().(*net.UDPAddr).Port
 	if endpoint.Port != movedPort || firstStart.Client.Port == movedPort {
 		t.Fatalf("client endpoints before %d after %d (moved socket %d)", firstStart.Client.Port, endpoint.Port, movedPort)
-	}
-	if start.QUIC.ConnectionID != firstStart.QUIC.ConnectionID {
-		t.Fatal("the migrated exchange does not name the same connection")
 	}
 }
 
