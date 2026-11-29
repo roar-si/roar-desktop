@@ -997,3 +997,49 @@ is restored.
 | The race detector | The local MinGW gcc is 32-bit and WSL has no C toolchain; `go test -race ./...` runs in the `prowl.yml` matrix, which GitHub did not start (billing, above). |
 | The Linux and macOS IPv6 attribution tests and the privileged send there | This machine is Windows; the `daemon` and `dataplane` CI jobs run them. |
 | The exfiltration attempt on Linux and macOS | It runs in the `dataplane` job against the built app on all three platforms, and in the release job against each packaged app. |
+
+## 17. Windows and WSL Ubuntu, this machine, 2026-11-29/30 — Phase 6: packaging, signing, updater
+
+Scope: `status.md` §4O.
+
+**Machines.** Windows 11 (amd64), elevated shell, Go 1.27.4, Node 22.23.4.
+WSL2 Ubuntu 24.04.3 with systemd running (kernel 5.15.167.4-microsoft), Node
+22.20.0 and Go 1.27.4 under `/opt/roar-ci`, `rpm` and `build-essential` from
+apt; the suite ran as a non-root account (`roarci`, passwordless sudo, removed
+afterwards), as CI's `runner` does.
+
+| Check | Command | Result |
+|---|---|---|
+| Go suite (Windows) | `go test -count=1 ./...` | **pass** |
+| Go, privileged trust | `ROAR_E2E_ALLOW_PRIVILEGED=1 go test -run Windows ./internal/trust/` | **pass** — LocalMachine Root add/enumerate/remove |
+| Go, Linux as root | cross-built test binaries for `internal/trust`, `internal/control`, `cmd/roar-prowl` in WSL | **pass** — incl. the real system CA bundle, ACL grant, root-owned copy |
+| Real systemd install | scripted `install --copy-to` / reinstall / `--for-upgrade` / `uninstall --remove-binary` | **pass** — a session started *before* the install (no group) reached the daemon through the ACL; daemon `CapEff 0x83005` = exactly CHOWN, DAC_READ_SEARCH, NET_ADMIN, NET_RAW, SYS_PTRACE |
+| Typecheck, unit | `npm run typecheck`; `npx vitest run` | **pass** — 1222/1222 |
+| Integration | `npm run test:integration` | **pass** — 165, 23 privileged skipped; `helper-version.test.ts` 4/4 against real helpers at 1.0.0, 0.0.1, 99.0.0 |
+| Windows package | `npm run dist` | **built** — `Roar-Setup-1.0.0.exe`, `perMachine=true`, hooks compiled, helper + policy + Wintun/WinDivert in `resources/prowl`, `app-update.yml` → GitHub |
+| Windows helper lifecycle | `node tests/install/install.mjs --format helper` | **10/10** — upgrade from 0.0.1-previous with token kept, idle, Wintun tunnel + 4 `/1` routes then nothing, update path, LocalMachine Root trust, uninstall |
+| Linux packages | `npm run dist:linux` with a throwaway GPG key | **built** — AppImage, deb, rpm, `SHA256SUMS`, `.asc` for each |
+| Linux signatures | `node scripts/verify-artifacts.mjs --require-signed --gpg-key …` | **pass** — 3 checksums, 4 good signatures |
+| deb | `install.mjs --format deb` | **10/10** — incl. capture from the non-root account and attribution of `nobody`'s `python3` (`procfs`) |
+| rpm | `install.mjs --format rpm` | **10/10** |
+| AppImage | `install.mjs --format appimage` | **9/9** (no previous-helper step) |
+
+**Defects found and fixed by these runs:** Windows service update sent a zero
+service type (every upgrade failed); an update over a running Windows service
+never restarted it; the deb target required a `homepage`; the update feed
+named `Roar-Setup-*.exe` while the artifact had spaces. Earlier in the phase:
+Linux supplementary-group admission, macOS `groupadd`, macOS log-file `chmod`.
+
+**Not run here, and why.**
+
+- **The full NSIS install on Windows** (and its standard-account and signed
+  `Roar.exe` checks): this machine has a per-user Roar install, and a
+  per-machine install runs its uninstaller. Windows Sandbox is disabled
+  (enabling it needs a reboot). `packaging.yml` runs it on a clean runner.
+- **macOS** (pkg, LaunchDaemon, codesign/pkgutil, System-keychain trust): no
+  Mac is available; `packaging.yml` runs it.
+- **Every GitHub Actions run since 2026-11-29 17:57** — including the three
+  workflows for this phase (runs from `b9bb1c7` on) — failed before starting:
+  *"recent account payments have failed or your spending limit needs to be
+  increased"*. No job reached a runner. The CI evidence for macOS and the NSIS
+  path is therefore outstanding until the account's billing is restored.

@@ -84,7 +84,7 @@ person's approval turns into and spends it in `send.execute`, looks the host
 up again immediately before connecting, and refuses Roar's own ports. The
 security matrix — 65 shared cases — runs against both executors
 (`validation.md` §16).
-Phases 6 and 7 remain.
+**Phase 6 is implemented** (§4O): proven locally on Linux packages and the Windows helper lifecycle; the full NSIS install and macOS await CI, which is blocked by the GitHub account's billing. Phase 7 remains.
 
 | Phase | Scope | State |
 |---|---|---|
@@ -94,7 +94,7 @@ Phases 6 and 7 remain.
 | 3 | QUIC/HTTP-3, DNS, UDP | **Implemented** — `internal/quic`, `internal/dns`, connection rules, HTTP/3 down/upstream, 0-RTT, migration, UDP classification, ECH/mTLS/pinning, QUIC trust, FlowStore schema 4, protocol 3; unprivileged checks pass locally; the privileged suite and `tests/e2e/http3.mjs` pass 7/7 on Windows, Linux and macOS (§4J, `validation.md` §12) |
 | 4 | Live capture and visibility | **Complete** — `internal/capture` (pcapng writer, bounded tap, rotation, sidecars, crash recovery), the tunnel tee, the upstream socket tee, the device packet source (WinDivert/BPF/AF_PACKET), packet decoding, `capture.read/export/remove`, `packets.query` with raw bytes and flags, EPB flow/process comments and the `flows.jsonl` sidecar, `captureStore.ts`, settings and retention, live-capture start/stop from the service, packet-to-flow correlation, the windowed Capture tab with hex/ASCII detail, the agent capture/packet tools, UDP/DNS/QUIC import parsing, and the privileged live-capture end-to-end on Windows with the device path proven (§4K, §4L, §4M) |
 | 5 | Security enforcement in the engine | **Complete** — `internal/security` (classification, credential detection, allowlist, the policy decision, plan hashes, the token authority), `internal/send` (plans, uploads, `send.authorize`, `send.execute` with execution-time re-resolution, the exact-wire HTTP/1.1 executor, rule-rewrite detection), protocol 4 and the `send` capability, the service's daemon executor with per-hop redirect plans, the shared conformance corpus, the matrix against the daemon, the privileged transparent send, and the packaged-app exfiltration attempt (§4N, `validation.md` §16) |
-| 6 | Packaging, signing, CI, updater | **Partial** — daemon CI matrix (§5), third-party acquisition and the signing gate (§8) |
+| 6 | Packaging, signing, CI, updater | **Implemented; proven on Linux and the Windows helper lifecycle** — per-machine NSIS, macOS pkg/LaunchDaemon, Linux deb/rpm/AppImage, machine-wide trust, version policy, Setup, electron-updater, required-signature CI (§4O). deb 10/10, rpm 10/10, AppImage 9/9 and Windows helper 10/10 on this machine (`validation.md` §17); the full NSIS install and macOS run only in `packaging.yml`, which GitHub has not started since 2026-11-29 (account billing) |
 | 7 | Migration, cleanup, final verification | Not started |
 
 ---
@@ -2409,12 +2409,7 @@ regresses.
     and re-resolves), per-hop redirect plans, rule-rewrite approval, the
     destination allowlist, agent tool and prompt finalization, the security
     matrix against the daemon and the packaged-app exfiltration attempt.
-13. **Phase 6** — per-machine installers, service units, trust installation,
-    signing/notarisation, CI matrix, `electron-updater`, helper version
-    negotiation. The Windows and macOS peer-signature enforcement (§4.1), once
-    left open with this item, is implemented and its decision recorded in §8
-    item 4; what remains for it is only the release installer passing the real
-    signing identity, which is part of this item's packaging.
+13. **Phase 6** — **implemented** (§4O). Outstanding: the `packaging.yml` runs on GitHub — the full NSIS install (standard account, signed `Roar.exe` admitted, unsigned client refused) and the macOS pkg — which need the account's Actions billing restored; then record them in `validation.md`.
 14. **Phase 7** — runtime cleanup, FlowStore v2 migration verification, settings
     migration, README/SetupPanel/agent-prompt rewrite, full matrix, and a final
     audit that no architectural exclusion remains.
