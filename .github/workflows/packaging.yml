@@ -239,7 +239,13 @@ jobs:
 
       # The send boundary inside the app exactly as packaged and signed: an
       # injected agent tries every exfiltration route against the real daemon.
+      # On macOS this launches the app, and the hardened runtime's library
+      # validation admits only code with the app's Team ID: a self-signed CI
+      # identity has none, so a CI-signed Roar.app cannot load its own
+      # framework. There it runs with release identities; app.yml's dataplane
+      # job runs the same check against the built app on macOS every push.
       - name: Exfiltration attempt against the packaged app
+        if: matrix.platform != 'mac' || env.ROAR_SIGNING_KIND == 'release'
         shell: bash
         timeout-minutes: 8
         run: |
