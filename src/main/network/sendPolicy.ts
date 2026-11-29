@@ -118,6 +118,11 @@ export interface SendPolicyInput {
 }
 
 export interface SendPlan {
+  /**
+   * The daemon's id for a plan it holds. Present only when the daemon decided
+   * the send: execution then names this plan and nothing else.
+   */
+  planId?: string
   method: string
   url: URL
   headers: NetworkHeader[]
@@ -546,7 +551,8 @@ export async function evaluateSend(input: SendPolicyInput): Promise<SendPlan> {
     credentialSource: input.credentialSource,
     approval: 'not-required',
     redirectChain: [finalOrigin],
-    pinnedAddress
+    pinnedAddress,
+    executor: 'service'
   }
 
   return {

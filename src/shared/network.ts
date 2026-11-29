@@ -234,7 +234,18 @@ export interface NetworkSendSecurity {
   redirectChain: string[]
   /** The address actually connected to, so a later DNS answer cannot change it. */
   pinnedAddress: string | null
+  /**
+   * Which component decided and executed the send. `daemon` is the privileged
+   * network engine: it planned the send itself, verified its approval token,
+   * and re-checked the destination immediately before connecting. `service`
+   * is Roar's own process, used when no daemon serves. Absent on records made
+   * before the daemon executed sends.
+   */
+  executor?: NetworkSendExecutor
 }
+
+/** The component that decided and executed a send. */
+export type NetworkSendExecutor = 'daemon' | 'service'
 
 /** A send waiting for a person's decision. It does not run until this is answered. */
 export interface NetworkSendApprovalRequest {

@@ -544,6 +544,34 @@ func (b *Backend) stopLocked(ctx context.Context) error {
 	return nil
 }
 
+// SendDial opens the TCP connection a network_send executes over. While
+// interception runs it is the data plane's own upstream dialer — bound to the
+// bypass interface, so the send never re-enters the tunnel, and tapped by a
+// live capture like any other upstream leg; while it is off there is no tunnel
+// to avoid, and the send dials directly.
+func (b *Backend) SendDial(ctx context.Context, destination netip.AddrPort) (net.Conn, error) {
+	b.mu.RLock()
+	dialer := b.live.dialer
+	b.mu.RUnlock()
+	if dialer == nil {
+		var direct net.Dialer
+		return direct.DialContext(ctx, "tcp", destination.String())
+	}
+	return dialer.Dial(ctx, destination)
+}
+
+// OwnPorts names the loopback ports the data plane listens on — the explicit
+// proxy listener in proxy mode — so a send can never be pointed back into the
+// daemon.
+func (b *Backend) OwnPorts() []int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.live.proxy == nil {
+		return nil
+	}
+	return []int{b.live.proxy.Port()}
+}
+
 // TunnelName names the interface the data plane runs through, or empty when
 // interception is off. The network monitor watches on its behalf.
 func (b *Backend) TunnelName() string {

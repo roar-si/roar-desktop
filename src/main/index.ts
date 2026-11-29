@@ -14,6 +14,7 @@ import { openExternalSafely, registerIpc } from './ipc'
 import { log } from './logger'
 import { runNetworkProxySelfCheck } from './network/selfcheck'
 import { http3Origin, prepareHttp3SelfCheck, runHttp3SelfCheck } from './network/http3check'
+import { runExfiltrationSelfCheck } from './network/exfilcheck'
 import { NetworkService } from './network/service'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
 import { holdQuitForCleanup } from './shutdown'
@@ -34,6 +35,8 @@ const NETWORK_SELFCHECK = process.env['ROAR_NETWORK_SELFCHECK'] === '1'
 const NETWORK_PROXY_SELFCHECK = process.env['ROAR_NETWORK_PROXY_SELFCHECK'] === '1'
 /** Test-only entry point: HTTP/3, QUIC and DNS end to end through the privileged daemon (`prepare`, then `check`). */
 const NETWORK_HTTP3_SELFCHECK = process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] === 'prepare' || process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] === 'check' ? process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] : null
+/** Test-only entry point: an injected agent's exfiltration attempts against the daemon's send boundary. */
+const NETWORK_EXFIL_SELFCHECK = process.env['ROAR_NETWORK_EXFIL_SELFCHECK'] === '1'
 
 // Lets the data directory be relocated (portable installs, isolated test runs).
 const customDataDir = process.env['ROAR_USER_DATA']
@@ -275,6 +278,17 @@ async function bootstrap(): Promise<void> {
     const report = NETWORK_HTTP3_SELFCHECK === 'prepare' ? await prepareHttp3SelfCheck(log) : await runHttp3SelfCheck(log)
     const line = `ROAR-NETWORK-HTTP3-REPORT ${JSON.stringify(report)}
 `
+    await new Promise<void>((resolve) => process.stdout.write(line, () => resolve()))
+    await log.flush()
+    app.exit(report.ok ? 0 : 1)
+    return
+  }
+
+  if (NETWORK_EXFIL_SELFCHECK) {
+    // `npm run test:exfiltration`: an injected agent, nobody at the screen,
+    // the real daemon. Refusals only; nothing leaves the loopback interface.
+    const report = await runExfiltrationSelfCheck(log)
+    const line = `ROAR-NETWORK-EXFIL-REPORT ${JSON.stringify(report)}\n`
     await new Promise<void>((resolve) => process.stdout.write(line, () => resolve()))
     await log.flush()
     app.exit(report.ok ? 0 : 1)

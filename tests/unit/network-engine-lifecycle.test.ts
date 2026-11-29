@@ -259,3 +259,133 @@ describe('engine lifecycle', () => {
     client.close()
   })
 })
+
+describe('sends through the daemon', () => {
+  const view = {
+    id: 'plan_0123456789abcdef01234567',
+    hash: 'a'.repeat(64),
+    expiresAt: 1_764_411_960_000,
+    cause: 'send',
+    baselineOrigin: 'https://api.example.com',
+    finalOrigin: 'https://api.example.com',
+    originChanged: false,
+    destinationClass: 'public',
+    addresses: ['93.184.216.34'],
+    pinnedAddress: '93.184.216.34',
+    credentialHeaders: [],
+    credentialPolicy: null,
+    credentialSource: 'none',
+    justification: null,
+    approvalReason: null,
+    requiresApproval: false,
+    highRisk: false
+  }
+  const planParams = {
+    method: 'POST',
+    url: 'https://api.example.com/items',
+    headers: [{ name: 'content-type', value: 'application/octet-stream' }],
+    requestRules: true,
+    responseRules: true,
+    baselineUrl: 'https://api.example.com/items',
+    explicitHeaders: [],
+    cause: 'send' as const,
+    policy: { allowlist: [], allowPrivate: false, allowLinkLocal: false, allowMetadata: false },
+    bodyLimit: 2_097_152
+  }
+
+  function connected(daemon: FakeProwlDaemon): { lifecycle: ProwlLifecycle; client: ProwlClient } {
+    const client = new ProwlClient(
+      { token: 'test-token', clientVersion: '1.0.0-test', endpoint: 'test://daemon', dial: daemon.dial, log: silent, reconnect: false },
+      {}
+    )
+    return { lifecycle: new ProwlLifecycle(client), client }
+  }
+
+  it('carries a small body inline and a large one by ordered upload chunks', async () => {
+    const daemon = new FakeProwlDaemon()
+    const uploaded: Buffer[] = []
+    daemon.handle('send.upload', (params) => {
+      const chunk = params as { upload?: string; offset: number; total: number; data: string }
+      const data = Buffer.from(chunk.data, 'base64')
+      expect(chunk.offset).toBe(uploaded.reduce((sum, part) => sum + part.length, 0))
+      uploaded.push(data)
+      const received = chunk.offset + data.length
+      return { upload: chunk.upload ?? 'up_1', received, complete: received === chunk.total }
+    })
+    daemon.handle('send.plan', () => ({ outcome: 'plan', request: { method: 'POST', url: planParams.url, headers: planParams.headers }, ruleTrace: [], rules: [], plan: view }))
+    const { lifecycle, client } = connected(daemon)
+    await lifecycle.negotiate()
+
+    await lifecycle.planSend(planParams, Buffer.from('small'))
+    const inline = daemon.requests.filter((request) => request.method === 'send.plan').at(-1)?.params as { body?: { data?: string; upload?: string } }
+    expect(inline.body).toEqual({ data: Buffer.from('small').toString('base64') })
+    expect(daemon.requests.some((request) => request.method === 'send.upload')).toBe(false)
+
+    const large = Buffer.alloc(1024 * 1024 + 300_000, 7)
+    await lifecycle.planSend(planParams, large)
+    expect(Buffer.concat(uploaded).equals(large)).toBe(true)
+    expect(uploaded.length).toBe(Math.ceil(large.length / (256 * 1024)))
+    const byUpload = daemon.requests.filter((request) => request.method === 'send.plan').at(-1)?.params as { body?: { data?: string; upload?: string } }
+    expect(byUpload.body).toEqual({ upload: 'up_1' })
+
+    await lifecycle.planSend(planParams, null)
+    const bodiless = daemon.requests.filter((request) => request.method === 'send.plan').at(-1)?.params as { body?: unknown }
+    expect(bodiless.body).toBeUndefined()
+    client.close()
+  })
+
+  it('authorizes and executes a plan by id, and refuses answers outside the contract', async () => {
+    const daemon = new FakeProwlDaemon()
+    daemon.handle('send.authorize', () => ({ token: 'tok_once', expiresAt: 1_764_411_400_000 }))
+    daemon.handle('send.execute', () => ({
+      response: {
+        status: 200,
+        statusText: 'OK',
+        headers: [{ name: 'content-type', value: 'text/plain' }],
+        body: { size: 2, stored: 2, truncated: false, bodyId: 'sendbody_1' },
+        mocked: false,
+        ruleTrace: [],
+        rules: [],
+        rewritten: false,
+        aborted: false
+      },
+      tls: { version: 'TLSv1.3', cipher: 'TLS_AES_128_GCM_SHA256', upstreamProtocol: 'http/1.1', upstreamReused: false },
+      server: { address: '93.184.216.34', port: 443 },
+      localPort: 50123,
+      destinationClass: 'public',
+      reresolved: true
+    }))
+    const { lifecycle, client } = connected(daemon)
+    await lifecycle.negotiate()
+    expect(await lifecycle.authorizeSend(view.id, view.hash)).toEqual({ token: 'tok_once', expiresAt: 1_764_411_400_000 })
+    const executed = await lifecycle.executeSend({ planId: view.id, token: 'tok_once', timeoutMs: 30_000, followRedirects: false })
+    expect(executed.response.status).toBe(200)
+    expect(executed.reresolved).toBe(true)
+    expect(daemon.requests.find((request) => request.method === 'send.execute')?.params).toEqual({ planId: view.id, token: 'tok_once', timeoutMs: 30_000, followRedirects: false })
+
+    // A hash that is not a SHA-256 never leaves the app.
+    await expect(lifecycle.authorizeSend(view.id, 'not-a-hash')).rejects.toThrow()
+    // An execution result that breaks the contract is refused, not trusted.
+    daemon.handle('send.execute', () => ({ response: { status: 200 }, destinationClass: 'everywhere', reresolved: true }))
+    await expect(lifecycle.executeSend({ planId: view.id, timeoutMs: 30_000, followRedirects: false })).rejects.toThrow()
+    client.close()
+  })
+
+  it('carries the daemon typed send refusals as-is', async () => {
+    const daemon = new FakeProwlDaemon()
+    daemon.handle('send.plan', () => {
+      throw new ProwlError(-32000, 'Choose a credential policy.', 'E_SEND_POLICY_REQUIRED', { credentialHeaders: ['authorization'] })
+    })
+    daemon.handle('send.execute', () => {
+      throw new ProwlError(-32000, 'The host now resolves to a private address.', 'E_SEND_BLOCKED', { destinationClass: 'private' })
+    })
+    const { lifecycle, client } = connected(daemon)
+    await lifecycle.negotiate()
+    const planned = await lifecycle.planSend(planParams, null).catch((error: unknown) => error)
+    expect((planned as ProwlError).type).toBe('E_SEND_POLICY_REQUIRED')
+    expect((planned as ProwlError).detail).toEqual({ credentialHeaders: ['authorization'] })
+    const executed = await lifecycle.executeSend({ planId: view.id, timeoutMs: 30_000, followRedirects: false }).catch((error: unknown) => error)
+    expect((executed as ProwlError).type).toBe('E_SEND_BLOCKED')
+    client.close()
+  })
+})

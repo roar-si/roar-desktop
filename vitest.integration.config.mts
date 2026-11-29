@@ -8,8 +8,9 @@ const root = import.meta.dirname
 // out of `npm test` on purpose: it builds and spawns a privileged helper, which
 // a unit run must never do. Run it with `npm run test:integration`.
 // `network-send-security.test.ts` is the exception that needs no daemon: it
-// drives the real service, proxy and approval controller over loopback origins
-// (`npm run test:send-security` runs it alone).
+// runs the send security matrix with the service as the executor, over loopback
+// origins; `network-send-security-daemon.test.ts` runs the same matrix with the
+// real daemon executing every send (`npm run test:send-security` runs both).
 export default defineConfig({
   resolve: {
     alias: {

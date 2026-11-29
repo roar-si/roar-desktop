@@ -67,6 +67,16 @@ func (e *Engine) Methods(tokens *control.TokenSet) []control.Method {
 	if e.components.Bodies != nil {
 		methods = append(methods, control.Method{Name: "flows.body", Handle: e.handleFlowBody})
 	}
+	if e.components.Sender != nil {
+		// send.execute waits for a server; its own timeout bounds it, and the
+		// method's deadline sits just above the longest one a send may ask for.
+		methods = append(methods,
+			control.Method{Name: "send.upload", Handle: e.handleSendUpload},
+			control.Method{Name: "send.plan", Handle: e.handleSendPlan, Timeout: 60 * time.Second},
+			control.Method{Name: "send.authorize", Handle: e.handleSendAuthorize},
+			control.Method{Name: "send.execute", Handle: e.handleSendExecute, Timeout: time.Duration(ipc.MaxSendTimeoutMs)*time.Millisecond*2 + 30*time.Second},
+		)
+	}
 	return methods
 }
 
@@ -91,6 +101,55 @@ func (e *Engine) handleFlowBody(_ context.Context, params json.RawMessage) (any,
 		Total:  total,
 		Done:   request.Offset+len(data) >= total,
 	}, nil
+}
+
+// handleSendUpload receives one chunk of a request body larger than send.plan
+// carries inline.
+func (e *Engine) handleSendUpload(_ context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.SendUploadParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The upload parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return e.components.Sender.Upload(request)
+}
+
+// handleSendPlan decides a send and holds the plan.
+func (e *Engine) handleSendPlan(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.SendPlanParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The send parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return e.components.Sender.Plan(ctx, request)
+}
+
+// handleSendAuthorize mints the one-time token for an approved plan.
+func (e *Engine) handleSendAuthorize(_ context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.SendAuthorizeParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The authorization parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return e.components.Sender.Authorize(request)
+}
+
+// handleSendExecute runs a plan the daemon holds.
+func (e *Engine) handleSendExecute(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.SendExecuteParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The execution parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return e.components.Sender.Execute(ctx, request)
 }
 
 // helloHandler answers the handshake. It is the only method a connection may

@@ -24,6 +24,20 @@ import {
   prowlPacketsQueryResultSchema,
   PROWL_CAPTURE_EXPORT_CHUNK,
   prowlFlowBodyResultSchema,
+  PROWL_SEND_INLINE_BODY,
+  prowlSendAuthorizeParamsSchema,
+  prowlSendAuthorizeResultSchema,
+  prowlSendExecuteParamsSchema,
+  prowlSendExecuteResultSchema,
+  prowlSendPlanParamsSchema,
+  prowlSendPlanResultSchema,
+  prowlSendUploadParamsSchema,
+  prowlSendUploadResultSchema,
+  type ProwlSendAuthorizeResult,
+  type ProwlSendExecuteParams,
+  type ProwlSendExecuteResult,
+  type ProwlSendPlanParams,
+  type ProwlSendPlanResult,
   prowlRulesUpdateParamsSchema,
   prowlRulesUpdateResultSchema,
   prowlQuicTrustParamsSchema,
@@ -229,6 +243,47 @@ export class ProwlLifecycle {
       if (result.done || chunk.length === 0) break
     }
     return Buffer.concat(chunks)
+  }
+
+  /**
+   * Decides a send in the daemon: its rules, the credential policy and the
+   * destination. A body larger than travels inline is uploaded first, in
+   * chunks, and the plan names the upload. Planning can wait on the resolver
+   * and on a rule's delay, so it has a minute.
+   */
+  async planSend(params: Omit<ProwlSendPlanParams, 'body'>, body: Buffer | null, timeoutMs = 60_000): Promise<ProwlSendPlanResult> {
+    let carried: ProwlSendPlanParams['body']
+    if (body !== null && body.length > PROWL_SEND_INLINE_BODY) {
+      let upload: string | undefined
+      for (let offset = 0; offset < body.length; offset += PROWL_BODY_READ) {
+        const chunk = body.subarray(offset, Math.min(body.length, offset + PROWL_BODY_READ))
+        const result = await this.client.request(
+          'send.upload',
+          prowlSendUploadParamsSchema.parse({ ...(upload ? { upload } : {}), offset, total: body.length, data: chunk.toString('base64') }),
+          prowlSendUploadResultSchema
+        )
+        upload = result.upload
+      }
+      carried = { upload }
+    } else if (body !== null) {
+      carried = { data: body.toString('base64') }
+    }
+    const parsed = prowlSendPlanParamsSchema.parse({ ...params, ...(carried ? { body: carried } : {}) })
+    return this.client.request('send.plan', parsed, prowlSendPlanResultSchema, timeoutMs)
+  }
+
+  /** Mints the one-time token for an approved plan, bound to its hash. */
+  async authorizeSend(planId: string, hash: string, timeoutMs?: number): Promise<ProwlSendAuthorizeResult> {
+    return this.client.request('send.authorize', prowlSendAuthorizeParamsSchema.parse({ planId, hash }), prowlSendAuthorizeResultSchema, timeoutMs)
+  }
+
+  /**
+   * Executes a plan the daemon holds. The send's own timeout bounds the
+   * response and its body, so the request may wait for both.
+   */
+  async executeSend(params: ProwlSendExecuteParams): Promise<ProwlSendExecuteResult> {
+    const parsed = prowlSendExecuteParamsSchema.parse(params)
+    return this.client.request('send.execute', parsed, prowlSendExecuteResultSchema, parsed.timeoutMs * 2 + 15_000)
   }
 
   /**

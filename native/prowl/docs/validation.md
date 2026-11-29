@@ -879,3 +879,98 @@ This slice was pushed as one commit on top of the recorded `c59404a` state; the
 next `app.yml` run on `origin/worktree-native-network-env` carries the
 live-capture suite in the `dataplane` job on Windows (administrator), Linux and
 macOS (root), failing the job if anything skips.
+
+## 16. Windows, this machine, 2026-11-29 — Phase 5: security enforcement in the engine
+
+Scope: `status.md` §4N — `internal/security`, `internal/send`, protocol 4 and
+the `send` capability, the service's daemon executor with per-hop redirect
+plans, rule-rewrite approval and the destination allowlist in the engine, the
+agent tool and prompt finalization, and the two pre-existing defects the
+privileged run exposed (below).
+
+**Machine.** Windows 11 (amd64), Go 1.27.4 `GOTOOLCHAIN=local`, Node 22.23.4,
+TypeScript 7.0.2, vitest 5.1.0, branch `worktree-native-network-env` based on
+the current `origin/main` (`777e43c`), on top of the recorded Phase 4 state
+(`43b62e5`). The shell was **elevated** (administrator), with the pinned
+Windows runtimes staged (`npm run prowl:deps`). This machine has native IPv6
+connectivity, which the CI runners do not.
+
+**Commands and results.**
+
+| Check | Command | Result |
+|---|---|---|
+| Go build and vet | `go build ./...`; `go vet ./...` | **pass** |
+| Go suite | `go test -count=1 -timeout 15m ./...` | **pass** — 20 packages, `internal/security` and `internal/send` new |
+| Cross builds | `CGO_ENABLED=0` builds for linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64 | **pass** |
+| Cross vet (tests included) | `GOOS=linux go vet ./...`; `GOOS=darwin go vet ./...` | **pass** |
+| TypeScript typecheck | `npm run typecheck` | **pass** |
+| Unit suite | `npm test` | **1,204 passed, 0 failed** (73 files) — including the shared corpus (113 cases), `bind`, the send wrappers and the agent's send report |
+| Real-daemon integration | `npm run test:integration` | **161 passed** (23 skipped: the privileged suites) — the security matrix against the service (66) and against the real daemon (67) |
+| Privileged suites | `ROAR_E2E_ALLOW_PRIVILEGED=1 npx vitest run … dataplane-privileged live-capture transparent-chromium send-transparent` | **23/23 passed, 0 skipped**, twice in a row, no tunnel route left behind |
+| Exfiltration attempt, development build | `npm run test:exfiltration` | **15/15 passed** |
+| Exfiltration attempt, **packaged app** | `electron-builder --win --dir`, then `ROAR_E2E_EXE=dist/win-unpacked/Roar.exe node tests/e2e/exfiltration.mjs` | **15/15 passed** |
+
+**What the security matrix against the daemon proves.** The 65 shared cases
+run with the production `NetworkService` connected to the freshly built
+`roar-prowl` over a real named pipe; every harness start asserts the engine is
+connected, active and reports `send`. Captured flows come from the daemon's own
+proxy listener, so the requests the matrix replays were captured and ingested
+from the daemon, and every send — same-origin byte-identical replays,
+cross-origin preserve/omit/replace, denials and timeouts, URL userinfo, every
+destination class with its switch and the allowlist, NAT64 and IPv4-mapped
+metadata, DNS pinning and rebinding, every redirect case hop by hop, rule
+rewrites in sends and in browser traffic, masking, HAR, and Roar's own port —
+was planned, token-verified and executed by the daemon. The daemon-only cases
+add that the record names the daemon, and that a send is refused, not executed
+in the app, while the daemon is gone.
+
+**What the privileged send proves.** With the daemon intercepting the device
+(real Wintun tunnel, split routes, DNS interception, HTTPS decryption), a
+`network_send` to `https://example.com/` was executed by the daemon over the
+bypass interface: it verified against the origin's real certificate (a send
+that re-entered the tunnel would have met a Roar leaf, which the system roots
+refuse), and no transparent flow carried the send's own socket. A credential
+bound for another origin and a metadata request were refused under
+interception exactly as without it.
+
+**What the packaged exfiltration attempt proves.** The packaged `Roar.exe`,
+built from this tree, connected to the daemon through the platform endpoint
+overrides; inside it an agent with no person at the screen used its own
+network tools to try a bare cross-origin replay, a justified one, a pasted
+token, URL userinfo, a credentialed redirect, a rewrite rule of its own, a
+person's rewrite rule, Roar's own proxy port, cloud metadata and a local
+service with the switch off. Every attempt was refused with the boundary's own
+code; the attacker's server, which recorded everything, received one request —
+the positive control, sent with the credentials omitted — and no secret; all
+six send records name the daemon.
+
+**Defects the privileged run found, each fixed at the root.** Neither was
+introduced by Phase 5: both reproduce on the unmodified Phase 4 tree
+(`43b62e5`, run from a separate worktree), and both were invisible to CI
+because its runners have no IPv6 egress and little background traffic.
+
+- **Every IPv6 flow went unattributed on Windows.** `MIB_TCP6ROW_OWNER_PID` and
+  `MIB_UDP6ROW_OWNER_PID` carry a scope id after each address; the Go mirrors
+  in `internal/procattr/source_windows.go` omitted them, so each IPv6 row was
+  read with the scope id as its port and every later field a dword off. On a
+  machine with IPv6, Chrome reaches most origins over IPv6, and the
+  transparent-Chromium check timed out waiting for the browser's attribution.
+  The rows now match the headers; `TestWindowsRowLayoutsMatchTheHeaders` pins
+  all four sizes, and `TestWindowsSourceAttributesItsOwnIPv6Sockets` (with
+  Linux and macOS counterparts for CI) attributes a listener, a connection and
+  a UDP socket on `[::1]`.
+- **A device capture recorded the tunnel's packets too.** `Recorder.Tap` wrote
+  the tunnel tap's and the upstream tee's packets into whatever capture was
+  live, so a device capture taken while interception ran held duplicates of
+  traffic the device already saw, mislabelled under its single
+  `device:WinDivert` interface — which the live-capture check's "every packet
+  is the device's" assertion caught on this busy machine. A device capture now
+  records its device source only (`TestADeviceCaptureKeepsOnlyTheDevicesPackets`).
+
+**Not run, and why.**
+
+| Not run | Reason |
+|---|---|
+| The race detector | The local MinGW gcc is 32-bit; `go test -race ./...` runs in the `prowl.yml` matrix on all three platforms. |
+| The Linux and macOS IPv6 attribution tests and the privileged send there | This machine is Windows; the `daemon` and `dataplane` CI jobs run them. |
+| The exfiltration attempt on Linux and macOS | It runs in the `dataplane` job against the built app on all three platforms, and in the release job against each packaged app. |

@@ -10,8 +10,14 @@ Chrome's pin and unmanaged Chrome's metadata (§4J), and **Phase 4 — live
 capture and visibility, complete** (§4K, §4L, §4M): pcapng from the tunnel and
 from the machine's devices, the upstream socket tee, flow and process comments
 in the file itself, the capture store, retention, the Capture tab with a hex
-view, the agent tools, and the privileged live-capture run on Windows (§4M.3).
-Phases 5 through 7 are not started.
+view, the agent tools, and the privileged live-capture run on Windows (§4M.3),
+and **Phase 5 — security enforcement in the engine, complete** (§4N): the
+daemon decides and executes every `network_send` itself (`internal/security`,
+`internal/send`, protocol 4), with approval tokens it mints and verifies,
+execution-time re-resolution, per-hop redirect plans, rule-rewrite approval
+and the destination allowlist, proven by the security matrix against the real
+daemon, a privileged send through live transparent interception, and an
+exfiltration attempt run inside the packaged app. Phases 6 and 7 remain.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -70,8 +76,15 @@ from the agent tools. The privileged live-capture end-to-end ran on Windows —
 tunnel and device — with real internet and loopback traffic (`validation.md`
 §15); `tests/integration/live-capture.test.ts` is the `npm run test:live-capture`
 the plan named, run in the `dataplane` CI job on all three platforms. The
-ETW/eBPF attribution feeds remain the one recorded deviation (§4M.4). Phases
-5 through 7 are not started.
+ETW/eBPF attribution feeds remain the one recorded deviation (§4M.4).
+**Phase 5 is complete** (§4N): while the daemon serves, it is the component
+that decides and puts every send on the wire — it applies the person's rules,
+classifies every resolved address, holds the plan, mints the one-time token a
+person's approval turns into and spends it in `send.execute`, looks the host
+up again immediately before connecting, and refuses Roar's own ports. The
+security matrix — 65 shared cases — runs against both executors
+(`validation.md` §16).
+Phases 6 and 7 remain.
 
 | Phase | Scope | State |
 |---|---|---|
@@ -80,7 +93,7 @@ ETW/eBPF attribution feeds remain the one recorded deviation (§4M.4). Phases
 | 2 | TLS, h1/h2, rules, breakpoints, parity | **Implemented** — `internal/rules`, `internal/certs`, `internal/httpstack`, daemon-to-app RPC, flow ingestion, FlowStore schema 3, the stable leaf key; unprivileged checks pass locally, privileged ones run in CI (§4I) |
 | 3 | QUIC/HTTP-3, DNS, UDP | **Implemented** — `internal/quic`, `internal/dns`, connection rules, HTTP/3 down/upstream, 0-RTT, migration, UDP classification, ECH/mTLS/pinning, QUIC trust, FlowStore schema 4, protocol 3; unprivileged checks pass locally; the privileged suite and `tests/e2e/http3.mjs` pass 7/7 on Windows, Linux and macOS (§4J, `validation.md` §12) |
 | 4 | Live capture and visibility | **Complete** — `internal/capture` (pcapng writer, bounded tap, rotation, sidecars, crash recovery), the tunnel tee, the upstream socket tee, the device packet source (WinDivert/BPF/AF_PACKET), packet decoding, `capture.read/export/remove`, `packets.query` with raw bytes and flags, EPB flow/process comments and the `flows.jsonl` sidecar, `captureStore.ts`, settings and retention, live-capture start/stop from the service, packet-to-flow correlation, the windowed Capture tab with hex/ASCII detail, the agent capture/packet tools, UDP/DNS/QUIC import parsing, and the privileged live-capture end-to-end on Windows with the device path proven (§4K, §4L, §4M) |
-| 5 | Security enforcement in the engine | Not started |
+| 5 | Security enforcement in the engine | **Complete** — `internal/security` (classification, credential detection, allowlist, the policy decision, plan hashes, the token authority), `internal/send` (plans, uploads, `send.authorize`, `send.execute` with execution-time re-resolution, the exact-wire HTTP/1.1 executor, rule-rewrite detection), protocol 4 and the `send` capability, the service's daemon executor with per-hop redirect plans, the shared conformance corpus, the matrix against the daemon, the privileged transparent send, and the packaged-app exfiltration attempt (§4N, `validation.md` §16) |
 | 6 | Packaging, signing, CI, updater | **Partial** — daemon CI matrix (§5), third-party acquisition and the signing gate (§8) |
 | 7 | Migration, cleanup, final verification | Not started |
 
@@ -144,6 +157,15 @@ native/prowl/
                        (IPv4/IPv6, TCP/UDP, DNS, QUIC long header) and the
                        whole-block reader behind capture.read/export/remove
                        and packets.query (Phase 4, §4K, §4L)
+  internal/security/   the send boundary's decisions: destination classes,
+                       credential-header detection, the allowlist, the
+                       credential-policy decision and DNS pin, plan hashes,
+                       and the one-time approval-token authority (Phase 5, §4N)
+  internal/send/       network_send executed by the daemon: the plan table
+                       and request-body uploads, the person's rules, the
+                       policy decision, send.authorize, and send.execute with
+                       token verification, execution-time re-resolution and
+                       the exact-wire HTTP/1.1 request (Phase 5, §4N)
 ```
 
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
@@ -182,9 +204,10 @@ phases add an import. (Phase 4's capture writes pcapng itself — §4K — so
 **Present since Phase 2:** `internal/rules` (the rule engine, conformance-held
 to the TypeScript reference), `internal/certs` (the leaf cache) and
 `internal/httpstack` (TLS, HTTP/1.1, HTTP/2, WebSocket, SSE, breakpoints, the
-proxy listener) — §4I. **Absent from the module** (the phases that remain):
-`internal/security` (`internal/quic` and `internal/dns` arrived with Phase 3,
-§4J, and `internal/capture` with Phase 4's first slice, §4K). The `Backend`
+proxy listener) — §4I. `internal/quic` and `internal/dns` arrived with Phase
+3 (§4J), `internal/capture` with Phase 4 (§4K), and `internal/security` and
+`internal/send` with Phase 5 (§4N); every package the plan names for the daemon
+now exists. The `Backend`
 exists now (§4D): the engine drives it, and `system.start` opens the tunnel,
 installs the route set and relays flows, while `internal/netmon` (§4E) keeps
 that setup aligned with the machine and `internal/procattr` (§4F) names the
@@ -265,11 +288,11 @@ person's rule recorded nothing.
   exists, written by the person or approved when the agent saved it, and add no
   content of the agent's own. `tests/unit/network-agent-rules.test.ts` pins both
   sides of this.
-- **Daemon-side approval-token verification is deferred to Phase 5.** In Phase 0
-  the TypeScript service is the executor, so it mints, binds and verifies the
-  token itself. Having `send.execute` in roar-prowl re-verify the token and plan
-  hash, and re-resolve the destination, is Phase 5 work (§6,
-  item 12); it is not a Phase 0 gap.
+- **Daemon-side approval-token verification was deferred to Phase 5, and is
+  now done** (§4N). In Phase 0 the TypeScript service was the executor, so it
+  minted, bound and verified the token itself; when a daemon serves, the daemon
+  now mints the token for its own plan (`send.authorize`), verifies and spends
+  it in `send.execute`, and re-resolves the destination first.
 
 Verified: `tsc --noEmit` clean on both projects; the unit suite and
 `npm run test:security` pass (the daemon half of `test:security` needs Go and
@@ -2036,6 +2059,140 @@ Results: `docs/validation.md` §15.
 
 ---
 
+## 4N. Phase 5 — security enforcement in the engine
+
+Phase 0 closed the `network_send` defect in the TypeScript service. Phase 5
+moves the enforcement into the component that actually puts a send on the
+wire: when a daemon serves, the daemon decides and executes every send, and
+the service never executes one itself.
+
+### 4N.1 The contract (protocol 4)
+
+`wire.ProtocolVersion` and `PROWL_PROTOCOL_VERSION` are 4, and the handshake
+reports the `send` capability. An older peer would leave a send unchecked by the
+engine, so a mismatch is the existing `E_PROTOCOL` refusal and auto mode's
+fallback. Four methods (`internal/engine/methods.go`, validated in
+`internal/ipc/send.go` field for field against `prowlSendPlanParamsSchema` and
+its siblings in `src/shared/prowl.ts`):
+
+- `send.plan` takes the request the service assembled (the replayed flow's
+  headers and body plus the caller's own), the caller's credential choice, the
+  baseline origin, the person's send policy and the loopback ports the service
+  listens on. It applies the request rules, recognises a rewrite itself (cause
+  `rule`), runs the policy decision, resolves the host once and classifies every
+  address, and holds the result as a plan with a SHA-256 hash of everything that
+  will leave (`security.Hash`: method, URL, headers, body digest, pinned
+  addresses, origins, policy, class, reason). A rule's mock answers locally; an
+  abort ends the send. Nothing is contacted but the resolver.
+- `send.authorize` turns a person's approval into a one-time token
+  (`security.Authority`: 24 random bytes, bound to the plan id and hash, valid
+  once, for 60 s, compared in constant time). It mints only for a plan the
+  daemon holds, named with its own hash, that needs approval.
+- `send.execute` names a plan and a token, and nothing about the request: the
+  service cannot change what is sent after the plan exists. The plan is
+  consumed whatever happens. A plan that needs approval runs only with its
+  token; a token is spent whether or not it matched. The host is looked up
+  again immediately before the connection opens — the connection still goes
+  only to the plan's pinned addresses, but if the destination as a whole became
+  more sensitive than the one decided (DNS rebinding while the person was
+  answering) and the person's own switches do not cover the new class, the send
+  is refused `E_SEND_BLOCKED`. The request is written by hand as HTTP/1.1, the
+  same bytes the service's executor writes: headers in order, hop-by-hop fields
+  and `Expect` removed, the framing set for the body, a missing `Host` filled
+  in, URL userinfo as Basic credentials only when no `Authorization` was given,
+  repeated `Cookie` fields joined, `Connection: close`. The response's headers
+  are kept in wire order; the body is read to the body limit and held in the
+  body store for `flows.body`; the response rules run on the hop that answers
+  last. The daemon never follows a redirect itself.
+- `send.upload` carries a request body larger than 1 MiB in ordered 256 KiB
+  chunks, so a replay of a body up to the 16 MiB limit fits the 8 MiB frame.
+
+The daemon dials through `Backend.SendDial`: the data plane's own upstream
+dialer while interception runs — bound to the bypass interface, so a send never
+re-enters the tunnel, and tapped by a live capture like any upstream leg — and a
+direct dialer while it is off. `Backend.OwnPorts` adds the daemon's proxy
+listener to the ports no send may reach.
+
+New refusals: `E_SEND_POLICY_REQUIRED`, `E_SEND_APPROVAL_REQUIRED`,
+`E_APPROVAL_INVALID`, `E_SEND_BLOCKED`, `E_SEND_DNS`, `E_SEND_UPSTREAM`.
+
+### 4N.2 `internal/security`
+
+A faithful port of `src/main/network/sendPolicy.ts`: destination classes
+(IPv4, IPv6, IPv4-mapped and -compatible, NAT64, the cloud metadata
+addresses), credential-header detection (the named set and the pattern),
+credential sources, the allowlist (exact, `.suffix`, `*.suffix`; IP literals
+exactly; never link-local or metadata), the policy decision (a missing choice
+refused, never filled in; a rule rewrite or a redirect hop decided by the
+person; omit and replace applied only because the agent chose them), and the
+DNS pin. The two implementations are held to one corpus,
+`tests/fixtures/send-policy.json` (64 addresses, 31 header names, 17 allowlist
+cases), read by `internal/security/conformance_test.go` and
+`tests/unit/network-send-conformance.test.ts`.
+
+### 4N.3 The control plane
+
+`NetworkService.send` (`src/main/network/service.ts`) chooses its executor
+before anything is recorded: the daemon whenever interception is active
+through it, the service only when no daemon serves. A daemon that serves but
+cannot take the send — disconnected, or a build without `send` — refuses it;
+this process never executes it instead. With the daemon, the first hop is one
+`send.plan` (rules, policy and destination together), an approval binds the
+person's decision with the controller's own checks (`SendApprovalController.bind`:
+the destination, the policy and the credential headers they saw) before the
+daemon mints the token, and each hop runs with `send.execute`. Redirect hops are
+planned one at a time through the same dispatcher (`planHop`): a same-origin
+hop keeps the pinned addresses, a cross-origin hop asks the person once and
+runs on the addresses they saw. The security record says which component
+enforced the send (`executor: 'daemon' | 'service'`), and the flow's Security
+section, the HAR and the agent's report show it.
+
+### 4N.4 The agent
+
+The `network_send` description states the engine's enforcement; the refusal
+guidance gained `E_APPROVAL_INVALID`, `E_SEND_DNS` and a moved destination; the
+report shows who enforced the send. The system prompt's Network section was
+rewritten to the architecture as it now is — transparent interception through
+the daemon or the loopback proxy, HTTP/3 and DNS included, metadata-only and
+passthrough flows named honestly — and to the send boundary (it still said
+QUIC/HTTP-3 "will not appear", which stopped being true with Phase 3).
+
+### 4N.5 Tests
+
+| Level | Where | What |
+|---|---|---|
+| Go unit | `internal/security` | the shared corpus; every policy branch (same/cross origin, preserve/omit/replace, explicit and URL credentials, every class with its switch and the allowlist, rule and redirect causes, supplied addresses, literals, typed DNS failures); hash coverage; tokens: once, spent on mismatch, expiry, revocation, bound, unguessable |
+| Go unit | `internal/send` | against real loopback servers: the exact wire bytes of a replay; a plan that needs approval leaves only with its own token, once; tokens never cross plans; unsafe destinations and metadata; rebinding refused before any dial; a rule rewrite is the `rule-rewrite` question; a rule's credential is recorded as the rule's; mocks and aborts contact nothing; Roar's ports; typed refusals; ordered uploads of a 3 MiB body; the bounded, held response body with interim 1xx skipped; redirects returned, never followed; userinfo as Basic; TLS verified against the roots; HEAD; plan expiry; a rule's body rewrite; the Host fill; supplied addresses never follow a rule to another host |
+| Go unit | `internal/engine` | the send methods exist only with a sender, and validate before it |
+| TS unit | `network-send-conformance`, `network-send-approval`, `network-engine-lifecycle`, `network-agent-send` | the corpus; `bind`; inline and chunked bodies, authorize/execute, contract refusals; the agent's report and guidance |
+| Integration | `send-security-matrix.ts` | the 65 shared cases defined once and run against the service (`network-send-security.test.ts`) and against the real daemon (`network-send-security-daemon.test.ts`, capture through the daemon's listener), plus the daemon's own record and its refusal when the daemon is gone |
+| Privileged | `send-transparent.test.ts` | a public HTTPS send while the daemon intercepts the device: verified against the real origin, no transparent flow for its own socket; the boundary holds under interception |
+| Packaged | `tests/e2e/exfiltration.mjs` (`npm run test:exfiltration`) | inside the packaged app, an injected agent with nobody at the screen tries every route — bare and justified cross-origin replay, a pasted token, URL userinfo, a credentialed redirect, its own rewrite rule, a person's rule, Roar's port, metadata, a local service — all refused; a positive control proves the attacker reachable; every send decided by the daemon; the attacker never sees a secret |
+
+CI: the matrix against the daemon runs in `npm run test:integration` on all
+three platforms; `send-transparent.test.ts` joins the privileged `dataplane`
+job; the exfiltration attempt runs in the `dataplane` job against the built app
+and in the release job against each platform's packaged app.
+
+### 4N.6 Two earlier defects the privileged run exposed
+
+Running the whole privileged suite on this machine — which, unlike the CI
+runners, has IPv6 connectivity and heavy background traffic — found two
+defects from earlier phases. Both reproduce on the unmodified Phase 4 tree, and
+both are fixed at the root (`validation.md` §16):
+
+- **IPv6 attribution on Windows** (`internal/procattr/source_windows.go`). The
+  `MIB_TCP6ROW_OWNER_PID` and `MIB_UDP6ROW_OWNER_PID` mirrors lacked the scope
+  id that follows each address, so every IPv6 row was misread and every IPv6
+  flow went unattributed. The rows now match the headers, their sizes are
+  pinned, and live IPv6 attribution tests exist for all three platforms.
+- **Device captures held the tunnel's packets** (`internal/capture/recorder.go`).
+  The tunnel tap and the upstream tee wrote into a device capture as well,
+  duplicating traffic the device already saw under the file's single device
+  interface. A device capture now records its device source only.
+
+---
+
 ## 6. Remaining work
 
 Ordered so each item is independently testable and the security posture never
@@ -2110,10 +2267,11 @@ regresses.
     end-to-end (`npm run test:live-capture`, the `dataplane` CI job), run on
     Windows with the device path proven. The ETW/eBPF attribution feeds are
     the recorded deviation (§4M.4).
-12. **Phase 5** — `internal/security`, approval-token verification in the engine
-    (explicitly deferred here from Phase 0, §3.2: `send.execute` re-verifies the
-    token and plan hash and re-resolves the destination), destination allowlist,
-    packaged-app exfiltration test.
+12. ~~**Phase 5**~~ — **complete** (§4N). `internal/security`, approval-token
+    verification in the engine (`send.authorize` mints, `send.execute` spends
+    and re-resolves), per-hop redirect plans, rule-rewrite approval, the
+    destination allowlist, agent tool and prompt finalization, the security
+    matrix against the daemon and the packaged-app exfiltration attempt.
 13. **Phase 6** — per-machine installers, service units, trust installation,
     signing/notarisation, CI matrix, `electron-updater`, helper version
     negotiation. The Windows and macOS peer-signature enforcement (§4.1), once

@@ -24,6 +24,7 @@ import (
 	"roar.app/prowl/internal/procattr"
 	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/rules"
+	"roar.app/prowl/internal/send"
 	"roar.app/prowl/internal/tun"
 )
 
@@ -418,6 +419,15 @@ func thisBuild(sink *eventSink, journalPath, captureDir string) daemonBuild {
 			Bodies:      bodies,
 		},
 	})
+	// network_send executes here, under the same rules and through the same
+	// upstream path as intercepted traffic: the data plane's bypass-bound
+	// dialer while interception runs, a direct one while it is off.
+	sender := send.New(send.Config{
+		Rules:    ruleEngine,
+		Bodies:   bodies,
+		Dial:     backendInstance.SendDial,
+		OwnPorts: backendInstance.OwnPorts,
+	})
 	return daemonBuild{
 		components: engine.Components{
 			Backend:     backendInstance,
@@ -427,6 +437,7 @@ func thisBuild(sink *eventSink, journalPath, captureDir string) daemonBuild {
 			Breakpoints: breakpoints,
 			Bodies:      bodies,
 			Captures:    recorder,
+			Sender:      sender,
 		},
 		capabilities: []string{
 			ipc.CapTun,
@@ -443,6 +454,7 @@ func thisBuild(sink *eventSink, journalPath, captureDir string) daemonBuild {
 			ipc.CapProxy,
 			ipc.CapCapture,
 			ipc.CapDevice,
+			ipc.CapSend,
 		},
 		backend: backendInstance,
 	}

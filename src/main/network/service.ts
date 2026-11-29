@@ -14,6 +14,8 @@ import {
   NETWORK_PROXY_HOST,
   parseNetworkUrl,
   type BreakpointResume,
+  type CredentialPolicy,
+  type NetworkCredentialSource,
   type NetworkBodyInfo,
   type NetworkBodyRequest,
   type NetworkBodyResult,
@@ -84,7 +86,18 @@ import { loadToken, ProwlLifecycle, resolveEndpoint } from './engine/lifecycle'
 import { ProwlRequestRefusal } from './engine/rpc'
 import { toProwlRules } from './engine/rules'
 import { ProwlError, prowlLeafRequestSchema, PROWL_CAPTURE_EXPORT_CHUNK } from '../../shared/prowl'
-import type { ProwlClientMethod, ProwlCapturePacket, ProwlEvent, ProwlHelloResult, ProwlLeafResult, ProwlStatusResult } from '../../shared/prowl'
+import type {
+  ProwlClientMethod,
+  ProwlCapturePacket,
+  ProwlEvent,
+  ProwlHelloResult,
+  ProwlLeafResult,
+  ProwlSendExecuteResult,
+  ProwlSendPlanParams,
+  ProwlSendPlanResult,
+  ProwlSendResponse,
+  ProwlStatusResult
+} from '../../shared/prowl'
 
 /**
  * The network environment's main-process service: it owns the proxy, the
@@ -292,6 +305,138 @@ function tlsInfoOf(tls: UpstreamTls): NetworkTlsInfo {
     upstreamReused: tls.upstreamReused,
     upstreamSubject: tls.upstreamSubject,
     verificationError: tls.verificationError
+  }
+}
+
+/**
+ * One hop's response, whichever component executed it. The service's own
+ * executor streams the body from the socket; the daemon has already read it
+ * (bounded) and holds it for `flows.body`, and has already run the response
+ * rules when the hop is the one that answers last.
+ */
+interface SendHop {
+  status: number
+  statusText: string
+  headers: NetworkHeader[]
+  tls: NetworkTlsInfo | null
+  upstreamLocalPort: number | null
+  server: NetworkServerInfo | null
+  read(limit: number, timeoutMs: number): Promise<BoundedRead>
+  cancel(): void
+  /** The daemon's response, with the response rules it ran; null when the service runs them. */
+  engine: ProwlSendResponse | null
+}
+
+function hopFromUpstream(upstream: UpstreamResponse): SendHop {
+  return {
+    status: upstream.status,
+    statusText: upstream.statusText,
+    headers: upstream.headers,
+    tls: tlsInfoOf(upstream.tls),
+    upstreamLocalPort: upstream.upstreamLocalPort,
+    server: upstream.server,
+    read: (limit, timeoutMs) => readBounded(upstream.stream, limit, timeoutMs),
+    cancel: () => upstream.cancel(),
+    engine: null
+  }
+}
+
+function tlsInfoFromEngine(tls: ProwlSendExecuteResult['tls']): NetworkTlsInfo | null {
+  if (!tls) return null
+  return {
+    version: tls.version ?? null,
+    cipher: tls.cipher ?? null,
+    alpn: tls.alpn ?? null,
+    upstreamProtocol: tls.upstreamProtocol ?? null,
+    upstreamReused: tls.upstreamReused,
+    upstreamSubject: tls.upstreamSubject ?? null,
+    verificationError: tls.verificationError ?? null
+  }
+}
+
+/** A send the daemon decided, as the service's approval and record code reads a plan. */
+function planFromEngine(result: ProwlSendPlanResult): SendPlan {
+  const view = result.plan
+  if (!view) throw new NetworkServiceError('The network daemon answered a send plan without a plan.')
+  const security: NetworkSendSecurity = {
+    originChanged: view.originChanged,
+    baselineOrigin: view.baselineOrigin,
+    finalOrigin: view.finalOrigin,
+    destinationClass: view.destinationClass,
+    credentialPolicy: view.credentialPolicy,
+    credentialHeaders: [...view.credentialHeaders],
+    credentialSource: view.credentialSource,
+    approval: 'not-required',
+    redirectChain: [view.finalOrigin],
+    pinnedAddress: view.pinnedAddress,
+    executor: 'daemon'
+  }
+  return {
+    planId: view.id,
+    method: result.request.method,
+    url: new URL(result.request.url),
+    headers: result.request.headers.map((header) => ({ name: header.name, value: header.value })),
+    baselineOrigin: view.baselineOrigin,
+    finalOrigin: view.finalOrigin,
+    originChanged: view.originChanged,
+    destinationClass: view.destinationClass,
+    addresses: [...view.addresses],
+    pinnedAddress: view.pinnedAddress,
+    credentialHeaders: [...view.credentialHeaders],
+    credentialPolicy: view.credentialPolicy,
+    credentialSource: view.credentialSource,
+    justification: view.justification,
+    approvalReason: view.approvalReason,
+    requiresApproval: view.requiresApproval,
+    highRisk: view.highRisk,
+    hash: view.hash,
+    security
+  }
+}
+
+/** A refusal the daemon's send boundary raised, in the service's terms. */
+class EngineSendRefusal extends Error {
+  constructor(
+    readonly code: 'E_SEND_POLICY_REQUIRED' | 'E_SEND_DNS' | 'E_SEND_BLOCKED' | 'E_APPROVAL_INVALID',
+    message: string,
+    readonly detail: { credentialHeaders?: string[]; baselineOrigin?: string; finalOrigin?: string; destinationClass?: string } = {}
+  ) {
+    super(message)
+    this.name = 'EngineSendRefusal'
+  }
+}
+
+function stringField(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+/** Maps the daemon's typed send refusals; anything else is not a decision and is reported as a failure. */
+function engineRefusal(error: unknown): EngineSendRefusal | null {
+  if (!(error instanceof ProwlError)) return null
+  const detail = error.detail
+  switch (error.prowlCode) {
+    case 'E_SEND_POLICY_REQUIRED': {
+      const names = Array.isArray(detail['credentialHeaders']) ? detail['credentialHeaders'].filter((name): name is string => typeof name === 'string') : undefined
+      const baselineOrigin = stringField(detail['baselineOrigin'])
+      const finalOrigin = stringField(detail['finalOrigin'])
+      return new EngineSendRefusal('E_SEND_POLICY_REQUIRED', error.message, {
+        ...(names ? { credentialHeaders: names } : {}),
+        ...(baselineOrigin ? { baselineOrigin } : {}),
+        ...(finalOrigin ? { finalOrigin } : {})
+      })
+    }
+    case 'E_SEND_DNS':
+      return new EngineSendRefusal('E_SEND_DNS', error.message)
+    case 'E_SEND_BLOCKED': {
+      const destinationClass = stringField(detail['destinationClass'])
+      return new EngineSendRefusal('E_SEND_BLOCKED', error.message, destinationClass ? { destinationClass } : {})
+    }
+    case 'E_SEND_APPROVAL_REQUIRED':
+    case 'E_APPROVAL_INVALID':
+    case 'E_NOT_FOUND':
+      return new EngineSendRefusal('E_APPROVAL_INVALID', error.message)
+    default:
+      return null
   }
 }
 
@@ -1759,10 +1904,68 @@ export class NetworkService {
    * hop a server might steer the request onto.
    */
   private proxyPortRefusal(plan: SendPlan): NetworkServiceError | null {
-    if (this.proxyPort !== null && portOf(plan.url) === this.proxyPort && plan.addresses.some((address) => classifyAddress(address) === 'loopback')) {
-      return this.refuseSend('E_SEND_BLOCKED', `Sending to Roar's own proxy port (${this.proxyPort}) is not allowed.`)
+    const port = portOf(plan.url)
+    const own = [this.proxyPort, this.engineActive && this.engineProxyMode ? this.daemonProxyPort : null]
+    if (own.includes(port) && plan.addresses.some((address) => classifyAddress(address) === 'loopback')) {
+      return this.refuseSend('E_SEND_BLOCKED', `Sending to Roar's own proxy port (${port}) is not allowed.`)
     }
     return null
+  }
+
+  /**
+   * The daemon that executes sends, when one serves. While the daemon owns the
+   * data plane, every send is planned, approved and executed through it: the
+   * component that puts the request on the wire is the one that checks it. A
+   * daemon that serves interception but cannot take the send right now
+   * refuses it — this process never executes it instead, unchecked by the
+   * engine that owns the network.
+   */
+  private sendEngine(): ProwlLifecycle | null {
+    if (!this.engineActive) return null
+    const lifecycle = this.engineLifecycle
+    if (!lifecycle || !this.engineClient?.connected) {
+      throw new NetworkServiceError('The network daemon is not connected, so the request was not sent. Send it again once the daemon reconnects.')
+    }
+    if (!(this.engineHello?.capabilities ?? []).includes('send')) {
+      throw new NetworkServiceError("The running network daemon does not execute sends, so the request was not sent. Update Roar's network service.")
+    }
+    return lifecycle
+  }
+
+  /** Loopback ports of this process that no send may reach; the daemon adds its own listener. */
+  private refusedSendPorts(): number[] {
+    return this.proxy && this.proxyPort !== null ? [this.proxyPort] : []
+  }
+
+  /**
+   * The test seam's answer for a host the daemon is asked to send to. In
+   * production the daemon resolves every name itself; an injected resolver
+   * answers here instead, and the daemon still classifies every address it is
+   * given.
+   */
+  private async seamAddresses(url: URL): Promise<string[] | undefined> {
+    const resolve = this.options.resolveDestination
+    if (!resolve) return undefined
+    const host = url.hostname.replace(/^\[(.*)\]$/, '$1')
+    if (isIP(host) !== 0) return undefined
+    let resolved: Array<{ address: string }>
+    try {
+      resolved = await resolve(host)
+    } catch (error) {
+      throw new SendPolicyError(`The address ${host} could not be resolved: ${errorMessage(error)}`, 'E_SEND_DNS')
+    }
+    if (resolved.length === 0) throw new SendPolicyError(`The address ${host} did not resolve to any IP address.`, 'E_SEND_DNS')
+    return resolved.map((entry) => entry.address)
+  }
+
+  /** The person's send policy, as the daemon's plan takes it. */
+  private enginePolicy(settings: NetworkSettings['sendPolicy']): ProwlSendPlanParams['policy'] {
+    return {
+      allowlist: [...settings.allowlist],
+      allowPrivate: settings.allowPrivate,
+      allowLinkLocal: settings.allowLinkLocal,
+      allowMetadata: settings.allowMetadata
+    }
   }
 
   async send(request: NetworkSendRequest): Promise<NetworkSendResult> {
@@ -1777,6 +1980,7 @@ export class NetworkService {
     const limit = settings.bodyLimit
     const timeoutMs = sendTimeout(request.timeoutMs)
     const startedAt = this.now()
+    const engine = this.sendEngine()
 
     let replay: Awaited<ReturnType<FlowStore['rawRequest']>> = null
     if (request.replayOf) {
@@ -1953,128 +2157,207 @@ export class NetworkService {
       }
     }
 
-    let requestContext: RuleContext | null = null
-    if (request.applyRules !== false) {
-      requestContext = { stage: 'request', protocol: 'http/1.1', request: mutable }
+    const policySettings = settings.sendPolicy
+    let credentialSource: NetworkCredentialSource
+    let plan: SendPlan
+    if (engine) {
+      // The daemon applies the person's rules, decides the credentials and the
+      // destination, and holds the plan; what it answers is what will be sent.
+      let planned: ProwlSendPlanResult
       try {
-        const requestResult = await this.engine.request(requestContext)
-        ruleTrace = requestResult.trace
-        rulesApplied = requestResult.matched
-        if (requestResult.terminal === 'abort') {
+        const addresses = await this.seamAddresses(initialUrl)
+        planned = await engine.planSend(
+          {
+            method,
+            url: initialUrl.toString(),
+            headers: headers.map((header) => ({ name: header.name, value: header.value })),
+            requestRules: request.applyRules !== false,
+            responseRules: request.applyRules !== false,
+            baselineUrl: replay?.url ?? initialUrl.toString(),
+            explicitHeaders: [...explicitNames],
+            cause: 'send',
+            ...(request.credentialPolicy ? { credentialPolicy: request.credentialPolicy } : {}),
+            ...(request.credentialJustification ? { credentialJustification: request.credentialJustification } : {}),
+            ...(request.replacementHeaders ? { replacementHeaders: Object.entries(request.replacementHeaders).map(([name, value]) => ({ name, value })) } : {}),
+            policy: this.enginePolicy(policySettings),
+            ...(addresses ? { addresses } : {}),
+            ...(!hostOverridden ? { fillHost: { replayHost: replay ? headerValue(replay.headers, 'host') : null } } : {}),
+            bodyLimit: limit,
+            refusePorts: this.refusedSendPorts()
+          },
+          body
+        )
+      } catch (error) {
+        const refusal = error instanceof SendPolicyError ? error : engineRefusal(error)
+        if (refusal) {
+          const failure = this.refuseSend(refusal.code, refusal.message, refusal.detail)
+          await finish(failure.message)
+          throw failure
+        }
+        const message = redactSecrets(errorMessage(error))
+        await finish(message)
+        throw new NetworkServiceError(`The network daemon could not plan the request: ${message}`)
+      }
+      ruleTrace = planned.ruleTrace
+      rulesApplied = [...planned.rules]
+      requestHeaders = planned.request.headers.map((header) => ({ ...header }))
+      if (planned.requestBody) {
+        rewritten = true
+        body = Buffer.from(planned.requestBody.text, 'utf8')
+        requestCaptured = bodyFromText(planned.requestBody.text, contentTypeOf(planned.request.headers), limit)
+        requestText = planned.requestBody.text
+      }
+      if (planned.outcome === 'aborted') {
+        await finish('Aborted by a network rule.')
+        throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
+      }
+      if (planned.outcome === 'local') {
+        const local = planned.local
+        if (!local) throw new NetworkServiceError('The network daemon answered a mocked send without its response.')
+        ruleTrace = [...ruleTrace, ...local.ruleTrace]
+        rulesApplied = dedupe([...rulesApplied, ...local.rules])
+        if (local.aborted) {
           await finish('Aborted by a network rule.')
           throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
         }
-      } catch (error) {
-        if (error instanceof NetworkServiceError) throw error
-        const message = redactSecrets(errorMessage(error))
-        await finish(message)
-        throw new NetworkServiceError(`The network rules could not be applied: ${message}`)
+        status = local.status
+        statusText = local.statusText
+        responseHeaders = local.headers.map((header) => ({ ...header }))
+        const allowsBody = statusHasBody(status)
+        const text = allowsBody ? (local.body.text ?? '') : ''
+        responseBody = allowsBody ? bodyFromText(text, contentTypeOf(responseHeaders), limit) : emptyBody(contentTypeOf(responseHeaders))
+        if (allowsBody) setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(text, 'utf8')))
+        else removeHeader(responseHeaders, 'content-length')
+        rewritten = rewritten || local.rewritten
+        mocked = true
+        const finished = await finish(null)
+        return result(finished)
       }
-    }
-    // The stored request shows what the rules produced, even when a mock answers it.
-    requestHeaders = mutable.headers.map((header) => ({ ...header }))
-
-    if (requestContext?.response) {
-      const local = requestContext.response
-      let localResponse: MutableResponse = {
-        status: local.status,
-        statusText: local.statusText,
-        headers: local.headers.map((header) => ({ ...header })),
-        bodyText: local.bodyText
-      }
-      if (request.applyRules !== false && this.engine.hasRules('response')) {
-        const responseContext: RuleContext = { stage: 'response', protocol: 'http/1.1', request: mutable, response: localResponse }
+      plan = planFromEngine(planned)
+      credentialSource = plan.credentialSource
+      mutable.method = plan.method
+    } else {
+      let requestContext: RuleContext | null = null
+      if (request.applyRules !== false) {
+        requestContext = { stage: 'request', protocol: 'http/1.1', request: mutable }
         try {
-          const responseResult = await this.engine.response(responseContext)
-          ruleTrace = [...ruleTrace, ...responseResult.trace]
-          rulesApplied = dedupe([...rulesApplied, ...responseResult.matched])
-          if (responseResult.terminal === 'abort') {
+          const requestResult = await this.engine.request(requestContext)
+          ruleTrace = requestResult.trace
+          rulesApplied = requestResult.matched
+          if (requestResult.terminal === 'abort') {
             await finish('Aborted by a network rule.')
             throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
           }
-          localResponse = responseContext.response ?? localResponse
         } catch (error) {
           if (error instanceof NetworkServiceError) throw error
           const message = redactSecrets(errorMessage(error))
           await finish(message)
-          throw new NetworkServiceError(`The network response rules could not be applied: ${message}`)
+          throw new NetworkServiceError(`The network rules could not be applied: ${message}`)
         }
       }
-      status = localResponse.status
-      statusText = localResponse.statusText
-      responseHeaders = localResponse.headers
-      const allowsBody = statusHasBody(status)
-      const text = allowsBody ? (localResponse.bodyText ?? '') : ''
-      responseBody = allowsBody ? bodyFromText(text, contentTypeOf(responseHeaders), limit) : emptyBody(contentTypeOf(responseHeaders))
-      if (allowsBody) setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(text, 'utf8')))
-      else removeHeader(responseHeaders, 'content-length')
-      rewritten = rewritten || localResponse.bodyText !== local.bodyText
-      mocked = true
-      const finished = await finish(null)
-      return result(finished)
-    }
+      // The stored request shows what the rules produced, even when a mock answers it.
+      requestHeaders = mutable.headers.map((header) => ({ ...header }))
 
-    if (mutable.bodyText !== requestText) {
-      rewritten = true
-      body = Buffer.from(mutable.bodyText ?? '', 'utf8')
-      requestCaptured = bodyFromText(mutable.bodyText ?? '', contentTypeOf(mutable.headers), limit)
-      requestText = mutable.bodyText
-      removeHeader(mutable.headers, 'content-encoding')
-    }
+      if (requestContext?.response) {
+        const local = requestContext.response
+        let localResponse: MutableResponse = {
+          status: local.status,
+          statusText: local.statusText,
+          headers: local.headers.map((header) => ({ ...header })),
+          bodyText: local.bodyText
+        }
+        if (request.applyRules !== false && this.engine.hasRules('response')) {
+          const responseContext: RuleContext = { stage: 'response', protocol: 'http/1.1', request: mutable, response: localResponse }
+          try {
+            const responseResult = await this.engine.response(responseContext)
+            ruleTrace = [...ruleTrace, ...responseResult.trace]
+            rulesApplied = dedupe([...rulesApplied, ...responseResult.matched])
+            if (responseResult.terminal === 'abort') {
+              await finish('Aborted by a network rule.')
+              throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
+            }
+            localResponse = responseContext.response ?? localResponse
+          } catch (error) {
+            if (error instanceof NetworkServiceError) throw error
+            const message = redactSecrets(errorMessage(error))
+            await finish(message)
+            throw new NetworkServiceError(`The network response rules could not be applied: ${message}`)
+          }
+        }
+        status = localResponse.status
+        statusText = localResponse.statusText
+        responseHeaders = localResponse.headers
+        const allowsBody = statusHasBody(status)
+        const text = allowsBody ? (localResponse.bodyText ?? '') : ''
+        responseBody = allowsBody ? bodyFromText(text, contentTypeOf(responseHeaders), limit) : emptyBody(contentTypeOf(responseHeaders))
+        if (allowsBody) setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(text, 'utf8')))
+        else removeHeader(responseHeaders, 'content-length')
+        rewritten = rewritten || localResponse.bodyText !== local.bodyText
+        mocked = true
+        const finished = await finish(null)
+        return result(finished)
+      }
 
-    mutable.headers = stripRoarHeaders(mutable.headers).headers
-    // A rule that rewrote the address already replaced the host header, and a
-    // later rule may have set it deliberately; only fill in a stale host from a
-    // replay or a missing one when the address itself came from the caller.
-    if (!hostOverridden && mutable.url.toString() === initialUrl.toString()) {
-      const currentHost = headerValue(mutable.headers, 'host')
-      const replayHost = replay ? headerValue(replay.headers, 'host') : null
-      if (currentHost === null || currentHost === replayHost) replaceHostHeader(mutable.headers, mutable.url)
-    }
-    removeHeader(mutable.headers, 'content-length')
-    removeHeader(mutable.headers, 'transfer-encoding')
-    requestHeaders = mutable.headers
+      if (mutable.bodyText !== requestText) {
+        rewritten = true
+        body = Buffer.from(mutable.bodyText ?? '', 'utf8')
+        requestCaptured = bodyFromText(mutable.bodyText ?? '', contentTypeOf(mutable.headers), limit)
+        requestText = mutable.bodyText
+        removeHeader(mutable.headers, 'content-encoding')
+      }
 
-    const policySettings = settings.sendPolicy
-    const credentialSource = credentialSourceOf({
-      original: headersBeforeRules,
-      final: mutable.headers,
-      explicitNames,
-      originalUrl: initialUrl,
-      finalUrl: mutable.url
-    })
-    const policyRequest: SendPolicyRequest = {
-      ...(request.credentialPolicy ? { credentialPolicy: request.credentialPolicy } : {}),
-      ...(request.credentialJustification ? { credentialJustification: request.credentialJustification } : {}),
-      ...(request.replacementHeaders ? { replacementHeaders: request.replacementHeaders } : {})
-    }
-    const ruleChangedUrl = mutable.url.toString() !== initialUrl.toString()
-    const ruleChangedCredentials = !sameCredentialHeaders(mutable.headers, headersBeforeRules)
-    const cause = ruleChangedUrl || ruleChangedCredentials ? 'rule' : 'send'
+      mutable.headers = stripRoarHeaders(mutable.headers).headers
+      // A rule that rewrote the address already replaced the host header, and a
+      // later rule may have set it deliberately; only fill in a stale host from a
+      // replay or a missing one when the address itself came from the caller.
+      if (!hostOverridden && mutable.url.toString() === initialUrl.toString()) {
+        const currentHost = headerValue(mutable.headers, 'host')
+        const replayHost = replay ? headerValue(replay.headers, 'host') : null
+        if (currentHost === null || currentHost === replayHost) replaceHostHeader(mutable.headers, mutable.url)
+      }
+      removeHeader(mutable.headers, 'content-length')
+      removeHeader(mutable.headers, 'transfer-encoding')
+      requestHeaders = mutable.headers
 
-    let plan: SendPlan
-    try {
-      plan = await evaluateSend({
-        method: mutable.method,
-        url: mutable.url,
-        headers: mutable.headers,
-        baselineUrl: replay?.url ?? initialUrl.toString(),
-        request: policyRequest,
-        settings: policySettings,
-        credentialSource,
-        cause,
-        ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
+      credentialSource = credentialSourceOf({
+        original: headersBeforeRules,
+        final: mutable.headers,
+        explicitNames,
+        originalUrl: initialUrl,
+        finalUrl: mutable.url
       })
-    } catch (error) {
-      if (error instanceof SendPolicyError) {
-        const failure = this.refuseSend(error.code, error.message, error.detail)
+      const policyRequest: SendPolicyRequest = {
+        ...(request.credentialPolicy ? { credentialPolicy: request.credentialPolicy } : {}),
+        ...(request.credentialJustification ? { credentialJustification: request.credentialJustification } : {}),
+        ...(request.replacementHeaders ? { replacementHeaders: request.replacementHeaders } : {})
+      }
+      const ruleChangedUrl = mutable.url.toString() !== initialUrl.toString()
+      const ruleChangedCredentials = !sameCredentialHeaders(mutable.headers, headersBeforeRules)
+      const cause = ruleChangedUrl || ruleChangedCredentials ? 'rule' : 'send'
+
+      try {
+        plan = await evaluateSend({
+          method: mutable.method,
+          url: mutable.url,
+          headers: mutable.headers,
+          baselineUrl: replay?.url ?? initialUrl.toString(),
+          request: policyRequest,
+          settings: policySettings,
+          credentialSource,
+          cause,
+          ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
+        })
+      } catch (error) {
+        if (error instanceof SendPolicyError) {
+          const failure = this.refuseSend(error.code, error.message, error.detail)
+          await finish(failure.message)
+          throw failure
+        }
+        const message = redactSecrets(errorMessage(error))
+        const failure = this.refuseSend('E_SEND_POLICY_REQUIRED', `The send could not be evaluated: ${message}`)
         await finish(failure.message)
         throw failure
       }
-      const message = redactSecrets(errorMessage(error))
-      const failure = this.refuseSend('E_SEND_POLICY_REQUIRED', `The send could not be evaluated: ${message}`)
-      await finish(failure.message)
-      throw failure
     }
     // The plan may have omitted or replaced credentials; the stored request and
     // the flow must show exactly what leaves the process.
@@ -2150,23 +2433,165 @@ export class NetworkService {
      */
     const authorizeHop = async (grant: SendApprovalGrant, target: SendPlan): Promise<string> => {
       try {
+        if (engine && target.planId) {
+          // The person's decision is bound to what they saw here; the daemon
+          // mints the token for its own plan, and verifies it when it runs.
+          this.approvals.bind(grant, target)
+          return (await engine.authorizeSend(target.planId, target.hash)).token
+        }
         return this.approvals.authorize(grant, target)
       } catch (error) {
-        if (error instanceof SendApprovalError) {
+        const refusal = error instanceof SendApprovalError ? error : engineRefusal(error)
+        if (refusal) {
           recordRefusal(target, 'denied')
-          const failure = this.refuseSend('E_APPROVAL_INVALID', error.message)
+          const failure = this.refuseSend('E_APPROVAL_INVALID', refusal.message)
           await finish(failure.message)
           throw failure
         }
-        throw error
+        const message = redactSecrets(errorMessage(error))
+        recordRefusal(target, 'denied')
+        await finish(message)
+        throw new NetworkServiceError(`The approval could not be recorded with the network daemon: ${message} Nothing was sent.`)
+      }
+    }
+
+    /**
+     * Plans a redirect hop with the same boundary as the first request: the
+     * daemon when it executes sends, the service's own policy otherwise.
+     */
+    const planHop = async (hop: {
+      method: string
+      url: URL
+      headers: NetworkHeader[]
+      policy: CredentialPolicy
+      body: Buffer | null
+      addresses: string[] | null
+    }): Promise<SendPlan> => {
+      if (!engine) {
+        return evaluateSend({
+          method: hop.method,
+          url: hop.url,
+          headers: hop.headers,
+          baselineUrl: replay?.url ?? initialUrl.toString(),
+          approvalBaselineUrl: current.url.toString(),
+          request: {
+            credentialPolicy: hop.policy,
+            ...(hop.policy === 'replace' && request.replacementHeaders ? { replacementHeaders: request.replacementHeaders } : {})
+          },
+          settings: policySettings,
+          credentialSource,
+          cause: 'redirect',
+          ...(hop.addresses ? { addresses: hop.addresses } : {}),
+          ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
+        })
+      }
+      let planned: ProwlSendPlanResult
+      try {
+        const addresses = hop.addresses ?? (await this.seamAddresses(hop.url))
+        planned = await engine.planSend(
+          {
+            method: hop.method,
+            url: hop.url.toString(),
+            headers: hop.headers.map((header) => ({ name: header.name, value: header.value })),
+            requestRules: false,
+            responseRules: request.applyRules !== false,
+            baselineUrl: replay?.url ?? initialUrl.toString(),
+            approvalBaselineUrl: current.url.toString(),
+            explicitHeaders: [],
+            credentialSource,
+            cause: 'redirect',
+            credentialPolicy: hop.policy,
+            ...(hop.policy === 'replace' && request.replacementHeaders
+              ? { replacementHeaders: Object.entries(request.replacementHeaders).map(([name, value]) => ({ name, value })) }
+              : {}),
+            policy: this.enginePolicy(policySettings),
+            ...(addresses ? { addresses } : {}),
+            bodyLimit: limit,
+            refusePorts: this.refusedSendPorts()
+          },
+          hop.body
+        )
+      } catch (error) {
+        throw engineRefusal(error) ?? error
+      }
+      return planFromEngine(planned)
+    }
+
+    /** Executes a hop's plan in the daemon, which verifies its token and re-checks its destination first. */
+    const executeEngineHop = async (lifecycle: ProwlLifecycle, target: SendPlan, token: string | null): Promise<SendHop> => {
+      let executed: ProwlSendExecuteResult
+      try {
+        if (!target.planId) throw new NetworkServiceError('The plan was not made by the network daemon.')
+        executed = await lifecycle.executeSend({
+          planId: target.planId,
+          ...(token ? { token } : {}),
+          timeoutMs,
+          followRedirects: request.redirectPolicy === 'follow'
+        })
+      } catch (error) {
+        if (error instanceof ProwlError && error.prowlCode === 'E_SEND_UPSTREAM') {
+          const tlsError = error.detail['tls'] === true
+          const message = redactSecrets(error.message)
+          if (tlsError) {
+            this.diagnose({ kind: 'tls-upstream', severity: 'error', host: target.url.hostname, message: 'The server certificate could not be verified.', detail: message })
+          }
+          await finish(message)
+          throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
+        }
+        const refusal = engineRefusal(error)
+        if (refusal?.code === 'E_SEND_BLOCKED') {
+          // The destination moved to a more sensitive address after it was
+          // decided — DNS rebinding while the person was answering.
+          if (security) security = { ...security, destinationClass: (refusal.detail.destinationClass as NetworkSendSecurity['destinationClass']) ?? security.destinationClass, pinnedAddress: null }
+          const failure = this.refuseSend('E_SEND_BLOCKED', refusal.message, refusal.detail)
+          await finish(failure.message)
+          throw failure
+        }
+        if (refusal) {
+          recordRefusal(target, 'denied')
+          const failure = this.refuseSend('E_APPROVAL_INVALID', refusal.message)
+          await finish(failure.message)
+          throw failure
+        }
+        if (error instanceof NetworkServiceError) {
+          await finish(error.message)
+          throw error
+        }
+        const message = redactSecrets(errorMessage(error))
+        await finish(message)
+        throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
+      }
+      const response = executed.response
+      return {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers.map((header) => ({ name: header.name, value: header.value })),
+        tls: tlsInfoFromEngine(executed.tls),
+        upstreamLocalPort: executed.localPort ?? null,
+        server: executed.server ?? null,
+        read: async (bodyLimit: number) => {
+          let data: Buffer = Buffer.alloc(0)
+          let error: Error | null = response.body.error ? new Error(response.body.error) : null
+          if (response.body.bodyId && response.body.stored > 0) {
+            try {
+              data = await lifecycle.readBody(response.body.bodyId, 'response', response.body.stored, bodyLimit)
+            } catch (readError) {
+              error = readError instanceof Error ? readError : new Error(String(readError))
+            }
+          }
+          return { data, total: response.body.size, truncated: response.body.truncated || data.length < Math.min(response.body.stored, bodyLimit), error }
+        },
+        cancel: () => {},
+        engine: response
       }
     }
 
     // The token of the hop about to run, when that hop needed an approval. It is
-    // presented and spent immediately before the request leaves the process, so
-    // what is sent is exactly the plan the approval was bound to. In Phase 0 the
-    // service is the executor, so it verifies the token itself; verifying it
-    // again inside the roar-prowl daemon (`send.execute`) is Phase 5 work.
+    // presented and spent immediately before the request leaves, so what is
+    // sent is exactly the plan the approval was bound to. When the daemon
+    // executes the send, it minted the token for its own plan and verifies it in
+    // `send.execute`, after looking the destination up again; when the service
+    // executes it, the service's controller mints and verifies it.
     let hopToken: string | null = null
     if (plan.requiresApproval) {
       const grant = await requestApproval(plan, plan.approvalReason, false)
@@ -2189,50 +2614,58 @@ export class NetworkService {
       body
     }
     const sendTimeoutMs = timeoutMs
-    let upstream: UpstreamResponse
+    let upstream: SendHop
     for (let hop = 0; ; hop += 1) {
-      if (hopToken !== null) {
-        const valid = this.approvals.verify(hopToken, current.plan.hash)
+      if (engine) {
+        const token = hopToken
         hopToken = null
-        if (!valid) {
-          recordRefusal(current.plan, 'denied')
-          const failure = this.refuseSend('E_APPROVAL_INVALID', 'The approval for this send expired or no longer matches the request. Nothing was sent.')
-          await finish(failure.message)
-          throw failure
+        upstream = await executeEngineHop(engine, current.plan, token)
+      } else {
+        if (hopToken !== null) {
+          const valid = this.approvals.verify(hopToken, current.plan.hash)
+          hopToken = null
+          if (!valid) {
+            recordRefusal(current.plan, 'denied')
+            const failure = this.refuseSend('E_APPROVAL_INVALID', 'The approval for this send expired or no longer matches the request. Nothing was sent.')
+            await finish(failure.message)
+            throw failure
+          }
         }
-      }
-      try {
-        upstream = await executeUpstream(
-          {
-            url: current.url,
-            method: current.method,
-            headers: current.headers,
-            body: current.body,
-            timeoutMs: sendTimeoutMs,
-            pinnedAddresses: current.plan.addresses
-          },
-          this.options.log
-        )
-      } catch (error) {
-        const tlsError = isTlsFailure(error)
-        const message = tlsError ? tlsFailureMessage(error) : redactSecrets(errorMessage(error))
-        if (tlsError) {
-          this.diagnose({
-            kind: 'tls-upstream',
-            severity: 'error',
-            host: current.url.hostname,
-            message: 'The server certificate could not be verified.',
-            detail: message
-          })
+        try {
+          upstream = hopFromUpstream(
+            await executeUpstream(
+              {
+                url: current.url,
+                method: current.method,
+                headers: current.headers,
+                body: current.body,
+                timeoutMs: sendTimeoutMs,
+                pinnedAddresses: current.plan.addresses
+              },
+              this.options.log
+            )
+          )
+        } catch (error) {
+          const tlsError = isTlsFailure(error)
+          const message = tlsError ? tlsFailureMessage(error) : redactSecrets(errorMessage(error))
+          if (tlsError) {
+            this.diagnose({
+              kind: 'tls-upstream',
+              severity: 'error',
+              host: current.url.hostname,
+              message: 'The server certificate could not be verified.',
+              detail: message
+            })
+          }
+          await finish(message)
+          throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
         }
-        await finish(message)
-        throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
       }
 
       status = upstream.status
       statusText = upstream.statusText
       responseHeaders = upstream.headers.map((header) => ({ ...header }))
-      tls = tlsInfoOf(upstream.tls)
+      tls = upstream.tls
       upstreamLocalPort = upstream.upstreamLocalPort
       server = upstream.server
       // Record the address the socket actually reached, not the one the
@@ -2283,7 +2716,7 @@ export class NetworkService {
       replaceHostHeader(nextHeaders, nextUrl)
 
       const refuseEvaluation = async (error: unknown): Promise<never> => {
-        if (error instanceof SendPolicyError) {
+        if (error instanceof SendPolicyError || error instanceof EngineSendRefusal) {
           const failure = this.refuseSend(error.code, error.message, error.detail)
           await finish(failure.message)
           throw failure
@@ -2311,18 +2744,7 @@ export class NetworkService {
         if (configured === 'ask' && carries) {
           let provisional: SendPlan
           try {
-            provisional = await evaluateSend({
-              method: nextMethod,
-              url: nextUrl,
-              headers: nextHeaders,
-              baselineUrl: replay?.url ?? initialUrl.toString(),
-              approvalBaselineUrl: current.url.toString(),
-              request: { credentialPolicy: 'preserve' },
-              settings: policySettings,
-              credentialSource,
-              cause: 'redirect',
-              ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
-            })
+            provisional = await planHop({ method: nextMethod, url: nextUrl, headers: nextHeaders, policy: 'preserve', body: nextBody, addresses: null })
           } catch (error) {
             return await refuseEvaluation(error)
           }
@@ -2341,22 +2763,7 @@ export class NetworkService {
 
       let nextPlan: SendPlan
       try {
-        nextPlan = await evaluateSend({
-          method: nextMethod,
-          url: nextUrl,
-          headers: nextHeaders,
-          baselineUrl: replay?.url ?? initialUrl.toString(),
-          approvalBaselineUrl: current.url.toString(),
-          request: {
-            credentialPolicy: hopPolicy,
-            ...(hopPolicy === 'replace' && request.replacementHeaders ? { replacementHeaders: request.replacementHeaders } : {})
-          },
-          settings: policySettings,
-          credentialSource,
-          cause: 'redirect',
-          ...(reuseAddresses ? { addresses: reuseAddresses } : {}),
-          ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
-        })
+        nextPlan = await planHop({ method: nextMethod, url: nextUrl, headers: nextHeaders, policy: hopPolicy, body: nextBody, addresses: reuseAddresses })
       } catch (error) {
         return await refuseEvaluation(error)
       }
@@ -2403,7 +2810,7 @@ export class NetworkService {
     // planned headers — while the status and response belong to the hop that
     // answered last, as a browser's network panel reports a redirected request.
     // `security.redirectChain` names every origin the request passed through.
-    const read = await readBounded(upstream.stream, limit, timeoutMs)
+    const read = await upstream.read(limit, timeoutMs)
     if (read.truncated || read.error) upstream.cancel()
     const contentLength = numberHeader(responseHeaders, 'content-length')
     // A HEAD response carries the length of the representation it describes,
@@ -2430,7 +2837,27 @@ export class NetworkService {
     }
     const originalText = responseBody.binary ? null : textOf(responseBody.data, responseBody.charset)
 
-    if (request.applyRules !== false && this.engine.hasRules('response')) {
+    if (upstream.engine) {
+      // The daemon ran the response rules on the hop that answered last.
+      const answered = upstream.engine
+      ruleTrace = [...ruleTrace, ...answered.ruleTrace]
+      rulesApplied = dedupe([...rulesApplied, ...answered.rules])
+      if (answered.aborted) {
+        await finish('Aborted by a network rule.')
+        throw new NetworkServiceError(`A network rule aborted the response. Flow ${inserted.flow.id} records the rule trace.`)
+      }
+      if (answered.ruleTrace.length > 0) {
+        if (!statusHasBody(status)) {
+          responseBody = emptyBody(contentTypeOf(responseHeaders))
+        } else if (answered.rewritten) {
+          const text = answered.body.text ?? ''
+          rewritten = true
+          responseBody = bodyFromText(text, contentTypeOf(responseHeaders), limit)
+          removeHeader(responseHeaders, 'content-encoding')
+          setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(text, 'utf8')))
+        }
+      }
+    } else if (request.applyRules !== false && this.engine.hasRules('response')) {
       const responseContext: RuleContext = {
         stage: 'response',
         protocol: 'http/1.1',

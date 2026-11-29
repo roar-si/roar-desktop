@@ -20,7 +20,12 @@ import (
 // ProtocolVersion is bumped whenever a message's meaning changes in a way an
 // older peer would misread. Peers negotiate it in system.hello and refuse to
 // run a capture they do not both understand.
-const ProtocolVersion = 3
+//
+// Version 4 moves network_send's execution into the daemon: send.plan,
+// send.authorize, send.upload and send.execute, with approval tokens the
+// daemon itself mints and verifies. An older peer would execute a send the
+// daemon never checked, so the versions must agree.
+const ProtocolVersion = 4
 
 // MaxFrame bounds one message. Bodies travel in chunks of at most
 // BodyChunkBytes, so this is far above any single legitimate message and low
@@ -56,6 +61,15 @@ const (
 	ErrStopped         = "E_STOPPED"
 	ErrAlreadyRunning  = "E_ALREADY_RUNNING"
 	ErrNotFound        = "E_NOT_FOUND"
+	// The send boundary's refusals. Each names what the control plane must do
+	// next: choose a credential policy, obtain a person's approval, or accept
+	// that the destination cannot be reached.
+	ErrSendPolicyRequired   = "E_SEND_POLICY_REQUIRED"
+	ErrSendApprovalRequired = "E_SEND_APPROVAL_REQUIRED"
+	ErrApprovalInvalid      = "E_APPROVAL_INVALID"
+	ErrSendBlocked          = "E_SEND_BLOCKED"
+	ErrSendDNS              = "E_SEND_DNS"
+	ErrSendUpstream         = "E_SEND_UPSTREAM"
 )
 
 // Request is one JSON-RPC call. ID is absent on a notification, which the

@@ -261,6 +261,20 @@ export class SendApprovalController {
    * carry a credential header that was not disclosed.
    */
   authorize(grant: SendApprovalGrant, plan: SendPlan): string {
+    this.bind(grant, plan)
+    const token = randomBytes(24).toString('base64url')
+    this.pruneTokens()
+    this.tokens.set(token, { hash: plan.hash, expiresAt: this.now() + TOKEN_TTL_MS })
+    return token
+  }
+
+  /**
+   * Checks that an answered question covers the plan about to run, without
+   * minting a token here. The daemon executes its own plans and mints their
+   * tokens itself (`send.authorize`); the person's decision is still bound to
+   * the destination, policy and credentials they saw, by the same checks.
+   */
+  bind(grant: SendApprovalGrant, plan: SendPlan): void {
     if (this.disposed) throw new SendApprovalError('Roar is shutting down, so nothing was sent.', 'E_APPROVAL_UNAVAILABLE', 'denied')
     const key = destinationKeyOf(plan)
     if (key !== grant.destinationKey) {
@@ -275,10 +289,6 @@ export class SendApprovalController {
         throw new SendApprovalError(`The send would carry "${name}", which was not part of the approved request. Nothing was sent.`, 'E_APPROVAL_INVALID', 'denied')
       }
     }
-    const token = randomBytes(24).toString('base64url')
-    this.pruneTokens()
-    this.tokens.set(token, { hash: plan.hash, expiresAt: this.now() + TOKEN_TTL_MS })
-    return token
   }
 
   /** Consumes a token. It is valid once, for the exact plan hash it was minted for. */

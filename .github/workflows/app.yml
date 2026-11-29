@@ -176,7 +176,7 @@ jobs:
           ROAR_E2E_ALLOW_PRIVILEGED: '1'
         run: |
           mkdir -p "$RUNNER_TEMP/dataplane"
-          args=(npx vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts tests/integration/live-capture.test.ts tests/integration/transparent-chromium.test.ts
+          args=(npx vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts tests/integration/live-capture.test.ts tests/integration/transparent-chromium.test.ts tests/integration/send-transparent.test.ts
                 --reporter=verbose --reporter=json --outputFile.json="$RUNNER_TEMP/dataplane/results.json")
           if [ "$RUNNER_OS" = "Windows" ]; then
             ROAR_E2E_SAVE_DIR="$RUNNER_TEMP/dataplane" "${args[@]}"
@@ -209,6 +209,22 @@ jobs:
             Windows) ROAR_E2E_SAVE_DIR="$RUNNER_TEMP/dataplane" node tests/e2e/http3.mjs ;;
             Linux) sudo env "PATH=$PATH" "HOME=$HOME" "CHROME_PATH=$CHROME_PATH" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" xvfb-run -a node tests/e2e/http3.mjs ;;
             macOS) sudo env "PATH=$PATH" "HOME=$HOME" "CHROME_PATH=$CHROME_PATH" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" node tests/e2e/http3.mjs ;;
+          esac
+
+      # The exfiltration attempt (tests/e2e/exfiltration.mjs): inside the built
+      # app, an injected agent with nobody at the screen tries every route the
+      # send boundary closes, against the real daemon, through its own tools.
+      # It needs no privilege; it runs here because the app is already built,
+      # and the same way as the HTTP/3 check so Electron's sandbox and display
+      # needs are met on every runner.
+      - name: Run the exfiltration attempt
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          case "$RUNNER_OS" in
+            Windows) node tests/e2e/exfiltration.mjs ;;
+            Linux) sudo env "PATH=$PATH" "HOME=$HOME" xvfb-run -a node tests/e2e/exfiltration.mjs ;;
+            macOS) sudo env "PATH=$PATH" "HOME=$HOME" node tests/e2e/exfiltration.mjs ;;
           esac
 
       - name: Assert the run left no tunnel route behind
@@ -373,6 +389,22 @@ jobs:
           ROAR_PEER_SIGNER_THUMBPRINT: ${{ secrets.WINDOWS_SIGNER_THUMBPRINT }}
           ROAR_PEER_SIGNER_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
         run: npm run ${{ matrix.script }}
+
+      # The exfiltration attempt against the app exactly as it was packaged: the
+      # unpacked build electron-builder produced on the way to the installer,
+      # driving the daemon built above. A failure here is a release blocker —
+      # the send boundary is not optional.
+      - name: Run the exfiltration attempt against the packaged app
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          case "${{ matrix.platform }}" in
+            win) ROAR_E2E_EXE="dist/win-unpacked/Roar.exe" node tests/e2e/exfiltration.mjs ;;
+            linux) sudo env "PATH=$PATH" "HOME=$HOME" "ROAR_E2E_EXE=$PWD/dist/linux-unpacked/roar" xvfb-run -a node tests/e2e/exfiltration.mjs ;;
+            mac)
+              app=$(ls -d dist/mac*/Roar.app | head -n 1)
+              ROAR_E2E_EXE="$PWD/$app/Contents/MacOS/Roar" node tests/e2e/exfiltration.mjs ;;
+          esac
 
       # Verification is informational. It reports whether the artifact is signed
       # so the log is unambiguous, and it never fails the build: an unsigned

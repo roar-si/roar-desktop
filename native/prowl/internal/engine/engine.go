@@ -112,6 +112,16 @@ type BodyReader interface {
 	Read(flowID, part string, offset, length int) ([]byte, int, error)
 }
 
+// Sender executes network_send inside the daemon: it plans a send under the
+// person's rules and send policy, mints the one-time token an approved plan
+// needs, and executes only plans it holds.
+type Sender interface {
+	Upload(params ipc.SendUploadParams) (ipc.SendUploadResult, *wire.Error)
+	Plan(ctx context.Context, params ipc.SendPlanParams) (ipc.SendPlanResult, *wire.Error)
+	Authorize(params ipc.SendAuthorizeParams) (ipc.SendAuthorizeResult, *wire.Error)
+	Execute(ctx context.Context, params ipc.SendExecuteParams) (ipc.SendExecuteResult, *wire.Error)
+}
+
 // RuleResetter forgets the installed rules between interception runs, so a
 // control plane whose rule history restarted is not refused as stale.
 type RuleResetter interface {
@@ -146,6 +156,9 @@ type Components struct {
 	Processes   ProcessLister
 	Netmon      NetworkWatcher
 	Bodies      BodyReader
+	// Sender executes sends; nil means this build leaves them to the control
+	// plane and does not offer the send methods.
+	Sender Sender
 }
 
 // Config is what the engine needs to describe itself.

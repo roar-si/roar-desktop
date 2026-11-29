@@ -26,9 +26,13 @@ import { z } from 'zod'
  * breakpoints, serves the explicit proxy listener, and reports full HTTP flows.
  * Version 3 is QUIC, HTTP/3, DNS and UDP: `quic.trust`, connection rules,
  * QUIC/DNS/datagram facts on flows, migration updates, and diagnostics that
- * name their kind and host.
+ * name their kind and host. Version 4 moves `network_send` into the daemon:
+ * `send.plan`, `send.authorize`, `send.upload` and `send.execute`, with
+ * approval tokens the daemon itself mints and verifies. An older daemon would
+ * leave a send unchecked by the component that executes it, so the versions
+ * must agree.
  */
-export const PROWL_PROTOCOL_VERSION = 3
+export const PROWL_PROTOCOL_VERSION = 4
 
 /** One message's maximum size, matching the daemon's frame limit. */
 export const PROWL_MAX_FRAME = 8 * 1024 * 1024
@@ -71,7 +75,9 @@ export const prowlCapabilitySchema = z.enum([
   /** Runs an explicit HTTP proxy listener for proxy mode. */
   'proxy',
   /** Can add the authority to the system trust store. */
-  'trust'
+  'trust',
+  /** Executes network_send itself: plans it, verifies its approval token, re-checks its destination. */
+  'send'
 ])
 export type ProwlCapability = z.infer<typeof prowlCapabilitySchema>
 
@@ -108,7 +114,13 @@ export const PROWL_ERROR_CODES = [
   'E_INVALID_ARGUMENT',
   'E_STOPPED',
   'E_ALREADY_RUNNING',
-  'E_NOT_FOUND'
+  'E_NOT_FOUND',
+  'E_SEND_POLICY_REQUIRED',
+  'E_SEND_APPROVAL_REQUIRED',
+  'E_APPROVAL_INVALID',
+  'E_SEND_BLOCKED',
+  'E_SEND_DNS',
+  'E_SEND_UPSTREAM'
 ] as const
 export type ProwlErrorCode = (typeof PROWL_ERROR_CODES)[number]
 
@@ -902,6 +914,173 @@ export const prowlFlowBodyResultSchema = z.object({
 })
 export type ProwlFlowBodyResult = z.infer<typeof prowlFlowBodyResultSchema>
 
+/* ───────────── Sends ───────────── */
+
+/**
+ * `network_send`, executed by the daemon. The control plane assembles the
+ * request it was asked for; `send.plan` applies the person's rules, decides the
+ * credential policy and the destination, and holds the result. A plan that
+ * needs a person's approval runs only with the one-time token `send.authorize`
+ * mints for its exact hash, and `send.execute` names the plan and nothing else,
+ * so what leaves the daemon is exactly what was planned and approved.
+ */
+
+/** The largest request body `send.plan` carries inline; a larger one goes by `send.upload` first. */
+export const PROWL_SEND_INLINE_BODY = 1024 * 1024
+
+const prowlSendHeaderSchema = z.object({ name: z.string().max(200), value: z.string().max(65_536) })
+const prowlDestinationClassSchema = z.enum(['public', 'private', 'loopback', 'link-local', 'metadata', 'reserved'])
+
+const prowlRuleTraceSchema = z
+  .array(
+    z.object({
+      ruleId: z.string().max(64),
+      name: z.string().max(200),
+      matched: z.boolean(),
+      reasons: z.array(z.string().max(2_000)).max(32),
+      actions: z.array(z.string().max(2_000)).max(32)
+    })
+  )
+  .max(128)
+
+export const prowlSendPlanParamsSchema = z.object({
+  method: z.string().trim().min(1).max(20),
+  url: z.string().min(1).max(8_192),
+  headers: z.array(prowlSendHeaderSchema).max(256),
+  /** Inline base64 bytes, or the id of a completed upload. */
+  body: z
+    .object({ data: z.string().max(Math.ceil(PROWL_SEND_INLINE_BODY / 3) * 4).optional(), upload: z.string().min(1).max(64).optional() })
+    .refine((value) => (value.data === undefined) !== (value.upload === undefined), { message: 'A body is inline data or an upload, exactly one.' })
+    .optional(),
+  requestRules: z.boolean(),
+  responseRules: z.boolean(),
+  baselineUrl: z.string().min(1).max(8_192).optional(),
+  approvalBaselineUrl: z.string().min(1).max(8_192).optional(),
+  explicitHeaders: z.array(z.string().max(200)).max(256),
+  credentialSource: z.enum(['none', 'stored', 'explicit', 'rule']).optional(),
+  cause: z.enum(['send', 'redirect']),
+  credentialPolicy: z.enum(['preserve', 'omit', 'replace']).optional(),
+  credentialJustification: z.string().max(2_000).optional(),
+  replacementHeaders: z.array(prowlSendHeaderSchema).max(256).optional(),
+  policy: z.object({
+    allowlist: z.array(z.string().max(300)).max(200),
+    allowPrivate: z.boolean(),
+    allowLinkLocal: z.boolean(),
+    allowMetadata: z.boolean()
+  }),
+  addresses: z.array(z.string().max(64)).max(64).optional(),
+  fillHost: z.object({ replayHost: z.string().max(20_000).nullable() }).optional(),
+  bodyLimit: z.number().int().min(1_024).max(16_777_216),
+  refusePorts: z.array(z.number().int().min(1).max(65_535)).max(16).optional()
+})
+export type ProwlSendPlanParams = z.infer<typeof prowlSendPlanParamsSchema>
+
+const prowlSendRequestViewSchema = z.object({ method: z.string().max(20), url: z.string().max(8_192), headers: z.array(prowlSendHeaderSchema).max(256) })
+
+export const prowlSendPlanViewSchema = z.object({
+  id: z.string().min(1).max(64),
+  hash: z.string().regex(/^[0-9a-f]{64}$/),
+  expiresAt: z.number().int(),
+  cause: z.enum(['send', 'rule', 'redirect']),
+  baselineOrigin: z.string().max(8_192),
+  finalOrigin: z.string().max(8_192),
+  originChanged: z.boolean(),
+  destinationClass: prowlDestinationClassSchema,
+  addresses: z.array(z.string().max(64)).min(1).max(64),
+  pinnedAddress: z.string().max(64),
+  credentialHeaders: z.array(z.string().max(200)).max(256),
+  credentialPolicy: z.enum(['preserve', 'omit', 'replace']).nullable(),
+  credentialSource: z.enum(['none', 'stored', 'explicit', 'rule']),
+  justification: z.string().max(2_000).nullable(),
+  approvalReason: z.enum(['unsafe-destination', 'cross-origin', 'explicit-credentials', 'rule-rewrite', 'redirect']).nullable(),
+  requiresApproval: z.boolean(),
+  highRisk: z.boolean()
+})
+export type ProwlSendPlanView = z.infer<typeof prowlSendPlanViewSchema>
+
+export const prowlSendResponseSchema = z.object({
+  status: z.number().int(),
+  statusText: z.string().max(2_000),
+  /** In wire order, names lowercased; a response may carry more fields than a request may. */
+  headers: z.array(prowlSendHeaderSchema).max(1_000),
+  body: z.object({
+    /** Bytes the server sent, read or not. */
+    size: z.number().int().min(0),
+    /** Bytes held under `bodyId` for `flows.body`. */
+    stored: z.number().int().min(0),
+    truncated: z.boolean(),
+    bodyId: z.string().max(64).optional(),
+    /** The body a rule wrote, as text. */
+    text: z.string().max(24_000_000).optional(),
+    /** A read that failed partway; what was read is still held. */
+    error: z.string().max(2_000).optional()
+  }),
+  mocked: z.boolean(),
+  ruleTrace: prowlRuleTraceSchema,
+  rules: z.array(z.string().max(200)).max(128),
+  rewritten: z.boolean(),
+  aborted: z.boolean()
+})
+export type ProwlSendResponse = z.infer<typeof prowlSendResponseSchema>
+
+export const prowlSendPlanResultSchema = z.object({
+  outcome: z.enum(['plan', 'local', 'aborted']),
+  request: prowlSendRequestViewSchema,
+  requestBody: z.object({ text: z.string().max(24_000_000) }).optional(),
+  ruleTrace: prowlRuleTraceSchema,
+  rules: z.array(z.string().max(200)).max(128),
+  plan: prowlSendPlanViewSchema.optional(),
+  local: prowlSendResponseSchema.optional()
+})
+export type ProwlSendPlanResult = z.infer<typeof prowlSendPlanResultSchema>
+
+export const prowlSendAuthorizeParamsSchema = z.object({ planId: z.string().min(1).max(64), hash: z.string().regex(/^[0-9a-f]{64}$/) })
+export type ProwlSendAuthorizeParams = z.infer<typeof prowlSendAuthorizeParamsSchema>
+
+export const prowlSendAuthorizeResultSchema = z.object({ token: z.string().min(1).max(128), expiresAt: z.number().int() })
+export type ProwlSendAuthorizeResult = z.infer<typeof prowlSendAuthorizeResultSchema>
+
+export const prowlSendExecuteParamsSchema = z.object({
+  planId: z.string().min(1).max(64),
+  token: z.string().min(1).max(128).optional(),
+  timeoutMs: z.number().int().min(1_000).max(300_000),
+  followRedirects: z.boolean()
+})
+export type ProwlSendExecuteParams = z.infer<typeof prowlSendExecuteParamsSchema>
+
+export const prowlSendExecuteResultSchema = z.object({
+  response: prowlSendResponseSchema,
+  tls: z
+    .object({
+      version: z.string().max(32).nullish(),
+      cipher: z.string().max(128).nullish(),
+      alpn: z.string().max(32).nullish(),
+      upstreamProtocol: z.enum(['http/1.1', 'http/2', 'http/3']).nullish(),
+      upstreamReused: z.boolean(),
+      upstreamSubject: z.string().max(500).nullish(),
+      verificationError: z.string().max(2_000).nullish()
+    })
+    .nullish(),
+  server: prowlEndpointSchema.nullish(),
+  localPort: z.number().int().nullish(),
+  /** The destination's class as re-checked immediately before the connection opened. */
+  destinationClass: prowlDestinationClassSchema,
+  /** The host was looked up again at execution and the answer did not move it. */
+  reresolved: z.boolean()
+})
+export type ProwlSendExecuteResult = z.infer<typeof prowlSendExecuteResultSchema>
+
+export const prowlSendUploadParamsSchema = z.object({
+  upload: z.string().min(1).max(64).optional(),
+  offset: z.number().int().min(0),
+  total: z.number().int().min(1).max(16_777_216),
+  data: z.string().min(1).max(Math.ceil(PROWL_BODY_READ / 3) * 4)
+})
+export type ProwlSendUploadParams = z.infer<typeof prowlSendUploadParamsSchema>
+
+export const prowlSendUploadResultSchema = z.object({ upload: z.string().min(1).max(64), received: z.number().int().min(0), complete: z.boolean() })
+export type ProwlSendUploadResult = z.infer<typeof prowlSendUploadResultSchema>
+
 /* ───────────── The method table ───────────── */
 
 /**
@@ -931,7 +1110,11 @@ export const PROWL_METHODS = [
   'capture.remove',
   'packets.query',
   'processes.list',
-  'flows.body'
+  'flows.body',
+  'send.upload',
+  'send.plan',
+  'send.authorize',
+  'send.execute'
 ] as const
 export type ProwlMethod = (typeof PROWL_METHODS)[number]
 

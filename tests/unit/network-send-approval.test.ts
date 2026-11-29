@@ -297,6 +297,46 @@ describe('authorizing', () => {
   })
 })
 
+describe('binding a decision to a daemon plan', () => {
+  // The daemon mints and verifies its own plans' tokens; bind holds the
+  // person's decision to the same checks without minting one here.
+  it('accepts the plan the person saw and mints nothing locally', async () => {
+    const { controller } = harness({ autoApprove: true })
+    const plan = await planFor('https://evil.test/collect', { policy: 'preserve', justification: 'x' })
+    const grant = await controller.request(input(plan))
+    expect(() => controller.bind(grant, plan)).not.toThrow()
+    // Nothing was minted: no token of this controller verifies for the plan.
+    expect(controller.verify('', plan.hash)).toBe(false)
+  })
+
+  it('refuses a plan that moved, changed policy or widened its credentials', async () => {
+    const { controller } = harness({ autoApprove: true })
+    const approved = await planFor('https://evil.test/collect', { policy: 'preserve', justification: 'x', headers: [['Authorization', 'Bearer a']] })
+    const grant = await controller.request(input(approved))
+    const moved = await planFor('https://elsewhere.test/collect', { policy: 'preserve', justification: 'x', headers: [['Authorization', 'Bearer a']] })
+    const omitted = await planFor('https://evil.test/collect', { policy: 'omit', headers: [['Authorization', 'Bearer a']] })
+    const widened = await planFor('https://evil.test/collect', {
+      policy: 'preserve',
+      justification: 'x',
+      headers: [
+        ['Authorization', 'Bearer a'],
+        ['Cookie', 'session=1']
+      ]
+    })
+    for (const changed of [moved, omitted, widened]) {
+      expect(() => controller.bind(grant, changed)).toThrow(SendApprovalError)
+    }
+  })
+
+  it('refuses after shutdown', async () => {
+    const { controller } = harness({ autoApprove: true })
+    const plan = await planFor('https://evil.test/collect', { policy: 'preserve', justification: 'x' })
+    const grant = await controller.request(input(plan))
+    controller.dispose()
+    expect(() => controller.bind(grant, plan)).toThrow(/shutting down/)
+  })
+})
+
 describe('shutting down', () => {
   it('refuses every waiting send', async () => {
     const { controller, events } = harness()

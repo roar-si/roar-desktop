@@ -614,6 +614,13 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
                 {detail.security.redirectChain.join(' → ')}
               </Info>
             ) : null}
+            {detail.security.executor ? (
+              <Info label="Enforced by">
+                {detail.security.executor === 'daemon'
+                  ? 'the network daemon, which checked the approval and the destination again just before connecting'
+                  : "Roar's own process (no network daemon was serving)"}
+              </Info>
+            ) : null}
           </Section>
         ) : null}
 

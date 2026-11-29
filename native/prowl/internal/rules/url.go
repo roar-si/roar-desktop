@@ -117,5 +117,18 @@ func (u *URL) RequestURI() string {
 // credential material.
 func (u *URL) HasUserinfo() bool { return u.parsed.Username() != "" || u.parsed.Password() != "" }
 
+// Username is the address's username, percent-encoded as serialized.
+func (u *URL) Username() string { return u.parsed.Username() }
+
+// Password is the address's password, percent-encoded as serialized.
+func (u *URL) Password() string { return u.parsed.Password() }
+
+// ClearUserinfo removes the username and password, as setting both to the
+// empty string does in the standard.
+func (u *URL) ClearUserinfo() {
+	u.parsed.SetUsername("")
+	u.parsed.SetPassword("")
+}
+
 // Clone copies the address.
 func (u *URL) Clone() *URL { return &URL{parsed: u.parsed.Clone()} }
