@@ -233,8 +233,11 @@ function installPackage() {
     return rpm
   }
   // AppImage: what Roar's Setup does through pkexec, without the prompt.
-  const image = artifact(/^Roar-.*\.AppImage$/)
   const extract = mkdtempSync(join(tmpdir(), 'roar-appimage-'))
+  // A private copy: the artifact may belong to another account or sit on
+  // read-only media, and it has to be made executable to extract.
+  const image = join(extract, 'Roar.AppImage')
+  writeFileSync(image, readFileSync(artifact(/^Roar-.*\.AppImage$/)))
   run('chmod', ['+x', image])
   run(image, ['--appimage-extract'], { cwd: extract })
   const helper = join(extract, 'squashfs-root', 'resources', 'prowl', 'roar-prowl')
@@ -277,7 +280,7 @@ function uninstallPackage() {
 function installPrevious() {
   const dir = mkdtempSync(join(tmpdir(), 'roar-previous-'))
   const binary = join(dir, WINDOWS ? 'roar-prowl.exe' : 'roar-prowl')
-  run('go', ['build', '-trimpath', '-ldflags', `-X main.version=${PREVIOUS}`, '-o', binary, './cmd/roar-prowl'], { cwd: join(ROOT, 'native', 'prowl') })
+  run('go', ['build', '-trimpath', '-buildvcs=false', '-ldflags', `-X main.version=${PREVIOUS}`, '-o', binary, './cmd/roar-prowl'], { cwd: join(ROOT, 'native', 'prowl') })
   if (WINDOWS) {
     // A Windows service runs from a directory only administrators can write;
     // the previous release ran from its own install directory.
