@@ -283,3 +283,43 @@ func TestCaptureFlowLinesStopAtTheirBound(t *testing.T) {
 		t.Fatal("the flows sidecar is empty")
 	}
 }
+
+// A device capture records the device source and nothing else. While
+// interception runs, the tunnel tap and the upstream socket tee keep calling
+// Tap; their packets belong to a tunnel capture's view, and in a device capture
+// they would be duplicates of what the device already saw, mislabelled under
+// the file's single device interface.
+func TestADeviceCaptureKeepsOnlyTheDevicesPackets(t *testing.T) {
+	dir := t.TempDir()
+	var deliver func(Direction, []byte)
+	r := New(Config{
+		Tunnel:      liveTunnel,
+		Dir:         dir,
+		Application: "roar-prowl test",
+		Device: func(_ context.Context, sink func(Direction, []byte)) (io.Closer, error) {
+			deliver = sink
+			return &deviceCloser{onClose: func() {}}, nil
+		},
+	})
+	params := tunParams(dir)
+	params.Mode = ipc.CaptureModeDevice
+	started, err := r.Start(context.Background(), params)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	datagram := []byte{0x45, 0, 0, 20}
+	r.Tap(Outbound, datagram, PacketMeta{FlowID: "tcp-1"})
+	r.Tap(Outbound, datagram, PacketMeta{Source: SourceUpstream, FlowID: "tcp-1"})
+	deliverIP(deliver, Inbound, datagram)
+	r.Tap(Inbound, datagram, PacketMeta{FlowID: "tcp-1"})
+	if _, err := r.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	read, err := r.Read(context.Background(), ipc.CaptureReadParams{ID: started.Captures[0].ID, Offset: 0, Limit: 10})
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(read.Packets) != 1 || read.Packets[0].Origin != SourceDevice || read.Packets[0].Direction != "inbound" {
+		t.Fatalf("the device capture holds %+v, want only the one device packet", read.Packets)
+	}
+}

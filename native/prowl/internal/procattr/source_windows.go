@@ -106,14 +106,18 @@ type tcpTable4 struct {
 	rows    [1]tcpRow4
 }
 
-// tcpRow6 is MIB_TCP6ROW_OWNER_PID.
+// tcpRow6 is MIB_TCP6ROW_OWNER_PID. Each address is followed by its scope
+// id; without those two dwords every field after the local address is read
+// one dword off, which loses every IPv6 attribution.
 type tcpRow6 struct {
-	localAddr  [16]byte
-	localPort  uint32
-	remoteAddr [16]byte
-	remotePort uint32
-	state      uint32
-	owningPID  uint32
+	localAddr     [16]byte
+	localScopeID  uint32
+	localPort     uint32
+	remoteAddr    [16]byte
+	remoteScopeID uint32
+	remotePort    uint32
+	state         uint32
+	owningPID     uint32
 }
 
 type tcpTable6 struct {
@@ -133,11 +137,13 @@ type udpTable4 struct {
 	rows    [1]udpRow4
 }
 
-// udpRow6 is MIB_UDP6ROW_OWNER_PID.
+// udpRow6 is MIB_UDP6ROW_OWNER_PID: the local address, its scope id, then
+// the port and the owner.
 type udpRow6 struct {
-	localAddr [16]byte
-	localPort uint32
-	owningPID uint32
+	localAddr    [16]byte
+	localScopeID uint32
+	localPort    uint32
+	owningPID    uint32
 }
 
 type udpTable6 struct {

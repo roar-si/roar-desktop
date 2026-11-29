@@ -189,6 +189,13 @@ func (r *Recorder) Tap(direction Direction, packet []byte, meta PacketMeta) {
 	if s == nil {
 		return
 	}
+	// A device capture records its device source and nothing else: the
+	// tunnel tap and the upstream socket tee describe the tunnel's view, and
+	// the device already sees the same traffic on the wire — in its file they
+	// would be duplicates, mislabelled under its single device interface.
+	if s.device != nil {
+		return
+	}
 	s.push(r.config.Now().UnixNano(), direction, packet, meta)
 }
 

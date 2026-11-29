@@ -103,3 +103,54 @@ func TestLinuxProcessDetailsReadsItself(t *testing.T) {
 		}
 	}
 }
+
+// The same over IPv6 loopback: a machine with IPv6 connectivity attributes
+// every transparent flow through its IPv6 rows, which an IPv4-only runner's
+// traffic never reaches.
+func TestLinuxSourceAttributesItsOwnIPv6Sockets(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("this machine has no IPv6 loopback: %v", err)
+	}
+	defer listener.Close()
+	local := listener.Addr().(*net.TCPAddr)
+	udp, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Fatalf("binding an IPv6 UDP socket: %v", err)
+	}
+	defer udp.Close()
+	localUDP := udp.LocalAddr().(*net.UDPAddr)
+
+	source := &linuxSource{}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rows, err := source.Sockets(ctx)
+	if err != nil {
+		t.Fatalf("reading the socket tables: %v", err)
+	}
+	pid := currentPID()
+	foundTCP, foundUDP := false, false
+	for _, row := range rows {
+		if !row.Local.Addr().Is6() {
+			continue
+		}
+		switch {
+		case row.Protocol == "tcp" && row.Local.Port() == uint16(local.Port):
+			if row.PID != pid {
+				t.Fatalf("the IPv6 listener on %s is attributed to pid %d, want %d", row.Local, row.PID, pid)
+			}
+			foundTCP = true
+		case row.Protocol == "udp" && row.Local.Port() == uint16(localUDP.Port):
+			if row.PID != pid {
+				t.Fatalf("the IPv6 UDP socket at %s is attributed to pid %d, want %d", row.Local, row.PID, pid)
+			}
+			foundUDP = true
+		}
+	}
+	if !foundTCP {
+		t.Fatalf("the IPv6 TCP listener on port %d was not attributed (%d rows)", local.Port, len(rows))
+	}
+	if !foundUDP {
+		t.Fatalf("the IPv6 UDP socket on port %d was not attributed", localUDP.Port)
+	}
+}
