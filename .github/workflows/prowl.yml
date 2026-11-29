@@ -137,6 +137,9 @@ jobs:
       - name: Build the tunnel test binary
         run: go test -c -o "$RUNNER_TEMP/tun.test" ./internal/tun/
 
+      - name: Build the capture test binary
+        run: go test -c -o "$RUNNER_TEMP/capture.test" ./internal/capture/
+
       - name: Run the kernel integration test as root
         env:
           ROAR_E2E_ALLOW_PRIVILEGED: '1'
@@ -165,6 +168,25 @@ jobs:
             -test.v \
             -test.timeout 2m | tee "$RUNNER_TEMP/tun-kernel.log"
 
+      # The device packet source opens an AF_PACKET socket, which needs
+      # CAP_NET_RAW: loopback datagrams the test sends must come back as raw IP
+      # packets in both directions. Unprivileged jobs skip it by design; this
+      # one must run it, and the assertion below fails a skip.
+      - name: Run the device capture test as root
+        env:
+          ROAR_E2E_ALLOW_PRIVILEGED: '1'
+        run: |
+          set -o pipefail
+          sudo env "ROAR_E2E_ALLOW_PRIVILEGED=$ROAR_E2E_ALLOW_PRIVILEGED" \
+            "$RUNNER_TEMP/capture.test" \
+            -test.run '^TestTheLinuxDeviceSourceCapturesLoopback$' \
+            -test.v \
+            -test.timeout 2m | tee "$RUNNER_TEMP/capture-kernel.log"
+          if ! grep -q -- '--- PASS: TestTheLinuxDeviceSourceCapturesLoopback' "$RUNNER_TEMP/capture-kernel.log"; then
+            echo "::error::the AF_PACKET device test did not pass as root"
+            exit 1
+          fi
+
       - name: Upload the kernel test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -173,6 +195,7 @@ jobs:
           path: |
             ${{ runner.temp }}/kernel.log
             ${{ runner.temp }}/tun-kernel.log
+            ${{ runner.temp }}/capture-kernel.log
           if-no-files-found: warn
 
       - name: Assert the kernel test ran and passed

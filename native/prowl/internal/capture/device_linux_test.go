@@ -5,6 +5,7 @@ package capture
 import (
 	"context"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -13,10 +14,15 @@ import (
 // TestTheLinuxDeviceSourceCapturesLoopback runs the real AF_PACKET path as
 // root, where the packet socket is allowed: UDP datagrams the test itself
 // sends over loopback must arrive, normalised to raw IP packets, in both
-// directions of the exchange.
+// directions of the exchange. A packet socket needs CAP_NET_RAW, so like the
+// other kernel tests it runs only where ROAR_E2E_ALLOW_PRIVILEGED says the
+// process holds it — the prowl workflow's root job, which asserts it passed.
 func TestTheLinuxDeviceSourceCapturesLoopback(t *testing.T) {
 	if testing.Short() {
 		t.Skip("the device source needs the kernel's packet sockets")
+	}
+	if os.Getenv("ROAR_E2E_ALLOW_PRIVILEGED") == "" {
+		t.Skip("AF_PACKET needs CAP_NET_RAW; set ROAR_E2E_ALLOW_PRIVILEGED=1, as root, to run this against the kernel")
 	}
 	listener, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

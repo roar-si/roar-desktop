@@ -2190,6 +2190,13 @@ both are fixed at the root (`validation.md` §16):
   The tunnel tap and the upstream tee wrote into a device capture as well,
   duplicating traffic the device already saw under the file's single device
   interface. A device capture now records its device source only.
+- **The Linux device-source test failed every unprivileged CI job.**
+  `TestTheLinuxDeviceSourceCapturesLoopback` opens an AF_PACKET socket, which
+  needs `CAP_NET_RAW`, but skipped only under `-short`; the `prowl` workflow's
+  unprivileged Linux jobs (amd64 with the race detector, and arm64) failed on
+  it at the recorded Phase 4 commit. It now runs only with
+  `ROAR_E2E_ALLOW_PRIVILEGED`, like the other kernel tests, and the workflow's
+  root job runs it and fails unless it passes.
 
 ---
 

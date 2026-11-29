@@ -944,10 +944,11 @@ code; the attacker's server, which recorded everything, received one request —
 the positive control, sent with the credentials omitted — and no secret; all
 six send records name the daemon.
 
-**Defects the privileged run found, each fixed at the root.** Neither was
-introduced by Phase 5: both reproduce on the unmodified Phase 4 tree
-(`43b62e5`, run from a separate worktree), and both were invisible to CI
-because its runners have no IPv6 egress and little background traffic.
+**Defects found, each fixed at the root.** None was introduced by Phase 5: the
+first two reproduce on the unmodified Phase 4 tree (`43b62e5`, run from a
+separate worktree) and were invisible to CI because its runners have no IPv6
+egress and little background traffic; the third is the `prowl` workflow's own
+failure at `43b62e5`.
 
 - **Every IPv6 flow went unattributed on Windows.** `MIB_TCP6ROW_OWNER_PID` and
   `MIB_UDP6ROW_OWNER_PID` carry a scope id after each address; the Go mirrors
@@ -966,11 +967,33 @@ because its runners have no IPv6 egress and little background traffic.
   `device:WinDivert` interface — which the live-capture check's "every packet
   is the device's" assertion caught on this busy machine. A device capture now
   records its device source only (`TestADeviceCaptureKeepsOnlyTheDevicesPackets`).
+- **The Linux device-source test failed the unprivileged CI jobs.** The
+  `prowl` run on `43b62e5` (46284819214) failed its linux/amd64 race job and
+  its linux/arm64 job on `TestTheLinuxDeviceSourceCapturesLoopback`: "device
+  capture needs CAP_NET_RAW, which this process does not hold". The test
+  skipped only under `-short`; it now runs only with `ROAR_E2E_ALLOW_PRIVILEGED`,
+  and the workflow's root job builds the capture test binary, runs it under
+  `sudo` and fails unless it passes.
+
+**Linux, under WSL2 on this machine.** Every package's tests were
+cross-compiled for linux/amd64 (`CGO_ENABLED=0 go test -c`) and run from their
+own package directories on the WSL2 Ubuntu kernel, unprivileged: **20 of 20
+packages pass**, including `internal/security`, `internal/send` and the new
+IPv6 attribution test. As root, `TestTheLinuxDeviceSourceCapturesLoopback`
+**passes**; unprivileged it **skips** with its reason, as the CI split expects.
+
+**CI.** The push of these commits started both workflows, and GitHub refused
+every job before it ran: "The job was not started because recent account
+payments have failed or your spending limit needs to be increased" (runs
+46292035813 and 46292035823). The checks only a runner can execute — the race
+detector, the Linux and macOS privileged suites, and the exfiltration attempt
+on Linux and macOS — run on the next push once the account's Actions billing
+is restored.
 
 **Not run, and why.**
 
 | Not run | Reason |
 |---|---|
-| The race detector | The local MinGW gcc is 32-bit; `go test -race ./...` runs in the `prowl.yml` matrix on all three platforms. |
+| The race detector | The local MinGW gcc is 32-bit and WSL has no C toolchain; `go test -race ./...` runs in the `prowl.yml` matrix, which GitHub did not start (billing, above). |
 | The Linux and macOS IPv6 attribution tests and the privileged send there | This machine is Windows; the `daemon` and `dataplane` CI jobs run them. |
 | The exfiltration attempt on Linux and macOS | It runs in the `dataplane` job against the built app on all three platforms, and in the release job against each packaged app. |
