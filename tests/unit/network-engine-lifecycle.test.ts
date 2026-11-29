@@ -114,4 +114,38 @@ describe('engine lifecycle', () => {
     expect((failure as ProwlError).type).toBe('E_VPN_DETECTED')
     client.close()
   })
+  it('starts, lists and stops a live capture with validated parameters and results', async () => {
+    const daemon = new FakeProwlDaemon()
+    const open = { id: '20261129T101500Z-abcdef-001', path: '/var/lib/roar-prowl/captures/roar-capture-20261129T101500Z-abcdef-001.pcapng', startedAt: 1_764_411_300_000, bytes: 96, packets: 0, drops: 0, active: true }
+    const recovered = { ...open, id: '20261128T090000Z-012345-001', active: false, endedAt: 1_764_320_400_000, packets: 12, bytes: 2_048, recovered: true }
+    daemon.handle('capture.start', () => ({ captures: [open, recovered] }))
+    daemon.handle('capture.list', () => ({ captures: [{ ...open, packets: 40, bytes: 4_000 }, recovered] }))
+    daemon.handle('capture.stop', () => ({ captures: [{ ...open, active: false, endedAt: 1_764_411_360_000, packets: 41, bytes: 4_100 }, recovered] }))
+    const client = new ProwlClient(
+      { token: 'test-token', clientVersion: '1.0.0-test', endpoint: 'test://daemon', dial: daemon.dial, log: silent, reconnect: false },
+      {}
+    )
+    const lifecycle = new ProwlLifecycle(client)
+    await lifecycle.negotiate()
+
+    const started = await lifecycle.startCapture({ mode: 'tun', rotateMb: 64 })
+    expect(started.captures[0]).toMatchObject({ id: open.id, active: true })
+    expect(started.captures[1]).toMatchObject({ recovered: true, packets: 12 })
+    // The schema's defaults are applied before the request leaves, so the
+    // daemon always sees every field it validates.
+    expect(daemon.requests.find((request) => request.method === 'capture.start')?.params).toEqual({ mode: 'tun', lan: false, rotateMb: 64, rotateMinutes: 0 })
+
+    expect((await lifecycle.listCaptures()).captures[0]).toMatchObject({ packets: 40, active: true })
+    const stopped = await lifecycle.stopCapture()
+    expect(stopped.captures[0]).toMatchObject({ active: false, packets: 41, endedAt: 1_764_411_360_000 })
+
+    // Parameters the daemon would refuse never leave the app.
+    await expect(lifecycle.startCapture({ mode: 'tun', rotateMb: -1 })).rejects.toThrow()
+    expect(daemon.requests.filter((request) => request.method === 'capture.start')).toHaveLength(1)
+
+    // An answer that breaks the contract is refused, not trusted.
+    daemon.handle('capture.list', () => ({ captures: [{ ...open, packets: -5 }] }))
+    await expect(lifecycle.listCaptures()).rejects.toThrow()
+    client.close()
+  })
 })

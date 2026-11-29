@@ -255,18 +255,11 @@ func (e *Engine) handleCaptureStart(ctx context.Context, params json.RawMessage)
 	if err := request.Validate(); err != nil {
 		return nil, wire.InvalidParams(err.Error())
 	}
-	// A capture directory the control plane names must live inside the one the
-	// installer created, so a compromised control plane cannot write anywhere.
-	if request.Dir != nil && e.config.CaptureDir != "" && !withinDir(*request.Dir, e.config.CaptureDir) {
-		return nil, wire.InvalidParams("The capture directory must be inside the daemon's own directory.")
+	dir, refusal := e.captureDir(request.Dir)
+	if refusal != nil {
+		return nil, refusal
 	}
-	if request.Dir == nil && e.config.CaptureDir != "" {
-		dir := e.config.CaptureDir
-		request.Dir = &dir
-	}
-	if request.Dir == nil {
-		return nil, wire.InvalidParams("No capture directory is configured for the daemon.")
-	}
+	request.Dir = dir
 	result, err := e.components.Captures.Start(ctx, request)
 	if err != nil {
 		return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
@@ -311,6 +304,24 @@ func (e *Engine) handleProcesses(ctx context.Context, _ json.RawMessage) (any, *
 		result.Processes = []ipc.ProcessEntry{}
 	}
 	return result, nil
+}
+
+// captureDir resolves where a capture is written. A directory the control
+// plane names must live inside the one the installer created, so a
+// compromised control plane cannot make the daemon write anywhere; naming none
+// means the installer's own.
+func (e *Engine) captureDir(requested *string) (*string, *wire.Error) {
+	if requested != nil && e.config.CaptureDir != "" && !withinDir(*requested, e.config.CaptureDir) {
+		return nil, wire.InvalidParams("The capture directory must be inside the daemon's own directory.")
+	}
+	if requested == nil && e.config.CaptureDir != "" {
+		dir := e.config.CaptureDir
+		return &dir, nil
+	}
+	if requested == nil {
+		return nil, wire.InvalidParams("No capture directory is configured for the daemon.")
+	}
+	return requested, nil
 }
 
 // withinDir reports whether path is inside dir, resolving symlinks so a link

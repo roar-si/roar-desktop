@@ -1,12 +1,14 @@
 # Status: Roar native network environment
 
-As of 2026-11-28, on branch `worktree-native-network-env`: the Phase 1
+As of 2026-11-29, on branch `worktree-native-network-env`: the Phase 1
 foundation, the TypeScript engine client, the first privileged runs of the data
 plane on all three platforms (§4H), and Phase 2 — TLS interception, HTTP/1.1 and
 HTTP/2, rules, breakpoints, the explicit proxy listener and the control plane's
 ingestion of daemon flows (§4I), and Phase 3 — QUIC and HTTP/3 in both
 directions, DNS, UDP, raw TCP passthrough, pinning/ECH/mTLS diagnostics, managed
-Chrome's pin and unmanaged Chrome's metadata (§4J).
+Chrome's pin and unmanaged Chrome's metadata (§4J). Phase 4 has its first slice
+— the daemon's live tunnel capture to pcapng behind the existing `capture.*`
+contract (§4K); the rest of Phase 4 is not started.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -52,8 +54,12 @@ plane with the protocol stack in it, and real Chrome through transparent mode �
 run in the `dataplane` CI job. **Phase 3 is complete and proven** (§4J): every
 unprivileged check passes on this machine, and the privileged data-plane suite
 and the HTTP/3 end-to-end check (`tests/e2e/http3.mjs`) pass on Windows, Linux
-and macOS runners (`validation.md` §12). Phases 4 through 7 are
-not started.
+and macOS runners (`validation.md` §12). **Phase 4 is started, not complete**
+(§4K): the daemon captures the tunnel to pcapng, behind the `capture.*`
+methods the Phase 1 contract already defined, and the engine client can drive
+them; nothing in the app uses them yet, and the device source, the socket tee,
+the capture store, the UI and the agent tools are not started. Phases 5
+through 7 are not started.
 
 | Phase | Scope | State |
 |---|---|---|
@@ -61,7 +67,7 @@ not started.
 | 1 | Native Go foundation | **Complete** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend`, `internal/netmon`, `internal/procattr` and the TypeScript engine client are done (§4, §4A–§4G) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | **Implemented** — `internal/rules`, `internal/certs`, `internal/httpstack`, daemon-to-app RPC, flow ingestion, FlowStore schema 3, the stable leaf key; unprivileged checks pass locally, privileged ones run in CI (§4I) |
 | 3 | QUIC/HTTP-3, DNS, UDP | **Implemented** — `internal/quic`, `internal/dns`, connection rules, HTTP/3 down/upstream, 0-RTT, migration, UDP classification, ECH/mTLS/pinning, QUIC trust, FlowStore schema 4, protocol 3; unprivileged checks pass locally; the privileged suite and `tests/e2e/http3.mjs` pass 7/7 on Windows, Linux and macOS (§4J, `validation.md` §12) |
-| 4 | Live capture and visibility | Not started |
+| 4 | Live capture and visibility | **Started — first slice only** — `internal/capture` (pcapng writer, bounded tap, rotation, sidecars, crash recovery), the tunnel tee, `capture.start/stop/list` served, `system.start`'s `capture` honoured, capability `capture`, engine-client methods; unprivileged checks pass locally; not yet run under privilege; the rest of the phase is not started (§4K, §6 item 11) |
 | 5 | Security enforcement in the engine | Not started |
 | 6 | Packaging, signing, CI, updater | **Partial** — daemon CI matrix (§5), third-party acquisition and the signing gate (§8) |
 | 7 | Migration, cleanup, final verification | Not started |
@@ -118,6 +124,11 @@ native/prowl/
                        plus the fd scan on Linux, lsof on macOS, and the
                        flow-updated events the backend publishes with a
                        flow's process
+  internal/capture/    live packet capture: the pcapng writer and its
+                       recovery scanner, the non-blocking bounded tap, one
+                       writer goroutine per capture with size/time rotation,
+                       per-file sidecars, recovery of files a stopped daemon
+                       left open, and the capture.* sink (Phase 4, §4K)
 ```
 
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
@@ -150,13 +161,15 @@ consumer fail to load the package with `found packages stack and bridge` — a
 long-standing, known problem upstream. The `go` branch is the gVisor-maintained
 Go-module layout and carries the same code with a small dependency footprint.
 `quic-go`, `gopacket` and `x/crypto` are not in the graph at all until their
-phases add an import.
+phases add an import. (Phase 4's capture writes pcapng itself — §4K — so
+`gopacket` is still not in the graph.)
 
 **Present since Phase 2:** `internal/rules` (the rule engine, conformance-held
 to the TypeScript reference), `internal/certs` (the leaf cache) and
 `internal/httpstack` (TLS, HTTP/1.1, HTTP/2, WebSocket, SSE, breakpoints, the
 proxy listener) — §4I. **Absent from the module** (the phases that remain):
-`internal/quic`, `internal/dns`, `internal/capture` and `internal/security`. The `Backend`
+`internal/security` (`internal/quic` and `internal/dns` arrived with Phase 3,
+§4J, and `internal/capture` with Phase 4's first slice, §4K). The `Backend`
 exists now (§4D): the engine drives it, and `system.start` opens the tunnel,
 installs the route set and relays flows, while `internal/netmon` (§4E) keeps
 that setup aligned with the machine and `internal/procattr` (§4F) names the
@@ -1581,6 +1594,145 @@ mutual-TLS diagnostics, and an honest coverage list in the Setup panel.
 
 Results: `docs/validation.md` §12.
 
+## 4K. Phase 4 — live capture and visibility: the first slice
+
+**Scope of this slice.** The foundation the rest of Phase 4 builds on: the
+daemon writes every packet that crosses the tunnel, in both directions, to
+pcapng files in its capture directory, behind the `capture.start`,
+`capture.stop` and `capture.list` methods and the `capture` event that the
+Phase 1 contract already defined but nothing implemented. It is roughly a third
+of the phase. **Phase 4 is not complete**; what remains is listed at the end of
+this section and in §6 item 11.
+
+What the daemon gained:
+
+- **`internal/capture/pcapng.go`** — a pcapng writer for exactly what the
+  daemon needs: one little-endian section (`shb_os`, `shb_userappl`), one
+  interface with `LINKTYPE_RAW` (101), no snap limit and `if_tsresol` = 9
+  (nanoseconds), and one Enhanced Packet Block per packet with the direction
+  in `epb_flags` (outbound: the host sent it into the tunnel; inbound: the
+  daemon wrote it to the host — the way any analyser reads a capture of the
+  tunnel interface). The plan named `gopacket/pcapgo`; the format the daemon
+  writes is three block types, so the writer lives in the module rather than
+  adding a dependency to a privileged service. Its reader half, `scanPcapng`,
+  reads a file once front to back holding one block, takes the timestamp
+  resolution from the interface header (10^-n and 2^-n, with 128-bit
+  arithmetic for finer than a nanosecond), and stops at the last whole block
+  of a cut-off file.
+- **`internal/capture/recorder.go`** — the `engine.CaptureSink`:
+  - `Tap` never blocks and never retains the packet: it copies into a bounded
+    queue (8,192 packets and 32 MiB by default) or drops and counts. The
+    queue is guarded the same way as the flow layer's datagram queues (a
+    non-blocking send under a read lock that `stop` takes for writing), so no
+    packet is queued after a capture ends and none is sent on a closed
+    channel.
+  - One writer goroutine owns the open file; it flushes every second so a
+    capture in progress is readable, and rotates between blocks at
+    `rotateMb` or `rotateMinutes`, whichever comes first. The time limit
+    counts from a file's first packet, so a quiet capture produces no empty
+    files and does not close a file the moment traffic resumes.
+  - Each file is one `CaptureInfo` (`<capture>-001`, `-002`, …; the capture id
+    is its UTC start second and six random hex digits). Drops are reported
+    with the file that was open when they happened.
+  - A closed file gets a sidecar (`.json`, written to a temporary name and
+    renamed) with its counts and times, so a list after a daemon restart
+    reports the same numbers. A file the daemon never closed is read back
+    once, reported with `recovered: true` (a new optional wire field, mirrored
+    in `src/shared/prowl.ts`) and an unknown — zero — drop count, and given a
+    sidecar so the scan is not repeated. Only files named as this package
+    names them are ever listed, read or recovered; a sidecar that contradicts
+    its file's name or holds impossible counts is ignored.
+  - A write failure (a full or vanished disk) ends the capture with an
+    `error` diagnostic of kind `capture`, a `stopped` event for the file, and
+    the writer goroutine exits; the next `capture.start` works.
+  - Refusals, each `E_CAPTURE`: a second capture while one runs; a tunnel
+    capture while interception is not running through the tunnel; and
+    `mode: device`, by name — capturing from the network device (WinDivert,
+    pf or AF_PACKET) is not in this build — rather than capturing nothing.
+  - Files are created `0600` with `O_EXCL`; the directory is created `0700`
+    when missing (the installer already creates it with the service-only ACL
+    or mode).
+- **The tunnel tee** (`internal/backend/tap.go`) — a decorator over the
+  `netstack.Device` the backend opens, installed from the first packet of
+  every run when a tap is configured. Packets the host sends are tapped after
+  the device read; packets the stack produces are tapped *before* the device
+  write, because Linux's offload path may coalesce a batch in place as it
+  writes it. Nothing type-asserts on the device, so the decorator is
+  transparent to the stack, the routes and the Windows LUID lookup (which is
+  inside `internal/tun`).
+- **The engine** — `system.start` with `capture: true` now starts a tunnel
+  capture after the backend is running (it was accepted and logged, then
+  ignored). A capture that cannot start leaves interception running and says
+  why in the status diagnostics; proxy-only starts and builds without a
+  recorder say so too. Every teardown — the user's stop, the watchdog's
+  fail-open and the network monitor's — ends the capture *before* the tunnel,
+  so the last file closes with everything the tunnel carried; a capture that
+  cannot close never holds up restoring the network. `system.start`'s
+  `captureDir` and `capture.start`'s `dir` now go through one resolver with
+  the same containment rule (inside the installer's directory).
+- **The daemon build** (`cmd/roar-prowl/run.go`) — the recorder is the
+  backend's tap and the engine's capture sink, its section header names
+  `roar-prowl <version>`, and the handshake now advertises `capture`.
+
+What the control plane gained: `ProwlLifecycle.startCapture`, `stopCapture`
+and `listCaptures` (`src/main/network/engine/lifecycle.ts`), which validate
+and default the parameters with the shared schema before they leave and
+validate the daemon's answer, and the `recovered` field in
+`prowlCaptureInfoSchema`. **Nothing in the app calls them yet**: the
+`NetworkService` still starts interception with `capture: false`, and there is
+no capture setting, store, IPC channel, UI or agent tool.
+
+Interoperability, checked by hand on this machine (2026-11-29, not a committed
+test, because it needs a Go-written file and the TypeScript importer in one
+run): a capture written by the real recorder over the real gVisor bridge, read
+by the app's own importer (`parseCapture` in `src/main/network/packets.ts`),
+gave format `pcapng`, 10 packets, one connection to the original destination
+`203.0.113.7:57110` with SYN 2, FIN 2, an RTT, and the right wall-clock times.
+The integration test below checks the opposite direction against the real
+binary.
+
+### 4K.1 Phase 4 first-slice tests
+
+| Level | Where | What |
+|---|---|---|
+| Format | `internal/capture/pcapng_test.go` | an independent decoder: section, interface and packet fields, every length mod 4, zero padding, `epb_flags`, `packetBlockSize`; scanning whole, cut short, corrupt lengths, foreign files; timestamp resolutions |
+| Recorder | `internal/capture/recorder_test.go` | refusals; both directions recorded in order and copied; the list from live counters, sidecars and after a restart; the open file readable while written; byte and packet bounds dropping and accounting for every packet; rotation by size (three files) and by time (an empty file never ages, the limit counts from the first packet, a quiet file still rotates on a tick); recovery of a cut file and rejection of a lying sidecar; a write failure ending the capture with a diagnostic and the writer exiting; concurrent taps racing a stop; a stop with an expired context |
+| Data plane | `internal/backend/tap_test.go` (through the gVisor bridge) | a real TCP connection through the tunnel: the client's SYN and request outbound to the original destination, the SYN-ACK and echo inbound from it, no drops, list and file agree; no tap leaves the device unwrapped |
+| Engine | `internal/engine/capture_test.go` | `system.start` with capture starts it in the daemon's directory with `captureLan`; capture stops before the backend on every stop; failures leave interception running with a diagnostic; proxy-only and capture-less builds; directory containment for both entry points; `capture.start`'s error codes |
+| Handshake | `cmd/roar-prowl/run_test.go` | the build advertises `capture` |
+| Engine client | `tests/unit/network-engine-lifecycle.test.ts` | parameters defaulted and validated before sending, results validated, `recovered` parsed, a contract-breaking answer refused |
+| Real daemon | `tests/integration/control-channel.test.ts` | over the real pipe: `capture` advertised, a file left by a stopped daemon (written byte by byte in TypeScript, microsecond resolution) listed as recovered with its packets and times, the tunnel and device refusals as `E_CAPTURE`, an outside directory as `E_INVALID_ARGUMENT`, nothing written |
+
+Results: `docs/validation.md` §13. Not yet run: the race detector (it needs
+cgo, which this machine lacks; CI runs `go test -race` on all three platforms)
+and any privileged run — a capture of real traffic through a real tunnel has
+been exercised only through the gVisor bridge.
+
+**What remains of Phase 4** (none of it started):
+
+1. The upstream socket tee (`capture.source_socket`): synthesised IP packets
+   for the daemon's own upstream connections, which bypass the tunnel.
+2. The device packet source (`captureMode: device`): WinDivert on Windows,
+   pf/BPF on macOS, AF_PACKET on Linux, for traffic that bypasses the tunnel
+   and loopback; WinDivert's acquisition is decided in `docs/third-party.md`
+   and still has to be built.
+3. Correlation in the file: EPB comments with flow id, protocol and pid, and
+   the `flows.jsonl` sidecar; and `capture.read` / `capture.export` /
+   `packets.query`, without which the app cannot read the daemon's
+   service-only capture directory.
+4. The control plane: `captureStore.ts` and `captures.db`, the
+   `liveCapture`/`captureMode`/`captureRetentionMb`/`captureRetentionMinutes`
+   settings, retention, ingestion of `capture` events, IPC channels, the
+   Capture tab (`CapturePanel`, the virtualised `PacketTable`, packet detail,
+   "Follow flow"), process attribution in the UI, and the agent's
+   `network_capture`/`network_packets` live actions.
+5. UDP, DNS and QUIC parsing for imported captures in `packets.ts` (it reads
+   TCP only).
+6. The ETW/eBPF event feeds for short-lived-process attribution (deferred
+   from Phase 1, §4F), VPN coexistence for capture, and the plan's tests:
+   live-capture end to end, short-lived and unresolved attribution on all
+   platforms, VPN fail-open.
+
 ---
 
 ## 6. Remaining work
@@ -1643,9 +1795,15 @@ regresses.
 10. ~~**Phase 3**~~ — **implemented** (§4J). Originally: QUIC/HTTP-3 both directions, `internal/quic`, `internal/dns`,
     UDP relay, raw TCP passthrough, pinning/ECH/mTLS diagnostics, managed Chrome
     SPKI, unmanaged-Chrome metadata-only.
-11. **Phase 4** — pcapng writer, TUN and socket tees, device packet source
-    (WinDivert / pf / AF_PACKET), `captureStore.ts`, Capture UI, agent capture
-    tools, UDP/DNS/QUIC import parsing, retention.
+11. **Phase 4** — **started** (§4K). Done: the pcapng writer, the tunnel tee,
+    the recorder behind `capture.start/stop/list` with rotation, sidecars and
+    crash recovery, `system.start`'s `capture` honoured, and the engine
+    client's capture methods. Not started: the socket tee, the device packet
+    source (WinDivert / pf / AF_PACKET), EPB flow comments and `flows.jsonl`,
+    `capture.read/export` and `packets.query`, `captureStore.ts`, settings and
+    retention, the Capture UI, the agent capture tools, UDP/DNS/QUIC import
+    parsing, the ETW/eBPF attribution feeds, and the phase's privileged and
+    end-to-end tests (§4K, "What remains of Phase 4").
 12. **Phase 5** — `internal/security`, approval-token verification in the engine
     (explicitly deferred here from Phase 0, §3.2: `send.execute` re-verifies the
     token and plan hash and re-resolves the destination), destination allowlist,

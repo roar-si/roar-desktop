@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"roar.app/prowl/internal/backend"
+	"roar.app/prowl/internal/capture"
 	"roar.app/prowl/internal/certs"
 	"roar.app/prowl/internal/control"
 	"roar.app/prowl/internal/engine"
@@ -205,7 +206,7 @@ func serveInForeground(config runConfig, logger *slog.Logger) int {
 // backend's flow events and the engine's state events share one destination.
 func serve(ctx context.Context, config runConfig, logger *slog.Logger, ready func()) error {
 	sink := &eventSink{}
-	return serveWithBuild(ctx, config, logger, ready, sink, thisBuild(sink, config.JournalPath))
+	return serveWithBuild(ctx, config, logger, ready, sink, thisBuild(sink, config.JournalPath, config.CaptureDir))
 }
 
 // serveWithBuild runs the daemon over an explicit build. The seam exists so
@@ -376,7 +377,11 @@ type daemonBuild struct {
 // warm exactly while interception is on. The network monitor is constructed
 // where the engine is, because it needs the engine for its fail-open
 // teardown; the capabilities here say this build watches and attributes.
-func thisBuild(sink *eventSink, journalPath string) daemonBuild {
+//
+// The capture recorder taps the backend's tunnel and answers the engine's
+// capture methods; a tunnel capture can exist only while the backend has a
+// tunnel, which is what its Tunnel lookup reports.
+func thisBuild(sink *eventSink, journalPath, captureDir string) daemonBuild {
 	processes := procattr.New(procattr.Config{})
 	// The protocol stack's shared state outlives an interception run: the
 	// engine's method table reaches the rules, the breakpoints and the bodies
@@ -385,10 +390,18 @@ func thisBuild(sink *eventSink, journalPath string) daemonBuild {
 	bodies := httpstack.NewBodyStore(0, 0, nil)
 	leaves := certs.New(certs.IssuerFunc(sink.leaf), certs.Config{})
 	breakpoints := httpstack.NewBreakpoints(sink, sink.hasControlPlane, 0)
-	backendInstance := backend.New(backend.Config{
+	var backendInstance *backend.Backend
+	recorder := capture.New(capture.Config{
+		Emitter:     sink,
+		Dir:         captureDir,
+		Application: "roar-prowl " + version,
+		Tunnel:      func() string { return backendInstance.TunnelName() },
+	})
+	backendInstance = backend.New(backend.Config{
 		Tunnel:      tun.Config{},
 		Emitter:     sink,
 		Processes:   processes,
+		Packets:     recorder,
 		JournalPath: journalPath,
 		HTTP: backend.HTTPConfig{
 			Rules:       ruleEngine,
@@ -405,6 +418,7 @@ func thisBuild(sink *eventSink, journalPath string) daemonBuild {
 			Rules:       ruleEngine,
 			Breakpoints: breakpoints,
 			Bodies:      bodies,
+			Captures:    recorder,
 		},
 		capabilities: []string{
 			ipc.CapTun,
@@ -419,6 +433,7 @@ func thisBuild(sink *eventSink, journalPath string) daemonBuild {
 			ipc.CapHTTP3,
 			ipc.CapDNS,
 			ipc.CapProxy,
+			ipc.CapCapture,
 		},
 		backend: backendInstance,
 	}

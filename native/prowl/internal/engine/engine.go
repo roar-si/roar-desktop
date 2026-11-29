@@ -326,9 +326,36 @@ func (e *Engine) Start(ctx context.Context, params ipc.StartParams) (ipc.StatusR
 	e.params = params
 	e.startedAt = time.Now()
 	e.mu.Unlock()
+	if params.Capture {
+		e.startCapture(ctx, params)
+	}
 	e.setState(ipc.StateRunning)
 	e.logger.Info("engine: interception started", "transparent", params.Transparent, "capture", params.Capture, "quic", params.QUIC, "dns", params.DNS)
 	return e.Status(), nil
+}
+
+// startCapture begins the live capture a start asked for. Interception is
+// already running and stays running whatever happens here: a capture that
+// cannot start is a diagnostic the person sees, never a reason to leave the
+// network uninspected or to undo a start that succeeded.
+func (e *Engine) startCapture(ctx context.Context, params ipc.StartParams) {
+	if !params.Transparent {
+		e.diag.set("capture", "Live capture records the tunnel's packets, and this start runs the proxy only, so nothing is being captured.")
+		return
+	}
+	if e.components.Captures == nil {
+		e.diag.set("capture", "This build cannot write packet captures, so nothing is being captured.")
+		return
+	}
+	dir, refusal := e.captureDir(params.CaptureDir)
+	if refusal != nil {
+		e.diag.set("capture", "Live capture did not start: "+refusal.Message)
+		return
+	}
+	if _, err := e.components.Captures.Start(ctx, ipc.CaptureStartParams{Dir: dir, Lan: params.CaptureLan, Mode: ipc.CaptureModeTun}); err != nil {
+		e.diag.set("capture", "Live capture did not start: "+err.Error())
+		e.logger.Warn("engine: starting the live capture", "error", err)
+	}
 }
 
 // Stop turns interception off and restores the machine. It is idempotent so a
@@ -351,6 +378,16 @@ func (e *Engine) stopLocked(ctx context.Context, reason string) (ipc.StatusResul
 		return e.Status(), nil
 	}
 	e.setState(ipc.StateStopping)
+	// A tunnel capture ends before the tunnel does, so its last file closes
+	// with everything the tunnel carried and claims no time after it. A
+	// capture that cannot finish cleanly never holds up restoring the
+	// network.
+	if e.components.Captures != nil {
+		if _, err := e.components.Captures.Stop(ctx); err != nil {
+			e.diag.set("capture", "The live capture did not close cleanly: "+err.Error())
+			e.logger.Warn("engine: ending the live capture", "error", err)
+		}
+	}
 	if e.components.Backend != nil {
 		if err := e.components.Backend.Stop(ctx); err != nil {
 			// A teardown failure is the one case worth surfacing loudly: the

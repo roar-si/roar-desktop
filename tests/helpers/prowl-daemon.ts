@@ -288,7 +288,7 @@ export class FakeProwlDaemon {
       platform: this.options.platform ?? 'linux',
       arch: 'amd64',
       host: 'test-host',
-      capabilities: ['tun', 'routes', 'netstack', 'udp', 'processes', 'netmon', 'tls', 'http1', 'http2', 'http3', 'dns', 'proxy'],
+      capabilities: ['tun', 'routes', 'netstack', 'udp', 'processes', 'netmon', 'tls', 'http1', 'http2', 'http3', 'dns', 'proxy', 'capture'],
       privilege: { elevated: true, user: 'SYSTEM' },
       executable: '/usr/lib/roar/roar-prowl',
       startedAt: this.options.startedAt ?? 1_700_000_000_000

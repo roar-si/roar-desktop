@@ -707,7 +707,13 @@ export const prowlCaptureInfoSchema = z.object({
   bytes: z.number().int().min(0),
   packets: z.number().int().min(0),
   drops: z.number().int().min(0),
-  active: z.boolean()
+  active: z.boolean(),
+  /**
+   * The daemon did not close this file: it stopped while the capture was
+   * running. Its packets and times were read back from the file, its tail may
+   * be cut short, and its drop count is unknown (reported as 0).
+   */
+  recovered: z.boolean().optional()
 })
 export type ProwlCaptureInfo = z.infer<typeof prowlCaptureInfoSchema>
 

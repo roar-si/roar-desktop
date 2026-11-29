@@ -12,6 +12,8 @@ import {
   PROWL_BODY_READ,
   prowlBreakpointResumeParamsSchema,
   prowlBreakpointsResultSchema,
+  prowlCaptureStartParamsSchema,
+  prowlCapturesResultSchema,
   prowlFlowBodyResultSchema,
   prowlRulesUpdateParamsSchema,
   prowlRulesUpdateResultSchema,
@@ -21,6 +23,8 @@ import {
   type ProwlQuicTrustResult,
   type ProwlBreakpointResumeParams,
   type ProwlBreakpointsResult,
+  type ProwlCaptureStartParams,
+  type ProwlCapturesResult,
   type ProwlRulesUpdateParams,
   type ProwlRulesUpdateResult
 } from '../../../shared/prowl'
@@ -105,9 +109,10 @@ export class ProwlProtocolMismatchError extends Error {
   }
 }
 
-/** What interception should be started with. Phase 1 captures nothing to disk. */
+/** What interception should be started with. */
 export interface ProwlStartChoices {
   transparent: boolean
+  /** Start a live pcapng capture of the tunnel with interception; it needs `transparent`. */
   capture: boolean
   captureLan: boolean
   captureDir?: string
@@ -207,6 +212,25 @@ export class ProwlLifecycle {
       if (result.done || chunk.length === 0) break
     }
     return Buffer.concat(chunks)
+  }
+
+  /**
+   * Starts a live packet capture of the tunnel. The daemon refuses one while
+   * another is running, while interception is not running through the tunnel,
+   * and in `device` mode, which this daemon build does not have.
+   */
+  async startCapture(params: Partial<ProwlCaptureStartParams> & Pick<ProwlCaptureStartParams, 'mode'>, timeoutMs: number = START_STOP_TIMEOUT_MS): Promise<ProwlCapturesResult> {
+    return this.client.request('capture.start', prowlCaptureStartParamsSchema.parse(params), prowlCapturesResultSchema, timeoutMs)
+  }
+
+  /** Ends the running capture once its last file is closed. Without one it only lists. */
+  async stopCapture(timeoutMs: number = START_STOP_TIMEOUT_MS): Promise<ProwlCapturesResult> {
+    return this.client.request('capture.stop', undefined, prowlCapturesResultSchema, timeoutMs)
+  }
+
+  /** The daemon's capture files, newest first. */
+  async listCaptures(timeoutMs?: number): Promise<ProwlCapturesResult> {
+    return this.client.request('capture.list', undefined, prowlCapturesResultSchema, timeoutMs)
   }
 
   /** Turns interception off. Idempotent on the daemon side. */

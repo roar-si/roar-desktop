@@ -643,3 +643,55 @@ gateway breaking the route set on macOS; a rejected 0-RTT attempt counted as a
 certificate refusal; HTTP/3 exchanges attributed by TCP; an upstream race in
 the test bridge's client netstack; a migration test that read the address
 before quic-go switched paths.
+
+## 13. Windows, this machine, 2026-11-29 — Phase 4 first slice: live tunnel capture
+
+Scope: the first slice of Phase 4 only (status.md §4K) — `internal/capture`,
+the tunnel tee, the engine's capture start and stop ordering, the `capture`
+capability, and the engine client's capture methods. Phase 4 is not complete.
+The branch was first rebased onto `origin/main` (`777e43c`); the results below
+are for the rebased tree.
+
+Unprivileged, on this machine (Windows 11, Go 1.27.4, `GOTOOLCHAIN=local`):
+
+| Check | Result |
+|---|---|
+| `go build ./...`, `go vet ./...` | pass |
+| `GOOS=linux\|darwin GOARCH=amd64\|arm64 CGO_ENABLED=0 go vet ./...` | pass (all four) |
+| `gofmt -l` on the new and changed files (LF content) | clean |
+| `go test -count=1 ./...` | 594 passed in 19 packages, three consecutive full runs |
+| `go test -count=30 ./internal/capture` | 660 passed |
+| `npm run typecheck` | pass |
+| `npx vitest run` | 67 files, 1,058 passed, 8 skipped |
+| `npm run test:integration` (real daemon built from this tree) | 94 passed, 17 privileged skipped — including the new capture test in `control-channel.test.ts` |
+
+Interoperability, by hand: a capture written by the recorder over the gVisor
+bridge (a TCP echo to `203.0.113.7:57110`) read by `parseCapture` in
+`src/main/network/packets.ts`: format `pcapng`, 10 packets, one connection,
+SYN 2, FIN 2, RTT 0.61 ms, timestamps matching the run's wall clock. The
+scratch test that did this was removed; it is not part of the suite.
+
+What these runs found, each fixed and re-verified:
+
+- `TestRotationByTime` failed 2 times in 8 full-suite runs: a file's time
+  limit counted from when the file was opened, so a test (and a real capture)
+  whose clock passed the limit before the first packet rotated that file at
+  once. The limit now counts from a file's first packet, the test asserts
+  that (an empty file never ages; a file rotates after a minute of holding
+  packets, on a flush tick, without a new packet), and every recorder test
+  stops its capture in cleanup so a failure cannot leave a file open under
+  its temporary directory. 20/20 targeted runs and 30/30 package runs pass
+  afterwards.
+- Earlier, while writing the recorder: a writer goroutine that outlived a
+  write failure, a fragile drain on stop, and a failed close that could still
+  rotate — all fixed before the tests above.
+
+Not run, and why:
+
+- `go test -race`: it needs cgo, and this machine has no C compiler; CI runs
+  the race detector on Windows, Linux and macOS.
+- Anything privileged: no capture of real traffic through a real tunnel has
+  been taken; the data-plane test drives the tee through the gVisor bridge.
+- `tests/unit/verify-session.test.ts` timed out once under load in a full
+  unit run (31/31 alone, and green in the final full run); this slice does not
+  touch it.

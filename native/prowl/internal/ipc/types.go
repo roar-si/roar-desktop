@@ -590,6 +590,7 @@ const (
 	DiagnosticDNS         = "dns"
 	DiagnosticLeaf        = "trust"
 	DiagnosticRuleOrigin  = "security"
+	DiagnosticCapture     = "capture"
 )
 
 // MarshalJSON folds the finish payload into the wire's single `flow` field for
@@ -825,6 +826,11 @@ type CaptureInfo struct {
 	Packets   int64  `json:"packets"`
 	Drops     int64  `json:"drops"`
 	Active    bool   `json:"active"`
+	// Recovered marks a file the daemon did not close: it stopped while the
+	// capture was running. Its packets and times were read back from the
+	// file, its tail may be cut short, and how many packets were dropped
+	// before the stop is unknown, so Drops is zero for it.
+	Recovered bool `json:"recovered,omitempty"`
 }
 
 // CapturesResult lists captures, newest first.

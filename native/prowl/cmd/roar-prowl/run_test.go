@@ -44,7 +44,7 @@ const (
 func startServe(t *testing.T) *serveFixture {
 	t.Helper()
 	sink := &eventSink{}
-	return startServeWithBuild(t, sink, thisBuild(sink, filepath.Join(t.TempDir(), "routes.json")))
+	return startServeWithBuild(t, sink, thisBuild(sink, filepath.Join(t.TempDir(), "routes.json"), ""))
 }
 
 // startServeWithBuild runs the daemon over an explicit build, so a test can
@@ -172,7 +172,7 @@ func TestServeAnswersTheHandshake(t *testing.T) {
 	// This build carries an interception backend, and the handshake names
 	// exactly the capabilities it was built with — the list the method table
 	// was built from, and the list the UI reports as coverage.
-	want := []string{ipc.CapTun, ipc.CapRoutes, ipc.CapNetstack, ipc.CapUDP, ipc.CapProcesses, ipc.CapNetmon, ipc.CapTLS, ipc.CapHTTP1, ipc.CapHTTP2, ipc.CapHTTP3, ipc.CapDNS, ipc.CapProxy}
+	want := []string{ipc.CapTun, ipc.CapRoutes, ipc.CapNetstack, ipc.CapUDP, ipc.CapProcesses, ipc.CapNetmon, ipc.CapTLS, ipc.CapHTTP1, ipc.CapHTTP2, ipc.CapHTTP3, ipc.CapDNS, ipc.CapProxy, ipc.CapCapture}
 	if !slices.Equal(hello.Capabilities, want) {
 		t.Fatalf("capabilities = %v, want %v", hello.Capabilities, want)
 	}

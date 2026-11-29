@@ -1,3 +1,6 @@
+import { mkdir, readdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { ProwlClient } from '../../src/main/network/engine/client'
@@ -111,6 +114,42 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
     engine.close()
   })
 
+  it('answers the capture methods: lists and recovers its files, and refuses a capture it cannot take', async () => {
+    const daemon = await startDaemon()
+    handles.push(daemon)
+    // A file the daemon left behind when it stopped mid-capture: written here
+    // byte by byte, so the daemon is read against a writer that is not its own.
+    const captures = join(daemon.stateDir, 'captures')
+    await mkdir(captures, { recursive: true })
+    const id = '20261129T101500Z-abcdef-001'
+    const first = Date.UTC(2026, 10, 29, 10, 15, 1)
+    await writeFile(join(captures, `roar-capture-${id}.pcapng`), pcapng([first, first + 1_000]))
+
+    const engine = client(daemon.endpoint, daemon.token)
+    const lifecycle = new ProwlLifecycle(engine)
+    const hello = await lifecycle.negotiate()
+    expect(hello.capabilities).toContain('capture')
+
+    const listed = await lifecycle.listCaptures()
+    expect(listed.captures).toHaveLength(1)
+    expect(listed.captures[0]).toMatchObject({ id, active: false, recovered: true, packets: 2, startedAt: first, endedAt: first + 1_000, drops: 0 })
+
+    // No interception, so no tunnel to capture: a typed refusal, nothing written.
+    const noTunnel = await lifecycle.startCapture({ mode: 'tun' }).catch((error: unknown) => error)
+    expect(noTunnel).toBeInstanceOf(ProwlError)
+    expect((noTunnel as ProwlError).prowlCode).toBe('E_CAPTURE')
+    expect((noTunnel as ProwlError).message).toMatch(/transparent interception/)
+    const device = await lifecycle.startCapture({ mode: 'device' }).catch((error: unknown) => error)
+    expect((device as ProwlError).prowlCode).toBe('E_CAPTURE')
+    // A directory outside the daemon's own is refused before anything else.
+    const outside = await lifecycle.startCapture({ mode: 'tun', dir: join(tmpdir(), 'elsewhere') }).catch((error: unknown) => error)
+    expect((outside as ProwlError).prowlCode).toBe('E_INVALID_ARGUMENT')
+
+    expect((await lifecycle.stopCapture()).captures).toHaveLength(1)
+    expect((await readdir(captures)).filter((name) => name.endsWith('.pcapng'))).toEqual([`roar-capture-${id}.pcapng`])
+    engine.close()
+  })
+
   it('reconnects after the daemon goes away and comes back on the same endpoint', async () => {
     const first = await startDaemon()
     handles.push(first)
@@ -123,3 +162,36 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
     handles.length = 0
   })
 })
+
+/**
+ * A little-endian pcapng section with one raw-IP interface in microseconds (the
+ * format's default resolution, so the daemon must read it from the absent
+ * option) and one 20-byte IPv4 header per timestamp.
+ */
+function pcapng(timesMs: number[]): Buffer {
+  const block = (type: number, body: Buffer): Buffer => {
+    const out = Buffer.alloc(12 + body.length)
+    out.writeUInt32LE(type, 0)
+    out.writeUInt32LE(out.length, 4)
+    body.copy(out, 8)
+    out.writeUInt32LE(out.length, out.length - 4)
+    return out
+  }
+  const shb = Buffer.alloc(16)
+  shb.writeUInt32LE(0x1a2b3c4d, 0)
+  shb.writeUInt16LE(1, 4)
+  shb.writeBigInt64LE(-1n, 8)
+  const idb = Buffer.alloc(8)
+  idb.writeUInt16LE(101, 0)
+  const packets = timesMs.map((ms) => {
+    const micros = BigInt(ms) * 1000n
+    const body = Buffer.alloc(20 + 20)
+    body.writeUInt32LE(Number(micros >> 32n), 4)
+    body.writeUInt32LE(Number(micros & 0xffffffffn), 8)
+    body.writeUInt32LE(20, 12)
+    body.writeUInt32LE(20, 16)
+    body[20] = 0x45
+    return block(6, body)
+  })
+  return Buffer.concat([block(0x0a0d0d0a, shb), block(1, idb), ...packets])
+}

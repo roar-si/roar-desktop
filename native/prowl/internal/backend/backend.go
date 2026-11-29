@@ -148,6 +148,10 @@ type Config struct {
 	Processes ProcessAttributor
 	// Emitter receives flow events.
 	Emitter Emitter
+	// Packets receives a copy of every packet that crosses the tunnel, for
+	// live capture. Nil taps nothing, and the tunnel is handed to the
+	// protocol stack untouched.
+	Packets PacketTap
 	// JournalPath is where the installed route set is recorded so a crash can be
 	// recovered by `doctor --fix`. Empty disables the record, which is what a
 	// test wants; the daemon always names the file in its state directory.
@@ -317,6 +321,10 @@ func (b *Backend) Start(ctx context.Context, params ipc.StartParams) (engine.Bac
 	if err != nil {
 		return engine.BackendStatus{}, tunnelRefusal(err)
 	}
+	// The tap sees exactly what the stack sees, in both directions; it is in
+	// place from the first packet, so a capture started at any moment of this
+	// run has the tunnel's whole traffic from then on.
+	device = tapDevice(device, b.config.Packets)
 	b.recordTunnel(device.Name(), false)
 	defer func() {
 		// A start that did not complete closed the tunnel again.
