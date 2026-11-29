@@ -779,3 +779,10 @@ reported it, and the assertion now compares the timestamp list.
 request after `Path.Switch` left on the new path, which is not guaranteed on a
 loaded runner; it now retries fresh paths, bounded, until an exchange records the
 move, and passed 20 consecutive local runs.
+
+The next docs-only push (`81d6c3b`) failed one macOS privileged check: the
+managed-Chrome HTTP/3 probe timed out waiting for a decrypted `www.google.com`
+flow while decrypted http/3 flows existed. It is a cold-start race — the first
+navigation can precede the QUIC trust install, or be answered from cache. The
+probe is now a cache-busted request with one bounded retry after the first wait;
+the check still requires a decrypted flow, h3 ALPN and process attribution.

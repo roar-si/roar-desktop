@@ -282,12 +282,23 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
     if (started) {
       const managedOrigin = http3ManagedOrigin()
       await record("Roar's managed Chrome loads an HTTP/3 origin, and its QUIC is decrypted", async () => {
-        await manager.newTab(`https://${managedOrigin}/`)
-        const flow = await eventually(
-          () => flows().find((f) => (f.host === managedOrigin || f.host.endsWith(`.${managedOrigin}`)) && f.protocol === 'http/3' && f.inspection === 'decrypted' && f.status !== undefined),
-          45_000,
-          `a decrypted http/3 flow for ${managedOrigin}`
-        )
+        // A first navigation can race Chrome's first QUIC connection against the
+        // trust install, or be answered from cache, leaving its flow TCP or
+        // metadata-only. The probe is cache-busted and retried once after the
+        // first wait, so the assertion is about decryption, not cold-start order.
+        const probe = (attempt: number): string => `https://${managedOrigin}/robots.txt?roar-http3-e2e=${Date.now()}-${attempt}`
+        const decrypted = (): NetworkFlowSummary | undefined =>
+          flows().find((f) => (f.host === managedOrigin || f.host.endsWith(`.${managedOrigin}`)) && f.protocol === 'http/3' && f.inspection === 'decrypted' && f.status !== undefined)
+        const load = async (): Promise<NetworkFlowSummary> => {
+          await manager.newTab(probe(0))
+          try {
+            return await eventually(decrypted, 20_000, `a decrypted http/3 flow for ${managedOrigin}`)
+          } catch {
+            await manager.newTab(probe(1))
+            return await eventually(decrypted, 45_000, `a decrypted http/3 flow for ${managedOrigin}`)
+          }
+        }
+        const flow = await load()
         const detail = service.detail(flow.id)
         if (detail?.tls?.alpn !== 'h3') throw new Error(`The browser negotiated ${detail?.tls?.alpn ?? 'nothing'}, not h3.`)
         if (!flow.process) throw new Error('The decrypted HTTP/3 exchange is not attributed to a process.')
