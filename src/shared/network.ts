@@ -61,13 +61,20 @@ export interface NetworkCaptureState {
 }
 
 /**
- * The privileged daemon's side of the environment, when the service is
- * configured to use one. Null means the service runs the local proxy only.
+ * The engine side of the environment: the one serving interception, or the
+ * installed helper while nothing serves. Null means no helper is installed
+ * and capture is stopped; the per-account engine runs only while it serves.
  */
 export interface NetworkEngineStatus {
-  /** The control channel to the daemon is up and handshaken. */
+  /**
+   * Which engine this is: the machine-wide helper (transparent interception
+   * and its proxy listener), or the per-account engine the app starts to
+   * serve proxy mode when the helper cannot.
+   */
+  kind: 'helper' | 'account'
+  /** The control channel to the engine is up and handshaken. */
   connected: boolean
-  /** Interception is running through the daemon rather than the local proxy. */
+  /** Interception is running through this engine. */
   active: boolean
   /** The daemon's own lifecycle state, when known. */
   state: 'idle' | 'starting' | 'running' | 'degraded' | 'stopping' | 'failed' | null

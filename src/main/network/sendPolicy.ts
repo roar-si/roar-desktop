@@ -7,26 +7,29 @@ import type {
   NetworkDestinationClass,
   NetworkHeader,
   NetworkSendApprovalReason,
-  NetworkSendSecurity
+  NetworkSendSecurity,
+  NetworkServerInfo
 } from '@shared/network'
-import type { NetworkSendPolicySettings } from '@shared/schemas'
-import { removeHeader, setHeader } from './headers'
 
 /**
- * The security boundary for `network_send`.
+ * The control plane's half of the `network_send` boundary.
  *
  * A send may replay a captured request, so it starts with the credentials that
  * request carried. Sending those credentials to another origin is exactly the
- * exfiltration path a prompt-injected agent would use. This module decides,
- * before anything leaves the process, whether the destination is safe, whether
- * the credentials may travel, and whether a person has to say yes. It resolves
- * the host once, classifies every address it answered with, and returns the
- * address list the connection is pinned to, so a second DNS answer cannot move
- * the request somewhere else.
+ * exfiltration path a prompt-injected agent would use. The decision — whether
+ * the destination is safe, whether the credentials may travel, and whether a
+ * person has to say yes — is the network engine's (`internal/security`,
+ * `internal/send`): it resolves the host, classifies every address, pins the
+ * connection, mints the approval token and spends it when it executes. This
+ * module holds what the control plane needs around that decision: the plan as
+ * the approval dialog and the flow record read it, the same address and
+ * credential classifications the engine uses (held to one shared corpus,
+ * `tests/fixtures/send-policy.json`), the key an approval is bound to, and the
+ * record of a person's rule moving browser traffic to another origin.
  *
  * Roar never strips a credential on its own. The caller chooses `preserve`,
- * `omit` or `replace`; when the choice is required and missing, the send is
- * refused instead of guessed at.
+ * `omit` or `replace`; when the choice is required and missing, the engine
+ * refuses the send instead of guessing.
  */
 
 /** Header names that always carry credentials, however they are spelled. */
@@ -60,8 +63,6 @@ const CREDENTIAL_HEADERS = new Set([
  */
 const CREDENTIAL_PATTERN = /(^|-)(auth|authorization|token|secret|password|passwd|credential|api-?key|cookie)(-|$)/i
 
-const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
-
 const CLASS_RANK: Record<NetworkDestinationClass, number> = {
   public: 0,
   reserved: 1,
@@ -77,45 +78,6 @@ export interface ResolvedAddress {
 }
 
 export type ResolveDestination = (host: string) => Promise<ResolvedAddress[]>
-
-export interface SendPolicyRequest {
-  credentialPolicy?: CredentialPolicy
-  credentialJustification?: string
-  replacementHeaders?: Record<string, string>
-}
-
-export interface SendPolicyInput {
-  method: string
-  url: URL
-  headers: NetworkHeader[]
-  /**
-   * Where the credentials started: the stored flow's address for a replay, or
-   * the address the caller asked for, so a rule that moves the request is an
-   * origin change. Null means the final URL is its own baseline.
-   */
-  baselineUrl: string | null
-  /**
-   * For a redirect hop, the origin the credentials were last approved for. A
-   * same-origin hop needs no new approval; the record's `baselineOrigin` still
-   * reports where the credentials were captured.
-   */
-  approvalBaselineUrl?: string | null
-  request: SendPolicyRequest
-  settings: NetworkSendPolicySettings
-  /** Where the credential-shaped headers came from. */
-  credentialSource: NetworkCredentialSource
-  /** A rule or a redirect changed the request, so an approval says so. */
-  cause?: 'send' | 'rule' | 'redirect'
-  /**
-   * An address set to use instead of resolving. A redirect hop on the same
-   * origin passes the addresses the current hop is already pinned to: the host
-   * did not change, so resolving it again could only move the connection to an
-   * address nobody approved.
-   */
-  addresses?: string[]
-  /** Injected in tests; the system resolver otherwise. */
-  resolve?: ResolveDestination
-}
 
 export interface SendPlan {
   /**
@@ -369,19 +331,6 @@ export async function resolveDestination(host: string): Promise<ResolvedAddress[
   }
 }
 
-function describeCredentials(names: string[], urlCredentials: boolean): string {
-  const parts = [...names]
-  if (urlCredentials) parts.push('URL userinfo')
-  return parts.length === 0 ? 'no credentials' : `credentials (${parts.join(', ')})`
-}
-
-function checkReplacementHeaders(headers: Record<string, string>): void {
-  for (const [name, value] of Object.entries(headers)) {
-    if (!TOKEN.test(name)) throw new SendPolicyError(`"${name}" is not a valid replacement header name.`, 'E_SEND_POLICY_REQUIRED')
-    if (/[\r\n]/.test(value)) throw new SendPolicyError(`The replacement value for ${name} contains a line break.`, 'E_SEND_POLICY_REQUIRED')
-  }
-}
-
 /**
  * A plan's destination, independent of its credential decision: method, URL
  * without userinfo, and every resolved address. An approval covers this and
@@ -397,182 +346,45 @@ export function destinationKeyOf(plan: SendPlan): string {
 }
 
 /**
- * Decides where a send goes and which credentials it carries. It resolves the
- * host once and returns a plan whose address list the connection is pinned to.
- * A missing choice is refused, never filled in.
+ * A user-authored rule that moves a captured request to another origin is the
+ * person's own decision, so the engine does not hold it for approval. The flow
+ * still records the move — where it went, how sensitive that destination is,
+ * and which credentials travelled with it — so the UI can warn about it. Null
+ * when the request kept its origin.
  */
-export async function evaluateSend(input: SendPolicyInput): Promise<SendPlan> {
-  const url = new URL(input.url.toString())
-  const baselineOrigin = input.baselineUrl ? originOf(new URL(input.baselineUrl)) : originOf(url)
-  const approvalBaseline = input.approvalBaselineUrl ? originOf(new URL(input.approvalBaselineUrl)) : baselineOrigin
-  const finalOrigin = originOf(url)
-  const originChanged = baselineOrigin !== finalOrigin
-  const approvalOriginChanged = approvalBaseline !== finalOrigin
-
-  const headers = input.headers.map((header) => ({ name: header.name, value: header.value }))
-  const headerCredentials = credentialHeaderNames(headers)
-  const urlCredentials = url.username !== '' || url.password !== ''
-  // The record names everything the request carried, so a withheld URL credential
-  // is as visible as a withheld header.
-  const carriedCredentials = urlCredentials ? [...headerCredentials, 'url-userinfo'] : [...headerCredentials]
-  const carriesCredentials = carriedCredentials.length > 0
-  const explicitCredentials = input.credentialSource === 'explicit' && carriesCredentials
-  const needsPolicy = carriesCredentials && (approvalOriginChanged || explicitCredentials)
-
-  let policy = input.request.credentialPolicy ?? null
-  const justification = input.request.credentialJustification?.trim() || null
-  // A rule rewrite or a redirect hop is decided by the person: the approval is
-  // the decision, so a missing policy resolves to `preserve` and the dialog
-  // shows exactly which credentials would travel. An agent-chosen policy still
-  // wins, so `omit` can avoid the question altogether.
-  const personDecides = input.cause === 'rule' || input.cause === 'redirect'
-  if (needsPolicy && policy === null && personDecides) policy = 'preserve'
-
-  if (needsPolicy && policy === null) {
-    throw new SendPolicyError(
-      `This request would send ${describeCredentials(headerCredentials, urlCredentials)} to ${finalOrigin}${originChanged ? `, which is not ${baselineOrigin}` : ''}. Choose credentialPolicy "preserve", "omit" or "replace"; Roar will not choose for you.`,
-      'E_SEND_POLICY_REQUIRED',
-      { credentialHeaders: carriedCredentials, baselineOrigin, finalOrigin }
-    )
-  }
-  if (policy === null && carriesCredentials) policy = 'preserve'
-  // A rule rewrite or a redirect hop is decided by the person, not explained by
-  // the agent: the approval itself is the justification for carrying them on.
-  if (needsPolicy && policy === 'preserve' && !justification && !personDecides) {
-    throw new SendPolicyError(
-      `Preserving ${describeCredentials(headerCredentials, urlCredentials)} for ${finalOrigin} needs a justification. Pass credentialJustification, or choose "omit" or "replace".`,
-      'E_SEND_POLICY_REQUIRED',
-      { credentialHeaders: carriedCredentials, baselineOrigin, finalOrigin }
-    )
-  }
-  const replacementHeaders = input.request.replacementHeaders ?? {}
-  if (policy === 'replace') {
-    if (Object.keys(replacementHeaders).length === 0) {
-      throw new SendPolicyError('A replace policy needs replacementHeaders.', 'E_SEND_POLICY_REQUIRED', {
-        credentialHeaders: carriedCredentials,
-        baselineOrigin,
-        finalOrigin
-      })
-    }
-    checkReplacementHeaders(replacementHeaders)
-  }
-
-  if (policy === 'omit' || policy === 'replace') {
-    for (const name of headerCredentials) removeHeader(headers, name)
-    url.username = ''
-    url.password = ''
-  }
-  if (policy === 'replace') {
-    for (const [name, value] of Object.entries(replacementHeaders)) setHeader(headers, name, value)
-  }
-
-  const sentCredentials = credentialHeaderNames(headers)
-  if (url.username !== '' || url.password !== '') sentCredentials.push('url-userinfo')
-  const credentialHeaders = [...carriedCredentials]
-  for (const name of sentCredentials) if (!credentialHeaders.includes(name)) credentialHeaders.push(name)
-
-  const host = stripBrackets(url.hostname)
-  const literal = isIP(host)
-  let resolved: ResolvedAddress[]
-  if (input.addresses?.length) {
-    // A caller-supplied set is already the answer for this host; resolving again
-    // would reintroduce the second answer pinning exists to rule out.
-    resolved = input.addresses.map((address) => ({ address, family: isIP(stripBrackets(address)) }))
-  } else if (literal !== 0) {
-    // An IP literal is its own answer. No resolver — the system's or an injected
-    // one — is consulted, so nothing can map it to another address.
-    resolved = [{ address: host, family: literal }]
-  } else {
+export async function ruleOriginSecurity(
+  original: URL,
+  moved: URL,
+  originalHeaders: NetworkHeader[],
+  headers: NetworkHeader[],
+  server: NetworkServerInfo | null
+): Promise<NetworkSendSecurity | null> {
+  const baselineOrigin = original.origin
+  const finalOrigin = moved.origin
+  if (baselineOrigin === finalOrigin) return null
+  const credentialHeaders = credentialHeaderNames(headers)
+  if (moved.username !== '' || moved.password !== '') credentialHeaders.push('url-userinfo')
+  let addresses: string[] = []
+  if (server?.address) addresses = [server.address]
+  else {
+    // Nothing connected; classify what the name resolves to now.
     try {
-      resolved = await (input.resolve ?? resolveDestination)(host)
-    } catch (error) {
-      if (error instanceof SendPolicyError) throw error
-      const message = error instanceof Error ? error.message : String(error)
-      throw new SendPolicyError(`The address ${host} could not be resolved: ${message}`, 'E_SEND_DNS')
+      addresses = (await resolveDestination(moved.hostname)).map((entry) => entry.address)
+    } catch {
+      addresses = []
     }
   }
-  if (resolved.length === 0) {
-    throw new SendPolicyError(`The address ${host} did not resolve to any IP address.`, 'E_SEND_DNS')
-  }
-  const addresses = resolved.map((entry) => entry.address)
-  const destinationClass = worstDestinationClass(addresses)
-  const pinnedAddress = addresses[0] ?? null
-
-  // `allowPrivate` is the person's "this machine is my test bench" switch, so it
-  // covers loopback too: a local server is exactly what it is for. Link-local and
-  // cloud metadata stay separate, riskier switches.
-  const optedIn =
-    ((destinationClass === 'private' || destinationClass === 'loopback') && input.settings.allowPrivate) ||
-    (destinationClass === 'link-local' && input.settings.allowLinkLocal) ||
-    (destinationClass === 'metadata' && input.settings.allowMetadata)
-  const highRisk = destinationClass === 'metadata' || destinationClass === 'link-local'
-  // The allowlist names hosts a person trusts — a local test server, an internal
-  // tool. It never reaches link-local or cloud metadata: a name that points at
-  // 169.254.169.254 is an instance-credential endpoint however it is spelled, so
-  // listing it must not become a way to reach it without the high-risk decision
-  // those classes require. Only their own switches, or an approval with the
-  // acknowledgement, allow them.
-  const allowlisted = isAllowlistedHost(host, input.settings.allowlist)
-  const allowlistCovers = allowlisted && !highRisk
-  const unsafe = destinationClass !== 'public'
-  const destinationNeedsApproval = unsafe && !allowlistCovers && !optedIn
-  // Omitting or replacing credentials is an explicit choice, so it needs no
-  // approval; preserving them on another origin is the risky path.
-  const credentialNeedsApproval = needsPolicy && (policy === 'preserve' || policy === 'replace')
-
-  let approvalReason: NetworkSendApprovalReason | null = null
-  if (destinationNeedsApproval) approvalReason = 'unsafe-destination'
-  else if (credentialNeedsApproval) {
-    if (input.cause === 'rule') approvalReason = 'rule-rewrite'
-    else if (input.cause === 'redirect') approvalReason = 'redirect'
-    else approvalReason = explicitCredentials ? 'explicit-credentials' : 'cross-origin'
-  }
-
-  const hash = createHash('sha256')
-    .update(
-      JSON.stringify({
-        method: input.method.toUpperCase(),
-        url: url.toString(),
-        headers: headers.map((header) => [header.name.toLowerCase(), header.value]),
-        baselineOrigin,
-        finalOrigin,
-        policy
-      })
-    )
-    .digest('hex')
-
-  const security: NetworkSendSecurity = {
-    originChanged,
+  return {
+    originChanged: true,
     baselineOrigin,
     finalOrigin,
-    destinationClass,
-    credentialPolicy: policy,
+    // An address that could not be determined is not known to be public.
+    destinationClass: addresses.length > 0 ? worstDestinationClass(addresses) : 'reserved',
+    credentialPolicy: credentialHeaders.length > 0 ? 'preserve' : null,
     credentialHeaders,
-    credentialSource: input.credentialSource,
+    credentialSource: credentialSourceOf({ original: originalHeaders, final: headers, explicitNames: new Set(), originalUrl: original, finalUrl: moved }),
     approval: 'not-required',
     redirectChain: [finalOrigin],
-    pinnedAddress,
-    executor: 'service'
-  }
-
-  return {
-    method: input.method,
-    url,
-    headers,
-    baselineOrigin,
-    finalOrigin,
-    originChanged,
-    destinationClass,
-    addresses,
-    pinnedAddress,
-    credentialHeaders,
-    credentialPolicy: policy,
-    credentialSource: input.credentialSource,
-    justification,
-    approvalReason,
-    requiresApproval: approvalReason !== null,
-    highRisk,
-    hash,
-    security
+    pinnedAddress: server?.address ?? null
   }
 }

@@ -8,14 +8,14 @@ import { ProwlError } from '../../src/shared/prowl'
 import { DEFAULT_SETTINGS, type AppSettings, type NetworkSettings } from '../../src/shared/schemas'
 import type { NetworkEvent } from '../../src/shared/network'
 import { NetworkService } from '../../src/main/network/service'
-import { FakeProwlDaemon } from '../helpers/prowl-daemon'
+import { FakeAccountEngine, FakeProwlDaemon } from '../helpers/prowl-daemon'
 import { freePort } from '../helpers/free-port'
 
 /**
- * The service's engine wiring: the transparent/proxy mode switch, the fail-open
- * fallback, and what the daemon's events do to the environment. The daemon is
- * the wire-accurate fake over an in-memory pair; everything else is the real
- * service, store, and proxy.
+ * The service's engine wiring: the transparent/proxy mode switch, the takeover
+ * by the per-account engine, and what the engines' events do to the
+ * environment. Both engines are the wire-accurate fake over in-memory pairs;
+ * everything else is the real service and store.
  */
 
 const silent = { debug() {}, info() {}, warn() {}, error() {} }
@@ -35,6 +35,7 @@ const services: NetworkService[] = []
 interface EngineHarness {
   service: NetworkService
   daemon: FakeProwlDaemon
+  account: FakeAccountEngine
   events: NetworkEvent[]
   app: AppSettings
 }
@@ -43,7 +44,10 @@ interface EngineHarnessOptions {
   settings?: Partial<NetworkSettings>
   prepare?: (daemon: FakeProwlDaemon) => void
   lostGraceMs?: number
+  /** Whether the helper is installed. */
   engine?: boolean
+  /** Whether the service has a per-account engine. */
+  accountEngine?: boolean
 }
 
 async function engineHarness(options: EngineHarnessOptions = {}): Promise<EngineHarness> {
@@ -62,16 +66,18 @@ async function engineHarness(options: EngineHarnessOptions = {}): Promise<Engine
           dial: daemon.dial,
           ...(options.lostGraceMs === undefined ? {} : { lostGraceMs: options.lostGraceMs })
         }
+  const account = new FakeAccountEngine()
   const service = await NetworkService.open({
     dataDir: join(dir, `service-${services.length}`),
     log: silent,
     settings: () => app,
     emit: (event) => events.push(event),
     platform: 'linux',
-    engine
+    engine,
+    ...(options.accountEngine === false ? {} : { account: { engine: account, clientVersion: '1.0.0-test', dial: account.daemon.dial } })
   })
   services.push(service)
-  return { service, daemon, events, app }
+  return { service, daemon, account, events, app }
 }
 
 /** The first diagnostic of a kind and message fragment, once it arrives. */
@@ -163,8 +169,8 @@ describe('transparent mode through the daemon', () => {
     expect(daemon.ruleUpdates).toHaveLength(1)
   })
 
-  it("uses the legacy proxy when the daemon cannot serve proxy mode", async () => {
-    const { service, daemon, events } = await engineHarness({
+  it("uses the per-account engine when the helper cannot serve proxy mode", async () => {
+    const { service, daemon, account, events, app } = await engineHarness({
       settings: { engineMode: 'proxy' },
       prepare: (daemon) => {
         daemon.handle('system.start', () => {
@@ -174,23 +180,62 @@ describe('transparent mode through the daemon', () => {
     })
     const status = await service.start()
     expect(status.state).toBe('running')
-    expect(status.proxy).not.toBeNull()
-    expect(status.engine).toMatchObject({ active: false })
+    expect(status.proxy).toEqual({ host: '127.0.0.1', port: app.network.port })
+    expect(status.engine).toMatchObject({ kind: 'account', connected: true, active: true })
+    expect(status.helper).toMatchObject({ installed: true, connected: true })
     expect(daemon.requests.some((request) => request.method === 'system.start')).toBe(true)
-    const diagnostic = await diagnosticOf(events, "daemon's proxy is unavailable")
+    expect(account.daemon.lastStart).toMatchObject({ transparent: false, proxy: { host: '127.0.0.1', port: app.network.port } })
+    // The engine that serves runs the person's rules.
+    expect(account.daemon.ruleUpdates).toHaveLength(1)
+    const diagnostic = await diagnosticOf(events, "helper's proxy is unavailable")
     expect(diagnostic.severity).toBe('warning')
   })
 
-  it('reports a missing engine when none is configured', async () => {
-    const { service } = await engineHarness({ engine: false })
+  it('serves proxy mode through the per-account engine when no helper is installed', async () => {
+    const { service, account, events } = await engineHarness({ engine: false })
     const status = await service.start()
-    expect(status.engine).toBeNull()
+    expect(status.state).toBe('running')
     expect(status.proxy).not.toBeNull()
+    expect(status.engine).toMatchObject({ kind: 'account', connected: true, active: true })
+    expect(status.helper).toMatchObject({ installed: false, connected: false })
+    expect(account.starts).toBe(1)
+    expect(account.daemon.lastStart).toMatchObject({ transparent: false })
+    const diagnostic = await diagnosticOf(events, 'helper is not installed')
+    expect(diagnostic.severity).toBe('info')
+    // Stopping capture stops the engine process too: nothing runs while capture is off.
+    await service.stop()
+    expect(account.stops).toBe(1)
+    expect((await service.status()).engine).toBeNull()
+  })
+
+  it('refuses explicit transparent mode when no helper is installed, starting nothing', async () => {
+    const { service, account } = await engineHarness({ engine: false, settings: { engineMode: 'transparent' } })
+    await expect(service.start()).rejects.toThrow(/needs the network helper/)
+    expect((await service.status()).state).toBe('failed')
+    expect(account.starts).toBe(0)
+  })
+
+  it('fails the environment when no engine can serve, never capturing outside one', async () => {
+    const { service, account } = await engineHarness({ engine: false })
+    account.unavailable = 'This build of Roar does not carry its network engine.'
+    await expect(service.start()).rejects.toThrow(/does not carry its network engine/)
+    const status = await service.status()
+    expect(status.state).toBe('failed')
+    expect(status.proxy).toBeNull()
+  })
+
+  it('reports a missing engine when none is configured', async () => {
+    const { service } = await engineHarness({ engine: false, accountEngine: false })
+    await expect(service.start()).rejects.toThrow(/none is configured/)
+    const status = await service.status()
+    expect(status.engine).toBeNull()
+    expect(status.proxy).toBeNull()
+    expect(status.state).toBe('failed')
   })
 })
 
 describe('the fail-open fallback', () => {
-  it('falls back to the local proxy when the daemon refuses to start in auto mode', async () => {
+  it('captures through the per-account engine when the helper refuses to start in auto mode', async () => {
     const { service, events } = await engineHarness({
       prepare: (daemon) => {
         daemon.handle('system.start', () => {
@@ -201,7 +246,7 @@ describe('the fail-open fallback', () => {
     const status = await service.start()
     expect(status.state).toBe('running')
     expect(status.proxy).not.toBeNull()
-    expect(status.engine).toMatchObject({ active: false })
+    expect(status.engine).toMatchObject({ kind: 'account', active: true })
     const diagnostic = await diagnosticOf(events, 'Transparent interception is unavailable')
     expect(diagnostic.severity).toBe('warning')
   })
@@ -223,15 +268,16 @@ describe('the fail-open fallback', () => {
     expect(diagnostic.severity).toBe('error')
   })
 
-  it('falls back when the daemon fails open while intercepting, in auto mode', async () => {
-    const { service, daemon, events } = await engineHarness()
+  it('hands capture to the per-account engine when the helper fails open, in auto mode', async () => {
+    const { service, daemon, account, events } = await engineHarness()
     await service.start()
-    expect((await service.status()).engine?.active).toBe(true)
+    expect((await service.status()).engine).toMatchObject({ kind: 'helper', active: true })
     daemon.failOpen()
     await eventually(async () => (await service.status()).proxy !== null)
     const status = await service.status()
     expect(status.state).toBe('running')
-    expect(status.engine).toMatchObject({ active: false, state: 'idle' })
+    expect(status.engine).toMatchObject({ kind: 'account', active: true })
+    expect(account.starts).toBe(1)
     const diagnostic = await diagnosticOf(events, 'stopped intercepting')
     expect(diagnostic.severity).toBe('warning')
   })
@@ -244,25 +290,42 @@ describe('the fail-open fallback', () => {
     expect((await service.status()).proxy).toBeNull()
   })
 
-  it('falls back when the daemon restarts idle behind a reconnect', async () => {
+  it('hands capture over when the helper restarts idle behind a reconnect', async () => {
     const { service, daemon, events } = await engineHarness()
     await service.start()
     daemon.restart()
     await eventually(async () => (await service.status()).proxy !== null)
     const status = await service.status()
-    expect(status.engine).toMatchObject({ connected: true, active: false, state: 'idle' })
+    expect(status.engine).toMatchObject({ kind: 'account', active: true })
+    expect(status.helper).toMatchObject({ connected: true })
     await diagnosticOf(events, 'restarted without interception')
   })
 
-  it('falls back when the daemon never comes back', async () => {
+  it('hands capture over when the helper never comes back', async () => {
     const { service, daemon } = await engineHarness({ lostGraceMs: 60 })
     await service.start()
     daemon.crash()
     daemon.offline = true
     await eventually(async () => (await service.status()).proxy !== null)
     const status = await service.status()
-    expect(status.engine).toMatchObject({ connected: false, active: false })
+    expect(status.engine).toMatchObject({ kind: 'account', active: true })
+    expect(status.helper).toMatchObject({ connected: false })
     expect(status.state).toBe('running')
+  })
+
+  it('starts the per-account engine again once when it exits, and fails rather than loop', async () => {
+    const { service, account, events } = await engineHarness({ engine: false, lostGraceMs: 60 })
+    await service.start()
+    account.exit()
+    await eventually(() => account.starts === 2)
+    await eventually(async () => (await service.status()).engine?.active === true)
+    expect((await service.status()).state).toBe('running')
+    await diagnosticOf(events, 'per-account network engine exited')
+    // A second exit in the same run is reported, not restarted.
+    account.exit()
+    await eventually(async () => (await service.status()).state === 'failed')
+    expect(account.starts).toBe(2)
+    expect((await service.status()).proxy).toBeNull()
   })
 })
 

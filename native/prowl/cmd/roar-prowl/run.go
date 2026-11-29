@@ -69,6 +69,12 @@ type runConfig struct {
 	// JournalPath is where the installed route set is recorded so a crash can be
 	// recovered by `doctor --fix`.
 	JournalPath string
+	// LifelineStdin ties the daemon's life to its standard input: when the
+	// pipe closes — the parent exited, cleanly or not — the daemon stops as if
+	// told to. The app sets it for the per-account engine it starts itself, so
+	// that engine can never outlive the app that owns it. A service manager
+	// never sets it: an installed helper's life is the service's.
+	LifelineStdin bool
 }
 
 // endpoint is the control endpoint this configuration describes.
@@ -114,6 +120,7 @@ func runFlagSet(config *runConfig, peerUIDs *uint32List, peerGIDs *uint32List, p
 	set.Var(&stringSliceFlag{values: &config.PeerSignature.TeamIDs}, "peer-signer-team-id", "an allowed macOS signing team identifier (repeatable)")
 	set.StringVar(&config.LogLevel, "log-level", "info", "debug, info, warn or error")
 	set.StringVar(&config.LogFormat, "log-format", "text", "text or json")
+	set.BoolVar(&config.LifelineStdin, "lifeline-stdin", false, "stop when standard input closes (the per-account engine the app starts and owns)")
 	return set
 }
 
@@ -158,9 +165,13 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// A service manager owns the lifecycle when there is one: it delivers the
-	// stop request and expects the process to report its state back.
-	if handled, code := runAsService(config, logger); handled {
-		return code
+	// stop request and expects the process to report its state back. A daemon
+	// tied to its parent's pipe was started by the app, not by a service
+	// manager, so it is never handed to one.
+	if !config.LifelineStdin {
+		if handled, code := runAsService(config, logger); handled {
+			return code
+		}
 	}
 	return serveInForeground(config, logger)
 }
@@ -194,12 +205,30 @@ func serveInForeground(config runConfig, logger *slog.Logger) int {
 	defer cancel()
 	stop := notifySignals(cancel, logger)
 	defer stop()
+	if config.LifelineStdin {
+		go watchLifeline(os.Stdin, cancel, logger)
+	}
 
 	if err := serve(ctx, config, logger, nil); err != nil {
 		logger.Error("prowl: stopped", "error", err)
 		return exitFailure
 	}
 	return exitOK
+}
+
+// watchLifeline reads the lifeline until it ends and then stops the daemon.
+// Nothing is expected on it: end of file is the parent closing it or exiting,
+// and a read error is a pipe the parent can no longer hold, which means the
+// same thing. Either way the daemon's own stop path runs — interception torn
+// down, routes restored — exactly as for a signal.
+func watchLifeline(lifeline io.Reader, cancel context.CancelFunc, logger *slog.Logger) {
+	_, err := io.Copy(io.Discard, lifeline)
+	if err != nil {
+		logger.Info("prowl: stopping, the parent's lifeline failed", "error", err)
+	} else {
+		logger.Info("prowl: stopping, the parent closed its lifeline")
+	}
+	cancel()
 }
 
 // serve runs the control channel and the engine until ctx is cancelled, with

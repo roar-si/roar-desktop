@@ -1,8 +1,14 @@
-import { isConnectionRule, type NetworkHeader, type NetworkRule, type NetworkRuleAction, type NetworkRuleTrace } from '@shared/network'
-import { headerValue, removeHeader, replaceHostHeader, setHeader } from './headers'
-import { RuleError } from './rules'
+import { isConnectionRule, type NetworkHeader, type NetworkRule, type NetworkRuleAction, type NetworkRuleTrace } from '../../src/shared/network'
+import { headerValue, removeHeader, replaceHostHeader, setHeader } from '../../src/main/network/headers'
+import { RuleError } from '../../src/main/network/rules'
 
 /**
+ * The TypeScript rule engine, kept as the conformance reference — not part of
+ * the app. Rules run in the network engine (`native/prowl/internal/rules`);
+ * this implementation generates the corpus that engine is held to
+ * (`native/prowl/internal/rules/testdata/conformance.json`, written and
+ * checked by `tests/unit/network-rule-conformance.test.ts`).
+ *
  * Applies rules to one request or response, in order, and explains every
  * decision. Matching sees the request as earlier rules left it: a rewritten
  * address, a replaced header or a new body is what the next rule matches.

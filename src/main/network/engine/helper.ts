@@ -113,6 +113,14 @@ export interface BundledHelper {
   version: string
 }
 
+/**
+ * Where the app carries its `roar-prowl` binary: the packaged resources, or the
+ * development build that `npm run prowl:build` writes.
+ */
+export function prowlBinariesDir(app: { isPackaged: boolean; getAppPath(): string }, resourcesPath: string = process.resourcesPath): string {
+  return app.isPackaged ? join(resourcesPath, 'prowl') : join(app.getAppPath(), 'resources', 'prowl', 'bin')
+}
+
 /** The helper carried in `resourcesDir` (the app's resources/prowl directory). */
 export function bundledHelper(resourcesDir: string, version: string, platform: NodeJS.Platform = process.platform): BundledHelper {
   return {

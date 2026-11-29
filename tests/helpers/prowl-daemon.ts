@@ -368,3 +368,44 @@ function errorPayload(error: unknown): unknown {
   const message = error instanceof Error ? error.message : String(error)
   return { code: -32000, message, data: { code: 'E_UNAVAILABLE' } }
 }
+
+/**
+ * The per-account engine as the service drives it (`AccountEngineHandle`),
+ * backed by a fake daemon. Each launch gets a new endpoint, as `LocalEngine`
+ * gives each launch a new pipe or socket; `exit` stands in for the process
+ * dying on its own.
+ */
+export class FakeAccountEngine {
+  readonly daemon: FakeProwlDaemon
+  starts = 0
+  stops = 0
+  /** A start refused the way a missing binary or a failed spawn is. */
+  unavailable: string | null = null
+  private listener: ((reason: string) => void) | null = null
+
+  constructor(options: FakeDaemonOptions = {}) {
+    this.daemon = new FakeProwlDaemon({ token: 'account-token', ...options })
+  }
+
+  async start(): Promise<{ endpoint: string; token: string }> {
+    if (this.unavailable) throw new Error(this.unavailable)
+    this.starts += 1
+    this.daemon.offline = false
+    return { endpoint: `test://account-${this.starts}`, token: 'account-token' }
+  }
+
+  async stop(): Promise<void> {
+    this.stops += 1
+  }
+
+  onUnexpectedExit(listener: ((reason: string) => void) | null): void {
+    this.listener = listener
+  }
+
+  /** The engine process died: its channel drops and the service hears why. */
+  exit(reason = 'The network engine exited (code 2).'): void {
+    this.daemon.restart()
+    this.daemon.offline = true
+    this.listener?.(reason)
+  }
+}

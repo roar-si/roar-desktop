@@ -17,8 +17,9 @@ import { freePort } from '../helpers/free-port'
 import { haveGo, startDaemon, type DaemonHandle } from './harness'
 
 /**
- * The reference proxy's tests (tests/unit/network-proxy.test.ts), run end to end
- * against the real daemon: the production NetworkService in proxy mode, the real
+ * The scenarios of the retired TypeScript proxy's tests (ported case for case
+ * to `internal/httpstack/proxy_test.go`), run end to end against the real
+ * daemon: the production NetworkService in proxy mode, the real
  * `roar-prowl` binary serving its explicit proxy listener over a real control
  * channel, and real sockets on both sides. The daemon asks the service for every
  * leaf (`ca.leaf`), runs the rules the service pushed, pauses at breakpoints the

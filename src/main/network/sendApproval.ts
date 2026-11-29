@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import type {
   CredentialPolicy,
   NetworkEvent,
@@ -20,20 +20,17 @@ import { destinationKeyOf, type SendPlan } from './sendPolicy'
  * when nobody can answer the send is refused rather than guessed at.
  *
  * An approval is bound to the exact destination — method, URL and every
- * resolved address — and the grant proves it. `authorize` mints a one-time
- * token for the final plan, so a plan rebuilt after the decision cannot quietly
- * point somewhere else or carry credentials the person did not see.
+ * resolved address — and the grant proves it. `bind` checks the grant against
+ * the final plan before the network engine is asked for the one-time token it
+ * mints, holds and spends itself, so a plan rebuilt after the decision cannot
+ * quietly point somewhere else or carry credentials the person did not see.
  */
 
-/** How long a minted token stays valid before it must be used. */
-const TOKEN_TTL_MS = 60_000
 /** A floor and ceiling for how long a person has to answer. */
 const MIN_TIMEOUT_MS = 5_000
 const MAX_TIMEOUT_MS = 600_000
 /** More than a handful of simultaneous questions is noise, not a workflow. */
 const MAX_PENDING = 32
-/** Nobody is asked about a destination this far in the future. */
-const MAX_CLOCK_SKEW_MS = 5 * 60_000
 
 export type SendApprovalErrorCode = 'E_APPROVAL_DENIED' | 'E_APPROVAL_TIMEOUT' | 'E_APPROVAL_UNAVAILABLE' | 'E_APPROVAL_INVALID'
 
@@ -101,16 +98,10 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>
 }
 
-interface Token {
-  hash: string
-  expiresAt: number
-}
-
 export class SendApprovalController {
   private readonly options: SendApprovalControllerOptions
   private readonly now: () => number
   private readonly pending = new Map<string, Pending>()
-  private readonly tokens = new Map<string, Token>()
   private disposed = false
 
   constructor(options: SendApprovalControllerOptions) {
@@ -255,24 +246,11 @@ export class SendApprovalController {
   }
 
   /**
-   * Binds an answered question to the final plan and mints the one-time token
-   * the send must present. It refuses a plan whose destination differs from the
-   * one the person saw, whose policy is not the one they chose, or that would
-   * carry a credential header that was not disclosed.
-   */
-  authorize(grant: SendApprovalGrant, plan: SendPlan): string {
-    this.bind(grant, plan)
-    const token = randomBytes(24).toString('base64url')
-    this.pruneTokens()
-    this.tokens.set(token, { hash: plan.hash, expiresAt: this.now() + TOKEN_TTL_MS })
-    return token
-  }
-
-  /**
-   * Checks that an answered question covers the plan about to run, without
-   * minting a token here. The daemon executes its own plans and mints their
-   * tokens itself (`send.authorize`); the person's decision is still bound to
-   * the destination, policy and credentials they saw, by the same checks.
+   * Checks that an answered question covers the plan about to run. It refuses
+   * a plan whose destination differs from the one the person saw, whose
+   * policy is not the one they chose, or that would carry a credential header
+   * that was not disclosed. The engine executes its own plans and mints their
+   * tokens itself (`send.authorize`).
    */
   bind(grant: SendApprovalGrant, plan: SendPlan): void {
     if (this.disposed) throw new SendApprovalError('Roar is shutting down, so nothing was sent.', 'E_APPROVAL_UNAVAILABLE', 'denied')
@@ -291,18 +269,6 @@ export class SendApprovalController {
     }
   }
 
-  /** Consumes a token. It is valid once, for the exact plan hash it was minted for. */
-  verify(token: string, hash: string): boolean {
-    const entry = this.tokens.get(token)
-    // A presented token is spent whether or not it matched, so a refusal cannot be retried against the hash.
-    this.tokens.delete(token)
-    if (!entry) return false
-    if (entry.expiresAt < this.now()) return false
-    const left = Buffer.from(entry.hash, 'utf8')
-    const right = Buffer.from(hash, 'utf8')
-    return left.length === right.length && timingSafeEqual(left, right)
-  }
-
   /** Refuses every waiting send; called when the app quits. */
   dispose(): void {
     if (this.disposed) return
@@ -311,14 +277,6 @@ export class SendApprovalController {
       entry.settle({
         failure: new SendApprovalError('Roar is shutting down, so nothing was sent.', 'E_APPROVAL_UNAVAILABLE', 'denied', entry.request.redirectChain)
       })
-    }
-    this.tokens.clear()
-  }
-
-  private pruneTokens(): void {
-    const now = this.now()
-    for (const [token, entry] of this.tokens) {
-      if (entry.expiresAt < now - MAX_CLOCK_SKEW_MS) this.tokens.delete(token)
     }
   }
 }

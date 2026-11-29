@@ -16,7 +16,8 @@ import { runNetworkProxySelfCheck } from './network/selfcheck'
 import { http3Origin, prepareHttp3SelfCheck, runHttp3SelfCheck } from './network/http3check'
 import { runExfiltrationSelfCheck } from './network/exfilcheck'
 import { NetworkService } from './network/service'
-import { bundledHelper } from './network/engine/helper'
+import { bundledHelper, prowlBinariesDir } from './network/engine/helper'
+import { LocalEngine } from './network/engine/local'
 import { Updater } from './updater'
 import { autoUpdater } from 'electron-updater'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
@@ -412,10 +413,12 @@ async function bootstrap(): Promise<void> {
   })
   browser = browserManager
 
-  // Roar's own network environment: a loopback proxy, TLS authority, flows,
-  // rules, breakpoints and packet captures, all kept in the user-data folder.
-  // Its browser integration is the manager above; the agent reaches it through
-  // the same service the window does.
+  // Roar's own network environment: the network engine (the installed helper,
+  // or the per-account engine the app starts), the TLS authority, flows, rules,
+  // breakpoints and packet captures, kept in the user-data folder. Its browser
+  // integration is the manager above; the agent reaches it through the same
+  // service the window does.
+  const helper = bundledHelper(prowlBinariesDir(app), app.getVersion())
   const networkService = await NetworkService.open({
     dataDir,
     log,
@@ -438,9 +441,16 @@ async function bootstrap(): Promise<void> {
       // runs transparent interception only with that version installed. A
       // development build stamps the same version but is not held to it.
       expectedHelperVersion: app.isPackaged ? app.getVersion() : undefined,
-      helper: bundledHelper(app.isPackaged ? join(process.resourcesPath, 'prowl') : join(app.getAppPath(), 'resources', 'prowl', 'bin'), app.getVersion()),
+      helper,
       // An AppImage's files live on a FUSE mount root cannot read.
       stageHelper: process.platform === 'linux' && typeof process.env['APPIMAGE'] === 'string'
+    },
+    // The same binary, run under this account whenever the helper cannot
+    // serve: proxy mode, sends and rules always run in an engine. It cannot
+    // outlive the app — its standard input is the app's lifeline.
+    account: {
+      clientVersion: app.getVersion(),
+      engine: new LocalEngine({ binary: helper.binary, stateDir: join(dataDir, 'network', 'engine'), log })
     }
   })
   network = networkService

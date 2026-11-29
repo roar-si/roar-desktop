@@ -16,36 +16,29 @@ import { startDaemon, type DaemonHandle } from './harness'
  * interface, and any host that is not a literal is answered from a table, so no
  * test reaches the internet.
  *
- * The matrix is defined once and run against both executors
- * (`defineSendSecurityMatrix`):
- *
- * - `service` — Roar's own process decides and executes every send, as it does
- *   when no daemon serves (`network-send-security.test.ts`).
- * - `daemon` — the real `roar-prowl` binary decides and executes every send:
- *   it applies the rules, classifies the destination, holds the plan, mints the
- *   approval token and verifies it, re-resolves the destination and puts the
- *   request on the wire (`network-send-security-daemon.test.ts`). Capture runs
- *   through the daemon's own proxy listener, so the flows the matrix replays
- *   were captured and ingested from the daemon too.
- *
- * Every case must hold under both: the boundary is one boundary, whichever
- * component enforces it.
+ * The real `roar-prowl` binary decides and executes every send: it applies
+ * the rules, classifies the destination, holds the plan, mints the approval
+ * token and verifies it, re-resolves the destination and puts the request on
+ * the wire (`network-send-security-daemon.test.ts`). Capture runs through the
+ * engine's own proxy listener, so the flows the matrix replays were captured
+ * and ingested from the engine too. The engine is the only executor Roar has:
+ * when none serves, nothing is sent.
  */
 
-type SendExecutor = 'service' | 'daemon'
-let executor: SendExecutor = 'service'
+type SendExecutor = 'daemon'
+let executor: SendExecutor = 'daemon'
 let daemon: DaemonHandle | null = null
 /** The service a proxy port belongs to, so a capture can wait for its flow to be recorded. */
 const serviceByPort = new Map<number, NetworkService>()
 
 /**
  * Waits until a request captured through the proxy is finished in the history.
- * The service's own proxy records synchronously; the daemon's flows arrive as
- * events, so a test must not replay one before it is ingested.
+ * The engine's flows arrive as events, so a test must not replay one before it
+ * is ingested.
  */
 async function recorded(proxyPort: number, url: string): Promise<void> {
   const service = serviceByPort.get(proxyPort)
-  if (!service || executor === 'service') return
+  if (!service) return
   await eventually(() => service.listFlows({}).flows.some((flow) => flow.url === url && flow.durationMs !== undefined), 10_000)
 }
 
@@ -1270,19 +1263,7 @@ describe('SSRF', () => {
   })
 })
 
-if (mode === 'service') {
-  describe('without the daemon', () => {
-    it('enforces the whole boundary in the TypeScript service, with no engine configured', async () => {
-      const { service } = await harness()
-      const status = await service.status()
-      expect(status.state).toBe('running')
-      expect(status.engine === null || status.engine.connected === false).toBe(true)
-      const api = await origin('api')
-      const result = await service.send({ method: 'GET', url: `${api.origin}/where` })
-      expect(result.security?.executor).toBe('service')
-    })
-  })
-} else {
+{
   describe('with the daemon', () => {
     it('is decided and executed by the daemon, which says so in the record', async () => {
       const api = await origin('api')
@@ -1300,8 +1281,9 @@ if (mode === 'service') {
       await handle.stop()
       daemon = null
       try {
-        await eventually(() => !(service as unknown as { engineClient: { connected: boolean } | null }).engineClient?.connected, 10_000)
-        await expect(service.send({ method: 'GET', url: `${api.origin}/after-the-daemon` })).rejects.toThrow(/daemon/)
+        await eventually(() => !(service as unknown as { helper: { client: { connected: boolean } } | null }).helper?.client.connected, 10_000)
+        // Connected or not, running or failed: nothing in this process sends it.
+        await expect(service.send({ method: 'GET', url: `${api.origin}/after-the-daemon` })).rejects.toThrow(/engine is not connected|capture is not running/)
         expect(api.received.some((request) => request.url === '/after-the-daemon')).toBe(false)
       } finally {
         daemon = await startDaemon()

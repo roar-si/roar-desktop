@@ -12,7 +12,7 @@ import type { Logger } from '../../logger'
 import { bodyFromText, prepareBody, type CapturedBody } from '../body'
 import { BreakpointError, type BreakpointController } from '../breakpoints'
 import type { FlowStore } from '../flowStore'
-import { ruleOriginSecurity } from '../proxy'
+import { ruleOriginSecurity } from '../sendPolicy'
 import type { ProwlLifecycle } from './lifecycle'
 
 /**

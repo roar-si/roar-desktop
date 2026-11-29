@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -407,3 +408,96 @@ func TestServeStopsPromptlyWhenCancelled(t *testing.T) {
 // Both the CLI's JSON report and the daemon's RPC result are checked with
 // checkByID, which takes the check slice, so the two paths cannot drift in how
 // they are asserted on.
+
+// TestServeStopsWhenTheLifelineCloses drives the per-account engine's tie to
+// the app: the daemon serves, its parent's pipe closes, and the daemon stops
+// through its ordinary path and releases the endpoint. A crashed app closes
+// the pipe the same way, so the engine never outlives the app that owns it.
+func TestServeStopsWhenTheLifelineCloses(t *testing.T) {
+	stateDir := t.TempDir()
+	config := runConfig{
+		StateDir:      stateDir,
+		Endpoint:      testEndpoint(t),
+		TokenPath:     control.TokenPath(stateDir),
+		CaptureDir:    filepath.Join(stateDir, "captures"),
+		LogLevel:      "error",
+		LogFormat:     "text",
+		LifelineStdin: true,
+	}
+	applyTestPeer(t, &config)
+	if err := config.validate(); err != nil {
+		t.Fatalf("preparing the daemon's configuration: %v", err)
+	}
+	writeTestToken(t, config.TokenPath)
+	logger, err := newLogger(io.Discard, "error", "text")
+	if err != nil {
+		t.Fatalf("building a logger: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reader, writer := io.Pipe()
+	go watchLifeline(reader, cancel, logger)
+
+	var once sync.Once
+	serving := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, config, logger, func() { once.Do(func() { close(serving) }) })
+	}()
+	select {
+	case <-serving:
+	case <-time.After(serveReadyTimeout):
+		t.Fatal("serve did not open its endpoint in time")
+	}
+	// Bytes on the lifeline mean nothing; only its end does.
+	if _, err := writer.Write([]byte("still here\n")); err != nil {
+		t.Fatalf("writing to the lifeline: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("serve stopped while the lifeline was open: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("closing the lifeline: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned %v after its lifeline closed, want nil", err)
+		}
+	case <-time.After(serveStopTimeout):
+		t.Fatal("serve did not stop after its lifeline closed")
+	}
+	if live, probeErr := endpointIsLive(context.Background(), config.Endpoint); probeErr != nil || live {
+		t.Fatalf("the endpoint is still live (%v, %v) after the lifeline stop", live, probeErr)
+	}
+}
+
+// TestWatchLifelineStopsOnAReadError treats a broken pipe like a closed one.
+func TestWatchLifelineStopsOnAReadError(t *testing.T) {
+	reader, writer := io.Pipe()
+	stopped := make(chan struct{})
+	go watchLifeline(reader, func() { close(stopped) }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	_ = writer.CloseWithError(errors.New("the parent's handle is gone"))
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a failed lifeline did not stop the daemon")
+	}
+}
+
+// TestRunFlagsAcceptTheLifeline pins the flag the app passes.
+func TestRunFlagsAcceptTheLifeline(t *testing.T) {
+	var config runConfig
+	var uids, gids uint32List
+	var accounts stringList
+	set := runFlagSet(&config, &uids, &gids, &accounts)
+	if err := set.Parse([]string{"--lifeline-stdin"}); err != nil {
+		t.Fatalf("parsing --lifeline-stdin: %v", err)
+	}
+	if !config.LifelineStdin {
+		t.Fatal("--lifeline-stdin did not set the lifeline")
+	}
+}

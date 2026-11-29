@@ -104,7 +104,8 @@ jobs:
           echo 'The suites above are:'
           echo '  control-channel.test.ts — the engine client against the real daemon'
           echo '  security.test.ts        — unauthenticated and unsigned peers refused by the real daemon'
-          echo '  network-send-security.test.ts — the network_send credential and SSRF boundary (no daemon)'
+          echo '  network-send-security-daemon.test.ts — the network_send credential and SSRF boundary, enforced by the daemon'
+          echo '  account-engine.test.ts  — the per-account engine the app starts when no helper serves'
           echo '  packaged.test.ts        — the daemon CLI contract (version, doctor --json, doctor --fix)'
 
   # The Phase 1 data plane under real privilege: the production engine client

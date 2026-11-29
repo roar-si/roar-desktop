@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NetworkEvent, NetworkHeader, NetworkRule, NetworkRuleDraft } from '../../src/shared/network'
-import { RuleEngine, type RuleContext } from '../../src/main/network/ruleEngine'
+import { RuleEngine, type RuleContext } from '../reference/ruleEngine'
 import { RuleError, RuleStore, validateDraft } from '../../src/main/network/rules'
 import { BreakpointController, BreakpointError, validateResume, type BreakpointControllerOptions, type BreakpointInput } from '../../src/main/network/breakpoints'
 

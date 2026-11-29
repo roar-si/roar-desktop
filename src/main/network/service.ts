@@ -1,7 +1,6 @@
 import { open } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
-import type { Readable } from 'node:stream'
 
 import { privateDir } from '../agent/output'
 import { redactSecrets } from '../agent/policy'
@@ -57,21 +56,15 @@ import { BreakpointController, BreakpointError } from './breakpoints'
 import { CaptureStore } from './captureStore'
 import { CertificateAuthority, CertificateError, systemRunner, type CommandRunner } from './certificates'
 import { FlowStore, FlowStoreError, type FlowFinish, type FlowStart } from './flowStore'
-import { contentTypeOf, headerValue, removeHeader, replaceHostHeader, setHeader, statusHasBody, stripRoarHeaders } from './headers'
+import { contentTypeOf, headerValue, removeHeader, replaceHostHeader, setHeader, statusHasBody } from './headers'
 import { PacketError, PacketStore, type ParsedConnection } from './packets'
-import { normalizeAddress, ProcessResolver } from './processes'
-import { isTlsFailure, NetworkProxy, tlsFailureMessage } from './proxy'
-import { RuleEngine, type MutableRequest, type MutableResponse, type RuleContext } from './ruleEngine'
+import { normalizeAddress } from './processes'
 import { RuleError, RuleStore, validateDraft } from './rules'
 import {
   credentialHeaderNames,
   classifyAddress,
-  credentialSourceOf,
-  evaluateSend,
-  sameCredentialHeaders,
   SendPolicyError,
-  type SendPlan,
-  type SendPolicyRequest
+  type SendPlan
 } from './sendPolicy'
 import {
   SendApprovalController,
@@ -79,7 +72,6 @@ import {
   type SendApprovalGrant
 } from './sendApproval'
 import { SystemProxyController } from './systemProxy'
-import { closeUpstreamAgents, executeUpstream, type UpstreamResponse, type UpstreamTls } from './upstream'
 import { ProwlClient, type ProwlDial } from './engine/client'
 import { DaemonIngest } from './engine/ingest'
 import {
@@ -191,7 +183,6 @@ export interface NetworkServiceOptions {
   now?: () => number
   platform?: NodeJS.Platform
   runner?: CommandRunner
-  processResolver?: ProcessResolver
   /** Whether a window can ask the person to approve a risky send. Without one, such a send is denied. */
   hasUi?: () => boolean
   /** The E2E seam; `src/main/index.ts` only enables it for an unpackaged build. */
@@ -199,10 +190,41 @@ export interface NetworkServiceOptions {
   /** Injected in tests; the system resolver otherwise. */
   resolveDestination?: (host: string) => Promise<Array<{ address: string; family: number }>>
   /**
-   * Connects the service to the prowl daemon. Without it, or without a token
-   * the daemon would accept, the local proxy is the only capture path.
+   * Connects the service to the machine's network helper. Without it, or
+   * without a token the helper would accept, capture runs through the
+   * per-account engine.
    */
   engine?: NetworkEngineOptions
+  /** The per-account engine the service starts whenever the helper cannot serve. */
+  account?: NetworkAccountEngineOptions
+}
+
+/** The per-account engine as the service drives it; `LocalEngine` in production. */
+export interface AccountEngineHandle {
+  start(): Promise<{ endpoint: string; token: string }>
+  stop(): Promise<void>
+  onUnexpectedExit(listener: ((reason: string) => void) | null): void
+}
+
+export interface NetworkAccountEngineOptions {
+  engine: AccountEngineHandle
+  /** The app's version, reported to the engine. */
+  clientVersion?: string
+  /** Test seam: dials the engine instead of its endpoint. */
+  dial?: ProwlDial
+}
+
+/** One control channel to an engine: the machine's helper, or the per-account engine. */
+interface EngineConnection {
+  kind: 'helper' | 'account'
+  /** The endpoint this channel dials. */
+  endpoint: string
+  client: ProwlClient
+  lifecycle: ProwlLifecycle
+  /** The last handshake. */
+  hello: ProwlHelloResult | null
+  /** The engine's last reported state. */
+  status: ProwlStatusResult | null
 }
 
 /** A failure the agent can act on, not just display. */
@@ -316,23 +338,10 @@ function bodyInfoOf(meta: NetworkBodyInfo): NetworkBodyInfo {
   }
 }
 
-function tlsInfoOf(tls: UpstreamTls): NetworkTlsInfo {
-  return {
-    version: tls.version,
-    cipher: tls.cipher,
-    alpn: null,
-    upstreamProtocol: tls.upstreamProtocol,
-    upstreamReused: tls.upstreamReused,
-    upstreamSubject: tls.upstreamSubject,
-    verificationError: tls.verificationError
-  }
-}
-
 /**
- * One hop's response, whichever component executed it. The service's own
- * executor streams the body from the socket; the daemon has already read it
- * (bounded) and holds it for `flows.body`, and has already run the response
- * rules when the hop is the one that answers last.
+ * One hop's response. The engine has already read the body (bounded) and
+ * holds it for `flows.body`, and has already run the response rules when the
+ * hop is the one that answers last.
  */
 interface SendHop {
   status: number
@@ -345,20 +354,6 @@ interface SendHop {
   cancel(): void
   /** The daemon's response, with the response rules it ran; null when the service runs them. */
   engine: ProwlSendResponse | null
-}
-
-function hopFromUpstream(upstream: UpstreamResponse): SendHop {
-  return {
-    status: upstream.status,
-    statusText: upstream.statusText,
-    headers: upstream.headers,
-    tls: tlsInfoOf(upstream.tls),
-    upstreamLocalPort: upstream.upstreamLocalPort,
-    server: upstream.server,
-    read: (limit, timeoutMs) => readBounded(upstream.stream, limit, timeoutMs),
-    cancel: () => upstream.cancel(),
-    engine: null
-  }
 }
 
 function tlsInfoFromEngine(tls: ProwlSendExecuteResult['tls']): NetworkTlsInfo | null {
@@ -534,62 +529,6 @@ function fileStamp(at: number): string {
   return new Date(at).toISOString().replace(/[:.]/g, '-')
 }
 
-/**
- * Reads at most `limit` bytes and stops, so a large or endless response never
- * grows memory. A stream failure resolves with what arrived and the error, so
- * the flow can record the partial evidence.
- */
-function readBounded(stream: Readable, limit: number, timeoutMs: number): Promise<BoundedRead> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = []
-    let kept = 0
-    let total = 0
-    let truncated = false
-    let settled = false
-    let timer: NodeJS.Timeout | null = null
-    const settle = (error: Error | null, destroy = false): void => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      stream.off('data', onData)
-      stream.off('end', onEnd)
-      stream.off('error', onError)
-      stream.off('close', onClose)
-      if (destroy) stream.destroy()
-      resolve({ data: Buffer.concat(chunks), total, truncated, error })
-    }
-    const onData = (chunk: Buffer): void => {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      total += buffer.length
-      if (kept >= limit) {
-        truncated = true
-        settle(null, true)
-        return
-      }
-      const take = Math.min(buffer.length, limit - kept)
-      if (take > 0) {
-        chunks.push(buffer.subarray(0, take))
-        kept += take
-      }
-      if (take < buffer.length) {
-        truncated = true
-        settle(null, true)
-      }
-    }
-    const onEnd = (): void => settle(null)
-    const onError = (error: Error): void => settle(error)
-    const onClose = (): void => settle(new Error('The connection closed before the response body finished.'))
-    timer = setTimeout(() => {
-      settle(new NetworkServiceError(`The response body did not finish within ${Math.round(timeoutMs / 1000)} seconds.`), true)
-    }, timeoutMs)
-    timer.unref?.()
-    stream.on('data', onData)
-    stream.once('end', onEnd)
-    stream.once('error', onError)
-    stream.once('close', onClose)
-  })
-}
-
 export class NetworkService {
   private readonly options: NetworkServiceOptions
   private readonly store: FlowStore
@@ -599,15 +538,11 @@ export class NetworkService {
   private readonly captureStore: CaptureStore
   private readonly certificates: CertificateAuthority
   private readonly systemProxy: SystemProxyController
-  private readonly processes: ProcessResolver
   private readonly exportsDir: string
   private readonly now: () => number
   private readonly breakpointController: BreakpointController
-  private readonly engine: RuleEngine
   private readonly approvals: SendApprovalController
 
-  private proxy: NetworkProxy | null = null
-  private proxyPort: number | null = null
   private sessionId: string | null = null
   private state: NetworkStatus['state'] = 'stopped'
   private error: string | null = null
@@ -617,28 +552,30 @@ export class NetworkService {
   private disposed = false
   private systemProxyDetected = false
 
-  private engineClient: ProwlClient | null = null
-  private engineLifecycle: ProwlLifecycle | null = null
+  /** The installed helper's channel, when a helper token was found. */
+  private helper: EngineConnection | null = null
+  /** The per-account engine's channel, while that engine runs. */
+  private account: EngineConnection | null = null
+  /** The engine serving interception right now: null while capture is stopped. */
+  private serving: EngineConnection | null = null
+  /** How many times this run moved capture to another engine after one was lost. */
+  private takeovers = 0
   /** The engine options the service was opened with, kept so Setup can attach after installing the helper. */
   private engineOptions: NetworkEngineOptions | null = null
   /** How the connected helper's version relates to the one transparent mode requires. */
   private helperCompat: HelperCompatibility | null = null
   /** Setup is installing or updating the helper. */
   private helperBusy = false
-  /** Interception is running through the daemon rather than the local proxy. */
-  private engineActive = false
-  private engineHello: ProwlHelloResult | null = null
-  private engineStatus: ProwlStatusResult | null = null
   private engineDisconnectTimer: NodeJS.Timeout | null = null
   /** A burst of capture events is reconciled with one list, not one per event. */
   private captureRefreshTimer: NodeJS.Timeout | null = null
   private engineLostGraceMs = ENGINE_LOST_GRACE_MS
-  /** The daemon is serving proxy mode through its explicit listener, not the tunnel. */
+  /** The serving engine is in proxy mode, through its explicit listener, not a tunnel. */
   private engineProxyMode = false
-  /** Where the daemon's proxy listener accepts, while it serves proxy mode. */
+  /** Where the serving engine's proxy listener accepts, in proxy mode. */
   private daemonProxyPort: number | null = null
   /** The daemon run the ingest's mappings belong to. */
-  private daemonRun: number | null = null
+  private daemonRun: string | null = null
   /**
    * Whether the daemon's flow and breakpoint events belong to interception
    * this app instance started. It opens just before `system.start`, so flows
@@ -671,7 +608,6 @@ export class NetworkService {
     captures: CaptureStore,
     certificates: CertificateAuthority,
     systemProxy: SystemProxyController,
-    processes: ProcessResolver,
     exportsDir: string
   ) {
     this.options = options
@@ -681,10 +617,8 @@ export class NetworkService {
     this.captureStore = captures
     this.certificates = certificates
     this.systemProxy = systemProxy
-    this.processes = processes
     this.exportsDir = exportsDir
     this.now = options.now ?? Date.now
-    this.engine = new RuleEngine(rules.rules())
     this.breakpointController = new BreakpointController({
       log: options.log,
       emit: this.emitEvent,
@@ -702,7 +636,7 @@ export class NetworkService {
     this.applied = options.settings().network
     this.ingest = new DaemonIngest({
       store,
-      lifecycle: () => this.engineLifecycle,
+      lifecycle: () => this.serving?.lifecycle ?? null,
       sessionId: () => this.sessionId,
       bodyLimit: () => this.currentSettings().bodyLimit,
       breakpoints: this.breakpointController,
@@ -749,10 +683,14 @@ export class NetworkService {
     })
   }
 
-  /** The port browsers and the system proxy point at: the daemon's listener in proxy mode, or the legacy proxy's. */
+  /** The port browsers and the system proxy point at: the serving engine's proxy listener, in proxy mode. */
   private activeProxyPort(): number | null {
-    if (this.engineActive && this.engineProxyMode) return this.daemonProxyPort
-    return this.proxy ? this.proxyPort : null
+    return this.serving && this.engineProxyMode ? this.daemonProxyPort : null
+  }
+
+  /** Whether interception is running through an engine. */
+  private get engineActive(): boolean {
+    return this.serving !== null
   }
 
   /**
@@ -763,10 +701,10 @@ export class NetworkService {
   async setQuicTrust(source: string, process: { pid: number; path: string } | null): Promise<void> {
     if (process && process.pid > 0 && process.path) this.quicTrust.set(source, { pid: process.pid, path: process.path })
     else this.quicTrust.delete(source)
-    const lifecycle = this.engineLifecycle
-    if (!lifecycle || !this.engineActive || this.engineProxyMode) return
+    const serving = this.serving
+    if (!serving || this.engineProxyMode) return
     try {
-      await lifecycle.setQuicTrust({ processes: this.quicTrustEntries() })
+      await serving.lifecycle.setQuicTrust({ processes: this.quicTrustEntries() })
     } catch (error) {
       this.options.log.warn('The network daemon did not accept the QUIC trust list', error)
     }
@@ -776,86 +714,109 @@ export class NetworkService {
     return [...this.quicTrust.values()]
   }
 
-  /** Sends the rule snapshot to the daemon; a refusal is reported, never silent. */
+  /** Sends the rule snapshot to the serving engine; a refusal is reported, never silent. */
   private async pushRules(): Promise<void> {
-    const lifecycle = this.engineLifecycle
-    if (!lifecycle || !this.engineActive) return
+    const serving = this.serving
+    if (!serving) return
     try {
-      await lifecycle.updateRules(toProwlRules(this.rules.state().version, this.rules.rules()))
+      await serving.lifecycle.updateRules(toProwlRules(this.rules.state().version, this.rules.rules()))
     } catch (error) {
-      this.options.log.error('The network daemon refused the rules', error)
+      this.options.log.error('The network engine refused the rules', error)
       this.diagnose({
         kind: 'engine',
         severity: 'error',
-        message: 'The network daemon could not apply the current rules.',
+        message: 'The network engine could not apply the current rules.',
         detail: redactSecrets(errorMessage(error))
       })
     }
   }
 
   /**
-   * Wires the daemon client in. Called once from `open`, after the token was
-   * resolved: a service without a token the daemon would accept runs the local
-   * proxy only, rather than holding a channel that cannot authenticate.
+   * Opens one control channel: to the machine's helper, or to the per-account
+   * engine this service started. The hooks know which connection they belong
+   * to, so an event from an engine that is not serving never touches the
+   * history or the capture state.
    */
-  private attachEngine(options: NetworkEngineOptions & { token: string }): void {
-    this.engineLostGraceMs = options.lostGraceMs ?? ENGINE_LOST_GRACE_MS
+  private connectEngine(kind: EngineConnection['kind'], options: { endpoint: string; token: string; clientVersion?: string; dial?: ProwlDial }): EngineConnection {
+    const connection: EngineConnection = {
+      kind,
+      endpoint: options.endpoint,
+      // Assigned below: the client's hooks close over the connection.
+      client: null as unknown as ProwlClient,
+      lifecycle: null as unknown as ProwlLifecycle,
+      hello: null,
+      status: null
+    }
     const client = new ProwlClient(
       {
         token: options.token,
         clientVersion: options.clientVersion ?? 'Roar',
-        endpoint: resolveEndpoint(options.endpoint, this.options.platform),
+        endpoint: options.endpoint,
         dial: options.dial,
         onRequest: (method, params) => this.answerDaemon(method, params),
         log: this.options.log
       },
       {
-        onConnect: (hello) => this.onEngineConnect(hello),
-        onDisconnect: () => this.onEngineDisconnect(),
-        onEvent: (event) => this.onEngineEvent(event),
-        onEventGap: (from, to) =>
+        onConnect: (hello) => this.onEngineConnect(connection, hello),
+        onDisconnect: () => this.onEngineDisconnect(connection),
+        onEvent: (event) => this.onEngineEvent(connection, event),
+        onEventGap: (from, to) => {
+          if (connection !== this.serving) return
           this.diagnose({
             kind: 'engine',
             severity: 'warning',
             message: from < to ? `Daemon events between ${from + 1} and ${to} were lost.` : 'Some daemon events were lost.',
             detail: 'Flows in that window are incomplete for this session rather than silently missing.'
-          }),
+          })
+        },
         onInvalidEvent: (message) =>
           this.diagnose({ kind: 'engine', severity: 'error', message: 'The daemon sent an event Roar does not understand.', detail: message })
       }
     )
-    this.engineClient = client
-    this.engineLifecycle = new ProwlLifecycle(client)
+    connection.client = client
+    connection.lifecycle = new ProwlLifecycle(client)
+    return connection
+  }
+
+  /**
+   * Wires the helper's channel in. Called from `open`, after the token was
+   * resolved, and again after Setup installed the helper: a service without a
+   * token the helper would accept serves through the per-account engine.
+   */
+  private attachHelper(options: NetworkEngineOptions & { token: string }): void {
+    this.engineLostGraceMs = options.lostGraceMs ?? ENGINE_LOST_GRACE_MS
+    this.helper = this.connectEngine('helper', {
+      endpoint: resolveEndpoint(options.endpoint, this.options.platform),
+      token: options.token,
+      ...(options.clientVersion ? { clientVersion: options.clientVersion } : {}),
+      ...(options.dial ? { dial: options.dial } : {})
+    })
   }
 
   /** A handshake completed, first or after a reconnect. */
-  private onEngineConnect(hello: ProwlHelloResult): void {
+  private onEngineConnect(connection: EngineConnection, hello: ProwlHelloResult): void {
     if (this.disposed) return
-    this.engineHello = hello
-    this.helperCompat = helperCompatibility(this.engineOptions?.expectedHelperVersion, hello.version)
-    if (this.daemonRun !== hello.startedAt) {
-      // A different daemon run numbers its flows afresh.
-      this.daemonRun = hello.startedAt
-      this.ingest.reset()
+    connection.hello = hello
+    if (connection.kind === 'helper') this.helperCompat = helperCompatibility(this.engineOptions?.expectedHelperVersion, hello.version)
+    if (connection !== this.serving) {
+      void this.emitStatus()
+      return
     }
+    this.adoptDaemonRun(connection, hello)
     if (this.engineDisconnectTimer) {
       clearTimeout(this.engineDisconnectTimer)
       this.engineDisconnectTimer = null
-    }
-    if (!this.engineActive) {
-      void this.emitStatus()
-      return
     }
     // Interception was on and the channel came back: the daemon may have been
     // restarted by its service definition, which always starts idle, so what
     // it is doing now decides whether interception still exists.
     void this.enqueue(async () => {
-      if (!this.engineActive || this.disposed || !this.engineLifecycle) return
+      if (connection !== this.serving || this.disposed) return
       try {
-        const status = await this.engineLifecycle.status()
-        this.engineStatus = status
+        const status = await connection.lifecycle.status()
+        connection.status = status
         if (status.state === 'idle' || status.state === 'failed') {
-          await this.engineLost('The daemon restarted without interception, so system-wide capture stopped.', 'Enable the network environment again to start it.')
+          await this.engineLost(connection, 'The network engine restarted without interception, so capture stopped.', 'Enable the network environment again to start it.')
           return
         }
         await this.pushRules()
@@ -866,34 +827,49 @@ export class NetworkService {
     })
   }
 
-  /** The channel dropped while interception was believed to be on. */
-  private onEngineDisconnect(): void {
-    if (this.disposed || !this.engineActive) return
-    this.diagnose({ kind: 'engine', severity: 'warning', message: 'The connection to the network daemon was lost.' })
-    // The service definition restarts the daemon, or it is gone; the daemon's
+  /** The ingest's flow mappings belong to one daemon run; a different run numbers its flows afresh. */
+  private adoptDaemonRun(connection: EngineConnection, hello: ProwlHelloResult): void {
+    const run = `${connection.kind}:${connection.endpoint}:${hello.startedAt}`
+    if (this.daemonRun !== run) {
+      this.daemonRun = run
+      this.ingest.reset()
+    }
+  }
+
+  /** A channel dropped. Only the serving engine's loss can end interception. */
+  private onEngineDisconnect(connection: EngineConnection): void {
+    if (this.disposed) return
+    if (connection !== this.serving) {
+      void this.emitStatus()
+      return
+    }
+    this.diagnose({ kind: 'engine', severity: 'warning', message: 'The connection to the network engine was lost.' })
+    // The service definition restarts the helper, or it is gone; the daemon's
     // own watchdog fails open either way. Ours is to stop claiming capture is
     // running if it does not come back.
     if (this.engineDisconnectTimer) clearTimeout(this.engineDisconnectTimer)
     this.engineDisconnectTimer = setTimeout(() => {
       this.engineDisconnectTimer = null
-      if (!this.engineActive || this.disposed || this.engineClient?.connected) return
-      void this.enqueue(() => this.engineLost('The network daemon did not come back, so system-wide capture stopped.'))
+      if (connection !== this.serving || this.disposed || connection.client.connected) return
+      void this.enqueue(() => this.engineLost(connection, 'The network engine did not come back, so capture stopped.'))
     }, this.engineLostGraceMs)
     this.engineDisconnectTimer.unref?.()
   }
 
   /** One pushed daemon event. */
-  private onEngineEvent(event: ProwlEvent): void {
+  private onEngineEvent(connection: EngineConnection, event: ProwlEvent): void {
     if (this.disposed) return
+    const serving = connection === this.serving
     switch (event.type) {
       case 'state':
       case 'routes-changed': {
-        this.engineStatus = event.status
-        if (this.engineActive && (event.status.state === 'idle' || event.status.state === 'failed')) {
+        connection.status = event.status
+        if (serving && (event.status.state === 'idle' || event.status.state === 'failed')) {
           // The daemon failed open or was stopped behind the service's back.
           void this.enqueue(() =>
             this.engineLost(
-              event.status.state === 'failed' ? 'The daemon reported a failed interception state.' : 'The daemon stopped intercepting.',
+              connection,
+              event.status.state === 'failed' ? 'The network engine reported a failed interception state.' : 'The network engine stopped intercepting.',
               event.status.diagnostics.at(-1)
             )
           )
@@ -911,19 +887,21 @@ export class NetworkService {
         })
         return
       case 'network-changed':
+        if (!serving) return
         this.diagnose({ kind: 'engine', severity: 'info', message: `The network changed (${event.reason}); the daemon re-checked interception.` })
         return
       case 'capture':
         // A file started, rotated or stopped. One list reconciles the burst;
-        // the event itself carries only one file's id and state.
-        this.scheduleCaptureRefresh()
+        // the event itself carries only one file's id and state. Live
+        // captures are the helper's: it owns the tunnel and the devices.
+        if (connection.kind === 'helper') this.scheduleCaptureRefresh()
         return
       case 'flow-started':
       case 'flow-updated':
       case 'flow-finished':
       case 'breakpoint':
       case 'breakpoint-released':
-        if (!this.acceptDaemonFlows) return
+        if (!serving || !this.acceptDaemonFlows) return
         this.onDaemonFlowEvent(event)
         return
     }
@@ -954,31 +932,50 @@ export class NetworkService {
     }
   }
 
-  /**
-   * Interception through the daemon ended without the service asking for it.
-   * Auto mode restores visibility through the local proxy; an explicit
-   * transparent choice ends in a failed state, because silently switching to
-   * a weaker capture path is exactly what the choice was made against.
-   */
-  private async engineLost(message: string, detail?: string): Promise<void> {
-    if (!this.engineActive || this.disposed) return
-    this.engineActive = false
+  /** Forgets the serving engine without asking it to stop. */
+  private clearServing(): void {
+    this.serving = null
     this.engineProxyMode = false
     this.daemonProxyPort = null
     this.acceptDaemonFlows = false
+  }
+
+  /**
+   * Interception through an engine ended without the service asking for it.
+   * Outside an explicit transparent choice, capture continues through the
+   * next engine that can serve proxy mode — the helper's listener lost means
+   * the per-account engine's, and a per-account engine that exited is started
+   * again once. An explicit transparent choice ends in a failed state,
+   * because silently switching to a weaker capture path is exactly what the
+   * choice was made against. Nothing ever captures outside an engine.
+   */
+  private async engineLost(connection: EngineConnection, message: string, detail?: string): Promise<void> {
+    if (connection !== this.serving || this.disposed) return
+    this.clearServing()
     this.diagnose({ kind: 'engine', severity: 'warning', message, ...(detail ? { detail } : {}) })
     const mode = this.currentSettings().engineMode
-    if (mode !== 'transparent' && this.state === 'running') {
+    // One takeover per run: an engine that keeps dying is reported, not
+    // restarted in a loop.
+    if (mode !== 'transparent' && this.state === 'running' && this.takeovers < 1) {
+      this.takeovers += 1
       try {
-        await this.ensureProxy()
-        await this.applyBrowserProxy()
-        await this.applySystemProxy()
-        this.options.log.warn(`${message} The local proxy is capturing instead.`)
-        await this.emitStatus()
-        return
+        if (await this.startAccountEngine()) {
+          await this.applyBrowserProxy()
+          await this.applySystemProxy()
+          this.options.log.warn(`${message} The per-account network engine is capturing through its proxy instead.`)
+          await this.emitStatus()
+          return
+        }
       } catch (error) {
-        this.options.log.error('The local proxy could not take over after the daemon stopped', error)
+        this.options.log.error('The per-account network engine could not take over', error)
+        this.diagnose({ kind: 'engine', severity: 'error', message: 'The per-account network engine could not take over.', detail: redactSecrets(errorMessage(error)) })
       }
+    }
+    await this.releaseBrowser()
+    try {
+      await this.systemProxy.disable()
+    } catch (error) {
+      this.options.log.warn('The system proxy could not be reset after the engine was lost', error)
     }
     this.state = 'failed'
     this.error = message
@@ -986,23 +983,25 @@ export class NetworkService {
   }
 
   /**
-   * Starts interception through the daemon. Returns false when no daemon is
-   * wired; throws when one was reached and refused. A daemon found already
-   * running — the restart race, where the app returns before the daemon's
-   * watchdog has failed open — is adopted rather than fought.
+   * Starts interception through one engine. Throws when it was reached and
+   * refused. A daemon found already running — the restart race, where the app
+   * returns before the daemon's watchdog has failed open — is adopted rather
+   * than fought.
    */
-  private async startEngine(transparent = true): Promise<boolean> {
-    const lifecycle = this.engineLifecycle
-    if (!lifecycle) return false
-    await lifecycle.negotiate()
-    this.engineHello = this.engineClient?.handshake ?? null
-    if (this.engineHello) this.helperCompat = helperCompatibility(this.engineOptions?.expectedHelperVersion, this.engineHello.version)
+  private async startEngine(connection: EngineConnection, transparent: boolean): Promise<void> {
+    const lifecycle = connection.lifecycle
+    const hello = await lifecycle.negotiate()
+    connection.hello = connection.client.handshake ?? hello
+    if (connection.kind === 'helper') this.helperCompat = helperCompatibility(this.engineOptions?.expectedHelperVersion, connection.hello.version)
     // Transparent interception puts the whole machine's traffic through the
     // helper, so it runs only with the helper this app was released with. The
     // proxy listener speaks the negotiated protocol and serves only clients
     // that choose it, so a mismatched helper may still serve proxy mode.
     if (transparent && this.helperCompat && this.helperCompat.state !== 'compatible') {
       throw new NetworkServiceError(describeHelperMismatch(this.helperCompat))
+    }
+    if (!(connection.hello.capabilities ?? []).includes('proxy') && !transparent) {
+      throw new NetworkServiceError('This network engine does not serve proxy mode.')
     }
     const settings = this.currentSettings()
     // Exchanges an earlier app instance left paused have nobody to answer
@@ -1012,6 +1011,7 @@ export class NetworkService {
     } catch (error) {
       this.options.log.debug('The daemon breakpoints could not be cleared before start', error)
     }
+    this.adoptDaemonRun(connection, connection.hello)
     let status: ProwlStatusResult
     this.acceptDaemonFlows = true
     try {
@@ -1042,14 +1042,15 @@ export class NetworkService {
       }
       status = current
     }
-    this.engineStatus = status
-    this.engineProxyMode = !transparent
-    this.daemonProxyPort = transparent ? null : (status.proxy?.port ?? null)
-    if (!transparent && this.daemonProxyPort === null) {
+    connection.status = status
+    const proxyPort = transparent ? null : (status.proxy?.port ?? null)
+    if (!transparent && proxyPort === null) {
       this.acceptDaemonFlows = false
-      throw new NetworkServiceError('The network daemon did not report its proxy listener.')
+      throw new NetworkServiceError('The network engine did not report its proxy listener.')
     }
-    this.engineActive = true
+    this.serving = connection
+    this.engineProxyMode = !transparent
+    this.daemonProxyPort = proxyPort
     await this.pushRules()
     // The tunnel's packets are captured as a separate decision from
     // interception, so a capture failure never takes interception down. The
@@ -1066,7 +1067,68 @@ export class NetworkService {
         })
       }
     }
+  }
+
+  /**
+   * Starts the per-account engine and serves proxy mode through it. Returns
+   * false when this service has no per-account engine configured; throws when
+   * the engine could not be started or refused the start.
+   */
+  private async startAccountEngine(): Promise<boolean> {
+    const options = this.options.account
+    if (!options) return false
+    const { endpoint, token } = await options.engine.start()
+    let connection = this.account
+    if (!connection || connection.endpoint !== endpoint) {
+      // A new launch has a new endpoint and token: the old channel can never
+      // reach it again.
+      connection?.client.close()
+      connection = this.connectEngine('account', {
+        endpoint,
+        token,
+        ...(options.clientVersion ? { clientVersion: options.clientVersion } : {}),
+        ...(options.dial ? { dial: options.dial } : {})
+      })
+      this.account = connection
+    }
+    try {
+      await this.startEngine(connection, false)
+    } catch (error) {
+      await this.stopAccountEngine()
+      throw error
+    }
     return true
+  }
+
+  /** Stops the per-account engine and closes its channel. */
+  private async stopAccountEngine(): Promise<void> {
+    const connection = this.account
+    this.account = null
+    connection?.client.close()
+    if (connection && connection === this.serving) this.clearServing()
+    try {
+      await this.options.account?.engine.stop()
+    } catch (error) {
+      this.options.log.warn('The per-account network engine did not stop cleanly', error)
+    }
+  }
+
+  /** The per-account engine exited on its own; its channel's loss ends interception through it. */
+  private onAccountEngineExit(reason: string): void {
+    const connection = this.account
+    if (!connection || this.disposed) return
+    this.options.log.warn(reason)
+    if (connection !== this.serving) {
+      this.account = null
+      connection.client.close()
+      return
+    }
+    void this.enqueue(async () => {
+      if (connection !== this.serving) return
+      this.account = null
+      connection.client.close()
+      await this.engineLost(connection, 'The per-account network engine exited, so capture through it stopped.', reason)
+    })
   }
 
   static async open(options: NetworkServiceOptions): Promise<NetworkService> {
@@ -1096,17 +1158,20 @@ export class NetworkService {
       captureStore = await CaptureStore.open({ dir: capturesDir, log: options.log, now: options.now })
       const certificates = new CertificateAuthority({ dir: caDir, log: options.log, runner: options.runner, platform: options.platform })
       const systemProxy = new SystemProxyController({ dir: base, log: options.log, runner: options.runner, platform: options.platform, now: options.now })
-      const processes = options.processResolver ?? new ProcessResolver({ log: options.log, runner: options.runner, platform: options.platform, now: options.now })
-      service = new NetworkService(options, store, ruleStore, packetStore, captureStore, certificates, systemProxy, processes, exportsDir)
+      service = new NetworkService(options, store, ruleStore, packetStore, captureStore, certificates, systemProxy, exportsDir)
       packetStore.setCorrelator(service.correlate)
       if (options.engine) {
         service.engineOptions = options.engine
         const token = await loadToken(options.engine.token, options.platform)
         if (token) {
-          service.attachEngine({ ...options.engine, token })
+          service.attachHelper({ ...options.engine, token })
         } else {
-          options.log.info('No prowl install token was found, so the local proxy is the only capture path.')
+          options.log.info('No network helper token was found, so capture runs through the per-account network engine.')
         }
+      }
+      if (options.account) {
+        const opened = service
+        options.account.engine.onUnexpectedExit((reason) => opened.onAccountEngineExit(reason))
       }
       try {
         // A previous run may have exited without putting the system proxy back.
@@ -1188,8 +1253,8 @@ export class NetworkService {
     }
 
     if (previous.engineMode !== next.engineMode && this.state === 'running') {
-      // The capture path is chosen once per run: moving between the daemon and
-      // the local proxy is a stop and a start, not a hot swap.
+      // The capture path is chosen once per run: moving between the tunnel and
+      // a proxy listener is a stop and a start, not a hot swap.
       void this.enqueue(async () => {
         if (this.state !== 'running') return
         await this.stopNow()
@@ -1204,29 +1269,17 @@ export class NetworkService {
     }
 
     void this.enqueue(async () => {
-      if (this.state !== 'running') return
-      if (this.engineActive) {
-        // The daemon applies the port, the decryption choice and the body
-        // limit at start: a change to any of them is a restart. The browser
-        // and system proxy settings only concern proxy mode.
-        if (previous.port !== next.port || previous.captureHttps !== next.captureHttps || previous.bodyLimit !== next.bodyLimit) {
-          await this.stopNow()
-          await this.startNow()
-          return
-        }
-        if (this.engineProxyMode) {
-          if (previous.browserProxy !== next.browserProxy) await this.applyBrowserProxy()
-          if (previous.systemProxy !== next.systemProxy) await this.applySystemProxy()
-        }
-        await this.emitStatus()
+      if (this.state !== 'running' || !this.engineActive) return
+      // The engine applies the port, the decryption choice and the body limit
+      // at start: a change to any of them is a restart. The browser and
+      // system proxy settings only concern proxy mode.
+      if (previous.port !== next.port || previous.captureHttps !== next.captureHttps || previous.bodyLimit !== next.bodyLimit) {
+        await this.stopNow()
+        await this.startNow()
         return
       }
-      if (previous.port !== next.port) {
-        await this.changePort()
-      } else {
-        // The tab header is only safe while HTTPS is decrypted and stripped, so
-        // a change to decryption re-applies the browser integration and its tag.
-        if (previous.browserProxy !== next.browserProxy || previous.captureHttps !== next.captureHttps) await this.applyBrowserProxy()
+      if (this.engineProxyMode) {
+        if (previous.browserProxy !== next.browserProxy) await this.applyBrowserProxy()
         if (previous.systemProxy !== next.systemProxy) await this.applySystemProxy()
       }
       await this.emitStatus()
@@ -1251,9 +1304,11 @@ export class NetworkService {
         this.options.log.warn('The network environment did not stop cleanly', error)
       }
     })
-    this.engineClient?.close()
-    this.engineClient = null
-    this.engineLifecycle = null
+    this.helper?.client.close()
+    this.helper = null
+    this.account?.client.close()
+    this.account = null
+    this.options.account?.engine.onUnexpectedExit(null)
     this.store.close()
     this.captureStore.close()
   }
@@ -1271,119 +1326,122 @@ export class NetworkService {
     if (this.state === 'running') return
     this.state = 'starting'
     this.error = null
+    this.takeovers = 0
     await this.emitStatus()
     const mode = this.currentSettings().engineMode
     try {
       await this.certificates.ensure()
       this.sessionId = this.store.startSession().id
+      const helper = this.helper
       if (mode !== 'proxy') {
-        if (!this.engineLifecycle) {
+        if (!helper) {
+          if (mode === 'transparent') {
+            // An explicit transparent choice must not silently degrade: the
+            // person asked for the capture path only the helper provides.
+            throw new NetworkServiceError('Transparent interception needs the network helper, which is not installed. Install it from Setup, or choose proxy mode.')
+          }
           this.diagnose({
             kind: 'engine',
             severity: 'info',
-            message: 'The network daemon is not installed, so Roar is using its local proxy.',
-            detail: 'Install Roar with its network service to capture traffic from every application.'
+            message: "The network helper is not installed, so Roar is capturing through its per-account engine's proxy.",
+            detail: 'Install the network helper from Setup to capture every application on this machine, including traffic that ignores proxies, and HTTP/3.'
           })
         } else {
           try {
-            if (await this.startEngine(true)) {
-              // Transparent interception is the daemon's: the OS proxy is left
-              // alone so QUIC is not disabled by an explicit proxy, and the
-              // browser needs no proxy setting to be captured — only Roar's
-              // leaves trusted, and the managed Chrome told QUIC is terminated.
-              await this.applyBrowserProxy()
-              const proxyState = await this.systemProxy.disable()
-              if (proxyState.error) this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be reset for transparent mode.', detail: proxyState.error })
-              this.state = 'running'
-              await this.diagnoseTrust()
-              await this.emitStatus()
-              this.options.log.info('Network interception started through the network daemon (transparent mode).')
-              return
-            }
+            await this.startEngine(helper, true)
+            // Transparent interception is the helper's: the OS proxy is left
+            // alone so QUIC is not disabled by an explicit proxy, and the
+            // browser needs no proxy setting to be captured — only Roar's
+            // leaves trusted, and the managed Chrome told QUIC is terminated.
+            await this.applyBrowserProxy()
+            const proxyState = await this.systemProxy.disable()
+            if (proxyState.error) this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be reset for transparent mode.', detail: proxyState.error })
+            this.state = 'running'
+            await this.diagnoseTrust()
+            await this.emitStatus()
+            this.options.log.info('Network interception started through the network helper (transparent mode).')
+            return
           } catch (error) {
-            const message = redactSecrets(errorMessage(error))
-            if (mode === 'transparent') {
-              // An explicit transparent choice must not silently degrade: the
-              // person asked for the capture path only the daemon provides.
-              throw error
-            }
+            this.clearServing()
+            if (mode === 'transparent') throw error
             this.diagnose({
               kind: 'engine',
               severity: 'warning',
               message: 'Transparent interception is unavailable, so Roar is capturing through a proxy instead.',
-              detail: message
+              detail: redactSecrets(errorMessage(error))
             })
           }
         }
       }
-      // Proxy mode, or the auto fallback: the daemon's explicit proxy listener
-      // runs the same protocol stack as transparent mode. Only when the daemon
-      // cannot serve it does the legacy loopback proxy take over.
-      if (mode !== 'transparent' && this.engineLifecycle) {
+      // Proxy mode, or the auto fallback. Both engines run the same protocol
+      // stack behind their proxy listener: the helper's when it serves, the
+      // per-account engine's otherwise. Nothing captures outside an engine.
+      if (helper) {
         try {
-          if (await this.startEngine(false)) {
-            await this.applyBrowserProxy()
-            await this.applySystemProxy()
-            this.state = 'running'
-            await this.diagnoseTrust()
-            await this.emitStatus()
-            this.options.log.info(`Network capture started through the network daemon's proxy on ${NETWORK_PROXY_HOST}:${this.daemonProxyPort ?? ''}`)
-            return
-          }
+          await this.startEngine(helper, false)
+          await this.proxyModeStarted('the network helper')
+          return
         } catch (error) {
-          this.engineActive = false
-          this.engineProxyMode = false
-          this.daemonProxyPort = null
-          this.acceptDaemonFlows = false
+          this.clearServing()
           this.diagnose({
             kind: 'engine',
             severity: 'warning',
-            message: "The network daemon's proxy is unavailable, so Roar is using its local proxy.",
+            message: "The network helper's proxy is unavailable, so Roar is capturing through its per-account engine.",
             detail: redactSecrets(errorMessage(error))
           })
         }
       }
-      await this.ensureProxy()
-      await this.applyBrowserProxy()
-      await this.applySystemProxy()
-      this.state = 'running'
-      await this.diagnoseTrust()
-      await this.emitStatus()
-      this.options.log.info(`Network capture started on ${NETWORK_PROXY_HOST}:${this.proxyPort ?? this.currentSettings().port}`)
+      if (!(await this.startAccountEngine())) {
+        throw new NetworkServiceError("Network capture runs in Roar's network engine, and none is configured for this app.")
+      }
+      await this.proxyModeStarted('the per-account network engine')
     } catch (error) {
       const message = redactSecrets(errorMessage(error))
       this.options.log.error('Network capture could not start', error)
       await this.rollbackStart()
       this.state = 'failed'
       this.error = message
-      this.diagnose({ kind: mode === 'proxy' ? 'proxy' : 'engine', severity: 'error', message: 'The network environment could not start.', detail: message })
+      this.diagnose({ kind: 'engine', severity: 'error', message: 'The network environment could not start.', detail: message })
       await this.emitStatus()
       throw new NetworkServiceError(message)
     }
   }
 
+  /** Proxy mode is serving: point the browser and the system proxy at the listener. */
+  private async proxyModeStarted(engine: string): Promise<void> {
+    await this.applyBrowserProxy()
+    await this.applySystemProxy()
+    this.state = 'running'
+    await this.diagnoseTrust()
+    await this.emitStatus()
+    this.options.log.info(`Network capture started through ${engine}'s proxy on ${NETWORK_PROXY_HOST}:${this.daemonProxyPort ?? ''}`)
+  }
+
+  /** Asks the serving engine to stop intercepting, and forgets it. */
+  private async stopServing(): Promise<void> {
+    const serving = this.serving
+    if (!serving) return
+    // Cleared before the call: the engine's own stopping/idle events during
+    // the teardown must not read as a loss and trigger a takeover.
+    this.clearServing()
+    try {
+      await serving.lifecycle.stop()
+      this.options.log.info('Network interception stopped on the network engine.')
+    } catch (error) {
+      this.options.log.warn('The network engine did not stop interception cleanly', error)
+      this.diagnose({
+        kind: 'engine',
+        severity: 'warning',
+        message: 'The network engine did not stop interception cleanly.',
+        detail: redactSecrets(errorMessage(error))
+      })
+    }
+  }
+
   private async stopNow(): Promise<void> {
     this.breakpointController.clear()
-    if (this.engineActive && this.engineLifecycle) {
-      // Cleared before the call: the daemon's own stopping/idle events during
-      // the teardown must not read as a loss and trigger the fallback.
-      this.engineActive = false
-      this.engineProxyMode = false
-      this.daemonProxyPort = null
-      this.acceptDaemonFlows = false
-      try {
-        await this.engineLifecycle.stop()
-        this.options.log.info('Network interception stopped on the network daemon.')
-      } catch (error) {
-        this.options.log.warn('The daemon did not stop interception cleanly', error)
-        this.diagnose({
-          kind: 'engine',
-          severity: 'warning',
-          message: 'The daemon did not stop interception cleanly.',
-          detail: redactSecrets(errorMessage(error))
-        })
-      }
-    }
+    await this.stopServing()
+    await this.stopAccountEngine()
     await this.releaseBrowser()
     try {
       const state = await this.systemProxy.disable()
@@ -1392,9 +1450,6 @@ export class NetworkService {
       this.options.log.warn('The system proxy could not be reset', error)
       this.diagnose({ kind: 'system-proxy', severity: 'warning', message: 'The system proxy could not be reset.', detail: errorMessage(error) })
     }
-    await this.stopProxy()
-    closeUpstreamAgents()
-    this.processes.clear()
     if (this.sessionId !== null) {
       try {
         this.store.endSession()
@@ -1412,15 +1467,14 @@ export class NetworkService {
 
   /** Undoes everything a failed start may have changed, without throwing. */
   private async rollbackStart(): Promise<void> {
+    await this.stopServing()
+    await this.stopAccountEngine()
     await this.releaseBrowser()
     try {
       await this.systemProxy.disable()
     } catch (error) {
       this.options.log.warn('The system proxy could not be reset after a failed start', error)
     }
-    await this.stopProxy()
-    closeUpstreamAgents()
-    this.processes.clear()
     this.breakpointController.clear()
     if (this.sessionId !== null) {
       try {
@@ -1448,77 +1502,6 @@ export class NetworkService {
 
   private currentSettings(): NetworkSettings {
     return this.options.settings().network
-  }
-
-  private async ensureProxy(): Promise<void> {
-    if (this.proxy) return
-    const settings = this.currentSettings()
-    const proxy = new NetworkProxy({
-      host: NETWORK_PROXY_HOST,
-      port: settings.port,
-      store: this.store,
-      certificates: this.certificates,
-      engine: () => this.engine,
-      sessionId: () => this.sessionId,
-      settings: () => this.currentSettings(),
-      log: this.options.log,
-      emit: this.emitEvent,
-      breakpoints: this.breakpointController,
-      diagnostic: (diagnostic) => this.diagnose(diagnostic),
-      maskUrl: (url) => maskUrl(url),
-      maskHeaders: (headers) => this.maskHeaderList(headers),
-      redactText: (text) => this.maskText(text),
-      processFor: (address, port) => this.processes.lookup(address, port),
-      now: this.now
-    })
-    try {
-      await proxy.start()
-    } catch (error) {
-      try {
-        await proxy.stop()
-      } catch (stopError) {
-        this.options.log.debug('A failed proxy listener could not be closed', stopError)
-      }
-      throw error
-    }
-    this.proxy = proxy
-    this.proxyPort = proxy.port()
-  }
-
-  private async stopProxy(): Promise<void> {
-    const proxy = this.proxy
-    this.proxy = null
-    this.proxyPort = null
-    if (!proxy) return
-    try {
-      await proxy.stop()
-    } catch (error) {
-      this.options.log.warn('The network proxy did not stop cleanly', error)
-    }
-  }
-
-  /** Recreates the proxy on the new port and re-points the browser and system proxy at it. */
-  private async changePort(): Promise<void> {
-    const settings = this.currentSettings()
-    try {
-      await this.stopProxy()
-      if (settings.systemProxy) {
-        // enable() is a no-op while it believes the old port is still applied.
-        await this.systemProxy.disable()
-      }
-      await this.ensureProxy()
-      await this.applyBrowserProxy()
-      await this.applySystemProxy()
-      this.options.log.info(`The network proxy moved to ${NETWORK_PROXY_HOST}:${this.proxyPort}`)
-    } catch (error) {
-      const message = redactSecrets(errorMessage(error))
-      this.options.log.error('The network proxy could not move to the new port', error)
-      await this.releaseBrowser()
-      await this.stopProxy()
-      this.state = 'failed'
-      this.error = message
-      this.diagnose({ kind: 'proxy', severity: 'error', message: 'The network proxy could not listen on the new port.', detail: message })
-    }
   }
 
   /** Whether the daemon terminates QUIC right now: transparent interception with QUIC and HTTPS decryption on. */
@@ -1666,15 +1649,17 @@ export class NetworkService {
       this.options.log.debug('The network certificate could not be read', error)
     }
     const stats = this.store.stats()
-    const engine: NetworkEngineStatus | null = this.engineClient
+    const shown = this.serving ?? this.helper
+    const engine: NetworkEngineStatus | null = shown
       ? {
-          connected: this.engineClient.connected,
-          active: this.engineActive,
-          state: this.engineStatus?.state ?? null,
-          version: this.engineHello?.version ?? null,
-          capabilities: this.engineHello?.capabilities ?? [],
-          interface: this.engineStatus?.interface ?? null,
-          flows: this.engineStatus?.flows ?? 0
+          kind: shown.kind,
+          connected: shown.client.connected,
+          active: shown === this.serving,
+          state: shown.status?.state ?? null,
+          version: shown.hello?.version ?? null,
+          capabilities: shown.hello?.capabilities ?? [],
+          interface: shown.status?.interface ?? null,
+          flows: shown.status?.flows ?? 0
         }
       : null
     return {
@@ -1697,7 +1682,7 @@ export class NetworkService {
       agent: settings.agent,
       error: this.error,
       engine,
-      liveCapture: this.engineClient ? this.captureStore.state() : null,
+      liveCapture: this.helper ? this.captureStore.state() : null,
       helper: await this.helperStatus()
     }
   }
@@ -1720,7 +1705,7 @@ export class NetworkService {
     const bundled = options?.helper ? await bundledHelperAvailable(options.helper, this.platform) : false
     const compatibility = this.helperCompat
     let remedy: string | null = null
-    if (!this.engineClient) {
+    if (!this.helper) {
       remedy = bundled
         ? 'Install the network helper to capture every application on this machine, including traffic that ignores proxies, and HTTP/3.'
         : null
@@ -1729,9 +1714,9 @@ export class NetworkService {
     }
     return {
       bundled,
-      installed: this.engineClient !== null,
-      connected: this.engineClient?.connected ?? false,
-      version: this.engineHello?.version ?? null,
+      installed: this.helper !== null,
+      connected: this.helper?.client.connected ?? false,
+      version: this.helper?.hello?.version ?? null,
       expected: options?.expectedHelperVersion ?? null,
       compatibility: compatibility?.state ?? null,
       remedy,
@@ -1746,12 +1731,12 @@ export class NetworkService {
    */
   async probeHelper(attempts = 1): Promise<void> {
     for (let attempt = 0; attempt < attempts; attempt++) {
-      const lifecycle = this.engineLifecycle
-      if (!lifecycle || this.disposed) return
-      if (this.engineClient?.connected && this.engineHello) break
+      const helper = this.helper
+      if (!helper || this.disposed) return
+      if (helper.client.connected && helper.hello) break
       try {
-        const hello = await lifecycle.negotiate()
-        this.engineHello = hello
+        const hello = await helper.lifecycle.negotiate()
+        helper.hello = hello
         this.helperCompat = helperCompatibility(this.engineOptions?.expectedHelperVersion, hello.version)
         break
       } catch (error) {
@@ -1772,12 +1757,10 @@ export class NetworkService {
         'The helper was installed, but this account cannot read its token yet. Sign out and back in, then open Setup again.'
       )
     }
-    this.engineClient?.close()
-    this.engineClient = null
-    this.engineLifecycle = null
-    this.engineHello = null
+    this.helper?.client.close()
+    this.helper = null
     this.helperCompat = null
-    this.attachEngine({ ...options, token })
+    this.attachHelper({ ...options, token })
     await this.probeHelper(15)
   }
 
@@ -2094,36 +2077,28 @@ export class NetworkService {
    */
   private proxyPortRefusal(plan: SendPlan): NetworkServiceError | null {
     const port = portOf(plan.url)
-    const own = [this.proxyPort, this.engineActive && this.engineProxyMode ? this.daemonProxyPort : null]
-    if (own.includes(port) && plan.addresses.some((address) => classifyAddress(address) === 'loopback')) {
+    if (this.engineProxyMode && this.daemonProxyPort === port && plan.addresses.some((address) => classifyAddress(address) === 'loopback')) {
       return this.refuseSend('E_SEND_BLOCKED', `Sending to Roar's own proxy port (${port}) is not allowed.`)
     }
     return null
   }
 
   /**
-   * The daemon that executes sends, when one serves. While the daemon owns the
-   * data plane, every send is planned, approved and executed through it: the
-   * component that puts the request on the wire is the one that checks it. A
-   * daemon that serves interception but cannot take the send right now
-   * refuses it — this process never executes it instead, unchecked by the
-   * engine that owns the network.
+   * The engine that executes sends: the one serving interception. Every send
+   * is planned, approved and executed through it — the component that puts
+   * the request on the wire is the one that checks it. An engine that serves
+   * but cannot take the send right now refuses it; nothing else executes it.
    */
-  private sendEngine(): ProwlLifecycle | null {
-    if (!this.engineActive) return null
-    const lifecycle = this.engineLifecycle
-    if (!lifecycle || !this.engineClient?.connected) {
-      throw new NetworkServiceError('The network daemon is not connected, so the request was not sent. Send it again once the daemon reconnects.')
+  private sendEngine(): ProwlLifecycle {
+    const serving = this.serving
+    if (!serving) throw new NetworkServiceError('Network capture is not running. Start it before sending a request.')
+    if (!serving.client.connected) {
+      throw new NetworkServiceError('The network engine is not connected, so the request was not sent. Send it again once the engine reconnects.')
     }
-    if (!(this.engineHello?.capabilities ?? []).includes('send')) {
-      throw new NetworkServiceError("The running network daemon does not execute sends, so the request was not sent. Update Roar's network service.")
+    if (!(serving.hello?.capabilities ?? []).includes('send')) {
+      throw new NetworkServiceError("The running network engine does not execute sends, so the request was not sent. Update Roar's network service.")
     }
-    return lifecycle
-  }
-
-  /** Loopback ports of this process that no send may reach; the daemon adds its own listener. */
-  private refusedSendPorts(): number[] {
-    return this.proxy && this.proxyPort !== null ? [this.proxyPort] : []
+    return serving.lifecycle
   }
 
   /**
@@ -2251,12 +2226,10 @@ export class NetworkService {
         throw new NetworkServiceError(`The request body could not be read: ${redactSecrets(errorMessage(error))}`)
       }
     }
-    let requestText = requestCaptured !== null && !requestCaptured.binary ? textOf(requestCaptured.data, requestCaptured.charset) : null
 
-    const mutable: MutableRequest = { method, url: initialUrl, headers, bodyText: requestText }
-    // Rules edit `mutable.headers` in place, and it is this same array; the
-    // credential decision compares against a copy taken before any rule ran.
-    const headersBeforeRules = headers.map((header) => ({ name: header.name, value: header.value }))
+    // What will be sent: the engine's plan replaces it with the request its
+    // rules and credential decision produced.
+    const mutable: { method: string; url: URL; headers: NetworkHeader[] } = { method, url: initialUrl, headers }
 
     const start: FlowStart = {
       sessionId,
@@ -2349,205 +2322,79 @@ export class NetworkService {
     const policySettings = settings.sendPolicy
     let credentialSource: NetworkCredentialSource
     let plan: SendPlan
-    if (engine) {
-      // The daemon applies the person's rules, decides the credentials and the
-      // destination, and holds the plan; what it answers is what will be sent.
-      let planned: ProwlSendPlanResult
-      try {
-        const addresses = await this.seamAddresses(initialUrl)
-        planned = await engine.planSend(
-          {
-            method,
-            url: initialUrl.toString(),
-            headers: headers.map((header) => ({ name: header.name, value: header.value })),
-            requestRules: request.applyRules !== false,
-            responseRules: request.applyRules !== false,
-            baselineUrl: replay?.url ?? initialUrl.toString(),
-            explicitHeaders: [...explicitNames],
-            cause: 'send',
-            ...(request.credentialPolicy ? { credentialPolicy: request.credentialPolicy } : {}),
-            ...(request.credentialJustification ? { credentialJustification: request.credentialJustification } : {}),
-            ...(request.replacementHeaders ? { replacementHeaders: Object.entries(request.replacementHeaders).map(([name, value]) => ({ name, value })) } : {}),
-            policy: this.enginePolicy(policySettings),
-            ...(addresses ? { addresses } : {}),
-            ...(!hostOverridden ? { fillHost: { replayHost: replay ? headerValue(replay.headers, 'host') : null } } : {}),
-            bodyLimit: limit,
-            refusePorts: this.refusedSendPorts()
-          },
-          body
-        )
-      } catch (error) {
-        const refusal = error instanceof SendPolicyError ? error : engineRefusal(error)
-        if (refusal) {
-          const failure = this.refuseSend(refusal.code, refusal.message, refusal.detail)
-          await finish(failure.message)
-          throw failure
-        }
-        const message = redactSecrets(errorMessage(error))
-        await finish(message)
-        throw new NetworkServiceError(`The network daemon could not plan the request: ${message}`)
-      }
-      ruleTrace = planned.ruleTrace
-      rulesApplied = [...planned.rules]
-      requestHeaders = planned.request.headers.map((header) => ({ ...header }))
-      if (planned.requestBody) {
-        rewritten = true
-        body = Buffer.from(planned.requestBody.text, 'utf8')
-        requestCaptured = bodyFromText(planned.requestBody.text, contentTypeOf(planned.request.headers), limit)
-        requestText = planned.requestBody.text
-      }
-      if (planned.outcome === 'aborted') {
-        await finish('Aborted by a network rule.')
-        throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
-      }
-      if (planned.outcome === 'local') {
-        const local = planned.local
-        if (!local) throw new NetworkServiceError('The network daemon answered a mocked send without its response.')
-        ruleTrace = [...ruleTrace, ...local.ruleTrace]
-        rulesApplied = dedupe([...rulesApplied, ...local.rules])
-        if (local.aborted) {
-          await finish('Aborted by a network rule.')
-          throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
-        }
-        status = local.status
-        statusText = local.statusText
-        responseHeaders = local.headers.map((header) => ({ ...header }))
-        const allowsBody = statusHasBody(status)
-        const text = allowsBody ? (local.body.text ?? '') : ''
-        responseBody = allowsBody ? bodyFromText(text, contentTypeOf(responseHeaders), limit) : emptyBody(contentTypeOf(responseHeaders))
-        if (allowsBody) setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(text, 'utf8')))
-        else removeHeader(responseHeaders, 'content-length')
-        rewritten = rewritten || local.rewritten
-        mocked = true
-        const finished = await finish(null)
-        return result(finished)
-      }
-      plan = planFromEngine(planned)
-      credentialSource = plan.credentialSource
-      mutable.method = plan.method
-    } else {
-      let requestContext: RuleContext | null = null
-      if (request.applyRules !== false) {
-        requestContext = { stage: 'request', protocol: 'http/1.1', request: mutable }
-        try {
-          const requestResult = await this.engine.request(requestContext)
-          ruleTrace = requestResult.trace
-          rulesApplied = requestResult.matched
-          if (requestResult.terminal === 'abort') {
-            await finish('Aborted by a network rule.')
-            throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
-          }
-        } catch (error) {
-          if (error instanceof NetworkServiceError) throw error
-          const message = redactSecrets(errorMessage(error))
-          await finish(message)
-          throw new NetworkServiceError(`The network rules could not be applied: ${message}`)
-        }
-      }
-      // The stored request shows what the rules produced, even when a mock answers it.
-      requestHeaders = mutable.headers.map((header) => ({ ...header }))
-
-      if (requestContext?.response) {
-        const local = requestContext.response
-        let localResponse: MutableResponse = {
-          status: local.status,
-          statusText: local.statusText,
-          headers: local.headers.map((header) => ({ ...header })),
-          bodyText: local.bodyText
-        }
-        if (request.applyRules !== false && this.engine.hasRules('response')) {
-          const responseContext: RuleContext = { stage: 'response', protocol: 'http/1.1', request: mutable, response: localResponse }
-          try {
-            const responseResult = await this.engine.response(responseContext)
-            ruleTrace = [...ruleTrace, ...responseResult.trace]
-            rulesApplied = dedupe([...rulesApplied, ...responseResult.matched])
-            if (responseResult.terminal === 'abort') {
-              await finish('Aborted by a network rule.')
-              throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
-            }
-            localResponse = responseContext.response ?? localResponse
-          } catch (error) {
-            if (error instanceof NetworkServiceError) throw error
-            const message = redactSecrets(errorMessage(error))
-            await finish(message)
-            throw new NetworkServiceError(`The network response rules could not be applied: ${message}`)
-          }
-        }
-        status = localResponse.status
-        statusText = localResponse.statusText
-        responseHeaders = localResponse.headers
-        const allowsBody = statusHasBody(status)
-        const text = allowsBody ? (localResponse.bodyText ?? '') : ''
-        responseBody = allowsBody ? bodyFromText(text, contentTypeOf(responseHeaders), limit) : emptyBody(contentTypeOf(responseHeaders))
-        if (allowsBody) setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(text, 'utf8')))
-        else removeHeader(responseHeaders, 'content-length')
-        rewritten = rewritten || localResponse.bodyText !== local.bodyText
-        mocked = true
-        const finished = await finish(null)
-        return result(finished)
-      }
-
-      if (mutable.bodyText !== requestText) {
-        rewritten = true
-        body = Buffer.from(mutable.bodyText ?? '', 'utf8')
-        requestCaptured = bodyFromText(mutable.bodyText ?? '', contentTypeOf(mutable.headers), limit)
-        requestText = mutable.bodyText
-        removeHeader(mutable.headers, 'content-encoding')
-      }
-
-      mutable.headers = stripRoarHeaders(mutable.headers).headers
-      // A rule that rewrote the address already replaced the host header, and a
-      // later rule may have set it deliberately; only fill in a stale host from a
-      // replay or a missing one when the address itself came from the caller.
-      if (!hostOverridden && mutable.url.toString() === initialUrl.toString()) {
-        const currentHost = headerValue(mutable.headers, 'host')
-        const replayHost = replay ? headerValue(replay.headers, 'host') : null
-        if (currentHost === null || currentHost === replayHost) replaceHostHeader(mutable.headers, mutable.url)
-      }
-      removeHeader(mutable.headers, 'content-length')
-      removeHeader(mutable.headers, 'transfer-encoding')
-      requestHeaders = mutable.headers
-
-      credentialSource = credentialSourceOf({
-        original: headersBeforeRules,
-        final: mutable.headers,
-        explicitNames,
-        originalUrl: initialUrl,
-        finalUrl: mutable.url
-      })
-      const policyRequest: SendPolicyRequest = {
-        ...(request.credentialPolicy ? { credentialPolicy: request.credentialPolicy } : {}),
-        ...(request.credentialJustification ? { credentialJustification: request.credentialJustification } : {}),
-        ...(request.replacementHeaders ? { replacementHeaders: request.replacementHeaders } : {})
-      }
-      const ruleChangedUrl = mutable.url.toString() !== initialUrl.toString()
-      const ruleChangedCredentials = !sameCredentialHeaders(mutable.headers, headersBeforeRules)
-      const cause = ruleChangedUrl || ruleChangedCredentials ? 'rule' : 'send'
-
-      try {
-        plan = await evaluateSend({
-          method: mutable.method,
-          url: mutable.url,
-          headers: mutable.headers,
+    // The engine applies the person's rules, decides the credentials and the
+    // destination, and holds the plan; what it answers is what will be sent.
+    let planned: ProwlSendPlanResult
+    try {
+      const addresses = await this.seamAddresses(initialUrl)
+      planned = await engine.planSend(
+        {
+          method,
+          url: initialUrl.toString(),
+          headers: headers.map((header) => ({ name: header.name, value: header.value })),
+          requestRules: request.applyRules !== false,
+          responseRules: request.applyRules !== false,
           baselineUrl: replay?.url ?? initialUrl.toString(),
-          request: policyRequest,
-          settings: policySettings,
-          credentialSource,
-          cause,
-          ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
-        })
-      } catch (error) {
-        if (error instanceof SendPolicyError) {
-          const failure = this.refuseSend(error.code, error.message, error.detail)
-          await finish(failure.message)
-          throw failure
-        }
-        const message = redactSecrets(errorMessage(error))
-        const failure = this.refuseSend('E_SEND_POLICY_REQUIRED', `The send could not be evaluated: ${message}`)
+          explicitHeaders: [...explicitNames],
+          cause: 'send',
+          ...(request.credentialPolicy ? { credentialPolicy: request.credentialPolicy } : {}),
+          ...(request.credentialJustification ? { credentialJustification: request.credentialJustification } : {}),
+          ...(request.replacementHeaders ? { replacementHeaders: Object.entries(request.replacementHeaders).map(([name, value]) => ({ name, value })) } : {}),
+          policy: this.enginePolicy(policySettings),
+          ...(addresses ? { addresses } : {}),
+          ...(!hostOverridden ? { fillHost: { replayHost: replay ? headerValue(replay.headers, 'host') : null } } : {}),
+          bodyLimit: limit
+        },
+        body
+      )
+    } catch (error) {
+      const refusal = error instanceof SendPolicyError ? error : engineRefusal(error)
+      if (refusal) {
+        const failure = this.refuseSend(refusal.code, refusal.message, refusal.detail)
         await finish(failure.message)
         throw failure
       }
+      const message = redactSecrets(errorMessage(error))
+      await finish(message)
+      throw new NetworkServiceError(`The network daemon could not plan the request: ${message}`)
     }
+    ruleTrace = planned.ruleTrace
+    rulesApplied = [...planned.rules]
+    requestHeaders = planned.request.headers.map((header) => ({ ...header }))
+    if (planned.requestBody) {
+      rewritten = true
+      body = Buffer.from(planned.requestBody.text, 'utf8')
+      requestCaptured = bodyFromText(planned.requestBody.text, contentTypeOf(planned.request.headers), limit)
+    }
+    if (planned.outcome === 'aborted') {
+      await finish('Aborted by a network rule.')
+      throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
+    }
+    if (planned.outcome === 'local') {
+      const local = planned.local
+      if (!local) throw new NetworkServiceError('The network daemon answered a mocked send without its response.')
+      ruleTrace = [...ruleTrace, ...local.ruleTrace]
+      rulesApplied = dedupe([...rulesApplied, ...local.rules])
+      if (local.aborted) {
+        await finish('Aborted by a network rule.')
+        throw new NetworkServiceError(`A network rule aborted the request. Flow ${inserted.flow.id} records the rule trace.`)
+      }
+      status = local.status
+      statusText = local.statusText
+      responseHeaders = local.headers.map((header) => ({ ...header }))
+      const allowsBody = statusHasBody(status)
+      const text = allowsBody ? (local.body.text ?? '') : ''
+      responseBody = allowsBody ? bodyFromText(text, contentTypeOf(responseHeaders), limit) : emptyBody(contentTypeOf(responseHeaders))
+      if (allowsBody) setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(text, 'utf8')))
+      else removeHeader(responseHeaders, 'content-length')
+      rewritten = rewritten || local.rewritten
+      mocked = true
+      const finished = await finish(null)
+      return result(finished)
+    }
+    plan = planFromEngine(planned)
+    credentialSource = plan.credentialSource
+    mutable.method = plan.method
     // The plan may have omitted or replaced credentials; the stored request and
     // the flow must show exactly what leaves the process.
     mutable.url = plan.url
@@ -2622,13 +2469,11 @@ export class NetworkService {
      */
     const authorizeHop = async (grant: SendApprovalGrant, target: SendPlan): Promise<string> => {
       try {
-        if (engine && target.planId) {
-          // The person's decision is bound to what they saw here; the daemon
-          // mints the token for its own plan, and verifies it when it runs.
-          this.approvals.bind(grant, target)
-          return (await engine.authorizeSend(target.planId, target.hash)).token
-        }
-        return this.approvals.authorize(grant, target)
+        if (!target.planId) throw new NetworkServiceError('The plan was not made by the network engine.')
+        // The person's decision is bound to what they saw here; the engine
+        // mints the token for its own plan, and verifies it when it runs.
+        this.approvals.bind(grant, target)
+        return (await engine.authorizeSend(target.planId, target.hash)).token
       } catch (error) {
         const refusal = error instanceof SendApprovalError ? error : engineRefusal(error)
         if (refusal) {
@@ -2644,10 +2489,7 @@ export class NetworkService {
       }
     }
 
-    /**
-     * Plans a redirect hop with the same boundary as the first request: the
-     * daemon when it executes sends, the service's own policy otherwise.
-     */
+    /** Plans a redirect hop in the engine, with the same boundary as the first request. */
     const planHop = async (hop: {
       method: string
       url: URL
@@ -2656,24 +2498,6 @@ export class NetworkService {
       body: Buffer | null
       addresses: string[] | null
     }): Promise<SendPlan> => {
-      if (!engine) {
-        return evaluateSend({
-          method: hop.method,
-          url: hop.url,
-          headers: hop.headers,
-          baselineUrl: replay?.url ?? initialUrl.toString(),
-          approvalBaselineUrl: current.url.toString(),
-          request: {
-            credentialPolicy: hop.policy,
-            ...(hop.policy === 'replace' && request.replacementHeaders ? { replacementHeaders: request.replacementHeaders } : {})
-          },
-          settings: policySettings,
-          credentialSource,
-          cause: 'redirect',
-          ...(hop.addresses ? { addresses: hop.addresses } : {}),
-          ...(this.options.resolveDestination ? { resolve: this.options.resolveDestination } : {})
-        })
-      }
       let planned: ProwlSendPlanResult
       try {
         const addresses = hop.addresses ?? (await this.seamAddresses(hop.url))
@@ -2695,8 +2519,7 @@ export class NetworkService {
               : {}),
             policy: this.enginePolicy(policySettings),
             ...(addresses ? { addresses } : {}),
-            bodyLimit: limit,
-            refusePorts: this.refusedSendPorts()
+            bodyLimit: limit
           },
           hop.body
         )
@@ -2777,10 +2600,9 @@ export class NetworkService {
 
     // The token of the hop about to run, when that hop needed an approval. It is
     // presented and spent immediately before the request leaves, so what is
-    // sent is exactly the plan the approval was bound to. When the daemon
-    // executes the send, it minted the token for its own plan and verifies it in
-    // `send.execute`, after looking the destination up again; when the service
-    // executes it, the service's controller mints and verifies it.
+    // sent is exactly the plan the approval was bound to: the engine minted
+    // the token for its own plan and verifies it in `send.execute`, after
+    // looking the destination up again.
     let hopToken: string | null = null
     if (plan.requiresApproval) {
       const grant = await requestApproval(plan, plan.approvalReason, false)
@@ -2802,54 +2624,11 @@ export class NetworkService {
       headers: mutable.headers,
       body
     }
-    const sendTimeoutMs = timeoutMs
     let upstream: SendHop
     for (let hop = 0; ; hop += 1) {
-      if (engine) {
-        const token = hopToken
-        hopToken = null
-        upstream = await executeEngineHop(engine, current.plan, token)
-      } else {
-        if (hopToken !== null) {
-          const valid = this.approvals.verify(hopToken, current.plan.hash)
-          hopToken = null
-          if (!valid) {
-            recordRefusal(current.plan, 'denied')
-            const failure = this.refuseSend('E_APPROVAL_INVALID', 'The approval for this send expired or no longer matches the request. Nothing was sent.')
-            await finish(failure.message)
-            throw failure
-          }
-        }
-        try {
-          upstream = hopFromUpstream(
-            await executeUpstream(
-              {
-                url: current.url,
-                method: current.method,
-                headers: current.headers,
-                body: current.body,
-                timeoutMs: sendTimeoutMs,
-                pinnedAddresses: current.plan.addresses
-              },
-              this.options.log
-            )
-          )
-        } catch (error) {
-          const tlsError = isTlsFailure(error)
-          const message = tlsError ? tlsFailureMessage(error) : redactSecrets(errorMessage(error))
-          if (tlsError) {
-            this.diagnose({
-              kind: 'tls-upstream',
-              severity: 'error',
-              host: current.url.hostname,
-              message: 'The server certificate could not be verified.',
-              detail: message
-            })
-          }
-          await finish(message)
-          throw new NetworkServiceError(`${message} Flow ${inserted.flow.id} records the attempt.`)
-        }
-      }
+      const token = hopToken
+      hopToken = null
+      upstream = await executeEngineHop(engine, current.plan, token)
 
       status = upstream.status
       statusText = upstream.statusText
@@ -3024,10 +2803,9 @@ export class NetworkService {
       await finish(message)
       throw new NetworkServiceError(`The response body could not be read completely: ${message} Flow ${inserted.flow.id} records the status and the partial body.`)
     }
-    const originalText = responseBody.binary ? null : textOf(responseBody.data, responseBody.charset)
 
     if (upstream.engine) {
-      // The daemon ran the response rules on the hop that answered last.
+      // The engine ran the response rules on the hop that answered last.
       const answered = upstream.engine
       ruleTrace = [...ruleTrace, ...answered.ruleTrace]
       rulesApplied = dedupe([...rulesApplied, ...answered.rules])
@@ -3045,47 +2823,6 @@ export class NetworkService {
           removeHeader(responseHeaders, 'content-encoding')
           setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(text, 'utf8')))
         }
-      }
-    } else if (request.applyRules !== false && this.engine.hasRules('response')) {
-      const responseContext: RuleContext = {
-        stage: 'response',
-        protocol: 'http/1.1',
-        request: mutable,
-        response: {
-          status,
-          statusText,
-          headers: responseHeaders.map((header) => ({ ...header })),
-          bodyText: originalText
-        }
-      }
-      try {
-        const responseResult = await this.engine.response(responseContext)
-        ruleTrace = [...ruleTrace, ...responseResult.trace]
-        rulesApplied = dedupe([...rulesApplied, ...responseResult.matched])
-        if (responseResult.terminal === 'abort') {
-          upstream.cancel()
-          await finish('Aborted by a network rule.')
-          throw new NetworkServiceError(`A network rule aborted the response. Flow ${inserted.flow.id} records the rule trace.`)
-        }
-      } catch (error) {
-        if (error instanceof NetworkServiceError) throw error
-        upstream.cancel()
-        const message = redactSecrets(errorMessage(error))
-        await finish(message)
-        throw new NetworkServiceError(`The network response rules could not be applied: ${message}`)
-      }
-      const finalResponse = responseContext.response
-      if (!finalResponse) throw new NetworkServiceError('The response rules removed the response.')
-      status = finalResponse.status
-      statusText = finalResponse.statusText
-      responseHeaders = finalResponse.headers
-      if (!statusHasBody(status)) {
-        responseBody = emptyBody(contentTypeOf(responseHeaders))
-      } else if (finalResponse.bodyText !== originalText) {
-        rewritten = true
-        responseBody = bodyFromText(finalResponse.bodyText ?? '', contentTypeOf(responseHeaders), limit)
-        removeHeader(responseHeaders, 'content-encoding')
-        setHeader(responseHeaders, 'content-length', String(Buffer.byteLength(finalResponse.bodyText ?? '', 'utf8')))
       }
     }
 
@@ -3135,36 +2872,14 @@ export class NetworkService {
     } catch (error) {
       throw serviceError(error)
     }
-    let failure: Error | null = null
-    try {
-      this.refreshEngine()
-    } catch (error) {
-      failure = error instanceof Error ? error : new Error(String(error))
-    }
-    // The rules were saved either way, so the UI and the agent must hear about
-    // the new version even when the proxy could not prepare them.
+    // The serving engine gets every saved version; it runs them for the
+    // traffic it intercepts and the requests it sends, and a refusal is
+    // reported by pushRules. The UI and the agent hear about the version
+    // either way: it was saved.
+    void this.pushRules()
     this.emitEvent({ type: 'rules', version: this.rules.state().version })
     await this.emitStatus()
-    if (failure) throw failure
     return result
-  }
-
-  private refreshEngine(): void {
-    // The daemon gets every saved version; it runs the same rules for the
-    // traffic it intercepts.
-    void this.pushRules()
-    try {
-      this.engine.setRules(this.rules.rules())
-    } catch (error) {
-      this.options.log.error('The network rules could not be prepared', error)
-      this.diagnose({
-        kind: 'proxy',
-        severity: 'error',
-        message: 'The network rules could not be prepared, so the previous rules remain in effect.',
-        detail: errorMessage(error)
-      })
-      throw new NetworkServiceError(`The rules were saved, but the proxy could not prepare them: ${errorMessage(error)}`)
-    }
   }
 
   /* ───────────── Breakpoints ───────────── */
@@ -3352,7 +3067,7 @@ export class NetworkService {
 
   /** Starts a live pcapng capture of the tunnel, or of the device. */
   async startLiveCapture(options: NetworkLiveCaptureStart = {}): Promise<NetworkLiveCapture[]> {
-    const lifecycle = this.engineLifecycle
+    const lifecycle = this.helper?.lifecycle ?? null
     if (!lifecycle) {
       throw new NetworkServiceError('Live packet capture needs the network daemon. Enable the network environment first.')
     }
@@ -3385,7 +3100,7 @@ export class NetworkService {
 
   /** Stops the running capture. The daemon closes its last file first. */
   async stopLiveCapture(): Promise<NetworkLiveCapture[]> {
-    const lifecycle = this.engineLifecycle
+    const lifecycle = this.helper?.lifecycle ?? null
     if (!lifecycle) return this.liveCaptures()
     try {
       const result = await lifecycle.stopCapture()
@@ -3400,7 +3115,7 @@ export class NetworkService {
 
   /** Reconciles the index with the daemon's list and applies retention. */
   async refreshCaptures(): Promise<NetworkLiveCapture[]> {
-    const lifecycle = this.engineLifecycle
+    const lifecycle = this.helper?.lifecycle ?? null
     if (!lifecycle || !this.engineActive) return this.liveCaptures()
     try {
       const result = await lifecycle.listCaptures()
@@ -3449,7 +3164,7 @@ export class NetworkService {
 
   /** One filtered window of a live capture's packets, correlated to flows. */
   async capturePackets(id: string, query: NetworkCaptureQuery = {}): Promise<NetworkCapturePage> {
-    const lifecycle = this.engineLifecycle
+    const lifecycle = this.helper?.lifecycle ?? null
     if (!lifecycle || !this.engineActive) throw new NetworkServiceError('Live packet capture is not running.')
     if (!this.captureStore.has(id)) {
       await this.refreshCaptures()
@@ -3539,7 +3254,7 @@ export class NetworkService {
 
   /** Deletes one finished live capture file through the daemon. */
   async removeLiveCapture(id: string): Promise<boolean> {
-    const lifecycle = this.engineLifecycle
+    const lifecycle = this.helper?.lifecycle ?? null
     if (!lifecycle) return false
     try {
       const result = await lifecycle.removeCapture(id)
@@ -3556,7 +3271,7 @@ export class NetworkService {
 
   /** Writes a capture's raw pcapng bytes to a file the person chose. */
   async exportLiveCapture(id: string, path?: string): Promise<{ path: string; bytes: number }> {
-    const lifecycle = this.engineLifecycle
+    const lifecycle = this.helper?.lifecycle ?? null
     if (!lifecycle || !this.engineActive) throw new NetworkServiceError('Live packet capture is not running.')
     const target = path?.trim() || join(this.exportsDir, `${id}.pcapng`)
     let handle: Awaited<ReturnType<typeof open>> | null = null

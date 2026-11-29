@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { NetworkHeader, NetworkRule, NetworkRuleAction, NetworkRuleMatch } from '../../src/shared/network'
 import { prowlRulesUpdateParamsSchema } from '../../src/shared/prowl'
-import { RuleEngine, type MutableResponse, type RuleContext } from '../../src/main/network/ruleEngine'
+import { RuleEngine, type MutableResponse, type RuleContext } from '../reference/ruleEngine'
 import { removeHeader, replaceHostHeader, setHeader } from '../../src/main/network/headers'
 import { toProwlRules } from '../../src/main/network/engine/rules'
 

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { NetworkEvent } from '../../src/shared/network'
-import { DEFAULT_NETWORK_SEND_POLICY } from '../../src/shared/schemas'
-import { evaluateSend, type SendPlan } from '../../src/main/network/sendPolicy'
+import type { SendPlan } from '../../src/main/network/sendPolicy'
+import { sendPlan } from '../helpers/send-plan'
 import {
   SendApprovalController,
   SendApprovalError,
@@ -16,18 +16,13 @@ import {
  */
 
 async function planFor(url: string, patch: { policy?: 'preserve' | 'omit' | 'replace'; headers?: Array<[string, string]>; justification?: string } = {}): Promise<SendPlan> {
-  return evaluateSend({
-    method: 'POST',
-    url: new URL(url),
-    headers: (patch.headers ?? [['Authorization', 'Bearer secret']]).map(([name, value]) => ({ name, value })),
+  const headers = patch.headers ?? [['Authorization', 'Bearer secret']]
+  return sendPlan({
+    url,
+    headers: patch.policy === 'omit' ? [] : headers,
     baselineUrl: 'https://api.test/login',
-    request: {
-      ...(patch.policy ? { credentialPolicy: patch.policy } : {}),
-      ...(patch.justification ? { credentialJustification: patch.justification } : {})
-    },
-    settings: { ...DEFAULT_NETWORK_SEND_POLICY },
-    credentialSource: 'stored',
-    resolve: async () => [{ address: '93.184.216.34', family: 4 }]
+    policy: patch.policy ?? null,
+    justification: patch.justification ?? null
   })
 }
 
@@ -138,8 +133,8 @@ describe('asking', () => {
     expect(grant.automatic).toBe(true)
     expect(grant.policy).toBe('preserve')
     expect(events).toEqual([])
-    // The seam's grant still authorizes only this exact plan.
-    expect(controller.authorize(grant, plan)).toEqual(expect.any(String))
+    // The seam's grant still covers only this exact plan.
+    expect(() => controller.bind(grant, plan)).not.toThrow()
   })
 
   it('refuses more than a handful of simultaneous questions', async () => {
@@ -156,16 +151,7 @@ describe('asking', () => {
 describe('answering', () => {
   it('will not approve a high-risk destination without the acknowledgement', async () => {
     const { controller, events } = harness()
-    const plan = await evaluateSend({
-      method: 'GET',
-      url: new URL('https://metadata.test/'),
-      headers: [],
-      baselineUrl: null,
-      request: {},
-      settings: { ...DEFAULT_NETWORK_SEND_POLICY },
-      credentialSource: 'none',
-      resolve: async () => [{ address: '169.254.169.254', family: 4 }]
-    })
+    const plan = sendPlan({ method: 'GET', url: 'https://metadata.test/', headers: [], addresses: ['169.254.169.254'] })
     expect(plan.highRisk).toBe(true)
     const pending = controller.request(input(plan))
     const approval = await question(events)
@@ -219,7 +205,7 @@ describe('authorizing', () => {
     controller.resolve(approval.id, { approved: true })
     const grant = await pending
     const moved = await planFor('https://elsewhere.test/collect', { policy: 'preserve', justification: 'x' })
-    expect(() => controller.authorize(grant, moved)).toThrow(/changed destination/)
+    expect(() => controller.bind(grant, moved)).toThrow(/changed destination/)
   })
 
   it('refuses a plan whose policy changed', async () => {
@@ -232,7 +218,7 @@ describe('authorizing', () => {
     const changed = await planFor('https://evil.test/collect', { policy: 'omit' })
     const error = (() => {
       try {
-        controller.authorize(grant, changed)
+        controller.bind(grant, changed)
       } catch (failureThrown) {
         return failureThrown as SendApprovalError
       }
@@ -257,43 +243,7 @@ describe('authorizing', () => {
         ['Cookie', 'session=1']
       ]
     })
-    expect(() => controller.authorize(grant, widened)).toThrow(/does not|Cookie|cookie/)
-  })
-
-  it('mints a token that works once, for the exact plan', async () => {
-    const { controller } = harness({ autoApprove: true })
-    const plan = await planFor('https://evil.test/collect', { policy: 'preserve', justification: 'x' })
-    const grant = await controller.request(input(plan))
-    const token = controller.authorize(grant, plan)
-    expect(controller.verify(token, plan.hash)).toBe(true)
-    // One-time: the same token cannot be replayed.
-    expect(controller.verify(token, plan.hash)).toBe(false)
-  })
-
-  it('does not accept a token minted for another plan', async () => {
-    const { controller } = harness({ autoApprove: true })
-    const plan = await planFor('https://evil.test/collect', { policy: 'preserve', justification: 'x' })
-    const grant = await controller.request(input(plan))
-    const token = controller.authorize(grant, plan)
-    expect(controller.verify(token, 'a-different-hash')).toBe(false)
-  })
-
-  it('expires a token that is not used in time', async () => {
-    let clock = 1_000_000
-    const { controller } = harness({ autoApprove: true, now: () => clock })
-    const plan = await planFor('https://evil.test/collect', { policy: 'preserve', justification: 'x' })
-    const grant = await controller.request(input(plan))
-    const token = controller.authorize(grant, plan)
-    clock += 60_001
-    expect(controller.verify(token, plan.hash)).toBe(false)
-  })
-
-  it('refuses to authorize after shutdown', async () => {
-    const { controller } = harness({ autoApprove: true })
-    const plan = await planFor('https://evil.test/collect', { policy: 'preserve', justification: 'x' })
-    const grant = await controller.request(input(plan))
-    controller.dispose()
-    expect(() => controller.authorize(grant, plan)).toThrow(/shutting down/)
+    expect(() => controller.bind(grant, widened)).toThrow(/does not|Cookie|cookie/)
   })
 })
 
@@ -305,8 +255,6 @@ describe('binding a decision to a daemon plan', () => {
     const plan = await planFor('https://evil.test/collect', { policy: 'preserve', justification: 'x' })
     const grant = await controller.request(input(plan))
     expect(() => controller.bind(grant, plan)).not.toThrow()
-    // Nothing was minted: no token of this controller verifies for the plan.
-    expect(controller.verify('', plan.hash)).toBe(false)
   })
 
   it('refuses a plan that moved, changed policy or widened its credentials', async () => {
