@@ -150,6 +150,7 @@ export const networkInputs = {
     transport: z.string().trim().max(16).optional(),
     source: z.string().trim().max(16).optional(),
     pid: z.number().int().min(0).optional(),
+    capture_id: idField.optional(),
     limit: z.number().int().min(1).max(MAX_FLOWS).optional()
   }),
   network_body: z.object({
@@ -283,6 +284,7 @@ export function networkDefinitions(): ToolDefinition[] {
           transport: str('Only flows on this transport: tcp, udp, quic or icmp.'),
           source: str('Only flows from this source: proxy, transparent or device.'),
           pid: int('Only flows attributed to this process id.'),
+          capture_id: str('Only flows that started while this live capture file was recording (an id from network_capture list_captures).'),
           limit: int('Most flows to list (default 50, at most 200).')
         },
         []
@@ -543,8 +545,12 @@ function formatDetail(flow: NetworkFlowDetail): string {
   const lines = [flowLine(flow), `Started: ${formatTime(flow.startedAt)} · ${flow.scheme}`]
   const client = [`${flow.client.address}:${flow.client.port}`]
   if (flow.client.tabId) client.push(`tab ${flow.client.tabId}`)
-  if (flow.client.process) client.push(`pid ${flow.client.process.pid} ${flow.client.process.name}`)
+  if (flow.client.process) {
+    const process = flow.client.process
+    client.push(`pid ${process.pid} ${process.name}${process.signer ? ` (signed by ${process.signer})` : ''}`)
+  }
   lines.push(`Client: ${client.join(' · ')}`)
+  if (flow.captureId) lines.push(`Live capture: ${flow.captureId} (read its packets with network_packets action=query capture_id=${flow.captureId} flow_id=${flow.id})`)
   lines.push(`Server: ${flow.server.address}:${flow.server.port}${flow.upstreamLocalPort !== null ? ` · upstream local port ${flow.upstreamLocalPort}` : ''}`)
   if (flow.tls) {
     const parts = [
@@ -1037,6 +1043,7 @@ export class NetworkTools {
       ...(args.transport ? { transport: args.transport } : {}),
       ...(args.source ? { source: args.source } : {}),
       ...(args.pid !== undefined ? { pid: args.pid } : {}),
+      ...(args.capture_id ? { captureId: args.capture_id } : {}),
       limit: Math.min(args.limit ?? DEFAULT_FLOWS, MAX_FLOWS)
     }
     const page = this.service.listFlows(query)

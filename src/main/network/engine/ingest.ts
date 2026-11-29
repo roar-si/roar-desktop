@@ -71,6 +71,7 @@ function processOf(process: ProwlFlowStart['process']): NetworkProcessInfo | nul
     name: process.name,
     ...(process.path ? { path: process.path } : {}),
     ...(process.user ? { user: process.user } : {}),
+    ...(process.signer ? { signer: process.signer } : {}),
     source: process.source,
     status: process.status
   }
@@ -137,7 +138,8 @@ export class DaemonIngest {
         inspection: flow.inspection,
         process: processOf(flow.process),
         quic: flow.quic ?? null,
-        dns: flow.dns ?? null
+        dns: flow.dns ?? null,
+        captureId: flow.captureId ?? null
       })
     } catch (error) {
       this.options.log.error('A daemon flow could not be recorded', error)

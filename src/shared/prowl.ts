@@ -364,6 +364,8 @@ export const prowlFlowStartSchema = z.object({
       name: z.string().max(260),
       path: z.string().max(4_096).optional(),
       user: z.string().max(128).optional(),
+      /** The publisher whose valid signature the executable carries. */
+      signer: z.string().max(512).optional(),
       source: z.enum(['ip-helper', 'etw', 'libproc', 'procfs', 'lsof', 'ebpf', 'unresolved']),
       status: z.enum(['resolved', 'unresolved'])
     })
@@ -375,7 +377,9 @@ export const prowlFlowStartSchema = z.object({
   /** The request headers as the client sent them, with Roar's own tab and flow headers removed. */
   requestHeaders: z.array(z.object({ name: z.string().max(200), value: z.string().max(20_000) })).max(500).default([]),
   /** The Roar browser tab that sent the request, read from the tab header the daemon strips. */
-  tabId: z.string().max(200).optional()
+  tabId: z.string().max(200).optional(),
+  /** The live capture file that was recording when the flow started. */
+  captureId: z.string().min(1).max(64).optional()
 })
 export type ProwlFlowStart = z.infer<typeof prowlFlowStartSchema>
 

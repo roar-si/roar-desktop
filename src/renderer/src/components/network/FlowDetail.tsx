@@ -452,12 +452,18 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
             {detail.client.address}:{detail.client.port}
             {detail.client.process ? ` · ${detail.client.process.name} (${detail.client.process.pid})` : ''}
           </Info>
+          {detail.client.process?.signer ? <Info label="Signed by">{detail.client.process.signer}</Info> : null}
           <Info label="Server" mono>
             {detail.server.address}:{detail.server.port}
           </Info>
           {detail.upstreamLocalPort !== null ? (
             <Info label="Upstream port" mono>
               {detail.upstreamLocalPort}
+            </Info>
+          ) : null}
+          {detail.captureId ? (
+            <Info label="Live capture" mono>
+              {detail.captureId}
             </Info>
           ) : null}
           {detail.tabId ? (
@@ -618,7 +624,7 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
               <Info label="Enforced by">
                 {detail.security.executor === 'daemon'
                   ? 'the network daemon, which checked the approval and the destination again just before connecting'
-                  : "Roar's own process (no network daemon was serving)"}
+                  : "Roar's own process (recorded before every send ran in the network engine)"}
               </Info>
             ) : null}
           </Section>

@@ -270,6 +270,10 @@ func serveWithBuild(ctx context.Context, config runConfig, logger *slog.Logger, 
 		observe := recorder.Observe
 		sink.observe.Store(&observe)
 	}
+	if recorder, ok := available.components.Captures.(interface{ CurrentCapture() string }); ok {
+		current := recorder.CurrentCapture
+		sink.capture.Store(&current)
+	}
 	liveness := control.NewLiveness(control.DefaultHeartbeatLost, control.DefaultDegradedGrace)
 	hostname, _ := os.Hostname()
 	executable, _ := os.Executable()
@@ -419,7 +423,7 @@ type daemonBuild struct {
 // capture methods; a tunnel capture can exist only while the backend has a
 // tunnel, which is what its Tunnel lookup reports.
 func thisBuild(sink *eventSink, journalPath, captureDir string) daemonBuild {
-	processes := procattr.New(procattr.Config{})
+	processes := procattr.New(procattr.Config{Signer: control.SignerName})
 	// The protocol stack's shared state outlives an interception run: the
 	// engine's method table reaches the rules, the breakpoints and the bodies
 	// between runs, and a leaf cached in one run still serves the next.
@@ -505,10 +509,23 @@ type eventSink struct {
 	// observe is the capture recorder's Observe, set by serveWithBuild once
 	// the build exists. Nil until then, and nil in builds without a recorder.
 	observe atomic.Pointer[func(ipc.Event)]
+	// capture names the capture file being written, set alongside observe.
+	capture atomic.Pointer[func() string]
 }
 
-// Emit publishes an event, or counts it if the channel is not open yet.
+// Emit publishes an event, or counts it if the channel is not open yet. A
+// flow that starts while a capture runs is stamped with that capture's file,
+// on a copy, so the emitter's own record is never written to here.
 func (s *eventSink) Emit(event ipc.Event) {
+	if event.Type == ipc.EventFlowStarted && event.Flow != nil {
+		if current := s.capture.Load(); current != nil {
+			if id := (*current)(); id != "" {
+				stamped := *event.Flow
+				stamped.CaptureID = id
+				event.Flow = &stamped
+			}
+		}
+	}
 	if observe := s.observe.Load(); observe != nil {
 		(*observe)(event)
 	}

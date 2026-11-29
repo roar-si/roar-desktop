@@ -84,6 +84,10 @@ type Config struct {
 	Logger *slog.Logger
 	// Now is the clock. Nil means time.Now; tests inject their own.
 	Now func() time.Time
+	// Signer names the publisher of an executable by path, "" when unsigned.
+	// It is slow, so it runs in the background once per path; nil records no
+	// signer.
+	Signer func(path string) string
 }
 
 // Source reads the platform's socket table. Sockets must return promptly —
@@ -137,10 +141,11 @@ type detailEntry struct {
 // It implements the engine's ProcessLister, and the backend's
 // ProcessAttributor, and is constructed once per daemon.
 type Resolver struct {
-	config Config
-	source Source
-	logger *slog.Logger
-	now    func() time.Time
+	config  Config
+	signers *Signers
+	source  Source
+	logger  *slog.Logger
+	now     func() time.Time
 	// sourceName is the mechanism this platform reads, as the wire contract
 	// spells it: the daemon never attributes without saying how.
 	sourceName string
@@ -185,6 +190,9 @@ func New(config Config) *Resolver {
 		lookupCache:  map[lookupKey]cacheEntry{},
 		sourceName:   sourceName,
 		demand:       make(chan struct{}, 1),
+	}
+	if config.Signer != nil {
+		r.signers = NewSigners(config.Signer)
 	}
 	if config.Refresh <= 0 {
 		r.config.Refresh = DefaultRefresh
@@ -336,6 +344,7 @@ func (r *Resolver) resolve(key lookupKey, row SocketRow) ipc.ProcessInfo {
 		Name:   name,
 		Path:   path,
 		User:   user,
+		Signer: r.signers.Signer(path),
 		Source: r.sourceName,
 		Status: ipc.StatusResolved,
 	}

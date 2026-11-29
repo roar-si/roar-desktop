@@ -501,3 +501,36 @@ func TestRunFlagsAcceptTheLifeline(t *testing.T) {
 		t.Fatal("--lifeline-stdin did not set the lifeline")
 	}
 }
+
+// TestEventSinkStampsFlowsWithTheRunningCapture checks that a flow started
+// during a capture carries the capture's file, on a copy of the emitter's
+// record, and that nothing is stamped while nothing captures.
+func TestEventSinkStampsFlowsWithTheRunningCapture(t *testing.T) {
+	sink := &eventSink{}
+	var seen []ipc.Event
+	observe := func(event ipc.Event) { seen = append(seen, event) }
+	sink.observe.Store(&observe)
+	current := ""
+	capture := func() string { return current }
+	sink.capture.Store(&capture)
+
+	idle := &ipc.FlowStart{ID: "tcp-1"}
+	sink.Emit(ipc.Event{Type: ipc.EventFlowStarted, Flow: idle})
+	current = "c-42"
+	original := &ipc.FlowStart{ID: "tcp-2"}
+	sink.Emit(ipc.Event{Type: ipc.EventFlowStarted, Flow: original})
+	sink.Emit(ipc.Event{Type: ipc.EventFlowFinished, Finish: &ipc.FlowFinish{ID: "tcp-2"}})
+
+	if len(seen) != 3 {
+		t.Fatalf("observed %d events, want 3", len(seen))
+	}
+	if seen[0].Flow.CaptureID != "" {
+		t.Fatalf("a flow started with no capture names %q", seen[0].Flow.CaptureID)
+	}
+	if seen[1].Flow.CaptureID != "c-42" {
+		t.Fatalf("a flow started during capture names %q, want c-42", seen[1].Flow.CaptureID)
+	}
+	if original.CaptureID != "" {
+		t.Fatal("the emitter's own record was written to")
+	}
+}

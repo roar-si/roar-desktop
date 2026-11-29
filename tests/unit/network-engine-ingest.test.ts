@@ -195,6 +195,20 @@ describe('daemon flows in the history', () => {
     expect(service.detail(id).process).toMatchObject({ name: 'chrome', source: 'lsof', status: 'resolved' })
   })
 
+  it('records the live capture a flow started in, and the signer of its process', async () => {
+    const { service, daemon } = await harness()
+    await service.start()
+    daemon.emitEvent({
+      type: 'flow-started',
+      flow: flowStart('h1-cap', { captureId: 'cap-0007', process: { pid: 51, name: 'chrome.exe', path: 'C:/chrome.exe', signer: 'Google LLC', source: 'ip-helper', status: 'resolved' } })
+    })
+    daemon.emitEvent({ type: 'flow-finished', flow: flowFinish('h1-cap', { bodies: {} }) })
+    await eventually(() => service.listFlows({ captureId: 'cap-0007' }).flows[0]?.status === 201)
+    const id = service.listFlows({ captureId: 'cap-0007' }).flows[0]!.id
+    expect(service.detail(id)).toMatchObject({ captureId: 'cap-0007', process: { signer: 'Google LLC' } })
+    expect(service.listFlows({ captureId: 'cap-other' }).flows).toEqual([])
+  })
+
   it('records a blind relay with a listing address and passthrough inspection', async () => {
     const { service, daemon } = await harness()
     await service.start()

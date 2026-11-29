@@ -629,3 +629,28 @@ func TestRecoveredFilesMustBeginWithASection(t *testing.T) {
 		t.Fatalf("a file that is not a capture was listed: %+v", list.Captures)
 	}
 }
+
+// TestCurrentCaptureNamesTheRunningFile pins what a flow is stamped with: the
+// id of the file being written while it runs, and nothing before or after.
+func TestCurrentCaptureNamesTheRunningFile(t *testing.T) {
+	dir := t.TempDir()
+	r := New(Config{Tunnel: liveTunnel, Emitter: &events{}, Dir: dir, Application: "roar-prowl test"})
+	t.Cleanup(func() { _, _ = r.Stop(context.Background()) })
+	ctx := context.Background()
+	if id := r.CurrentCapture(); id != "" {
+		t.Fatalf("an idle recorder names capture %q", id)
+	}
+	started, err := r.Start(ctx, tunParams(dir))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if got, want := r.CurrentCapture(), started.Captures[0].ID; got != want {
+		t.Fatalf("the running capture is %q, want the started file %q", got, want)
+	}
+	if _, err := r.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if id := r.CurrentCapture(); id != "" {
+		t.Fatalf("a stopped recorder still names capture %q", id)
+	}
+}

@@ -204,6 +204,8 @@ describe.skipIf(!ALLOWED)('live capture under real privilege', () => {
         const httpFlow = await waitFor('the HTTP flow event', () => flowStarted('1.1.1.1', 80, 'tcp', http.localPort), 10_000)
         const tlsFlow = await waitFor('the TLS flow event', () => flowStarted('1.1.1.1', 443, 'tcp', tls.localPort), 10_000)
         const dnsFlow = await waitFor('the DNS flow event', () => flowStarted('1.1.1.1', 53, 'udp', dns.localPort), 10_000)
+        // Each flow names the capture file that was recording when it started.
+        for (const flow of [httpFlow, tlsFlow, dnsFlow]) expect(flow.captureId, flow.id).toBe(capture?.id)
         // The TLS relay ends when the handshake's sockets close; a UDP session
         // ends on its idle timeout, long after this test needs it, so only the
         // TCP flow is waited to its finish.

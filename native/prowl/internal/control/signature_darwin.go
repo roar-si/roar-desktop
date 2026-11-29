@@ -64,3 +64,35 @@ func signingTeam(path string, ctx context.Context) (string, error) {
 	}
 	return "", errors.New("the signature names no TeamIdentifier")
 }
+
+// SignerName names the authority whose valid signature an executable carries
+// — the signing certificate's name codesign reports first, such as
+// "Developer ID Application: Example Inc (ABCDE12345)" — or "" for an
+// unsigned or invalidly signed file. It is what process attribution records
+// as a process's signer.
+func SignerName(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), signatureCommandTimeout)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "codesign", "--verify", path).Run(); err != nil {
+		return ""
+	}
+	output, err := exec.CommandContext(ctx, "codesign", "-d", "--verbose=2", path).CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	return authorityOf(string(output))
+}
+
+// authorityOf reads the first Authority line of `codesign -d --verbose=2`.
+func authorityOf(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && key == "Authority" && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}

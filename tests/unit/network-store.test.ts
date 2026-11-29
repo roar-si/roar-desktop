@@ -622,9 +622,9 @@ describe('schema history', () => {
     // And the file now says it is current, so the migration does not run again.
     const db = new DatabaseSync(join(dir, 'flows.db'))
     try {
-      expect((db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string }).value).toBe('4')
+      expect((db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string }).value).toBe('5')
       const indexes = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'flows'").all() as Array<{ name: string }>).map((row) => row.name)
-      expect(indexes).toEqual(expect.arrayContaining(['flows_pid', 'flows_protocol']))
+      expect(indexes).toEqual(expect.arrayContaining(['flows_pid', 'flows_protocol', 'flows_capture']))
     } finally {
       db.close()
     }
@@ -705,13 +705,72 @@ describe('schema history', () => {
   })
 
   it('keeps a history from a newer version aside, never reads or deletes it, and starts fresh', async () => {
-    writeHistory('5')
+    writeHistory('6')
     const store = await flowStore()
     expect(store.stats().flows).toBe(0)
     const names = await readdir(dir)
     // Not mistaken for corruption: the file is kept intact under its schema.
-    expect(names.some((name) => name.startsWith('flows.db.schema-5-'))).toBe(true)
+    expect(names.some((name) => name.startsWith('flows.db.schema-6-'))).toBe(true)
+    // And it is not migrated, so it is not backed up as if it were.
+    expect(names.some((name) => name.includes('-backup-'))).toBe(false)
     expect(names.some((name) => name.includes('.corrupt-'))).toBe(false)
+  })
+
+  it('copies an older history aside, whole, before migrating it', async () => {
+    writeHistory('1')
+    const store = await flowStore()
+    expect(store.detail(V1_FLOW_ID)?.status).toBe(200)
+    const backups = (await readdir(dir)).filter((name) => name.startsWith('flows.db.schema-1-backup-'))
+    expect(backups).toHaveLength(1)
+    // The copy is the history as it was: the version-1 table and its exchange,
+    // untouched by the migration that followed.
+    const copy = new DatabaseSync(join(dir, backups[0]!))
+    try {
+      expect((copy.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string }).value).toBe('1')
+      const names = (copy.prepare('PRAGMA table_info(flows)').all() as Array<Record<string, unknown>>).map((column) => String(column['name']))
+      expect(names).not.toContain('security')
+      expect(names).not.toContain('capture_id')
+      expect((copy.prepare('SELECT url FROM flows WHERE id = ?').get(V1_FLOW_ID) as { url: string }).url).toBe('https://example.test/hello')
+    } finally {
+      copy.close()
+    }
+    // Opening the migrated history again takes no second copy.
+    store.close()
+    open.splice(open.indexOf(store), 1)
+    await flowStore()
+    expect((await readdir(dir)).filter((name) => name.includes('-backup-'))).toHaveLength(1)
+  })
+
+  it('upgrades a schema 4 history with the capture and signer columns, and records both', async () => {
+    writeHistory('4')
+    const store = await flowStore()
+    expect(columns()).toEqual(expect.arrayContaining(['capture_id', 'process_signer']))
+    expect(store.detail(V1_FLOW_ID)?.captureId).toBeUndefined()
+    const session = store.startSession('after the upgrade')
+    const { flow } = store.insert({
+      sessionId: session.id,
+      protocol: 'http/2',
+      scheme: 'https',
+      method: 'GET',
+      url: 'https://api.test/x',
+      host: 'api.test',
+      port: 443,
+      requestHeaders: [],
+      clientAddress: '10.0.0.2',
+      clientPort: 51_000,
+      serverAddress: '93.184.216.34',
+      serverPort: 443,
+      source: 'transparent',
+      captureId: 'cap-0001',
+      process: { pid: 77, name: 'chrome.exe', path: 'C:/Program Files/Google/Chrome/chrome.exe', signer: 'Google LLC', source: 'ip-helper', status: 'resolved' }
+    })
+    expect(flow.captureId).toBe('cap-0001')
+    expect(flow.process?.signer).toBe('Google LLC')
+    expect(store.list({ captureId: 'cap-0001' }).flows.map((entry) => entry.id)).toEqual([flow.id])
+    expect(store.list({ captureId: 'cap-other' }).flows).toEqual([])
+    // A signer that arrives with late attribution is kept too.
+    store.updateLive(flow.id, { process: { pid: 78, name: 'late.exe', signer: 'Example Inc', source: 'ip-helper', status: 'resolved' } })
+    expect(store.detail(flow.id)?.process?.signer).toBe('Example Inc')
   })
 
   it('keeps a history with a version marker that is not a number aside', async () => {

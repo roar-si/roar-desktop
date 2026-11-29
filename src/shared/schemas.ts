@@ -659,20 +659,22 @@ export type NetworkSendPolicySettings = z.infer<typeof networkSendPolicySchema>
 export const DEFAULT_NETWORK_SEND_POLICY: NetworkSendPolicySettings = networkSendPolicySchema.parse({})
 
 /**
- * Roar's network environment: the local proxy, what it captures, and what the
- * agent may do with it. Every field has a default so an older or hand-edited
+ * Roar's network environment: how the network engine captures, what it keeps,
+ * and what the agent may do with it. Every field has a default so an older or hand-edited
  * config keeps working.
  */
 export const networkSettingsSchema = z.object({
-  /** The proxy runs and captures traffic. */
+  /** The network environment runs and captures traffic. */
   enabled: z.boolean().catch(false),
   /**
-   * How traffic is captured: `auto` prefers the privileged daemon and falls
-   * back to the local proxy when it cannot run, `transparent` requires the
-   * daemon, and `proxy` uses only the local proxy.
+   * How traffic is captured: `auto` prefers the helper's transparent
+   * interception and falls back to proxy mode when it cannot run,
+   * `transparent` requires the helper, and `proxy` serves only the proxy
+   * listener. Proxy mode is the helper's listener, or the per-account
+   * engine's when no helper serves; every path runs in the network engine.
    */
   engineMode: z.enum(['auto', 'transparent', 'proxy']).catch('auto'),
-  /** Loopback port the proxy listens on. */
+  /** Loopback port the engine's proxy listener uses in proxy mode. */
   port: z.number().int().min(1024).max(65535).catch(8899),
   /** Decrypt HTTPS. With this off, CONNECT tunnels are forwarded without inspection. */
   captureHttps: z.boolean().catch(true),
@@ -707,10 +709,10 @@ export const networkSettingsSchema = z.object({
   /** Write a pcapng of every tunnel packet while interception runs. */
   liveCapture: z.boolean().catch(false),
   /**
-   * Which packet source live capture uses. `device` reads the physical
-   * interface and loopback through WinDivert, pf or AF_PACKET; this build has
-   * no device source, and the daemon refuses it by name rather than silently
-   * capturing nothing.
+   * Which packet source live capture uses: `tun` records the helper's tunnel,
+   * `device` reads the physical interfaces and loopback through WinDivert, BPF
+   * or AF_PACKET. A platform that cannot open the device source refuses it by
+   * name rather than silently capturing nothing.
    */
   captureMode: z.enum(['tun', 'device']).catch('tun'),
   /** Capture on-link LAN unicast and DNS, not only internet destinations. */

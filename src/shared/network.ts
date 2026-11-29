@@ -164,6 +164,13 @@ export interface NetworkProcessInfo {
   path?: string
   /** The account the process runs as. */
   user?: string
+  /**
+   * The publisher whose valid signature the executable carries: the
+   * Authenticode subject on Windows, the codesign authority on macOS. Absent
+   * when the file is unsigned, before the engine's background check finished,
+   * and on Linux, whose executables carry no signature.
+   */
+  signer?: string
   /** How the process was found: the daemon's native source, or the proxy's own lookup. */
   source?: 'ip-helper' | 'etw' | 'libproc' | 'procfs' | 'lsof' | 'ebpf' | 'unresolved' | 'proxy'
   /** Whether attribution found the process; an unresolved flow still records that it tried. */
@@ -357,6 +364,8 @@ export interface NetworkFlowSummary {
   dns?: NetworkDnsInfo
   /** Datagram records, for a UDP relay. */
   datagrams?: NetworkDatagramInfo
+  /** The live capture file that was recording when the flow started, so its packets are one step away. */
+  captureId?: string
 }
 
 export interface NetworkBodyInfo {
@@ -837,6 +846,8 @@ export interface NetworkFlowQuery {
   source?: string
   /** Only flows attributed to this process id. */
   pid?: number
+  /** Only flows that started while this live capture file was recording. */
+  captureId?: string
   limit?: number
 }
 
@@ -974,6 +985,11 @@ export const networkFlowQuerySchema = z.object({
   sessionId: z.string().min(1).max(64).optional(),
   tabId: z.string().min(1).max(64).optional(),
   changed: z.boolean().optional(),
+  protocol: z.string().trim().max(16).optional(),
+  transport: z.string().trim().max(16).optional(),
+  source: z.string().trim().max(16).optional(),
+  pid: z.number().int().min(0).optional(),
+  captureId: z.string().min(1).max(64).optional(),
   limit: z.number().int().min(1).max(1_000).optional()
 })
 

@@ -13,3 +13,8 @@ func verifyPeerExecutable(string) SignatureVerdict {
 		Reason:  "this platform has no per-executable code signature for the daemon to verify",
 	}
 }
+
+// SignerName is always "" here: an ELF executable carries no code signature
+// to name. Linux packages are signed as packages, which says who shipped the
+// package, not which file is running.
+func SignerName(string) string { return "" }

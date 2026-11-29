@@ -20,7 +20,7 @@ import { textOf, type CapturedBody } from './body'
  * agent, and uses the raw request for replay.
  */
 
-const SCHEMA_VERSION = '4'
+const SCHEMA_VERSION = '5'
 const DEFAULT_BODY_CHUNK = 64_000
 const MAX_BODY_CHUNK = 1_000_000
 const MAX_MESSAGES = 5000
@@ -67,6 +67,8 @@ export interface FlowStart {
   quic?: NetworkQuicInfo | null
   /** DNS facts, for a DNS flow. */
   dns?: NetworkDnsInfo | null
+  /** The live capture file that was recording when the flow started. */
+  captureId?: string | null
   method: string
   /** The raw address; callers mask it before showing it. */
   url: string
@@ -232,7 +234,9 @@ CREATE TABLE IF NOT EXISTS flows (
   process_status TEXT,
   quic TEXT,
   dns TEXT,
-  datagrams TEXT
+  datagrams TEXT,
+  capture_id TEXT,
+  process_signer TEXT
 );
 CREATE INDEX IF NOT EXISTS flows_seq ON flows(seq);
 CREATE INDEX IF NOT EXISTS flows_session ON flows(session_id, seq);
@@ -247,12 +251,13 @@ CREATE INDEX IF NOT EXISTS flows_upstream ON flows(upstream_local_port, server_p
 const MIGRATED_INDEXES = `
 CREATE INDEX IF NOT EXISTS flows_pid ON flows(pid);
 CREATE INDEX IF NOT EXISTS flows_protocol ON flows(protocol);
+CREATE INDEX IF NOT EXISTS flows_capture ON flows(capture_id);
 `
 
 const SUMMARY_COLUMNS = `id, seq, session_id, started_at, ended_at, duration_ms, protocol, scheme, method, url, host, port,
   status, status_text, request_bytes, response_bytes, mime_type, tab_id, pid, process_name, rules, error,
   mocked, websocket, sse, replay_of, security, transport, source, inspection, process_path, process_user,
-  process_source, process_status, quic, dns, datagrams`
+  process_source, process_status, quic, dns, datagrams, capture_id, process_signer`
 
 const PROTOCOLS = new Set<string>(NETWORK_PROTOCOLS)
 const TRANSPORTS = new Set<string>(['tcp', 'udp', 'quic', 'icmp'])
@@ -346,6 +351,7 @@ export class FlowStore {
     this.db = new DatabaseSync(path, { enableForeignKeyConstraints: true, timeout: 5000 })
     try {
       this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;')
+      this.backupBeforeMigration(path)
       this.db.exec(SCHEMA)
       this.migrate(path)
       this.setMeta('schema', SCHEMA_VERSION)
@@ -401,6 +407,27 @@ export class FlowStore {
    * that was not sent by the agent, which is what it was. A version from the
    * future is still refused: this build cannot know what its columns mean.
    */
+  /**
+   * Copies a history written by an older schema aside, whole and consistent,
+   * before anything adds to it: `flows.db.schema-<n>-backup-<time>`. A
+   * migration only adds columns, but a copy taken first means no upgrade can
+   * cost a captured exchange whatever goes wrong. A fresh file, a current one,
+   * or one from a newer build (which is kept aside, not migrated) is not
+   * copied.
+   */
+  private backupBeforeMigration(path: string): void {
+    const hasMeta = this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get()
+    if (!hasMeta) return
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value?: unknown } | undefined
+    const version = typeof row?.value === 'string' ? row.value : null
+    if (version === null || version === SCHEMA_VERSION) return
+    const numeric = Number.parseInt(version, 10)
+    if (!Number.isInteger(numeric) || numeric < 1 || numeric >= Number.parseInt(SCHEMA_VERSION, 10)) return
+    const backup = `${path}.schema-${numeric}-backup-${Date.now()}`
+    this.db.prepare('VACUUM INTO ?').run(backup)
+    this.options.log.info(`The network history was copied to ${backup} before its schema ${numeric} was migrated.`)
+  }
+
   private migrate(path: string): void {
     const version = this.meta('schema')
     if (version === null || version === SCHEMA_VERSION) {
@@ -439,7 +466,9 @@ export class FlowStore {
       ['process_status', 'TEXT'],
       ['quic', 'TEXT'],
       ['dns', 'TEXT'],
-      ['datagrams', 'TEXT']
+      ['datagrams', 'TEXT'],
+      ['capture_id', 'TEXT'],
+      ['process_signer', 'TEXT']
     ]
     for (const [name, type] of expected) {
       if (existing.has(name)) continue
@@ -586,8 +615,9 @@ export class FlowStore {
       this.statement(
         `INSERT INTO flows (id, seq, session_id, started_at, protocol, scheme, method, url, host, port,
           request_headers, client_address, client_port, server_address, server_port, tab_id, replay_of,
-          transport, source, inspection, pid, process_name, process_path, process_user, process_source, process_status, quic, dns)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          transport, source, inspection, pid, process_name, process_path, process_user, process_source, process_status, quic, dns,
+          capture_id, process_signer)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         id,
         seq,
@@ -616,7 +646,9 @@ export class FlowStore {
         start.process?.source ?? null,
         start.process?.status ?? null,
         start.quic ? JSON.stringify(start.quic) : null,
-        start.dns ? JSON.stringify(start.dns) : null
+        start.dns ? JSON.stringify(start.dns) : null,
+        start.captureId ?? null,
+        start.process?.signer ?? null
       )
     })
     return { flow: this.summary(id)!, removed }
@@ -738,6 +770,7 @@ export class FlowStore {
             name: text(row['process_name']) ?? '',
             ...(text(row['process_path']) ? { path: text(row['process_path'])! } : {}),
             ...(text(row['process_user']) ? { user: text(row['process_user'])! } : {}),
+            ...(text(row['process_signer']) ? { signer: text(row['process_signer'])! } : {}),
             ...(text(row['process_source']) && PROCESS_SOURCES.has(text(row['process_source'])!) ? { source: text(row['process_source']) as NonNullable<NetworkProcessInfo['source']> } : {}),
             ...(text(row['process_status']) === 'resolved' || text(row['process_status']) === 'unresolved' ? { status: text(row['process_status']) as 'resolved' | 'unresolved' } : {})
           }
@@ -776,7 +809,8 @@ export class FlowStore {
       ...(security ? { security } : {}),
       ...(quic ? { quic } : {}),
       ...(dns ? { dns } : {}),
-      ...(datagrams ? { datagrams } : {})
+      ...(datagrams ? { datagrams } : {}),
+      ...(text(row['capture_id']) ? { captureId: text(row['capture_id'])! } : {})
     }
   }
 
@@ -956,11 +990,14 @@ export class FlowStore {
       this.statement('UPDATE flows SET client_address = ?, client_port = ? WHERE id = ?').run(patch.client.address, patch.client.port, id)
     }
     if (patch.process !== undefined) {
-      this.statement('UPDATE flows SET pid = ?, process_name = ?, process_path = ?, process_user = ?, process_source = ?, process_status = ? WHERE id = ?').run(
+      this.statement(
+        'UPDATE flows SET pid = ?, process_name = ?, process_path = ?, process_user = ?, process_signer = ?, process_source = ?, process_status = ? WHERE id = ?'
+      ).run(
         patch.process?.pid ?? null,
         patch.process?.name ?? null,
         patch.process?.path ?? null,
         patch.process?.user ?? null,
+        patch.process?.signer ?? null,
         patch.process?.source ?? null,
         patch.process?.status ?? null,
         id
@@ -1051,6 +1088,10 @@ export class FlowStore {
     if (query.source) {
       where.push('source = ?')
       params.push(query.source)
+    }
+    if (query.captureId) {
+      where.push('capture_id = ?')
+      params.push(query.captureId)
     }
     if (query.pid !== undefined) {
       if (!Number.isInteger(query.pid) || query.pid < 0) {

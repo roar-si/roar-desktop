@@ -202,6 +202,22 @@ func (r *Recorder) Tap(direction Direction, packet []byte, meta PacketMeta) {
 // Active reports whether a capture is running.
 func (r *Recorder) Active() bool { return r.live.Load() != nil }
 
+// CurrentCapture names the file the running capture is writing, or "" when
+// nothing is capturing. Rotation moves it to the next file, so a flow started
+// after a rotation names the file its first packets are in.
+func (r *Recorder) CurrentCapture() string {
+	s := r.live.Load()
+	if s == nil {
+		return ""
+	}
+	s.segMu.Lock()
+	defer s.segMu.Unlock()
+	if s.segment == nil {
+		return ""
+	}
+	return s.segment.id
+}
+
 // Observe turns a flow event into the running capture's flows sidecar. It is
 // what the daemon's event sink calls for every flow-started, flow-updated and
 // flow-finished event, so a capture file records the flows it saw even after

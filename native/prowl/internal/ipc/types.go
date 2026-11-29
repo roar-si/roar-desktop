@@ -333,6 +333,11 @@ type ProcessInfo struct {
 	Name   string `json:"name"`
 	Path   string `json:"path,omitempty"`
 	User   string `json:"user,omitempty"`
+	// Signer is the publisher whose valid signature the executable carries:
+	// the Authenticode subject on Windows, the codesign authority on macOS.
+	// Absent for an unsigned file, before the background check has run, and
+	// on Linux, whose executables carry no signature.
+	Signer string `json:"signer,omitempty"`
 	Source string `json:"source"`
 	Status string `json:"status"`
 }
@@ -386,6 +391,10 @@ type FlowStart struct {
 	// TabID names the Roar browser tab that sent the request, read from the
 	// tab header the daemon strips before forwarding.
 	TabID *string `json:"tabId,omitempty"`
+	// CaptureID names the live capture file that was recording when the flow
+	// started, so the flow and its packets can be found from either side.
+	// Empty while nothing is capturing.
+	CaptureID string `json:"captureId,omitempty"`
 }
 
 // Header is one header field, in order and with duplicates preserved.
