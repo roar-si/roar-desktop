@@ -1,3 +1,4 @@
+import { open } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
 import type { Readable } from 'node:stream'
@@ -16,10 +17,15 @@ import {
   type NetworkBodyInfo,
   type NetworkBodyRequest,
   type NetworkBodyResult,
+  type NetworkCapturePage,
+  type NetworkCapturePacket,
+  type NetworkCaptureQuery,
   type NetworkCertificateInfo,
   type NetworkCompareResult,
   type NetworkDiagnostic,
   type NetworkEvent,
+  type NetworkLiveCapture,
+  type NetworkLiveCaptureStart,
   type NetworkFlowDetail,
   type NetworkFlowPage,
   type NetworkFlowQuery,
@@ -46,6 +52,7 @@ import {
 } from '../../shared/network'
 import { bodyFromText, emptyBody, prepareBody, textOf, type CapturedBody } from './body'
 import { BreakpointController, BreakpointError } from './breakpoints'
+import { CaptureStore } from './captureStore'
 import { CertificateAuthority, CertificateError, type CommandRunner } from './certificates'
 import { FlowStore, FlowStoreError, type FlowFinish, type FlowStart } from './flowStore'
 import { contentTypeOf, headerValue, removeHeader, replaceHostHeader, setHeader, statusHasBody, stripRoarHeaders } from './headers'
@@ -76,8 +83,8 @@ import { DaemonIngest } from './engine/ingest'
 import { loadToken, ProwlLifecycle, resolveEndpoint } from './engine/lifecycle'
 import { ProwlRequestRefusal } from './engine/rpc'
 import { toProwlRules } from './engine/rules'
-import { ProwlError, prowlLeafRequestSchema } from '../../shared/prowl'
-import type { ProwlClientMethod, ProwlEvent, ProwlHelloResult, ProwlLeafResult, ProwlStatusResult } from '../../shared/prowl'
+import { ProwlError, prowlLeafRequestSchema, PROWL_CAPTURE_EXPORT_CHUNK } from '../../shared/prowl'
+import type { ProwlClientMethod, ProwlCapturePacket, ProwlEvent, ProwlHelloResult, ProwlLeafResult, ProwlStatusResult } from '../../shared/prowl'
 
 /**
  * The network environment's main-process service: it owns the proxy, the
@@ -423,6 +430,8 @@ export class NetworkService {
   private readonly store: FlowStore
   private readonly rules: RuleStore
   private readonly packetStore: PacketStore
+  /** The index of live capture files the daemon writes. */
+  private readonly captureStore: CaptureStore
   private readonly certificates: CertificateAuthority
   private readonly systemProxy: SystemProxyController
   private readonly processes: ProcessResolver
@@ -450,6 +459,8 @@ export class NetworkService {
   private engineHello: ProwlHelloResult | null = null
   private engineStatus: ProwlStatusResult | null = null
   private engineDisconnectTimer: NodeJS.Timeout | null = null
+  /** A burst of capture events is reconciled with one list, not one per event. */
+  private captureRefreshTimer: NodeJS.Timeout | null = null
   private engineLostGraceMs = ENGINE_LOST_GRACE_MS
   /** The daemon is serving proxy mode through its explicit listener, not the tunnel. */
   private engineProxyMode = false
@@ -486,6 +497,7 @@ export class NetworkService {
     store: FlowStore,
     rules: RuleStore,
     packets: PacketStore,
+    captures: CaptureStore,
     certificates: CertificateAuthority,
     systemProxy: SystemProxyController,
     processes: ProcessResolver,
@@ -495,6 +507,7 @@ export class NetworkService {
     this.store = store
     this.rules = rules
     this.packetStore = packets
+    this.captureStore = captures
     this.certificates = certificates
     this.systemProxy = systemProxy
     this.processes = processes
@@ -728,6 +741,11 @@ export class NetworkService {
       case 'network-changed':
         this.diagnose({ kind: 'engine', severity: 'info', message: `The network changed (${event.reason}); the daemon re-checked interception.` })
         return
+      case 'capture':
+        // A file started, rotated or stopped. One list reconciles the burst;
+        // the event itself carries only one file's id and state.
+        this.scheduleCaptureRefresh()
+        return
       case 'flow-started':
       case 'flow-updated':
       case 'flow-finished':
@@ -736,8 +754,6 @@ export class NetworkService {
         if (!this.acceptDaemonFlows) return
         this.onDaemonFlowEvent(event)
         return
-      default:
-        this.options.log.debug(`Daemon event: ${event.type}`)
     }
   }
 
@@ -855,6 +871,21 @@ export class NetworkService {
     }
     this.engineActive = true
     await this.pushRules()
+    // The tunnel's packets are captured as a separate decision from
+    // interception, so a capture failure never takes interception down. The
+    // engine stops the capture before the tunnel on every teardown.
+    if (transparent && settings.liveCapture) {
+      try {
+        await this.startLiveCapture()
+      } catch (error) {
+        this.diagnose({
+          kind: 'capture',
+          severity: 'warning',
+          message: 'Live packet capture could not start, so interception is running without it.',
+          detail: errorMessage(error)
+        })
+      }
+    }
     return true
   }
 
@@ -864,8 +895,9 @@ export class NetworkService {
     const flowsDir = join(base, 'flows')
     const rulesDir = join(base, 'rules')
     const packetsDir = join(base, 'packets')
+    const capturesDir = join(base, 'captures')
     const exportsDir = join(base, 'exports')
-    for (const dir of [base, caDir, flowsDir, rulesDir, packetsDir, exportsDir]) await privateDir(dir)
+    for (const dir of [base, caDir, flowsDir, rulesDir, packetsDir, capturesDir, exportsDir]) await privateDir(dir)
 
     const network = options.settings().network
     const store = await FlowStore.open({
@@ -877,13 +909,15 @@ export class NetworkService {
     })
 
     let service: NetworkService
+    let captureStore: CaptureStore | null = null
     try {
       const ruleStore = await RuleStore.open({ dir: rulesDir, log: options.log })
       const packetStore = await PacketStore.open({ dir: packetsDir, log: options.log, now: options.now })
+      captureStore = await CaptureStore.open({ dir: capturesDir, log: options.log, now: options.now })
       const certificates = new CertificateAuthority({ dir: caDir, log: options.log, runner: options.runner, platform: options.platform })
       const systemProxy = new SystemProxyController({ dir: base, log: options.log, runner: options.runner, platform: options.platform, now: options.now })
       const processes = options.processResolver ?? new ProcessResolver({ log: options.log, runner: options.runner, platform: options.platform, now: options.now })
-      service = new NetworkService(options, store, ruleStore, packetStore, certificates, systemProxy, processes, exportsDir)
+      service = new NetworkService(options, store, ruleStore, packetStore, captureStore, certificates, systemProxy, processes, exportsDir)
       packetStore.setCorrelator(service.correlate)
       if (options.engine) {
         const token = await loadToken(options.engine.token, options.platform)
@@ -901,6 +935,7 @@ export class NetworkService {
       }
     } catch (error) {
       store.close()
+      captureStore?.close()
       throw error
     }
     return service
@@ -1026,6 +1061,8 @@ export class NetworkService {
     this.approvals.dispose()
     if (this.engineDisconnectTimer) clearTimeout(this.engineDisconnectTimer)
     this.engineDisconnectTimer = null
+    if (this.captureRefreshTimer) clearTimeout(this.captureRefreshTimer)
+    this.captureRefreshTimer = null
     await this.enqueue(async () => {
       try {
         await this.stopNow()
@@ -1037,6 +1074,7 @@ export class NetworkService {
     this.engineClient = null
     this.engineLifecycle = null
     this.store.close()
+    this.captureStore.close()
   }
 
   private enqueue<T>(work: () => Promise<T>): Promise<T> {
@@ -1435,7 +1473,8 @@ export class NetworkService {
         rules: 0,
         agent: settings.agent,
         error: null,
-        engine: null
+        engine: null,
+        liveCapture: null
       }
     }
     let ca: NetworkCertificateInfo | null = null
@@ -1475,7 +1514,8 @@ export class NetworkService {
       rules: this.rules.rules().filter((rule) => rule.enabled).length,
       agent: settings.agent,
       error: this.error,
-      engine
+      engine,
+      liveCapture: this.engineClient ? this.captureStore.state() : null
     }
   }
 
@@ -2685,6 +2725,228 @@ export class NetworkService {
     }
     this.options.log.info(`Exported ${exported.flows} network flows to ${path}`)
     return { path, flows: exported.flows }
+  }
+
+  /* ───────────── Live captures ───────────── */
+
+  /** The daemon's capture files, newest first, from the control plane's index. */
+  liveCaptures(): NetworkLiveCapture[] {
+    return this.captureStore.list()
+  }
+
+  /** Starts a live pcapng capture of the tunnel. */
+  async startLiveCapture(options: NetworkLiveCaptureStart = {}): Promise<NetworkLiveCapture[]> {
+    const lifecycle = this.engineLifecycle
+    if (!lifecycle || !this.engineActive || this.engineProxyMode) {
+      throw new NetworkServiceError('Live packet capture needs the network daemon intercepting through its tunnel. Enable the network environment in transparent mode first.')
+    }
+    const settings = this.currentSettings()
+    try {
+      const result = await lifecycle.startCapture({
+        mode: settings.captureMode,
+        lan: options.lan ?? settings.captureLan === 'unicast',
+        rotateMb: options.rotateMb ?? settings.captureRotateMb,
+        rotateMinutes: options.rotateMinutes ?? settings.captureRotateMinutes
+      })
+      this.captureStore.sync(result.captures)
+      await this.pruneCaptures(lifecycle)
+      this.emitEvent({ type: 'captures' })
+      void this.emitStatus()
+      const state = this.captureStore.state()
+      this.options.log.info(`Live packet capture started: ${state.files} files, ${state.bytes} bytes on disk`)
+      return this.liveCaptures()
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  /** Stops the running capture. The daemon closes its last file first. */
+  async stopLiveCapture(): Promise<NetworkLiveCapture[]> {
+    const lifecycle = this.engineLifecycle
+    if (!lifecycle) return this.liveCaptures()
+    try {
+      const result = await lifecycle.stopCapture()
+      this.captureStore.sync(result.captures)
+      this.emitEvent({ type: 'captures' })
+      void this.emitStatus()
+      return this.liveCaptures()
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  /** Reconciles the index with the daemon's list and applies retention. */
+  async refreshCaptures(): Promise<NetworkLiveCapture[]> {
+    const lifecycle = this.engineLifecycle
+    if (!lifecycle || !this.engineActive) return this.liveCaptures()
+    try {
+      const result = await lifecycle.listCaptures()
+      this.captureStore.sync(result.captures)
+      await this.pruneCaptures(lifecycle)
+      return this.liveCaptures()
+    } catch (error) {
+      this.options.log.warn('The daemon capture files could not be listed', error)
+      return this.liveCaptures()
+    }
+  }
+
+  /** One list after a burst of start/rotate/stop events, never one per event. */
+  private scheduleCaptureRefresh(): void {
+    if (!this.engineActive || this.disposed || this.captureRefreshTimer) return
+    this.captureRefreshTimer = setTimeout(() => {
+      this.captureRefreshTimer = null
+      if (!this.engineActive || this.disposed) return
+      void this.enqueue(async () => {
+        await this.refreshCaptures()
+        this.emitEvent({ type: 'captures' })
+        await this.emitStatus()
+      }).catch((error) => this.options.log.debug('A live capture refresh failed', error))
+    }, 500)
+    this.captureRefreshTimer.unref?.()
+  }
+
+  /**
+   * Deletes the oldest finished captures beyond the retention bounds. A running
+   * capture is never chosen, and a failure to delete one is reported and does
+   * not stop pruning the rest.
+   */
+  private async pruneCaptures(lifecycle: ProwlLifecycle): Promise<void> {
+    const settings = this.currentSettings()
+    const maxBytes = settings.captureRetentionMb * 1024 * 1024
+    const maxAgeMs = settings.captureRetentionMinutes > 0 ? settings.captureRetentionMinutes * 60_000 : 0
+    for (const id of this.captureStore.retention(maxBytes, maxAgeMs, this.now())) {
+      try {
+        const result = await lifecycle.removeCapture(id)
+        if (result.removed) this.captureStore.remove(id)
+      } catch (error) {
+        this.options.log.warn(`The old capture ${id} could not be removed`, error)
+      }
+    }
+  }
+
+  /** One filtered window of a live capture's packets, correlated to flows. */
+  async capturePackets(id: string, query: NetworkCaptureQuery = {}): Promise<NetworkCapturePage> {
+    const lifecycle = this.engineLifecycle
+    if (!lifecycle || !this.engineActive) throw new NetworkServiceError('Live packet capture is not running.')
+    if (!this.captureStore.has(id)) {
+      await this.refreshCaptures()
+      if (!this.captureStore.has(id)) throw new NetworkServiceError(`Capture ${id} was not found.`)
+    }
+    try {
+      const result = await lifecycle.queryPackets({
+        captureId: id,
+        offset: query.offset ?? 0,
+        limit: Math.min(500, Math.max(1, query.limit ?? 200)),
+        ...(query.protocol ? { protocol: query.protocol } : {}),
+        ...(query.transport ? { transport: query.transport } : {}),
+        ...(query.address ? { address: query.address } : {}),
+        ...(query.port ? { port: query.port } : {}),
+        ...(query.direction ? { direction: query.direction } : {}),
+        ...(query.sinceMs ? { sinceMs: query.sinceMs } : {}),
+        ...(query.untilMs ? { untilMs: query.untilMs } : {}),
+        ...(query.minLength ? { minLength: query.minLength } : {})
+      })
+      return {
+        packets: result.packets.map((packet) => this.capturePacket(packet)),
+        nextOffset: result.nextOffset,
+        done: result.done,
+        scanned: result.scanned
+      }
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  private capturePacket(packet: ProwlCapturePacket): NetworkCapturePacket {
+    const mapped: NetworkCapturePacket = {
+      index: packet.index,
+      at: packet.at,
+      direction: packet.direction,
+      length: packet.length,
+      transport: packet.transport,
+      protocol: packet.protocol,
+      source: packet.source,
+      sourcePort: packet.sourcePort,
+      destination: packet.destination,
+      destinationPort: packet.destinationPort,
+      flowIds: []
+    }
+    if (packet.dns) mapped.dns = { ...packet.dns, answers: [...packet.dns.answers] }
+    if (packet.quic) mapped.quic = { ...packet.quic }
+    mapped.flowIds = this.correlatePacket(mapped)
+    return mapped
+  }
+
+  /**
+   * The flows a packet's 5-tuple and time match. The client side is the source
+   * of an outbound packet and the destination of an inbound one; a flow that
+   * carries a keep-alive connection is matched once for each packet, and time
+   * overlap keeps a reused port from attributing an old exchange.
+   */
+  private correlatePacket(packet: NetworkCapturePacket): string[] {
+    if (packet.direction === 'unknown' || packet.transport === 'icmp') return []
+    const outbound = packet.direction === 'outbound'
+    const clientAddress = outbound ? packet.source : packet.destination
+    const clientPort = outbound ? packet.sourcePort : packet.destinationPort
+    const serverAddress = outbound ? packet.destination : packet.source
+    const serverPort = outbound ? packet.destinationPort : packet.sourcePort
+    const at = packet.at
+    const matched = new Set<string>()
+    for (const flow of this.store.flowsForPacket(clientPort, serverPort)) {
+      if (!addressesCompatible(flow.serverAddress, serverAddress)) continue
+      if (!addressesCompatible(flow.clientAddress, clientAddress)) continue
+      if (!overlaps(flow.startedAt, flow.endedAt, at, at)) continue
+      matched.add(flow.id)
+    }
+    return [...matched].slice(0, MAX_CORRELATED_FLOWS)
+  }
+
+  /** Deletes one finished live capture file through the daemon. */
+  async removeLiveCapture(id: string): Promise<boolean> {
+    const lifecycle = this.engineLifecycle
+    if (!lifecycle) return false
+    try {
+      const result = await lifecycle.removeCapture(id)
+      if (result.removed) {
+        this.captureStore.remove(id)
+        this.emitEvent({ type: 'captures' })
+        void this.emitStatus()
+      }
+      return result.removed
+    } catch (error) {
+      throw serviceError(error)
+    }
+  }
+
+  /** Writes a capture's raw pcapng bytes to a file the person chose. */
+  async exportLiveCapture(id: string, path?: string): Promise<{ path: string; bytes: number }> {
+    const lifecycle = this.engineLifecycle
+    if (!lifecycle || !this.engineActive) throw new NetworkServiceError('Live packet capture is not running.')
+    const target = path?.trim() || join(this.exportsDir, `${id}.pcapng`)
+    let handle: Awaited<ReturnType<typeof open>> | null = null
+    try {
+      handle = await open(target, 'w')
+      let offset = 0
+      let written = 0
+      let total = 0
+      for (;;) {
+        const chunk = await lifecycle.exportCapture(id, offset, PROWL_CAPTURE_EXPORT_CHUNK)
+        total = chunk.total
+        const data = Buffer.from(chunk.data, 'base64')
+        if (data.length === 0) break
+        await handle.write(data)
+        offset += data.length
+        written += data.length
+        if (chunk.done) break
+      }
+      if (written === 0) throw new NetworkServiceError(`Capture ${id} had no bytes to export.`)
+      this.options.log.info(`Exported capture ${id} (${written} of ${total} bytes) to ${target}`)
+      return { path: target, bytes: written }
+    } catch (error) {
+      throw serviceError(error)
+    } finally {
+      await handle?.close().catch(() => undefined)
+    }
   }
 
   /* ───────────── Packets ───────────── */

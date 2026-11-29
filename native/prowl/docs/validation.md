@@ -695,3 +695,68 @@ Not run, and why:
 - `tests/unit/verify-session.test.ts` timed out once under load in a full
   unit run (31/31 alone, and green in the final full run); this slice does not
   touch it.
+
+---
+
+## 14. Windows, this machine, 2026-11-29 — Phase 4 second slice: capture read, store, UI and agent tools
+
+Scope: `status.md` §4L — packet decoding, `capture.read/export/remove`,
+`packets.query`, `captureStore.ts`, capture settings and retention,
+live-capture start/stop from `NetworkService`, packet-to-flow correlation, the
+Capture tab, the agent capture/packet tools, and UDP/DNS/QUIC import parsing.
+Phase 4 is at 60% by the weighted accounting in `status.md` §4L.3; the remaining
+40% is named in §4L.2 and is not claimed.
+
+**Machine.** Windows 11 (amd64), Go 1.27.4 `GOTOOLCHAIN=local`, Node 26.12.1,
+branch `worktree-native-network-env` based on `a5b68b2` (`origin/main` included
+by the rebase). The shell was **not** elevated.
+
+**Commands and results.**
+
+| Check | Command | Result |
+|---|---|---|
+| Go build and vet | `go build ./...`; `go vet ./...` | **pass** |
+| Go suite | `go test ./...` | **pass** — 19 packages, `internal/capture`, `internal/engine` and `internal/ipc` included |
+| TypeScript typecheck | `npx tsc --noEmit -p tsconfig.node.json`; `-p tsconfig.web.json` | **pass** |
+| Unit suite | `npx vitest run --testTimeout=20000` | 1,077 passed, 1 failed — `codebase-index.test.ts`'s large-repository timing assertion (2,104 ms against a 1,000 ms ceiling) under the loaded run; it passes alone in 10.7 s. Pre-existing and load-sensitive, not caused by this slice. |
+| New and affected suites alone | `npx vitest run` on `network-store`, `network-engine-lifecycle`, `capture-store`, `network-packets-parsing` | **pass** — 9 lifecycle tests, 43 network-store, 4 capture-store, 4 packet-parsing |
+| Real-daemon integration | `npx vitest run -c vitest.integration.config.mts tests/integration/control-channel.test.ts` | **pass** — 6/6 against the real `roar-prowl` binary built from this tree (`scripts/build-prowl.mjs`) |
+
+**What the real-daemon test proves.** A pcapng file written by TypeScript, not
+by the daemon's writer, was placed in the daemon's capture directory. Over the
+real Windows named pipe the production `ProwlLifecycle` then: listed it as
+recovered (2 packets, exact start/end); read both packets back with millisecond
+times and the direction from `epb_flags`; ran a filtered query that matched both
+and a protocol query that matched none (`done: true`, `scanned: 2`); exported
+the file in 64-byte chunks and reconstructed it byte-for-byte; removed it; saw
+the directory empty; and had a read after removal refused as the typed
+`E_CAPTURE`. This is the first integration proof that the new read side works
+against a file the daemon did not author, over the production wire.
+
+**Defects these runs found, each fixed at the root.**
+
+- **Packet timestamps exceeded JavaScript's exact integer range.** The daemon
+  first put the pcapng's nanosecond time (~1.7e18) on the wire as `at`; the
+  control plane's schema correctly rejected it because a JSON number above
+  2^53-1 is not exact. The wire now reports **milliseconds**, converted once in
+  `DecodePacket`; the daemon's query time filters read the same field. The
+  lifecycle test pins the contract.
+- **A failed capture-index open held the database file.** Re-opening
+  `captures.db` after a failed read moved the file aside while the failed
+  `DatabaseSync` still held it; on Windows the rename failed with `EBUSY`. The
+  failed handle is now closed before the move, and the store starts a fresh
+  index. The unit test corrupts the file and re-opens it.
+- **TCP connection imports now report their transport and protocol.** That is a
+  deliberate contract addition; the one strict `toEqual` in
+  `tests/unit/network-store.test.ts` was updated rather than left to hide the
+  new fields.
+
+**Not run, and why.**
+
+| Not run | Reason |
+|---|---|
+| `go test -race` | Needs cgo; this machine has no C compiler. CI runs the detector on Windows, Linux and macOS. |
+| A privileged capture of real traffic | No tunnel was opened; the read path is tested against a real file and the real daemon, not against live intercepted traffic. `npm run test:live-capture` does not exist yet. |
+| The upstream socket tee and the device packet source | Not implemented in this slice (`status.md` §4L.2); the daemon refuses `mode: device` by name. |
+| The full unit suite without a raised timeout | The first default-timeout full run failed `verify-session.test.ts`'s completion-gate cycle test (5 s test timeout under load); it passed alone in 48 s and in the raised-timeout full run. This is the same load sensitivity already recorded in §13. |
+| A `codesign`/notarization or packaged run | Unchanged from §9–§13; not touched here. |

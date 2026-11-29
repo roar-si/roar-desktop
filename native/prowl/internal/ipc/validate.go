@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -422,6 +423,104 @@ func (p CaptureStartParams) Validate() error {
 	}
 	return nil
 }
+
+// Capture read limits, matching prowlCaptureReadParamsSchema and
+// prowlCaptureExportParamsSchema.
+const (
+	// MaxCaptureReadLimit is the most packets one read returns.
+	MaxCaptureReadLimit = 1_000
+	// MaxCaptureOffset bounds a packet index, so a caller cannot ask the
+	// daemon to scan an absurd range.
+	MaxCaptureOffset = 100_000_000
+	// MaxExportChunk is the most raw file bytes one export chunk returns.
+	MaxExportChunk = 1 << 20
+)
+
+// captureIDPattern is exactly how this package names capture files: a UTC
+// start second, six random hex digits, and an optional segment number. It is
+// the same shape read.go and recorder.go use, so a caller cannot name a file
+// the daemon did not write.
+var captureIDPattern = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}(-[0-9]{3,6})?$`)
+
+func validateCaptureID(id string) error {
+	if id == "" {
+		return errors.New("id is required")
+	}
+	if !captureIDPattern.MatchString(id) {
+		return fmt.Errorf("id %q is not a capture this daemon wrote", id)
+	}
+	return nil
+}
+
+func validateCaptureWindow(offset, limit int) error {
+	if offset < 0 || offset > MaxCaptureOffset {
+		return fmt.Errorf("offset must be between 0 and %d packets", MaxCaptureOffset)
+	}
+	if limit < 1 || limit > MaxCaptureReadLimit {
+		return fmt.Errorf("limit must be between 1 and %d packets", MaxCaptureReadLimit)
+	}
+	return nil
+}
+
+// Validate checks a read request.
+func (p CaptureReadParams) Validate() error {
+	if err := validateCaptureID(p.ID); err != nil {
+		return err
+	}
+	return validateCaptureWindow(p.Offset, p.Limit)
+}
+
+// Validate checks a filtered query.
+func (p PacketsQueryParams) Validate() error {
+	if err := validateCaptureID(p.CaptureID); err != nil {
+		return err
+	}
+	switch p.Protocol {
+	case "", ProtoHTTP1, ProtoHTTP2, ProtoHTTP3, ProtoWebSocket, ProtoSSE, ProtoTCP, ProtoUDP, ProtoDNS, ProtoICMP, "quic":
+	default:
+		return fmt.Errorf("protocol %q is not one this capture can report", p.Protocol)
+	}
+	switch p.Transport {
+	case "", TransportTCP, TransportUDP, TransportQUIC, TransportICMP:
+	default:
+		return fmt.Errorf("transport %q must be tcp, udp, quic or icmp", p.Transport)
+	}
+	switch p.Direction {
+	case "", "inbound", "outbound":
+	default:
+		return fmt.Errorf("direction %q must be inbound or outbound", p.Direction)
+	}
+	if p.Port < 0 || p.Port > 65_535 {
+		return fmt.Errorf("port %d is not a TCP or UDP port", p.Port)
+	}
+	if p.SinceMs < 0 || p.UntilMs < 0 {
+		return errors.New("sinceMs and untilMs must not be negative")
+	}
+	if p.UntilMs != 0 && p.SinceMs > p.UntilMs {
+		return errors.New("sinceMs must not be later than untilMs")
+	}
+	if p.MinLength < 0 || p.MinLength > 65_535 {
+		return errors.New("minLength must be between 0 and 65535 bytes")
+	}
+	return validateCaptureWindow(p.Offset, p.Limit)
+}
+
+// Validate checks an export chunk request.
+func (p CaptureExportParams) Validate() error {
+	if err := validateCaptureID(p.ID); err != nil {
+		return err
+	}
+	if p.Offset < 0 {
+		return errors.New("offset must not be negative")
+	}
+	if p.Length < 1 || p.Length > MaxExportChunk {
+		return fmt.Errorf("length must be between 1 and %d bytes", MaxExportChunk)
+	}
+	return nil
+}
+
+// Validate checks a remove request.
+func (p CaptureRemoveParams) Validate() error { return validateCaptureID(p.ID) }
 
 // validateAbsolutePath refuses a path the daemon would have to resolve against
 // a working directory it does not control.

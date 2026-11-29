@@ -96,6 +96,16 @@ type CaptureSink interface {
 	List(ctx context.Context) (ipc.CapturesResult, error)
 }
 
+// CaptureReader reads a capture's packets and raw bytes, and deletes a finished
+// file. It is separate from CaptureSink so a build or a test fake that only
+// starts and lists captures does not have to pretend to read them.
+type CaptureReader interface {
+	Read(ctx context.Context, params ipc.CaptureReadParams) (ipc.CaptureReadResult, error)
+	Query(ctx context.Context, params ipc.PacketsQueryParams) (ipc.PacketsQueryResult, error)
+	Export(ctx context.Context, params ipc.CaptureExportParams) (ipc.CaptureExportResult, error)
+	Remove(ctx context.Context, params ipc.CaptureRemoveParams) (ipc.CaptureRemoveResult, error)
+}
+
 // BodyReader serves the bodies of finished flows, which wait in the daemon
 // until the control plane reads them in chunks.
 type BodyReader interface {

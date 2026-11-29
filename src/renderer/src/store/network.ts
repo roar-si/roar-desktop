@@ -6,6 +6,7 @@ import type {
   NetworkFlowDetail,
   NetworkFlowQuery,
   NetworkFlowSummary,
+  NetworkLiveCapture,
   NetworkPacketSummary,
   NetworkRuleState,
   NetworkSendApprovalDecision,
@@ -13,7 +14,7 @@ import type {
   NetworkSession,
   NetworkStatus
 } from '@shared/network'
-import { api, errorMessage, logError } from '@/lib/utils'
+import { api, errorMessage, formatBytes, logError } from '@/lib/utils'
 import { useApp } from './app'
 import { removalAdjustment } from './networkRemoval'
 
@@ -95,6 +96,8 @@ interface NetworkStore {
   rules: NetworkRuleState | null
   breakpoints: NetworkBreakpoint[]
   packets: NetworkPacketSummary[]
+  /** Live pcapng captures the daemon wrote, newest first. */
+  liveCaptures: NetworkLiveCapture[]
   /** Sends waiting for the person's decision. The first one is shown. */
   approvals: NetworkSendApprovalRequest[]
   filters: NetworkFilters
@@ -110,11 +113,16 @@ interface NetworkStore {
   refreshFlows(): Promise<void>
   refreshRules(): Promise<void>
   refreshPackets(): Promise<void>
+  refreshLiveCaptures(): Promise<void>
   refreshSessions(): Promise<void>
   setFilters(patch: Partial<NetworkFilters>): void
   selectFlow(id: string | null): Promise<void>
   startCapture(): Promise<void>
   stopCapture(): Promise<void>
+  startLiveCapture(): Promise<void>
+  stopLiveCapture(): Promise<void>
+  removeLiveCapture(id: string): Promise<void>
+  exportLiveCapture(id: string): Promise<void>
   clearFlows(sessionId?: string): Promise<void>
   startSession(name?: string): Promise<void>
   deleteSession(id: string): Promise<void>
@@ -132,6 +140,7 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
   rules: null,
   breakpoints: [],
   packets: [],
+  liveCaptures: [],
   approvals: [],
   filters: DEFAULT_FILTERS,
   selectedFlow: null,
@@ -213,6 +222,9 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
         case 'packets':
           void get().refreshPackets()
           return
+        case 'captures':
+          void get().refreshLiveCaptures()
+          return
         case 'cleared':
           set({ flows: [], total: 0, detail: null, selectedFlow: null })
           return
@@ -222,6 +234,7 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
     void get().refreshFlows()
     void get().refreshRules()
     void get().refreshPackets()
+    void get().refreshLiveCaptures()
     void get().refreshSessions()
     void api.network
       .breakpoints()
@@ -271,6 +284,56 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
       set({ packets: await api.network.packets() })
     } catch (error) {
       logError('network.packets', error)
+    }
+  },
+
+  async refreshLiveCaptures() {
+    try {
+      set({ liveCaptures: await api.network.liveCaptures() })
+    } catch (error) {
+      logError('network.liveCaptures', error)
+    }
+  },
+
+  async startLiveCapture() {
+    try {
+      const liveCaptures = await api.network.startLiveCapture()
+      set({ liveCaptures, error: null })
+      useApp.getState().toast('success', 'Live packet capture started.')
+    } catch (error) {
+      set({ error: errorMessage(error) })
+      useApp.getState().toast('error', `Live capture could not start: ${errorMessage(error)}`)
+    }
+  },
+
+  async stopLiveCapture() {
+    try {
+      const liveCaptures = await api.network.stopLiveCapture()
+      set({ liveCaptures })
+      useApp.getState().toast('success', 'Live packet capture stopped.')
+    } catch (error) {
+      set({ error: errorMessage(error) })
+      useApp.getState().toast('error', `Live capture could not stop: ${errorMessage(error)}`)
+    }
+  },
+
+  async removeLiveCapture(id) {
+    try {
+      const removed = await api.network.removeLiveCapture(id)
+      if (removed) set({ liveCaptures: get().liveCaptures.filter((capture) => capture.id !== id) })
+    } catch (error) {
+      set({ error: errorMessage(error) })
+      useApp.getState().toast('error', errorMessage(error))
+    }
+  },
+
+  async exportLiveCapture(id) {
+    try {
+      const result = await api.network.exportLiveCapture(id)
+      if (result) useApp.getState().toast('success', `Wrote ${formatBytes(result.bytes)} of pcapng to ${result.path}.`)
+    } catch (error) {
+      set({ error: errorMessage(error) })
+      useApp.getState().toast('error', errorMessage(error))
     }
   },
 

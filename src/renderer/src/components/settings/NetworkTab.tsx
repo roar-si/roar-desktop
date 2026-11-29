@@ -21,6 +21,9 @@ export function NetworkTab() {
   const [historyFlows, setHistoryFlows] = useState(String(net.historyFlows))
   const [historyMb, setHistoryMb] = useState(String(net.historyMb))
   const [keepSessions, setKeepSessions] = useState(String(net.keepSessions))
+  const [captureRotateMb, setCaptureRotateMb] = useState(String(net.captureRotateMb))
+  const [captureRetentionMb, setCaptureRetentionMb] = useState(String(net.captureRetentionMb))
+  const [captureRetentionMinutes, setCaptureRetentionMinutes] = useState(String(net.captureRetentionMinutes))
   const [headers, setHeaders] = useState(net.redactHeaders)
   const [allowlist, setAllowlist] = useState(net.sendPolicy.allowlist.join(', '))
   const [approvalSeconds, setApprovalSeconds] = useState(String(net.sendPolicy.approvalTimeoutSeconds))
@@ -36,10 +39,13 @@ export function NetworkTab() {
     setHistoryFlows(String(net.historyFlows))
     setHistoryMb(String(net.historyMb))
     setKeepSessions(String(net.keepSessions))
+    setCaptureRotateMb(String(net.captureRotateMb))
+    setCaptureRetentionMb(String(net.captureRetentionMb))
+    setCaptureRetentionMinutes(String(net.captureRetentionMinutes))
     setHeaders(net.redactHeaders)
     setAllowlist(net.sendPolicy.allowlist.join(', '))
     setApprovalSeconds(String(net.sendPolicy.approvalTimeoutSeconds))
-  }, [net.port, net.bodyLimit, net.historyFlows, net.historyMb, net.keepSessions, net.redactHeaders, net.sendPolicy])
+  }, [net.port, net.bodyLimit, net.historyFlows, net.historyMb, net.keepSessions, net.captureRotateMb, net.captureRetentionMb, net.captureRetentionMinutes, net.redactHeaders, net.sendPolicy])
 
   const save = async (patch: Partial<NetworkSettings>): Promise<void> => {
     try {
@@ -227,6 +233,87 @@ export function NetworkTab() {
         </SettingsRow>
         <SettingsRow title="Let the agent use network tools" description="Allow agent sessions to inspect flows, send requests, manage rules and read packet captures.">
           <Toggle checked={net.agent} onChange={(next) => void save({ agent: next })} label="Let the agent use network tools" />
+        </SettingsRow>
+      </SettingsGroup>
+
+      <SettingsGroup label="Live packet capture">
+        <SettingsRow
+          title="Record every tunnel packet"
+          description="While interception runs through the privileged daemon, write every packet in both directions to pcapng, correlated with the flows it carried. The local proxy cannot be recorded here."
+        >
+          <Toggle checked={net.liveCapture} onChange={(next) => void save({ liveCapture: next })} label="Record every tunnel packet" />
+        </SettingsRow>
+        <SettingsRow
+          title="Packet source"
+          description="Tunnel reads the daemon's own interception. Device reads the physical interface and loopback through WinDivert, pf or AF_PACKET; this build has no device source, so the daemon refuses it rather than capturing nothing."
+        >
+          <SelectMenu
+            label="Packet source"
+            testId="network-capture-mode"
+            value={net.captureMode}
+            onChange={(value) => void save({ captureMode: value as NetworkSettings['captureMode'] })}
+            options={[
+              { value: 'tun', label: 'Tunnel' },
+              { value: 'device', label: 'Network device (unavailable)' }
+            ]}
+          />
+        </SettingsRow>
+        <SettingsRow title="LAN traffic" description="Unicast records on-link LAN unicast and LAN DNS resolvers; internet-only leaves them direct.">
+          <SelectMenu
+            label="LAN traffic"
+            testId="network-capture-lan"
+            value={net.captureLan}
+            onChange={(value) => void save({ captureLan: value as NetworkSettings['captureLan'] })}
+            options={[
+              { value: 'unicast', label: 'LAN unicast and DNS' },
+              { value: 'internet-only', label: 'Internet only' }
+            ]}
+          />
+        </SettingsRow>
+        <SettingsRow title="Rotate at" description="Start a new capture file at this size in megabytes. 0 disables size rotation.">
+          <TextInput
+            value={captureRotateMb}
+            inputMode="numeric"
+            aria-label="Capture rotation size in megabytes"
+            className="h-7 w-24 text-right font-mono"
+            onChange={(event) => setCaptureRotateMb(event.target.value)}
+            onBlur={() =>
+              commitNumber(captureRotateMb, 0, 1_048_576, net.captureRotateMb, (value) => setCaptureRotateMb(String(value)), (value) => void save({ captureRotateMb: value }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow title="Keep at most" description="Delete the oldest finished capture files beyond this many megabytes. A capture being written is never deleted.">
+          <TextInput
+            value={captureRetentionMb}
+            inputMode="numeric"
+            aria-label="Capture retention size in megabytes"
+            className="h-7 w-24 text-right font-mono"
+            onChange={(event) => setCaptureRetentionMb(event.target.value)}
+            onBlur={() =>
+              commitNumber(captureRetentionMb, 16, 8192, net.captureRetentionMb, (value) => setCaptureRetentionMb(String(value)), (value) => void save({ captureRetentionMb: value }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow title="Keep for" description="Delete captures older than this many minutes. 0 keeps them until the size limit.">
+          <TextInput
+            value={captureRetentionMinutes}
+            inputMode="numeric"
+            aria-label="Capture retention in minutes"
+            className="h-7 w-24 text-right font-mono"
+            onChange={(event) => setCaptureRetentionMinutes(event.target.value)}
+            onBlur={() =>
+              commitNumber(captureRetentionMinutes, 0, 10_080, net.captureRetentionMinutes, (value) => setCaptureRetentionMinutes(String(value)), (value) => void save({ captureRetentionMinutes: value }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
         </SettingsRow>
       </SettingsGroup>
 

@@ -99,6 +99,16 @@ export interface NetworkStatus {
   error: string | null
   /** The daemon, when the service is wired to one. */
   engine: NetworkEngineStatus | null
+  /** The daemon's live packet captures, when it has any. Null without a daemon. */
+  liveCapture: NetworkLiveCaptureState | null
+}
+
+export interface NetworkLiveCaptureState {
+  active: boolean
+  files: number
+  bytes: number
+  packets: number
+  drops: number
 }
 
 export interface NetworkSession {
@@ -613,6 +623,14 @@ export interface NetworkPacketConnection {
   syn: number
   fin: number
   reset: number
+  /** tcp, udp, quic or icmp; absent in captures stored before transports were read. */
+  transport?: 'tcp' | 'udp' | 'quic' | 'icmp'
+  /** The packet-level classification: tcp, udp, dns, quic or icmp. */
+  protocol?: string
+  /** A DNS exchange's question and answer, when the connection is DNS. */
+  dns?: NetworkCaptureDns
+  /** A QUIC long header's connection facts, when the connection is QUIC. */
+  quic?: NetworkCaptureQuic
   /** Flows this connection carried. */
   flowIds: string[]
 }
@@ -620,6 +638,101 @@ export interface NetworkPacketConnection {
 export interface NetworkPacketCapture {
   summary: NetworkPacketSummary
   connections: NetworkPacketConnection[]
+}
+
+/* ───────────── Live captures ───────────── */
+
+/**
+ * One capture file the privileged daemon wrote. Live captures are packet
+ * evidence kept by the daemon; the control plane reads them through the daemon
+ * because their directory belongs to the service.
+ */
+export interface NetworkLiveCapture {
+  id: string
+  /** The file's name, without the daemon's directory. */
+  name: string
+  startedAt: number
+  endedAt: number | null
+  bytes: number
+  packets: number
+  drops: number
+  active: boolean
+  /** The daemon stopped mid-capture; its tail may be cut short. */
+  recovered: boolean
+}
+
+export interface NetworkCaptureDns {
+  qname: string
+  qtype: string
+  rcode: string
+  answers: string[]
+}
+
+export interface NetworkCaptureQuic {
+  version: string
+  dcid: string
+  scid: string
+}
+
+/** One decoded packet, with the flows its 5-tuple and time matched. */
+export interface NetworkCapturePacket {
+  index: number
+  /** Wall-clock time in milliseconds, as the daemon reports it. */
+  at: number
+  direction: 'inbound' | 'outbound' | 'unknown'
+  length: number
+  transport: string
+  protocol: string
+  source: string
+  sourcePort: number
+  destination: string
+  destinationPort: number
+  dns?: NetworkCaptureDns
+  quic?: NetworkCaptureQuic
+  flowIds: string[]
+}
+
+export interface NetworkCapturePage {
+  packets: NetworkCapturePacket[]
+  nextOffset: number
+  done: boolean
+  /** How many packets the daemon decoded to answer a filtered query. */
+  scanned: number
+}
+
+/** Filters a capture's packets. Every field is optional. */
+export interface NetworkCaptureQuery {
+  protocol?: string
+  transport?: string
+  address?: string
+  port?: number
+  direction?: 'inbound' | 'outbound'
+  sinceMs?: number
+  untilMs?: number
+  minLength?: number
+  offset?: number
+  limit?: number
+}
+
+export const networkCaptureQuerySchema = z.object({
+  protocol: z.string().max(16).optional(),
+  transport: z.string().max(16).optional(),
+  address: z.string().max(64).optional(),
+  port: z.number().int().min(0).max(65_535).optional(),
+  direction: z.enum(['inbound', 'outbound']).optional(),
+  sinceMs: z.number().int().min(0).optional(),
+  untilMs: z.number().int().min(0).optional(),
+  minLength: z.number().int().min(0).max(65_535).optional(),
+  offset: z.number().int().min(0).max(100_000_000).optional(),
+  limit: z.number().int().min(1).max(500).optional()
+})
+
+/** What a person asked live capture to start with. */
+export interface NetworkLiveCaptureStart {
+  /** Capture on-link LAN unicast and DNS, not only internet destinations. */
+  lan?: boolean
+  rotateMb?: number
+  rotateMinutes?: number
 }
 
 /* ───────────── Diagnostics ───────────── */
@@ -762,6 +875,8 @@ export type NetworkEvent =
   | { type: 'diagnostic'; diagnostic: NetworkDiagnostic }
   | { type: 'rules'; version: number }
   | { type: 'packets' }
+  /** The daemon's live capture list changed: one started, rotated or stopped. */
+  | { type: 'captures' }
   | { type: 'cleared' }
   /** A send is waiting for the person's decision; it has not been sent. */
   | { type: 'send-approval'; approval: NetworkSendApprovalRequest }

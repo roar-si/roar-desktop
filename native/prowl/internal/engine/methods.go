@@ -49,6 +49,17 @@ func (e *Engine) Methods(tokens *control.TokenSet) []control.Method {
 			control.Method{Name: "capture.stop", Handle: e.handleCaptureStop, Timeout: 60 * time.Second},
 			control.Method{Name: "capture.list", Handle: e.handleCaptureList},
 		)
+		// The read side depends on a capture directory the control plane cannot
+		// read itself. It is offered only when the sink can serve it, so a
+		// build without a reader reports the boundary instead of failing late.
+		if reader, ok := e.components.Captures.(CaptureReader); ok {
+			methods = append(methods,
+				control.Method{Name: "capture.read", Handle: captureReadHandler(reader)},
+				control.Method{Name: "capture.export", Handle: captureExportHandler(reader), Timeout: 60 * time.Second},
+				control.Method{Name: "capture.remove", Handle: captureRemoveHandler(reader)},
+				control.Method{Name: "packets.query", Handle: packetsQueryHandler(reader)},
+			)
+		}
 	}
 	if e.components.Processes != nil {
 		methods = append(methods, control.Method{Name: "processes.list", Handle: e.handleProcesses})
@@ -290,6 +301,84 @@ func (e *Engine) handleCaptureList(ctx context.Context, _ json.RawMessage) (any,
 		result.Captures = []ipc.CaptureInfo{}
 	}
 	return result, nil
+}
+
+// captureReadHandler serves one window of a capture's decoded packets.
+func captureReadHandler(reader CaptureReader) control.Handler {
+	return func(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+		var request ipc.CaptureReadParams
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The capture read parameters are not valid.")
+		}
+		if err := request.Validate(); err != nil {
+			return nil, wire.InvalidParams(err.Error())
+		}
+		result, err := reader.Read(ctx, request)
+		if err != nil {
+			return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
+		}
+		if result.Packets == nil {
+			result.Packets = []ipc.CapturePacket{}
+		}
+		return result, nil
+	}
+}
+
+// captureExportHandler serves a chunk of a capture's raw pcapng bytes.
+func captureExportHandler(reader CaptureReader) control.Handler {
+	return func(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+		var request ipc.CaptureExportParams
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The capture export parameters are not valid.")
+		}
+		if err := request.Validate(); err != nil {
+			return nil, wire.InvalidParams(err.Error())
+		}
+		result, err := reader.Export(ctx, request)
+		if err != nil {
+			return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
+		}
+		return result, nil
+	}
+}
+
+// captureRemoveHandler deletes one finished capture.
+func captureRemoveHandler(reader CaptureReader) control.Handler {
+	return func(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+		var request ipc.CaptureRemoveParams
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The capture remove parameters are not valid.")
+		}
+		if err := request.Validate(); err != nil {
+			return nil, wire.InvalidParams(err.Error())
+		}
+		result, err := reader.Remove(ctx, request)
+		if err != nil {
+			return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
+		}
+		return result, nil
+	}
+}
+
+// packetsQueryHandler serves a filtered window of a capture's packets.
+func packetsQueryHandler(reader CaptureReader) control.Handler {
+	return func(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+		var request ipc.PacketsQueryParams
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The packet query parameters are not valid.")
+		}
+		if err := request.Validate(); err != nil {
+			return nil, wire.InvalidParams(err.Error())
+		}
+		result, err := reader.Query(ctx, request)
+		if err != nil {
+			return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
+		}
+		if result.Packets == nil {
+			result.Packets = []ipc.CapturePacket{}
+		}
+		return result, nil
+	}
 }
 
 func (e *Engine) handleProcesses(ctx context.Context, _ json.RawMessage) (any, *wire.Error) {

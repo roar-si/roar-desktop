@@ -46,6 +46,7 @@ import { TabError } from './browser/tab'
 import {
   breakpointResumeSchema,
   networkBodyRequestSchema,
+  networkCaptureQuerySchema,
   networkFlowQuerySchema,
   networkRuleDraftSchema,
   networkSendApprovalDecisionSchema,
@@ -623,5 +624,23 @@ function registerNetwork(on: Handle, deps: IpcDependencies): void {
     const path = await pickSavePath(`roar-packets-${fileStamp()}`, 'json', 'Packet capture data')
     if (!path) return null
     return network.exportPackets(packetId, path)
+  })
+
+  const liveCaptureStart = z
+    .object({
+      lan: z.boolean().optional(),
+      rotateMb: z.number().int().min(0).max(1_048_576).optional(),
+      rotateMinutes: z.number().int().min(0).max(10_080).optional()
+    })
+    .optional()
+  on(IPC.networkLiveCaptures, none, () => network.liveCaptures())
+  on(IPC.networkStartLiveCapture, z.tuple([liveCaptureStart]), ([options]) => network.startLiveCapture(options))
+  on(IPC.networkStopLiveCapture, none, () => network.stopLiveCapture())
+  on(IPC.networkCapturePackets, z.tuple([id, networkCaptureQuerySchema]), ([captureId, query]) => network.capturePackets(captureId, query))
+  on(IPC.networkRemoveLiveCapture, z.tuple([id]), ([captureId]) => network.removeLiveCapture(captureId))
+  on(IPC.networkExportLiveCapture, z.tuple([id]), async ([captureId]) => {
+    const path = await pickSavePath(`roar-live-${fileStamp()}`, 'pcapng', 'Packet capture')
+    if (!path) return null
+    return network.exportLiveCapture(captureId, path)
   })
 }

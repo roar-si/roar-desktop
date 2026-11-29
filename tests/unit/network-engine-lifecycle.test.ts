@@ -148,4 +148,55 @@ describe('engine lifecycle', () => {
     await expect(lifecycle.listCaptures()).rejects.toThrow()
     client.close()
   })
+
+  it('reads, queries, exports and removes a capture with validated parameters and results', async () => {
+    const daemon = new FakeProwlDaemon()
+    const packet = {
+      index: 0,
+      at: 1_764_411_300_000,
+      direction: 'outbound',
+      length: 74,
+      transport: 'tcp',
+      protocol: 'tcp',
+      source: '10.0.0.5',
+      sourcePort: 50_123,
+      destination: '93.184.216.34',
+      destinationPort: 443,
+      dns: { qname: 'example.com', qtype: 'A', rcode: 'NOERROR', answers: ['A 192.0.2.1'] },
+      quic: { version: '1', dcid: '01', scid: '02' }
+    }
+    daemon.handle('capture.read', () => ({ packets: [packet], nextOffset: 1, done: true }))
+    daemon.handle('packets.query', () => ({ packets: [packet], nextOffset: 1, done: true, scanned: 3 }))
+    daemon.handle('capture.export', (params) => ({ data: Buffer.from('abc').toString('base64'), offset: params.offset, total: 3, done: true }))
+    daemon.handle('capture.remove', () => ({ removed: true }))
+    const client = new ProwlClient(
+      { token: 'test-token', clientVersion: '1.0.0-test', endpoint: 'test://daemon', dial: daemon.dial, log: silent, reconnect: false },
+      {}
+    )
+    const lifecycle = new ProwlLifecycle(client)
+    await lifecycle.negotiate()
+    const id = '20261129T101500Z-abcdef-001'
+
+    const read = await lifecycle.readCapture({ id })
+    expect(read.packets[0]).toMatchObject({ protocol: 'tcp', dns: { qname: 'example.com' }, quic: { version: '1' } })
+    // Defaults are applied before the request leaves.
+    expect(daemon.requests.find((request) => request.method === 'capture.read')?.params).toEqual({ id, offset: 0, limit: 200 })
+
+    const query = await lifecycle.queryPackets({ captureId: id, protocol: 'dns', limit: 50 })
+    expect(query).toMatchObject({ done: true, scanned: 3 })
+    expect(daemon.requests.find((request) => request.method === 'packets.query')?.params).toMatchObject({ captureId: id, protocol: 'dns', offset: 0, limit: 50 })
+
+    const exported = await lifecycle.exportCapture(id, 0, 3)
+    expect(Buffer.from(exported.data, 'base64').toString()).toBe('abc')
+    expect(exported).toMatchObject({ total: 3, done: true })
+
+    expect(await lifecycle.removeCapture(id)).toEqual({ removed: true })
+
+    // Parameters the daemon would refuse never leave the app.
+    await expect(lifecycle.readCapture({ id, limit: 0 })).rejects.toThrow()
+    await expect(lifecycle.queryPackets({ captureId: id, port: 70_000 })).rejects.toThrow()
+    await expect(lifecycle.exportCapture(id, 0, 0)).rejects.toThrow()
+    expect(daemon.requests.filter((request) => request.method === 'capture.read')).toHaveLength(1)
+    client.close()
+  })
 })

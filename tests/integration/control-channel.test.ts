@@ -1,4 +1,4 @@
-import { mkdir, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -147,6 +147,40 @@ describe.skipIf(!GO)('engine client against the real daemon', () => {
 
     expect((await lifecycle.stopCapture()).captures).toHaveLength(1)
     expect((await readdir(captures)).filter((name) => name.endsWith('.pcapng'))).toEqual([`roar-capture-${id}.pcapng`])
+
+    // The file the daemon did not write is decoded by the daemon's own reader:
+    // the timestamps come back in milliseconds, and a window pages by packet.
+    const read = await lifecycle.readCapture({ id, offset: 0, limit: 10 })
+    expect(read.packets).toHaveLength(2)
+    expect(read.done).toBe(true)
+    expect(read.packets[0]).toMatchObject({ index: 0, length: 20, at: first, direction: 'unknown' })
+    expect(read.packets[1].at).toBe(first + 1_000)
+
+    const filtered = await lifecycle.queryPackets({ captureId: id, minLength: 10, limit: 10 })
+    expect(filtered.packets).toHaveLength(2)
+    expect(filtered.scanned).toBe(2)
+    const none = await lifecycle.queryPackets({ captureId: id, protocol: 'tcp' })
+    expect(none.packets).toHaveLength(0)
+    expect(none.done).toBe(true)
+
+    // Export is the raw pcapng, chunked and byte-identical to the file.
+    const raw = await readFile(join(captures, `roar-capture-${id}.pcapng`))
+    const chunks: Buffer[] = []
+    let offset = 0
+    for (;;) {
+      const chunk = await lifecycle.exportCapture(id, offset, 64)
+      expect(chunk.total).toBe(raw.length)
+      const data = Buffer.from(chunk.data, 'base64')
+      chunks.push(data)
+      offset += data.length
+      if (chunk.done || data.length === 0) break
+    }
+    expect(Buffer.concat(chunks).equals(raw)).toBe(true)
+
+    expect(await lifecycle.removeCapture(id)).toEqual({ removed: true })
+    expect((await readdir(captures)).filter((name) => name.endsWith('.pcapng'))).toEqual([])
+    const gone = await lifecycle.readCapture({ id }).catch((error: unknown) => error)
+    expect((gone as ProwlError).prowlCode).toBe('E_CAPTURE')
     engine.close()
   })
 

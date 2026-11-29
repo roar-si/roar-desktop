@@ -704,6 +704,25 @@ export const networkSettingsSchema = z.object({
   historyMb: z.number().int().min(16).max(4096).catch(512),
   /** Capture sessions kept; older sessions and their flows are removed. */
   keepSessions: z.number().int().min(1).max(100).catch(20),
+  /** Write a pcapng of every tunnel packet while interception runs. */
+  liveCapture: z.boolean().catch(false),
+  /**
+   * Which packet source live capture uses. `device` reads the physical
+   * interface and loopback through WinDivert, pf or AF_PACKET; this build has
+   * no device source, and the daemon refuses it by name rather than silently
+   * capturing nothing.
+   */
+  captureMode: z.enum(['tun', 'device']).catch('tun'),
+  /** Capture on-link LAN unicast and DNS, not only internet destinations. */
+  captureLan: z.enum(['unicast', 'internet-only']).catch('unicast'),
+  /** Rotate a live capture file at this size; 0 disables size rotation. */
+  captureRotateMb: z.number().int().min(0).max(1_048_576).catch(256),
+  /** Rotate a live capture file after this long; 0 disables time rotation. */
+  captureRotateMinutes: z.number().int().min(0).max(10_080).catch(0),
+  /** Delete the oldest live capture files beyond this many megabytes. */
+  captureRetentionMb: z.number().int().min(16).max(8192).catch(1024),
+  /** Delete live captures older than this many minutes; 0 keeps them until the size limit. */
+  captureRetentionMinutes: z.number().int().min(0).max(10_080).catch(0),
   /** Header names whose values are hidden in the UI and from the agent, comma-separated. */
   redactHeaders: z
     .string()

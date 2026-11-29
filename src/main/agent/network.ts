@@ -4,12 +4,15 @@ import type {
   NetworkBodyInfo,
   NetworkBodyRequest,
   NetworkBreakpoint,
+  NetworkCapturePacket,
+  NetworkCapturePage,
   NetworkCertificateInfo,
   NetworkDiagnostic,
   NetworkFlowDetail,
   NetworkFlowQuery,
   NetworkFlowSummary,
   NetworkHeader,
+  NetworkLiveCapture,
   NetworkPacketCapture,
   NetworkPacketSummary,
   NetworkRule,
@@ -118,10 +121,19 @@ const breakpointMockInput = z.object({
 export const networkInputs = {
   network_status: z.object({}),
   network_capture: z.object({
-    action: z.enum(['start', 'stop', 'clear', 'new_session', 'sessions', 'delete_session', 'export_har']),
+    action: z.enum(['start', 'stop', 'clear', 'new_session', 'sessions', 'delete_session', 'export_har', 'start_live', 'stop_live', 'list_captures', 'read_capture', 'export_capture']),
     session_id: idField.optional(),
     name: z.string().trim().max(200).optional(),
-    confirm: z.boolean().optional()
+    confirm: z.boolean().optional(),
+    capture_id: idField.optional(),
+    lan: z.boolean().optional(),
+    protocol: z.string().trim().max(16).optional(),
+    transport: z.string().trim().max(16).optional(),
+    address: z.string().trim().max(64).optional(),
+    port: z.number().int().min(0).max(65_535).optional(),
+    direction: z.enum(['inbound', 'outbound']).optional(),
+    offset: z.number().int().min(0).max(100_000_000).optional(),
+    limit: z.number().int().min(1).max(500).optional()
   }),
   network_flows: z.object({
     flow_id: idField.optional(),
@@ -181,11 +193,19 @@ export const networkInputs = {
     drop: z.boolean().optional()
   }),
   network_packets: z.object({
-    action: z.enum(['list', 'show', 'import', 'remove', 'clear', 'export']),
+    action: z.enum(['list', 'show', 'import', 'remove', 'clear', 'export', 'query', 'follow_flow']),
     id: idField.optional(),
     path: z.string().trim().min(1).max(4096).optional(),
     limit: z.number().int().min(1).max(MAX_PACKET_CONNECTIONS).optional(),
-    confirm: z.boolean().optional()
+    confirm: z.boolean().optional(),
+    capture_id: idField.optional(),
+    flow_id: idField.optional(),
+    protocol: z.string().trim().max(16).optional(),
+    transport: z.string().trim().max(16).optional(),
+    address: z.string().trim().max(64).optional(),
+    port: z.number().int().min(0).max(65_535).optional(),
+    direction: z.enum(['inbound', 'outbound']).optional(),
+    offset: z.number().int().min(0).max(100_000_000).optional()
   })
 } as const
 
@@ -198,7 +218,8 @@ export function networkCallReadsOnly(name: string, input: Record<string, unknown
   if (name === 'network_status' || name === 'network_flows' || name === 'network_body' || name === 'network_compare') return true
   if (name === 'network_rules') return input['action'] === 'list' || input['action'] === 'history' || input['action'] === 'validate'
   if (name === 'network_breakpoints') return input['action'] === 'list'
-  if (name === 'network_packets') return input['action'] === 'list' || input['action'] === 'show'
+  if (name === 'network_packets') return input['action'] === 'list' || input['action'] === 'show' || input['action'] === 'query' || input['action'] === 'follow_flow'
+  if (name === 'network_capture') return input['action'] === 'list_captures' || input['action'] === 'read_capture'
   return false
 }
 
@@ -213,17 +234,26 @@ export function networkDefinitions(): ToolDefinition[] {
     {
       name: 'network_capture',
       description:
-        "Control local capture. start begins the proxy, starts a session and routes Roar's browser through it (the system proxy only when the user enabled it in Settings); stop keeps every captured flow. new_session ends the current session and starts another while capture continues; sessions lists them; delete_session removes one and its flows and needs confirm: true. clear removes flows: session_id clears that session, while clearing every session needs confirm: true. export_har writes the captured flows to a HAR file in Roar's exports folder with credential-shaped values hidden. Everything stays on this computer.",
+        "Control local capture. start begins the proxy, starts a session and routes Roar's browser through it (the system proxy only when the user enabled it in Settings); stop keeps every captured flow. new_session ends the current session and starts another while capture continues; sessions lists them; delete_session removes one and its flows and needs confirm: true. clear removes flows: session_id clears that session, while clearing every session needs confirm: true. export_har writes the captured flows to a HAR file in Roar's exports folder with credential-shaped values hidden. start_live begins a live pcapng capture of the tunnel through the privileged daemon (it needs transparent interception running), stop_live ends it, list_captures lists the files, read_capture returns a filtered window of a capture's decoded packets correlated to flows, and export_capture writes the raw pcapng. Everything stays on this computer.",
       parameters: object(
         {
           action: {
             type: 'string',
-            enum: ['start', 'stop', 'clear', 'new_session', 'sessions', 'delete_session', 'export_har'],
+            enum: ['start', 'stop', 'clear', 'new_session', 'sessions', 'delete_session', 'export_har', 'start_live', 'stop_live', 'list_captures', 'read_capture', 'export_capture'],
             description: 'What to do.'
           },
           session_id: str('The session to clear, delete or export.'),
           name: str('new_session: a name for the session (default: the time it started).'),
-          confirm: bool('Confirm a destructive clear or delete.')
+          confirm: bool('Confirm a destructive clear or delete.'),
+          capture_id: str('read_capture/export_capture: the live capture id from list_captures.'),
+          lan: bool('start_live: capture on-link LAN unicast and DNS too (default from Settings).'),
+          protocol: str('read_capture: only tcp, udp, dns, quic or icmp packets.'),
+          transport: str('read_capture: only tcp, udp, quic or icmp packets.'),
+          address: str('read_capture: only packets whose source or destination is this address.'),
+          port: int('read_capture: only packets whose source or destination port matches.'),
+          direction: { type: 'string', enum: ['inbound', 'outbound'], description: 'read_capture: only packets in this direction.' },
+          offset: int('read_capture: the matching packet index to start at.'),
+          limit: int('read_capture: packets to return (default 100, at most 500).')
         },
         ['action']
       )
@@ -413,14 +443,22 @@ export function networkDefinitions(): ToolDefinition[] {
     {
       name: 'network_packets',
       description:
-        "Packet captures (pcap and pcapng files) correlated with captured flows. list shows the imported captures; show lists their TCP connections with RTT, SYN/FIN/RST counts and the flow ids each carried; import reads a file from disk; export writes a JSON copy in Roar's exports folder; remove deletes one; clear deletes every capture and needs confirm: true. Live capture needs elevated privileges and is not offered: capture with Wireshark or tcpdump, then import the file. Correlation uses the proxy's upstream socket and the times of both records, so a capture that excludes the proxy's traffic will not match.",
+        "Packet captures correlated with captured flows. list shows the imported captures; show lists their TCP connections with RTT, SYN/FIN/RST counts and the flow ids each carried; import reads a file from disk; export writes a JSON copy in Roar's exports folder; remove deletes one; clear deletes every capture and needs confirm: true. query reads packets from a live capture the daemon wrote (capture_id from network_capture list_captures) with protocol, transport, address, port and direction filters. follow_flow finds the live-capture packets whose 5-tuple and time matched one flow id, using capture_id or the newest capture. Imported captures are read from the file; live packets are decoded by the daemon and correlated to flows by 5-tuple and time.",
       parameters: object(
         {
-          action: { type: 'string', enum: ['list', 'show', 'import', 'remove', 'clear', 'export'], description: 'What to do.' },
-          id: str('The capture for show, remove or export.'),
+          action: { type: 'string', enum: ['list', 'show', 'import', 'remove', 'clear', 'export', 'query', 'follow_flow'], description: 'What to do.' },
+          id: str('The imported capture for show, remove or export.'),
           path: str('import: the absolute path of a .pcap or .pcapng file.'),
-          limit: int('show: most connections to list (default 50, at most 500).'),
-          confirm: bool('clear: confirm deleting every capture.')
+          limit: int('show/query: most rows to list (default 50, at most 500).'),
+          confirm: bool('clear: confirm deleting every capture.'),
+          capture_id: str('query/follow_flow: the live capture id. follow_flow defaults to the newest capture.'),
+          flow_id: str('follow_flow: the flow whose packets to find.'),
+          protocol: str('query: only tcp, udp, dns, quic or icmp packets.'),
+          transport: str('query: only tcp, udp, quic or icmp packets.'),
+          address: str('query: only packets whose source or destination is this address.'),
+          port: int('query: only packets whose source or destination port matches.'),
+          direction: { type: 'string', enum: ['inbound', 'outbound'], description: 'query: only packets in this direction.' },
+          offset: int('query: the matching packet index to start at.')
         },
         ['action']
       )
@@ -560,6 +598,12 @@ function formatStatus(status: NetworkStatus): string {
   lines.push(
     `Capture: ${capture.sessionName ? `session ${JSON.stringify(capture.sessionName)} (${capture.sessionId})` : 'no session'}${capture.startedAt !== null ? ` since ${formatTime(capture.startedAt)}` : ''} · ${capture.flows} flow${capture.flows === 1 ? '' : 's'} · ${formatBytes(capture.bytes)} on disk${capture.dropped > 0 ? ` · ${capture.dropped} dropped at a limit` : ''}`
   )
+  if (status.liveCapture) {
+    const live = status.liveCapture
+    lines.push(
+      `Live packet capture: ${live.active ? 'recording' : live.files > 0 ? 'stopped' : 'not started'} · ${live.files} file${live.files === 1 ? '' : 's'} · ${live.packets} packets · ${formatBytes(live.bytes)}${live.drops > 0 ? ` · ${live.drops} dropped` : ''}`
+    )
+  }
   lines.push(`Rules: ${status.rules} enabled`)
   lines.push(`Waiting at breakpoints: ${status.paused}`)
   lines.push(`Agent access: ${status.agent ? 'on' : 'off (Settings → Network → Agent)'}`)
@@ -717,6 +761,32 @@ function sendRefusalGuidance(error: NetworkServiceError): string {
     default:
       return 'Nothing was sent.'
   }
+}
+
+function liveCaptureLine(capture: NetworkLiveCapture): string {
+  const state = capture.active ? 'recording' : capture.endedAt ? `ended ${formatTime(capture.endedAt)}` : 'closed'
+  const recovered = capture.recovered ? ' · recovered after an unclean stop' : ''
+  return `${capture.id} ${JSON.stringify(capture.name)} · ${state} · ${capture.packets} packets · ${formatBytes(capture.bytes)} · ${capture.drops} dropped${recovered}`
+}
+
+function capturePacketLine(packet: NetworkCapturePacket): string {
+  const tuple = `${packet.source || '?'}:${packet.sourcePort} → ${packet.destination || '?'}:${packet.destinationPort}`
+  const dns = packet.dns
+    ? ` · DNS ${packet.dns.qtype} ${packet.dns.qname} ${packet.dns.rcode}${packet.dns.answers.length > 0 ? ` [${packet.dns.answers.join(', ')}]` : ''}`
+    : ''
+  const quic = packet.quic ? ` · QUIC v${packet.quic.version} dcid ${packet.quic.dcid}` : ''
+  const flows = packet.flowIds.length > 0 ? ` · flows ${packet.flowIds.join(', ')}` : ''
+  return `#${packet.index} ${formatTime(packet.at)} ${packet.direction} ${packet.protocol || packet.transport || 'raw'} ${tuple} ${formatBytes(packet.length)}${dns}${quic}${flows}`
+}
+
+function formatCapturePackets(page: NetworkCapturePage, limit: number): string {
+  if (page.packets.length === 0) {
+    return `No packets matched (the daemon decoded ${page.scanned} packet${page.scanned === 1 ? '' : 's'}).`
+  }
+  const lines = [`Packets (${page.packets.length}${page.done ? '' : ', more available'}; ${page.scanned} decoded):`]
+  for (const packet of page.packets.slice(0, limit)) lines.push(`  ${capturePacketLine(packet)}`)
+  if (!page.done) lines.push(`  … next offset ${page.nextOffset}`)
+  return lines.join('\n')
 }
 
 function packetLine(summary: NetworkPacketSummary): string {
@@ -891,6 +961,41 @@ export class NetworkTools {
       case 'export_har': {
         const result = await this.service.exportHar(args.session_id ? { sessionId: args.session_id } : {})
         return { output: `Wrote ${result.flows} flow${result.flows === 1 ? '' : 's'} to ${result.path}. Credential-shaped values are hidden in the file.`, isError: false }
+      }
+      case 'start_live': {
+        const captures = await this.service.startLiveCapture(args.lan === undefined ? {} : { lan: args.lan })
+        const body = captures.length === 0 ? 'No files written yet; the first packet creates one.' : captures.map(liveCaptureLine).join('\n')
+        return { output: `Live packet capture started.\n\n${body}`, isError: false }
+      }
+      case 'stop_live': {
+        const captures = await this.service.stopLiveCapture()
+        const file = captures.find((capture) => capture.active) ?? captures[0]
+        return { output: `Live packet capture stopped${file ? `; the most recent file is ${file.id} (${file.packets} packets)` : ''}.`, isError: false }
+      }
+      case 'list_captures': {
+        const captures = this.service.liveCaptures()
+        if (captures.length === 0) {
+          return { output: 'No live captures. network_capture action start_live records the tunnel through the privileged daemon.', isError: false }
+        }
+        return { output: ['Live captures (newest first):', ...captures.map(liveCaptureLine)].join('\n'), isError: false }
+      }
+      case 'read_capture': {
+        if (!args.capture_id) throw new NetworkServiceError('read_capture needs capture_id from list_captures.')
+        const page = await this.service.capturePackets(args.capture_id, {
+          ...(args.protocol ? { protocol: args.protocol } : {}),
+          ...(args.transport ? { transport: args.transport } : {}),
+          ...(args.address ? { address: args.address } : {}),
+          ...(args.port ? { port: args.port } : {}),
+          ...(args.direction ? { direction: args.direction } : {}),
+          ...(args.offset !== undefined ? { offset: args.offset } : {}),
+          limit: Math.min(args.limit ?? 100, 500)
+        })
+        return { output: formatCapturePackets(page, args.limit ?? 100), isError: false }
+      }
+      case 'export_capture': {
+        if (!args.capture_id) throw new NetworkServiceError('export_capture needs capture_id from list_captures.')
+        const result = await this.service.exportLiveCapture(args.capture_id)
+        return { output: `Wrote ${formatBytes(result.bytes)} of pcapng to ${result.path}.`, isError: false }
       }
     }
   }
@@ -1181,6 +1286,50 @@ export class NetworkTools {
         if (!args.id) throw new NetworkServiceError('export needs the capture id.')
         const result = await this.service.exportPackets(args.id)
         return { output: `Wrote ${result.packets} packets to ${result.path}.`, isError: false }
+      }
+      case 'query': {
+        if (!args.capture_id) throw new NetworkServiceError('query needs capture_id from network_capture action list_captures.')
+        const page = await this.service.capturePackets(args.capture_id, {
+          ...(args.protocol ? { protocol: args.protocol } : {}),
+          ...(args.transport ? { transport: args.transport } : {}),
+          ...(args.address ? { address: args.address } : {}),
+          ...(args.port ? { port: args.port } : {}),
+          ...(args.direction ? { direction: args.direction } : {}),
+          ...(args.offset !== undefined ? { offset: args.offset } : {}),
+          limit: Math.min(args.limit ?? 50, 500)
+        })
+        return { output: formatCapturePackets(page, args.limit ?? 50), isError: false }
+      }
+      case 'follow_flow': {
+        if (!args.flow_id) throw new NetworkServiceError('follow_flow needs flow_id.')
+        let captureId = args.capture_id
+        if (!captureId) {
+          await this.service.refreshCaptures()
+          captureId = this.service.liveCaptures().find((capture) => capture.active)?.id ?? this.service.liveCaptures()[0]?.id
+        }
+        if (!captureId) return { output: 'No live captures exist. Start one with network_capture action start_live, then follow the flow.', isError: false }
+        const matched: NetworkCapturePacket[] = []
+        const budget = Math.min(args.limit ?? 500, 500)
+        const maxScanned = 20_000
+        let offset = 0
+        let scanned = 0
+        for (let page = 0; page < 40 && matched.length < budget && scanned < maxScanned; page++) {
+          const result = await this.service.capturePackets(captureId, { offset, limit: 500 })
+          scanned += result.packets.length
+          matched.push(...result.packets.filter((packet) => packet.flowIds.includes(args.flow_id!)))
+          if (result.done || result.packets.length === 0) break
+          offset = result.nextOffset
+        }
+        if (matched.length === 0) {
+          return {
+            output: `No packets in capture ${captureId} matched flow ${args.flow_id} (${scanned} packet${scanned === 1 ? '' : 's'} scanned). The flow may predate the capture, have used another capture file, or carried no packets the daemon's 5-tuple correlation could join.`,
+            isError: false
+          }
+        }
+        return {
+          output: [`Packets for flow ${args.flow_id} in capture ${captureId} (${matched.length}${matched.length >= budget ? `, first ${budget}` : ''}; ${scanned} scanned):`, ...matched.slice(0, budget).map((packet) => `  ${capturePacketLine(packet)}`)].join('\n'),
+          isError: false
+        }
       }
     }
   }

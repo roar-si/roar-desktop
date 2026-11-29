@@ -4,17 +4,19 @@ import { cn } from '@/lib/utils'
 import { networkPane, useNetwork } from '@/store/network'
 import { Button, IconButton } from '../ui'
 import { BreakpointsPanel } from './BreakpointsPanel'
+import { CapturePanel } from './CapturePanel'
 import { FlowsPanel } from './FlowsPanel'
 import { PacketsPanel } from './PacketsPanel'
 import { RulesPanel } from './RulesPanel'
 import { SetupPanel } from './SetupPanel'
 
-type NetworkTab = 'flows' | 'rules' | 'breakpoints' | 'packets' | 'setup'
+type NetworkTab = 'flows' | 'rules' | 'breakpoints' | 'capture' | 'packets' | 'setup'
 
 const TABS: Array<{ id: NetworkTab; label: string }> = [
   { id: 'flows', label: 'Flows' },
   { id: 'rules', label: 'Rules' },
   { id: 'breakpoints', label: 'Paused' },
+  { id: 'capture', label: 'Capture' },
   { id: 'packets', label: 'Packets' },
   { id: 'setup', label: 'Setup' }
 ]
@@ -40,6 +42,7 @@ export function NetworkPane() {
   const total = useNetwork((state) => state.total)
   const rules = useNetwork((state) => state.rules)
   const packets = useNetwork((state) => state.packets)
+  const liveCaptures = useNetwork((state) => state.liveCaptures)
   const [tab, setTab] = useState<NetworkTab>('flows')
   const [busy, setBusy] = useState<'start' | 'stop' | null>(null)
   const [dismissed, setDismissed] = useState<string | null>(null)
@@ -77,6 +80,7 @@ export function NetworkPane() {
     flows: total > 0 ? String(total) : null,
     rules: enabledRules > 0 ? String(enabledRules) : null,
     breakpoints: breakpoints.length > 0 ? String(breakpoints.length) : null,
+    capture: liveCaptures.length > 0 ? String(liveCaptures.length) : null,
     packets: packets.length > 0 ? String(packets.length) : null,
     setup: null
   }
@@ -159,6 +163,7 @@ export function NetworkPane() {
         {tab === 'flows' ? <FlowsPanel onOpenBreakpoints={() => setTab('breakpoints')} /> : null}
         {tab === 'rules' ? <RulesPanel /> : null}
         {tab === 'breakpoints' ? <BreakpointsPanel /> : null}
+        {tab === 'capture' ? <CapturePanel onOpenFlow={openFlow} /> : null}
         {tab === 'packets' ? <PacketsPanel onOpenFlow={openFlow} /> : null}
         {tab === 'setup' ? <SetupPanel /> : null}
       </div>

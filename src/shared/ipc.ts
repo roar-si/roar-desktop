@@ -38,6 +38,10 @@ import type {
   NetworkFlowDetail,
   NetworkFlowPage,
   NetworkFlowQuery,
+  NetworkCapturePage,
+  NetworkCaptureQuery,
+  NetworkLiveCapture,
+  NetworkLiveCaptureStart,
   NetworkPacketCapture,
   NetworkPacketSummary,
   NetworkRule,
@@ -190,6 +194,12 @@ export const IPC = {
   networkRemovePackets: 'network:remove-packets',
   networkClearPackets: 'network:clear-packets',
   networkExportPackets: 'network:export-packets',
+  networkLiveCaptures: 'network:live-captures',
+  networkStartLiveCapture: 'network:start-live-capture',
+  networkStopLiveCapture: 'network:stop-live-capture',
+  networkCapturePackets: 'network:capture-packets',
+  networkRemoveLiveCapture: 'network:remove-live-capture',
+  networkExportLiveCapture: 'network:export-live-capture',
   networkEvent: 'network:event',
   menuCommand: 'menu:command'
 } as const
@@ -515,6 +525,16 @@ export interface RoarApi {
     clearPackets(): Promise<void>
     /** Asks where to save, then writes the capture as JSON. Null when cancelled. */
     exportPackets(id: string): Promise<{ path: string; packets: number } | null>
+    /** The daemon's live pcapng captures, newest first. */
+    liveCaptures(): Promise<NetworkLiveCapture[]>
+    /** Starts a live capture of the tunnel; needs the daemon intercepting. */
+    startLiveCapture(options?: NetworkLiveCaptureStart): Promise<NetworkLiveCapture[]>
+    stopLiveCapture(): Promise<NetworkLiveCapture[]>
+    /** One filtered window of a live capture's decoded packets. */
+    capturePackets(id: string, query: NetworkCaptureQuery): Promise<NetworkCapturePage>
+    removeLiveCapture(id: string): Promise<boolean>
+    /** Asks where to save, then writes the daemon's pcapng. Null when cancelled. */
+    exportLiveCapture(id: string): Promise<{ path: string; bytes: number } | null>
     onEvent(listener: (event: NetworkEvent) => void): () => void
   }
   /** Commands from the native application menu ("new-chat", "settings"). */

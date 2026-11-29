@@ -14,6 +14,15 @@ import {
   prowlBreakpointsResultSchema,
   prowlCaptureStartParamsSchema,
   prowlCapturesResultSchema,
+  prowlCaptureReadParamsSchema,
+  prowlCaptureReadResultSchema,
+  prowlCaptureExportParamsSchema,
+  prowlCaptureExportResultSchema,
+  prowlCaptureRemoveParamsSchema,
+  prowlCaptureRemoveResultSchema,
+  prowlPacketsQueryParamsSchema,
+  prowlPacketsQueryResultSchema,
+  PROWL_CAPTURE_EXPORT_CHUNK,
   prowlFlowBodyResultSchema,
   prowlRulesUpdateParamsSchema,
   prowlRulesUpdateResultSchema,
@@ -25,6 +34,14 @@ import {
   type ProwlBreakpointsResult,
   type ProwlCaptureStartParams,
   type ProwlCapturesResult,
+  type ProwlCaptureReadParams,
+  type ProwlCaptureReadResult,
+  type ProwlCaptureExportParams,
+  type ProwlCaptureExportResult,
+  type ProwlCaptureRemoveParams,
+  type ProwlCaptureRemoveResult,
+  type ProwlPacketsQueryParams,
+  type ProwlPacketsQueryResult,
   type ProwlRulesUpdateParams,
   type ProwlRulesUpdateResult
 } from '../../../shared/prowl'
@@ -231,6 +248,28 @@ export class ProwlLifecycle {
   /** The daemon's capture files, newest first. */
   async listCaptures(timeoutMs?: number): Promise<ProwlCapturesResult> {
     return this.client.request('capture.list', undefined, prowlCapturesResultSchema, timeoutMs)
+  }
+
+  /** One window of a capture's decoded packets. */
+  async readCapture(params: Partial<ProwlCaptureReadParams> & Pick<ProwlCaptureReadParams, 'id'>, timeoutMs?: number): Promise<ProwlCaptureReadResult> {
+    return this.client.request('capture.read', prowlCaptureReadParamsSchema.parse(params), prowlCaptureReadResultSchema, timeoutMs)
+  }
+
+  /** A filtered window of a capture's packets. */
+  async queryPackets(params: Partial<ProwlPacketsQueryParams> & Pick<ProwlPacketsQueryParams, 'captureId'>, timeoutMs?: number): Promise<ProwlPacketsQueryResult> {
+    return this.client.request('packets.query', prowlPacketsQueryParamsSchema.parse(params), prowlPacketsQueryResultSchema, timeoutMs)
+  }
+
+  /** One chunk of a capture's raw pcapng bytes. */
+  async exportCapture(id: string, offset = 0, length: number = PROWL_CAPTURE_EXPORT_CHUNK, timeoutMs?: number): Promise<ProwlCaptureExportResult> {
+    const params: ProwlCaptureExportParams = prowlCaptureExportParamsSchema.parse({ id, offset, length })
+    return this.client.request('capture.export', params, prowlCaptureExportResultSchema, timeoutMs)
+  }
+
+  /** Deletes one finished capture file. */
+  async removeCapture(id: string, timeoutMs?: number): Promise<ProwlCaptureRemoveResult> {
+    const params: ProwlCaptureRemoveParams = prowlCaptureRemoveParamsSchema.parse({ id })
+    return this.client.request('capture.remove', params, prowlCaptureRemoveResultSchema, timeoutMs)
   }
 
   /** Turns interception off. Idempotent on the daemon side. */

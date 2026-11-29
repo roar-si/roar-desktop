@@ -976,6 +976,28 @@ export class FlowStore {
   }
 
   /**
+   * Flows whose client and server ports match a captured packet's 5-tuple.
+   * Addresses and time are checked by the caller, because a capture can be
+   * oriented either way and a port is not unique on its own.
+   */
+  flowsForPacket(
+    clientPort: number,
+    serverPort: number
+  ): Array<{ id: string; startedAt: number; endedAt: number | null; clientAddress: string; serverAddress: string }> {
+    if (!Number.isInteger(clientPort) || clientPort <= 0 || !Number.isInteger(serverPort) || serverPort <= 0) return []
+    return this.statement('SELECT id, started_at, ended_at, client_address, server_address FROM flows WHERE client_port = ? AND server_port = ?')
+      .all(clientPort, serverPort)
+      .map((row) => ({
+        id: text(row['id']) ?? '',
+        startedAt: num(row['started_at']),
+        endedAt: row['ended_at'] === null ? null : num(row['ended_at']),
+        clientAddress: text(row['client_address']) ?? '',
+        serverAddress: text(row['server_address']) ?? ''
+      }))
+      .filter((flow) => flow.id.length > 0)
+  }
+
+  /**
    * The flows that may have travelled over one captured TCP connection: the
    * same upstream local port and server port. A kept-alive connection can carry
    * several flows, and a port can be reused later, so callers also compare the

@@ -875,7 +875,9 @@ describe('packet parsing', () => {
       rttMs: 20,
       syn: 2,
       fin: 1,
-      reset: 0
+      reset: 0,
+      transport: 'tcp',
+      protocol: 'tcp'
     })
   })
 

@@ -722,6 +722,106 @@ export const prowlCapturesResultSchema = z.object({
 })
 export type ProwlCapturesResult = z.infer<typeof prowlCapturesResultSchema>
 
+/** The most packets one `capture.read` returns. */
+export const PROWL_CAPTURE_READ_LIMIT = 1_000
+/** The most raw bytes one `capture.export` chunk returns. */
+export const PROWL_CAPTURE_EXPORT_CHUNK = 1024 * 1024
+
+/**
+ * Reads one window of a capture's decoded packets. The capture directory is the
+ * daemon's, so the control plane reads packets here rather than by path.
+ */
+export const prowlCaptureReadParamsSchema = z.object({
+  id: z.string().min(1).max(64),
+  offset: z.number().int().min(0).max(100_000_000).default(0),
+  limit: z.number().int().min(1).max(PROWL_CAPTURE_READ_LIMIT).default(200)
+})
+export type ProwlCaptureReadParams = z.infer<typeof prowlCaptureReadParamsSchema>
+
+export const prowlCaptureDnsSchema = z.object({
+  qname: z.string().max(300),
+  qtype: z.string().max(32),
+  rcode: z.string().max(32),
+  answers: z.array(z.string().max(300)).max(16)
+})
+export type ProwlCaptureDns = z.infer<typeof prowlCaptureDnsSchema>
+
+export const prowlCaptureQuicSchema = z.object({
+  version: z.string().max(32),
+  dcid: z.string().max(64),
+  scid: z.string().max(64)
+})
+export type ProwlCaptureQuic = z.infer<typeof prowlCaptureQuicSchema>
+
+export const prowlCapturePacketSchema = z.object({
+  index: z.number().int().min(0),
+  at: z.number().int(),
+  direction: z.enum(['inbound', 'outbound', 'unknown']).catch('unknown'),
+  length: z.number().int().min(0),
+  transport: z.string().max(16),
+  protocol: z.string().max(16),
+  source: z.string().max(64),
+  sourcePort: z.number().int().min(0).max(65_535),
+  destination: z.string().max(64),
+  destinationPort: z.number().int().min(0).max(65_535),
+  dns: prowlCaptureDnsSchema.optional(),
+  quic: prowlCaptureQuicSchema.optional()
+})
+export type ProwlCapturePacket = z.infer<typeof prowlCapturePacketSchema>
+
+export const prowlCaptureReadResultSchema = z.object({
+  packets: z.array(prowlCapturePacketSchema).max(PROWL_CAPTURE_READ_LIMIT),
+  nextOffset: z.number().int().min(0),
+  done: z.boolean()
+})
+export type ProwlCaptureReadResult = z.infer<typeof prowlCaptureReadResultSchema>
+
+/** Filters a capture's packets. Offset and limit apply after filtering. */
+export const prowlPacketsQueryParamsSchema = z.object({
+  captureId: z.string().min(1).max(64),
+  protocol: z.string().max(16).optional(),
+  transport: z.string().max(16).optional(),
+  address: z.string().max(64).optional(),
+  port: z.number().int().min(0).max(65_535).optional(),
+  direction: z.enum(['inbound', 'outbound']).optional(),
+  sinceMs: z.number().int().min(0).optional(),
+  untilMs: z.number().int().min(0).optional(),
+  minLength: z.number().int().min(0).max(65_535).optional(),
+  offset: z.number().int().min(0).max(100_000_000).default(0),
+  limit: z.number().int().min(1).max(PROWL_CAPTURE_READ_LIMIT).default(200)
+})
+export type ProwlPacketsQueryParams = z.infer<typeof prowlPacketsQueryParamsSchema>
+
+export const prowlPacketsQueryResultSchema = z.object({
+  packets: z.array(prowlCapturePacketSchema).max(PROWL_CAPTURE_READ_LIMIT),
+  nextOffset: z.number().int().min(0),
+  done: z.boolean(),
+  scanned: z.number().int().min(0)
+})
+export type ProwlPacketsQueryResult = z.infer<typeof prowlPacketsQueryResultSchema>
+
+/** Reads a window of a capture's raw pcapng bytes, base64. */
+export const prowlCaptureExportParamsSchema = z.object({
+  id: z.string().min(1).max(64),
+  offset: z.number().int().min(0).default(0),
+  length: z.number().int().min(1).max(PROWL_CAPTURE_EXPORT_CHUNK).default(PROWL_CAPTURE_EXPORT_CHUNK)
+})
+export type ProwlCaptureExportParams = z.infer<typeof prowlCaptureExportParamsSchema>
+
+export const prowlCaptureExportResultSchema = z.object({
+  data: z.string(),
+  offset: z.number().int().min(0),
+  total: z.number().int().min(0),
+  done: z.boolean()
+})
+export type ProwlCaptureExportResult = z.infer<typeof prowlCaptureExportResultSchema>
+
+export const prowlCaptureRemoveParamsSchema = z.object({ id: z.string().min(1).max(64) })
+export type ProwlCaptureRemoveParams = z.infer<typeof prowlCaptureRemoveParamsSchema>
+
+export const prowlCaptureRemoveResultSchema = z.object({ removed: z.boolean() })
+export type ProwlCaptureRemoveResult = z.infer<typeof prowlCaptureRemoveResultSchema>
+
 export const prowlProcessEntrySchema = z.object({
   pid: z.number().int().min(0),
   name: z.string().max(260),
@@ -786,6 +886,10 @@ export const PROWL_METHODS = [
   'capture.start',
   'capture.stop',
   'capture.list',
+  'capture.read',
+  'capture.export',
+  'capture.remove',
+  'packets.query',
   'processes.list',
   'flows.body'
 ] as const

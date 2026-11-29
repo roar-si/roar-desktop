@@ -34,10 +34,12 @@ package capture
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -45,6 +47,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -265,6 +268,238 @@ func (r *Recorder) List(context.Context) (ipc.CapturesResult, error) {
 // fileName matches the files this package writes; nothing else in a capture
 // directory is listed, read or recovered.
 var fileName = regexp.MustCompile(`^roar-capture-([0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}-[0-9]{3,6})\.pcapng$`)
+
+// captureID matches a capture id the control plane may name. It mirrors
+// ipc's own check; the daemon still validates every request at the wire edge,
+// and this one keeps direct callers from naming a path.
+var captureID = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}(-[0-9]{3,6})?$`)
+
+// captureFile finds the file for id in every directory this process has
+// written into. It never joins a caller-supplied substring into a path: the id
+// must match captureID first.
+func (r *Recorder) captureFile(id string) (string, bool) {
+	if !captureID.MatchString(id) {
+		return "", false
+	}
+	r.dirsMu.Lock()
+	dirs := make([]string, 0, len(r.dirs))
+	for dir := range r.dirs {
+		dirs = append(dirs, dir)
+	}
+	r.dirsMu.Unlock()
+	for _, dir := range dirs {
+		path := capturePath(dir, id)
+		if stat, err := os.Stat(path); err == nil && stat.Mode().IsRegular() {
+			return path, true
+		}
+	}
+	return "", false
+}
+
+// Read returns one window of a capture's decoded packets, newest data first
+// only as the file records it. A file still being written is readable up to
+// its last whole block; it is never locked against the writer.
+func (r *Recorder) Read(ctx context.Context, params ipc.CaptureReadParams) (ipc.CaptureReadResult, error) {
+	if err := params.Validate(); err != nil {
+		return ipc.CaptureReadResult{}, err
+	}
+	path, ok := r.captureFile(params.ID)
+	if !ok {
+		return ipc.CaptureReadResult{}, fmt.Errorf("capture %s was not found", params.ID)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ipc.CaptureReadResult{}, err
+	}
+	defer file.Close()
+
+	result := ipc.CaptureReadResult{Packets: []ipc.CapturePacket{}, NextOffset: params.Offset}
+	more := false
+	err = scanPackets(file, func(packet scannedPacket) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if int(packet.index) < params.Offset {
+			return nil
+		}
+		if len(result.Packets) >= params.Limit {
+			more = true
+			return errStopScan
+		}
+		decoded := DecodePacket(packet.direction, packet.at, packet.data)
+		decoded.Index = packet.index
+		result.Packets = append(result.Packets, decoded)
+		result.NextOffset = int(packet.index) + 1
+		return nil
+	})
+	if err != nil {
+		return ipc.CaptureReadResult{}, err
+	}
+	result.Done = !more
+	if len(result.Packets) == 0 {
+		result.NextOffset = params.Offset
+	}
+	return result, nil
+}
+
+// Query applies a filter to a capture's packets. Offset and Limit apply to the
+// matching packets, so a caller can page through a filter without rescanning
+// from the start each time; Scanned reports how many packets were decoded.
+func (r *Recorder) Query(ctx context.Context, params ipc.PacketsQueryParams) (ipc.PacketsQueryResult, error) {
+	if err := params.Validate(); err != nil {
+		return ipc.PacketsQueryResult{}, err
+	}
+	path, ok := r.captureFile(params.CaptureID)
+	if !ok {
+		return ipc.PacketsQueryResult{}, fmt.Errorf("capture %s was not found", params.CaptureID)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ipc.PacketsQueryResult{}, err
+	}
+	defer file.Close()
+
+	result := ipc.PacketsQueryResult{Packets: []ipc.CapturePacket{}, NextOffset: params.Offset}
+	matched := 0
+	more := false
+	err = scanPackets(file, func(packet scannedPacket) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		result.Scanned++
+		decoded := DecodePacket(packet.direction, packet.at, packet.data)
+		decoded.Index = packet.index
+		if !matchesQuery(decoded, params) {
+			return nil
+		}
+		if matched < params.Offset {
+			matched++
+			return nil
+		}
+		if len(result.Packets) >= params.Limit {
+			more = true
+			return errStopScan
+		}
+		result.Packets = append(result.Packets, decoded)
+		matched++
+		result.NextOffset = int(packet.index) + 1
+		return nil
+	})
+	if err != nil {
+		return ipc.PacketsQueryResult{}, err
+	}
+	result.Done = !more
+	if len(result.Packets) == 0 {
+		result.NextOffset = params.Offset
+	}
+	return result, nil
+}
+
+func matchesQuery(packet ipc.CapturePacket, params ipc.PacketsQueryParams) bool {
+	if params.Protocol != "" && packet.Protocol != params.Protocol {
+		return false
+	}
+	if params.Transport != "" && packet.Transport != params.Transport {
+		return false
+	}
+	if params.Direction != "" && packet.Direction != params.Direction {
+		return false
+	}
+	if params.Address != "" && packet.Source != params.Address && packet.Destination != params.Address {
+		return false
+	}
+	if params.Port != 0 && packet.SourcePort != params.Port && packet.DestinationPort != params.Port {
+		return false
+	}
+	if params.MinLength > 0 && packet.Length < params.MinLength {
+		return false
+	}
+	if params.SinceMs > 0 || params.UntilMs > 0 {
+		at := packet.At
+		if params.SinceMs > 0 && at < params.SinceMs {
+			return false
+		}
+		if params.UntilMs > 0 && at > params.UntilMs {
+			return false
+		}
+	}
+	return true
+}
+
+// Export returns one chunk of a capture's raw pcapng bytes. The capture
+// directory is the service's, so the control plane reads a file through the
+// daemon rather than by path.
+func (r *Recorder) Export(ctx context.Context, params ipc.CaptureExportParams) (ipc.CaptureExportResult, error) {
+	if err := params.Validate(); err != nil {
+		return ipc.CaptureExportResult{}, err
+	}
+	path, ok := r.captureFile(params.ID)
+	if !ok {
+		return ipc.CaptureExportResult{}, fmt.Errorf("capture %s was not found", params.ID)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ipc.CaptureExportResult{}, err
+	}
+	defer file.Close()
+	stat, err := file.Stat()
+	if err != nil {
+		return ipc.CaptureExportResult{}, err
+	}
+	total := stat.Size()
+	if params.Offset >= total {
+		return ipc.CaptureExportResult{Data: "", Offset: params.Offset, Total: total, Done: true}, nil
+	}
+	length := params.Length
+	if remaining := total - params.Offset; length > remaining {
+		length = remaining
+	}
+	if err := ctx.Err(); err != nil {
+		return ipc.CaptureExportResult{}, err
+	}
+	buffer := make([]byte, int(length))
+	read, readErr := file.ReadAt(buffer, params.Offset)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return ipc.CaptureExportResult{}, readErr
+	}
+	buffer = buffer[:read]
+	return ipc.CaptureExportResult{
+		Data:   base64.StdEncoding.EncodeToString(buffer),
+		Offset: params.Offset,
+		Total:  total,
+		Done:   params.Offset+int64(read) >= total,
+	}, nil
+}
+
+// Remove deletes one capture file and its sidecar. A capture that is still
+// being written is refused rather than truncated under its writer.
+func (r *Recorder) Remove(ctx context.Context, params ipc.CaptureRemoveParams) (ipc.CaptureRemoveResult, error) {
+	if err := params.Validate(); err != nil {
+		return ipc.CaptureRemoveResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return ipc.CaptureRemoveResult{}, err
+	}
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if live := r.live.Load(); live != nil && strings.HasPrefix(params.ID, live.id) {
+		return ipc.CaptureRemoveResult{}, fmt.Errorf("capture %s is still being written; stop the capture before removing it", params.ID)
+	}
+	path, ok := r.captureFile(params.ID)
+	if !ok {
+		return ipc.CaptureRemoveResult{Removed: false}, nil
+	}
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ipc.CaptureRemoveResult{Removed: false}, nil
+		}
+		return ipc.CaptureRemoveResult{}, err
+	}
+	if err := os.Remove(sidecarPath(filepath.Dir(path), params.ID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		r.logger.Warn("capture: removing a capture's sidecar", "id", params.ID, "error", err)
+	}
+	return ipc.CaptureRemoveResult{Removed: true}, nil
+}
 
 func capturePath(dir, id string) string {
 	return filepath.Join(dir, "roar-capture-"+id+".pcapng")

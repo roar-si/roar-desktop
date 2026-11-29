@@ -202,6 +202,12 @@ const api: RoarApi = {
     removePackets: (id) => ipcRenderer.invoke(IPC.networkRemovePackets, id),
     clearPackets: () => ipcRenderer.invoke(IPC.networkClearPackets),
     exportPackets: (id) => ipcRenderer.invoke(IPC.networkExportPackets, id),
+    liveCaptures: () => ipcRenderer.invoke(IPC.networkLiveCaptures),
+    startLiveCapture: (options) => ipcRenderer.invoke(IPC.networkStartLiveCapture, options),
+    stopLiveCapture: () => ipcRenderer.invoke(IPC.networkStopLiveCapture),
+    capturePackets: (id, query) => ipcRenderer.invoke(IPC.networkCapturePackets, id, query),
+    removeLiveCapture: (id) => ipcRenderer.invoke(IPC.networkRemoveLiveCapture, id),
+    exportLiveCapture: (id) => ipcRenderer.invoke(IPC.networkExportLiveCapture, id),
     onEvent: (listener) => {
       const handler = (_event: IpcRendererEvent, payload: NetworkEvent): void => listener(payload)
       ipcRenderer.on(IPC.networkEvent, handler)

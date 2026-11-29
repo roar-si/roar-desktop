@@ -54,12 +54,16 @@ plane with the protocol stack in it, and real Chrome through transparent mode �
 run in the `dataplane` CI job. **Phase 3 is complete and proven** (§4J): every
 unprivileged check passes on this machine, and the privileged data-plane suite
 and the HTTP/3 end-to-end check (`tests/e2e/http3.mjs`) pass on Windows, Linux
-and macOS runners (`validation.md` §12). **Phase 4 is started, not complete**
-(§4K): the daemon captures the tunnel to pcapng, behind the `capture.*`
-methods the Phase 1 contract already defined, and the engine client can drive
-them; nothing in the app uses them yet, and the device source, the socket tee,
-the capture store, the UI and the agent tools are not started. Phases 5
-through 7 are not started.
+and macOS runners (`validation.md` §12). **Phase 4 is 60% complete, by the
+weighted accounting in §4L.3** (§4K, §4L). The daemon writes pcapng from the
+tunnel, reads its own files back as decoded packets, and serves
+`capture.read/export/remove` and `packets.query`; the control plane indexes the
+files in `captures.db`, applies retention, starts and stops live capture from
+the setting, correlates packets to flows by 5-tuple and time, ships a Capture
+tab and agent tools, and imports UDP/DNS/QUIC metadata. The socket tee, the
+device packet source, EPB-comment/`flows.jsonl` correlation, the ETW/eBPF feeds,
+VPN-specific capture handling, and the privileged/end-to-end capture runs
+remain (§4L.2). Phases 5 through 7 are not started.
 
 | Phase | Scope | State |
 |---|---|---|
@@ -67,7 +71,7 @@ through 7 are not started.
 | 1 | Native Go foundation | **Complete** — control, engine, IPC, routes, `cmd/roar-prowl`, `internal/tun`, `internal/netstack`, `internal/flow`, the `Backend`, `internal/netmon`, `internal/procattr` and the TypeScript engine client are done (§4, §4A–§4G) |
 | 2 | TLS, h1/h2, rules, breakpoints, parity | **Implemented** — `internal/rules`, `internal/certs`, `internal/httpstack`, daemon-to-app RPC, flow ingestion, FlowStore schema 3, the stable leaf key; unprivileged checks pass locally, privileged ones run in CI (§4I) |
 | 3 | QUIC/HTTP-3, DNS, UDP | **Implemented** — `internal/quic`, `internal/dns`, connection rules, HTTP/3 down/upstream, 0-RTT, migration, UDP classification, ECH/mTLS/pinning, QUIC trust, FlowStore schema 4, protocol 3; unprivileged checks pass locally; the privileged suite and `tests/e2e/http3.mjs` pass 7/7 on Windows, Linux and macOS (§4J, `validation.md` §12) |
-| 4 | Live capture and visibility | **Started — first slice only** — `internal/capture` (pcapng writer, bounded tap, rotation, sidecars, crash recovery), the tunnel tee, `capture.start/stop/list` served, `system.start`'s `capture` honoured, capability `capture`, engine-client methods; unprivileged checks pass locally; not yet run under privilege; the rest of the phase is not started (§4K, §6 item 11) |
+| 4 | Live capture and visibility | **60% complete** — first slice (§4K): `internal/capture` (pcapng writer, bounded tap, rotation, sidecars, crash recovery), the tunnel tee, `capture.start/stop/list`, `system.start`'s `capture`, capability `capture`. Second slice (§4L): packet decoding, `capture.read/export/remove`, `packets.query`, `captureStore.ts`, settings and retention, live-capture start/stop from the service, packet-to-flow correlation, Capture UI, agent capture/packet tools, UDP/DNS/QUIC import parsing. Remaining: socket tee, device source, EPB comments/`flows.jsonl`, ETW/eBPF, VPN capture handling, privileged/e2e capture (§4L.2, §6 item 11) |
 | 5 | Security enforcement in the engine | Not started |
 | 6 | Packaging, signing, CI, updater | **Partial** — daemon CI matrix (§5), third-party acquisition and the signing gate (§8) |
 | 7 | Migration, cleanup, final verification | Not started |
@@ -128,7 +132,10 @@ native/prowl/
                        recovery scanner, the non-blocking bounded tap, one
                        writer goroutine per capture with size/time rotation,
                        per-file sidecars, recovery of files a stopped daemon
-                       left open, and the capture.* sink (Phase 4, §4K)
+                       left open, and the capture.* sink; the packet decoder
+                       (IPv4/IPv6, TCP/UDP, DNS, QUIC long header) and the
+                       whole-block reader behind capture.read/export/remove
+                       and packets.query (Phase 4, §4K, §4L)
 ```
 
 Outside the module, but part of this work: `.github/workflows/prowl.yml` (the
@@ -1708,7 +1715,11 @@ cgo, which this machine lacks; CI runs `go test -race` on all three platforms)
 and any privileged run — a capture of real traffic through a real tunnel has
 been exercised only through the gVisor bridge.
 
-**What remains of Phase 4** (none of it started):
+**What remained of Phase 4 after the first slice** (the consumption half is now
+delivered — the read/export/query methods, `captureStore.ts`, settings,
+retention, the Capture UI and the agent tools are §4L; the socket tee, device
+source, EPB comments/`flows.jsonl`, ETW/eBPF, VPN capture behaviour and the
+privileged/e2e runs are still open and are listed in §4L.2):
 
 1. The upstream socket tee (`capture.source_socket`): synthesised IP packets
    for the daemon's own upstream connections, which bypass the tunnel.
@@ -1732,6 +1743,145 @@ been exercised only through the gVisor bridge.
    from Phase 1, §4F), VPN coexistence for capture, and the plan's tests:
    live-capture end to end, short-lived and unresolved attribution on all
    platforms, VPN fail-open.
+
+## 4L. Phase 4 — live capture: the read path, the store, the Capture UI and the agent tools
+
+**Scope of this slice.** The consumption half of live capture. The first slice
+(§4K) produced pcapng from the tunnel but nothing could read it: the capture
+directory belongs to the service, and the app started interception with
+`capture: false`. This slice makes the files usable end to end — the daemon
+decodes them and serves bounded windows, the control plane indexes them and
+applies the retention settings, the app starts and stops capture through the
+setting, the UI shows packets and their flows, and the agent can drive it. It
+also extends imported-capture parsing from TCP-only to UDP, DNS and QUIC. The
+phase is **60% complete** by the weighted accounting in §4L.3; the remaining
+40% is named in §4L.2 and is not claimed.
+
+### 4L.1 What the daemon gained
+
+- **`internal/capture/decode.go`** — one IP packet to its facts: IPv4 and IPv6
+  (walking extension and fragment headers), TCP and UDP ports, ICMP, a DNS
+  question/answer summary (A, AAAA, CNAME, HTTPS; compression pointers with a
+  loop guard), and a QUIC long header's version/DCID/SCID. A QUIC short header
+  is deliberately left as UDP because its connection IDs cannot be decoded
+  without a known DCID length. Packet times cross the wire in **milliseconds**:
+  a nanosecond epoch value (~1.7e18) exceeds the exact integer range of a JSON
+  number, and the first lifecycle test caught the schema rejecting it. That is
+  fixed at the source, not by loosening the schema.
+- **`internal/capture/read.go`** — a whole-block pcapng scanner that hands each
+  packet and its `epb_flags` direction to a callback, holding one block at a
+  time and stopping at the last whole block of a cut-off file. It reuses the
+  writer's resolution and byte-order rules, so a file the daemon wrote is read
+  by the daemon's own definitions.
+- **`Recorder.Read/Query/Export/Remove`** — a packet window (offset/limit by
+  packet index), a filtered query (protocol, transport, address, port,
+  direction, time and minimum length, with the number scanned), a raw-byte
+  export in 1 MiB chunks, and deletion of a finished file. Every method
+  validates the id against the package's own name pattern before joining a path;
+  an active capture is readable but not deletable; deletes refuse a capture that
+  is still being written.
+- **`engine.CaptureReader`** — a separate optional interface, offered only when
+  the sink implements it, so a build or fake that can start and list captures is
+  not forced to pretend it can read them. `capture.read`, `capture.export`,
+  `capture.remove` and `packets.query` appear in the handshake's method table
+  accordingly.
+
+### 4L.2 What the control plane and the app gained
+
+- **`src/main/network/captureStore.ts`** — `captures.db` (SQLite, like the flow
+  history) is an index of what the daemon reports: upsert on sync, delete a row
+  the daemon no longer lists, and retention by total size and age that never
+  chooses an active file. A corrupt or foreign database is closed, moved aside,
+  and replaced rather than taking the launch down.
+- **Settings** — `liveCapture`, `captureMode` (`tun`/`device`), `captureLan`
+  (`unicast`/`internet-only`), `captureRotateMb`, `captureRotateMinutes`,
+  `captureRetentionMb`, `captureRetentionMinutes`, all defaulted so an older
+  config loads. The Settings UI exposes each; `device` is labelled unavailable
+  because the daemon refuses it by name.
+- **`NetworkService`** — starts capture after transparent interception when
+  `liveCapture` is set (separately from `system.start`, so a capture failure
+  never takes interception down), ingests `capture` events with one debounced
+  list per burst, reports `status.liveCapture`, and serves
+  `liveCaptures/startLiveCapture/stopLiveCapture/capturePackets/removeLiveCapture/exportLiveCapture`.
+  Retention runs after every list. Export streams chunks to a file rather than
+  holding a capture in memory. `capturePackets` correlates each packet to flows
+  by client/server ports, address compatibility and time overlap, through a new
+  `FlowStore.flowsForPacket`.
+- **IPC and preload** — six channels and matching `RoarApi.network` methods,
+  with the capture query validated by `networkCaptureQuerySchema`.
+- **Capture UI** — a Capture tab: live files with start/stop, export and delete;
+  protocol, transport, direction, address and port filters; a paged packet table
+  with per-packet DNS/QUIC detail and "follow flow" links into `FlowDetail`.
+- **Agent tools** — `network_capture` gains `start_live`, `stop_live`,
+  `list_captures`, `read_capture` and `export_capture`; `network_packets` gains
+  live `query` and `follow_flow` (bounded to 20,000 scanned packets, and it says
+  when it stopped); `network_status` reports the live capture files, packets,
+  bytes and drops.
+- **`src/main/network/packets.ts`** — imported captures now parse UDP, DNS and
+  QUIC metadata alongside TCP, and each connection reports its transport and
+  protocol. A short-header QUIC packet remains UDP, for the same reason as the
+  daemon's decoder.
+
+### 4L.3 Tests and completion accounting
+
+| Level | Where | What |
+|---|---|---|
+| Decoder | `internal/capture/decode_test.go` | IPv4 TCP, DNS over UDP and TCP, QUIC long header and version negotiation, a short header left as UDP, IPv6 UDP, a non-first fragment, a non-IP frame |
+| Reader | `internal/capture/read_test.go` | a real file written by the package's writer: packet windows and `done`, DNS/QUIC fields, the `epb_flags` direction, filtered queries (protocol/address/port/direction/paging), export byte-identical and past-the-end, delete then delete-again, missing and path-shaped ids |
+| Engine | `internal/engine/capture_read_test.go` | the read methods are absent without a reader and present with one; a valid read passes; a path-shaped id and a zero limit are refused |
+| Store | `tests/unit/capture-store.test.ts` | newest-first sync, persistence across reopen, a row the daemon stopped listing, size and age retention never choosing an active file, remove, and recovery of an unreadable database |
+| Parsing | `tests/unit/network-packets-parsing.test.ts` | DNS question/answer, QUIC long vs short header, a UDP datagram through Ethernet/IP, and a pcap with both a DNS and a QUIC exchange |
+| Contract | `tests/unit/network-engine-lifecycle.test.ts` | read/query/export/remove over the fake daemon: defaults applied before sending, results validated, DNS/QUIC parsed, and invalid parameters (zero limit, port 70000, zero length) never leaving the app |
+| Real daemon | `tests/integration/control-channel.test.ts` | over the real pipe: a TypeScript-written pcapng read back as two packets with millisecond times, a filtered query and an empty one, chunked export byte-identical to the file, remove, and a read after removal refused as `E_CAPTURE` |
+
+**Phase 4 accounting.** Weights are the author's estimate of each part's share
+of the phase, fixed here so the 60% is measurable rather than asserted.
+
+| Area | Weight | State |
+|---|---|---|
+| pcapng writer, bounded recorder, tunnel tee, lifecycle, `capture.start/stop/list` (first slice) | 30% | **done** (§4K) |
+| Packet decoding, `capture.read/export/remove`, `packets.query`, contract | 10% | **done** |
+| `captureStore.ts`, settings, retention, capture events, service start/stop, packet-to-flow correlation, IPC | 12% | **done** |
+| Capture UI (list, filters, packet table/detail, follow-flow) | 5% | **done** |
+| UDP/DNS/QUIC import parsing | 3% | **done** |
+| Upstream socket tee (`capture.source_socket`) | 10% | remaining |
+| Device packet source (WinDivert / pf / AF_PACKET) | 15% | remaining |
+| EPB flow comments and `flows.jsonl` file correlation | 5% | remaining |
+| ETW/eBPF event feeds, VPN-specific capture behaviour, privileged and live-capture end-to-end runs | 10% | remaining |
+| **Total** | **100%** | **60% done, 40% remaining** |
+
+**What this slice does not do.** Each item is a capability, not a substitute.
+
+1. **The upstream socket tee is not implemented.** The daemon's own upstream
+   connections bypass the tunnel, so they are not in these files. The plan's
+   synthesised-packets tee remains.
+2. **The device packet source is not implemented.** `captureMode: 'device'`
+   exists as a setting and the daemon refuses it by name; WinDivert, pf/BPF and
+   AF_PACKET are not built.
+3. **Correlation is in the control plane, not in the file.** Packets are joined
+   to flows by 5-tuple and time when they are read. EPB comments carrying a flow
+   id and a `flows.jsonl` sidecar are not written. The join is real and tested;
+   the plan's file-level mechanism is a deviation that remains.
+4. **Packet detail is metadata, not bytes.** The daemon returns the tuple,
+   length, direction, DNS and QUIC facts, not the raw frame, TCP flags or a
+   hex/ASCII view. Exact evidence is available through `capture.export`.
+5. **The packet table is paged, not virtualised.** It loads windows with "Load
+   more" and keeps what it has shown; the plan's ring-buffered virtualisation
+   remains.
+6. **No native per-packet process attribution.** A packet links to the flows it
+   matched, and `FlowDetail` shows the process; the daemon does not attach a pid
+   to an individual packet, and the ETW/eBPF event feeds that short-lived
+   attribution needs are not implemented.
+7. **VPN-specific capture behaviour is not added.** `internal/netmon` already
+   detects VPNs and fails open; this slice does not add a capture-specific VPN
+   coexistence path, and no VPN fail-open test exists for capture.
+8. **Nothing privileged or end-to-end was captured.** No packet from real
+   traffic through a real tunnel has been recorded on this machine. The daemon
+   reader is tested against files it did not write (the integration test writes
+   one in TypeScript) and against its own writer, but the `tunnel → file →
+   packet` path under privilege, and `npm run test:live-capture`, remain.
+9. **Flow history filters** (protocol, transport, source, pid, capture id in
+   `network_flows`) were not extended; capture packets link to existing flows.
 
 ---
 
@@ -1795,15 +1945,18 @@ regresses.
 10. ~~**Phase 3**~~ — **implemented** (§4J). Originally: QUIC/HTTP-3 both directions, `internal/quic`, `internal/dns`,
     UDP relay, raw TCP passthrough, pinning/ECH/mTLS diagnostics, managed Chrome
     SPKI, unmanaged-Chrome metadata-only.
-11. **Phase 4** — **started** (§4K). Done: the pcapng writer, the tunnel tee,
-    the recorder behind `capture.start/stop/list` with rotation, sidecars and
-    crash recovery, `system.start`'s `capture` honoured, and the engine
-    client's capture methods. Not started: the socket tee, the device packet
-    source (WinDivert / pf / AF_PACKET), EPB flow comments and `flows.jsonl`,
-    `capture.read/export` and `packets.query`, `captureStore.ts`, settings and
-    retention, the Capture UI, the agent capture tools, UDP/DNS/QUIC import
-    parsing, the ETW/eBPF attribution feeds, and the phase's privileged and
-    end-to-end tests (§4K, "What remains of Phase 4").
+11. **Phase 4 — 60% complete** (§4K, §4L). Done: the pcapng writer, the tunnel
+    tee, the recorder behind `capture.start/stop/list` with rotation, sidecars
+    and crash recovery; packet decoding; `capture.read/export/remove` and
+    `packets.query`; `captureStore.ts` (`captures.db`), the capture settings and
+    retention; live-capture start/stop from the service; packet-to-flow
+    correlation; the Capture UI; the agent capture and packet tools; and
+    UDP/DNS/QUIC import parsing. Remaining (40%): the upstream socket tee, the
+    device packet source (WinDivert / pf / AF_PACKET), EPB flow comments and
+    `flows.jsonl`, the ETW/eBPF attribution feeds, VPN-specific capture
+    behaviour, the plan's ring-buffered virtualised packet table and per-packet
+    raw bytes/flags, and the privileged and live-capture end-to-end runs
+    (§4L.2, §4L.3).
 12. **Phase 5** — `internal/security`, approval-token verification in the engine
     (explicitly deferred here from Phase 0, §3.2: `send.execute` re-verifies the
     token and plan hash and re-resolves the destination), destination allowlist,

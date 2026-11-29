@@ -838,6 +838,119 @@ type CapturesResult struct {
 	Captures []CaptureInfo `json:"captures"`
 }
 
+// CaptureReadParams names a capture file and the window of packets to read.
+// Offset is a packet index, not a byte offset: a capture's packets are decoded
+// server-side so the control plane never reads an unbounded file into memory.
+type CaptureReadParams struct {
+	ID     string `json:"id"`
+	Offset int    `json:"offset"`
+	Limit  int    `json:"limit"`
+}
+
+// CaptureDNS is a DNS exchange as decoded from one packet: the first question
+// and a bounded answer summary. A message that cannot be decoded is left out
+// rather than reported with fields that might be wrong.
+type CaptureDNS struct {
+	QName   string   `json:"qname"`
+	QType   string   `json:"qtype"`
+	RCode   string   `json:"rcode"`
+	Answers []string `json:"answers"`
+}
+
+// CaptureQUIC is a QUIC long header's connection facts. It is metadata only:
+// the packet is still encrypted.
+type CaptureQUIC struct {
+	Version string `json:"version"`
+	DCID    string `json:"dcid"`
+	SCID    string `json:"scid"`
+}
+
+// CapturePacket is one decoded packet from a capture file.
+type CapturePacket struct {
+	// Index is the packet's position in the capture, counting from zero.
+	Index int64 `json:"index"`
+	// At is the packet's wall-clock time in milliseconds. Nanoseconds would
+	// exceed the exact integer range of a JSON number in the control plane.
+	At         int64  `json:"at"`
+	Direction  string `json:"direction"`
+	Length     int    `json:"length"`
+	Transport  string `json:"transport"`
+	Protocol   string `json:"protocol"`
+	Source     string `json:"source"`
+	SourcePort int    `json:"sourcePort"`
+	// Destination and DestinationPort are the original destination the host
+	// addressed, not the daemon's upstream socket.
+	Destination     string       `json:"destination"`
+	DestinationPort int          `json:"destinationPort"`
+	DNS             *CaptureDNS  `json:"dns,omitempty"`
+	QUIC            *CaptureQUIC `json:"quic,omitempty"`
+}
+
+// CaptureReadResult is one window of a capture. Done means the window reached
+// the end of the file's readable blocks.
+type CaptureReadResult struct {
+	Packets    []CapturePacket `json:"packets"`
+	NextOffset int             `json:"nextOffset"`
+	Done       bool            `json:"done"`
+}
+
+// PacketsQueryParams filters a capture's packets. Every filter is optional;
+// an empty filter returns every packet. Offset and Limit apply after filtering.
+type PacketsQueryParams struct {
+	CaptureID string `json:"captureId"`
+	Protocol  string `json:"protocol,omitempty"`
+	Transport string `json:"transport,omitempty"`
+	// Address matches either side of the 5-tuple exactly.
+	Address   string `json:"address,omitempty"`
+	Port      int    `json:"port,omitempty"`
+	Direction string `json:"direction,omitempty"`
+	// SinceMs and UntilMs bound the packet's wall-clock time in milliseconds.
+	SinceMs   int64 `json:"sinceMs,omitempty"`
+	UntilMs   int64 `json:"untilMs,omitempty"`
+	MinLength int   `json:"minLength,omitempty"`
+	Offset    int   `json:"offset"`
+	Limit     int   `json:"limit"`
+}
+
+// PacketsQueryResult is one window of a filtered query. Scanned is how many
+// packets the daemon decoded to answer it, so a person can tell a slow filter
+// from an empty one.
+type PacketsQueryResult struct {
+	Packets    []CapturePacket `json:"packets"`
+	NextOffset int             `json:"nextOffset"`
+	Done       bool            `json:"done"`
+	Scanned    int64           `json:"scanned"`
+}
+
+// CaptureExportParams reads a window of a capture's raw pcapng bytes. The
+// control plane cannot read the service-only capture directory itself, so the
+// daemon hands the file over in bounded chunks.
+type CaptureExportParams struct {
+	ID     string `json:"id"`
+	Offset int64  `json:"offset"`
+	Length int64  `json:"length"`
+}
+
+// CaptureExportResult is one chunk of raw file bytes, base64. Total is the
+// file's size.
+type CaptureExportResult struct {
+	Data   string `json:"data"`
+	Offset int64  `json:"offset"`
+	Total  int64  `json:"total"`
+	Done   bool   `json:"done"`
+}
+
+// CaptureRemoveParams deletes one capture file and its sidecar. A capture that
+// is still being written is refused.
+type CaptureRemoveParams struct {
+	ID string `json:"id"`
+}
+
+// CaptureRemoveResult says whether a file was deleted.
+type CaptureRemoveResult struct {
+	Removed bool `json:"removed"`
+}
+
 /* ───────────── Processes ───────────── */
 
 // ProcessEntry is one process the daemon can attribute traffic to.
