@@ -758,5 +758,24 @@ against a file the daemon did not author, over the production wire.
 | `go test -race` | Needs cgo; this machine has no C compiler. CI runs the detector on Windows, Linux and macOS. |
 | A privileged capture of real traffic | No tunnel was opened; the read path is tested against a real file and the real daemon, not against live intercepted traffic. `npm run test:live-capture` does not exist yet. |
 | The upstream socket tee and the device packet source | Not implemented in this slice (`status.md` §4L.2); the daemon refuses `mode: device` by name. |
-| The full unit suite without a raised timeout | The first default-timeout full run failed `verify-session.test.ts`'s completion-gate cycle test (5 s test timeout under load); it passed alone in 48 s and in the raised-timeout full run. This is the same load sensitivity already recorded in §13. |
+| The full unit suite without a raised timeout | The first default-timeout full run failed `verify-session.test.ts`'s completion-gate cycle test (5 s test timeout under load); it passed alone in 48 s and in the raised-timeout full run. In that raised-timeout run `codebase-index.test.ts`'s large-repository timing also exceeded 1 s under load (2.1 s) and passed alone. Both are the load sensitivity already recorded in §13. |
 | A `codesign`/notarization or packaged run | Unchanged from §9–§13; not touched here. |
+
+### 14.1 CI on the pushed branch
+
+`10bd249` was pushed to `origin/worktree-native-network-env`. Both workflows are
+green:
+
+| Workflow | Run | Result |
+|---|---|---|
+| app | 46213704257 | success — unit and typecheck (3m17s); integration, security and packaged daemon on ubuntu, windows and macos; privileged data plane on ubuntu, windows and macos; release packaging skipped on a branch |
+| prowl | 46213704167 | success — linux/amd64 race, kernel and tunnel as root; linux/arm64 native; windows and darwin build, vet and tests; windows routing as administrator; macOS utun and routing as root; four cross builds |
+
+The run on `3820ed1` failed in exactly two places, both fixed in `10bd249`.
+`tests/integration/control-channel.test.ts` indexed `read.packets[1]`, which
+`noUncheckedIndexedAccess` rejects; the local Node/TypeScript resolution had not
+reported it, and the assertion now compares the timestamp list.
+`TestHTTP3ClientMigrationKeepsTheFlowAndCountsIt` on linux/arm64 assumed the
+request after `Path.Switch` left on the new path, which is not guaranteed on a
+loaded runner; it now retries fresh paths, bounded, until an exchange records the
+move, and passed 20 consecutive local runs.
