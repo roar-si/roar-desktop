@@ -245,6 +245,25 @@ function installPackage() {
   return image
 }
 
+/**
+ * Removes a directory the way Windows needs: the uninstaller stops the service,
+ * but the service's process can hold its image file open a moment past the
+ * service entry's deletion, so give that last handle time to close instead of
+ * failing the whole step on the race.
+ */
+function removeDir(path) {
+  const deadline = Date.now() + 15_000
+  for (;;) {
+    try {
+      rmSync(path, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if ((error.code !== 'EPERM' && error.code !== 'EBUSY' && error.code !== 'ENOTEMPTY') || Date.now() > deadline) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250)
+    }
+  }
+}
+
 function uninstallPackage() {
   if (FORMAT === 'helper') {
     root(facts.helperPath, WINDOWS ? ['uninstall'] : ['uninstall', '--remove-binary'])
@@ -256,7 +275,11 @@ function uninstallPackage() {
     // _?= runs the uninstaller in place so this process waits for it.
     const result = run(uninstaller, ['/S', `_?=${facts.installDir}`], { check: false })
     check(result.code === 0, `the uninstaller exited ${result.code}`)
-    rmSync(facts.installDir, { recursive: true, force: true })
+    // The uninstaller's deletions can land after its exit; wait for the
+    // directory to go rather than racing it.
+    waitFor(() => !existsRoot(facts.installDir), 60_000, 'the install directory to be removed')
+    // Clear whatever a handle held while the uninstaller ran.
+    removeDir(facts.installDir)
     return
   }
   if (MAC) {
