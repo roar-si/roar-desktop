@@ -7,12 +7,14 @@
  * What is checked, per platform:
  *
  *   Windows  the installer, Roar.exe and roar-prowl.exe carry a valid
- *            Authenticode signature (by --thumbprint, when given); wintun.dll
- *            and the WinDivert files keep their vendor's signature and were
- *            not re-signed with ours (docs/third-party.md §1–2); and every
- *            Wintun/WinDivert file the package requires for its target
- *            architecture is present — a missing one fails the run whether or
- *            not signatures are required.
+ *            Authenticode signature (by --thumbprint, when given); the vendor
+ *            binaries are the vendors' unmodified bytes — wintun.dll and
+ *            WinDivert64.sys by their recorded signatures, WinDivert.dll by
+ *            its recorded SHA-256 pin, because the vendor ships that file
+ *            unsigned and our signed process loads it (docs/third-party.md
+ *            §1–2); and every Wintun/WinDivert file the package requires for
+ *            its target architecture is present — a missing one fails the run
+ *            whether or not signatures are required.
  *   macOS    Roar.app passes `codesign --verify --deep --strict`, the helper
  *            inside it is signed by the same identity with the hardened
  *            runtime, and the .pkg carries an installer signature; with
@@ -82,6 +84,29 @@ function requiredVendorFiles(arch) {
   return ['wintun.dll', 'WinDivert.dll', arch === 'ia32' ? 'WinDivert32.sys' : 'WinDivert64.sys']
 }
 
+/**
+ * What proves each vendor file is the vendor's unmodified binary
+ * (docs/third-party.md §1–2, appendix): a recorded signature where the vendor
+ * ships one, and for the WinDivert user-mode DLL — which the vendor ships
+ * unsigned, deliberately, because our signed process loads it — the recorded
+ * SHA-256 pin the fetch script verified. Sizes and hashes are the appendix's.
+ */
+const VENDOR_PROOFS = {
+  'wintun.dll': {
+    size: 427552,
+    sha256: 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce',
+    signerThumbprint: 'DF98E075A012ED8C86FBCF14854B8F9555CB3D45'
+  },
+  'WinDivert.dll': {
+    size: 47616,
+    sha256: 'c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2'
+  },
+  'WinDivert64.sys': {
+    size: 94144,
+    sha256: '8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2'
+  }
+}
+
 function windows() {
   const installer = readdirSync(dist).find((name) => /^Roar-Setup-.*\.exe$/.test(name))
   const unpacked = join(dist, 'win-unpacked')
@@ -119,9 +144,29 @@ function windows() {
       record(path, false, 'missing: the package requires it for this target architecture', true, true)
       continue
     }
+    const name = path.split(/[\\/]/).pop() ?? path
+    const proof = VENDOR_PROOFS[name]
     const signature = inspect(path)
-    const notOurs = !thumbprint || signature.Thumbprint !== thumbprint
-    record(path, signature.Thumbprint !== null && notOurs, signature.Thumbprint ? `vendor signature ${signature.Subject} (${signature.Status})${notOurs ? '' : ' — re-signed with Roar’s identity'}` : 'carries no vendor signature', true)
+    if (!proof) {
+      // No recorded pin for this target (the ia32 driver): the vendor
+      // signature is the proof, as long as it is not ours.
+      const notOurs = !thumbprint || signature.Thumbprint !== thumbprint
+      record(path, signature.Thumbprint !== null && notOurs, signature.Thumbprint ? `vendor signature ${signature.Subject} (${signature.Status})${notOurs ? '' : ' — re-signed with Roar’s identity'}` : 'carries no vendor signature', true, true)
+      continue
+    }
+    const bytes = readFileSync(path)
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    const pinned = bytes.length === proof.size && sha256 === proof.sha256
+    let ok = pinned
+    let detail = `${bytes.length} bytes, sha256 ${sha256.slice(0, 16)}…${pinned ? ' matches the recorded pin' : ` does not match the recorded pin (${proof.size} bytes, ${proof.sha256.slice(0, 16)}…)`}`
+    if (proof.signerThumbprint) {
+      const vendorSigned = signature.Status === 'Valid' && signature.Thumbprint === proof.signerThumbprint
+      ok = pinned && vendorSigned
+      detail += `; vendor signature ${vendorSigned ? `${signature.Subject} (${signature.Thumbprint})` : `missing or not the recorded signer (${signature.Status})`}`
+    } else if (signature.Status !== 'NotSigned') {
+      detail += `; signature ${signature.Status}${signature.Thumbprint ? ` (${signature.Thumbprint})` : ''} — the vendor ships this file unsigned`
+    }
+    record(path, ok, detail, true, true)
   }
 }
 

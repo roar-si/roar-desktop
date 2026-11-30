@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -82,10 +83,29 @@ describe.skipIf(!win32)('verify-artifacts windows() vendor files', () => {
     expect(result.stdout).not.toContain('WinDivert64.sys: missing')
   })
 
-  it('passes when every required vendor file is present', async () => {
+  it('fails when a vendor file is not the pinned bytes', async () => {
+    // Stand-ins prove the pin: anything that is not the vendors' recorded
+    // binary fails, whether or not signatures are required.
     const dist = await makeDist(MACHINE.x64, ['wintun.dll', 'WinDivert.dll', 'WinDivert64.sys'])
     const result = verify(dist)
+    expect(result.status).toBe(1)
+    expect(result.stdout).toContain('does not match the recorded pin')
+  })
+
+  it('passes when the vendor files are the pinned bytes', async () => {
+    // The pins are content hashes of the vendors' own binaries, which
+    // `npm run prowl:deps` stages into resources/prowl/win; without them
+    // there is nothing real for the pass path to accept.
+    const staged = join(ROOT, 'resources', 'prowl', 'win')
+    const names = ['wintun.dll', 'WinDivert.dll', 'WinDivert64.sys']
+    if (!names.every((name) => existsSync(join(staged, name)))) return
+    const dist = await makeDist(MACHINE.x64, [])
+    for (const name of names) {
+      await writeFile(join(dist, 'win-unpacked', 'resources', 'prowl', name), await readFile(join(staged, name)))
+    }
+    const result = verify(dist)
     expect(result.status).toBe(0)
+    expect(result.stdout).toContain('matches the recorded pin')
     expect(result.stdout).toContain('targets x64')
     expect(result.stdout).not.toContain(': missing')
     expect(result.stdout).not.toContain('FAIL')

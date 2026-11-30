@@ -217,7 +217,9 @@ function installPackage() {
   }
   if (MAC) {
     const pkg = artifact(/^Roar-.*\.pkg$/)
-    root('installer', ['-pkg', pkg, '-target', '/'])
+    // -dumplog prints the package scripts' own output, so a postinstall that
+    // fails says why instead of the installer's one-line refusal.
+    root('installer', ['-dumplog', '-pkg', pkg, '-target', '/'])
     return pkg
   }
   if (FORMAT === 'deb') {
