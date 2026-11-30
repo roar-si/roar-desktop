@@ -2872,11 +2872,13 @@ export class NetworkService {
     } catch (error) {
       throw serviceError(error)
     }
-    // The serving engine gets every saved version; it runs them for the
-    // traffic it intercepts and the requests it sends, and a refusal is
-    // reported by pushRules. The UI and the agent hear about the version
-    // either way: it was saved.
-    void this.pushRules()
+    // The serving engine has every saved version before this mutation
+    // resolves: a send issued right after a rule change must be classified
+    // with it, on every platform and pipe speed. pushRules reports a refusal
+    // itself and never throws, and is a no-op when no engine serves, so the
+    // save still succeeds either way. The UI and the agent hear about the
+    // version regardless: it was saved.
+    await this.pushRules()
     this.emitEvent({ type: 'rules', version: this.rules.state().version })
     await this.emitStatus()
     return result
