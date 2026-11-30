@@ -447,13 +447,20 @@ async function main() {
       run(facts.helperPath, ['install', '--peer-account', 'S-1-5-4', '--peer-account', sid, '--policy-file', join(facts.installDir, 'resources', 'prowl', 'install-policy.json')])
       try {
         // With a peer-signature policy the helper admits only its signer, so
-        // the account's client is the signed Roar.exe driven as node; without
-        // one the plain interpreter reaches it.
-        const exe = THUMBPRINT ? join(facts.installDir, 'Roar.exe') : process.execPath
+        // the account's client is the signed Roar.exe driven as node. A
+        // process started under another account's logon receives that logon's
+        // environment, not ours, so the variable is set by a launcher script
+        // the account itself runs; without a policy the plain interpreter
+        // reaches the helper.
+        const launcher = join(work, 'client.cmd')
+        if (THUMBPRINT) {
+          writeFileSync(launcher, `@set ELECTRON_RUN_AS_NODE=1\r\n@"${join(facts.installDir, 'Roar.exe')}" "${join(work, 'client.mjs')}" hello --protocol ${PROTOCOL}\r\n`)
+        }
+        const exe = THUMBPRINT ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe') : process.execPath
+        const args = THUMBPRINT ? `/d /c "${launcher}"` : `"${join(work, 'client.mjs')}" hello --protocol ${PROTOCOL}`
         const script = [
-          ...(THUMBPRINT ? ["$env:ELECTRON_RUN_AS_NODE = '1'"] : []),
           `$c = New-Object System.Management.Automation.PSCredential('${name}', (ConvertTo-SecureString '${password}' -AsPlainText -Force))`,
-          `$p = Start-Process -FilePath '${exe}' -ArgumentList '"${join(work, 'client.mjs')}" hello --protocol ${PROTOCOL}' -Credential $c -WorkingDirectory '${work}' -RedirectStandardOutput '${out}' -Wait -PassThru -WindowStyle Hidden`,
+          `$p = Start-Process -FilePath '${exe}' -ArgumentList '${args}' -Credential $c -WorkingDirectory '${work}' -RedirectStandardOutput '${out}' -Wait -PassThru -WindowStyle Hidden`,
           'exit $p.ExitCode'
         ].join('; ')
         const result = powershell(script, { check: false })
