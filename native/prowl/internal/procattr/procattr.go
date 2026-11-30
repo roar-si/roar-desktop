@@ -499,9 +499,11 @@ func (r *Resolver) List(ctx context.Context) (ipc.ProcessesResult, error) {
 	return ipc.ProcessesResult{Processes: entries}, nil
 }
 
-// buildTable indexes the rows by exact endpoint and by port. The port index
-// keeps the first row for a port, because a duplicate means two sockets
-// share it and neither claim is provably the caller's.
+// buildTable indexes the rows by exact endpoint and, for the port fallback,
+// by port — but only a row the kernel recorded at an unspecified address:
+// that unbound UDP socket is the case the fallback exists for, and a row at
+// another specific address is a different socket, whose owner must never be
+// lent to a flow that lost its own row.
 func buildTable(rows []SocketRow) (map[socketKey]SocketRow, map[portKey]SocketRow) {
 	table := make(map[socketKey]SocketRow, len(rows))
 	byPort := make(map[portKey]SocketRow, len(rows))
@@ -515,6 +517,9 @@ func buildTable(rows []SocketRow) (map[socketKey]SocketRow, map[portKey]SocketRo
 		key := socketKey{protocol: row.Protocol, address: normaliseAddr(row.Local.Addr()), port: row.Local.Port()}
 		if _, held := table[key]; !held {
 			table[key] = row
+		}
+		if !row.Local.Addr().IsUnspecified() {
+			continue
 		}
 		port := portKey{protocol: row.Protocol, port: row.Local.Port()}
 		if _, held := byPort[port]; !held {

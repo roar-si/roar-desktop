@@ -182,6 +182,24 @@ func TestLookupFallsBackToThePortForAnUnboundUDPTable(t *testing.T) {
 	}, "the port fallback to attribute the unbound UDP socket")
 }
 
+func TestLookupDoesNotBorrowASpecificSocketAcrossAddresses(t *testing.T) {
+	// Two sockets can share a port across addresses, and a flow whose own row
+	// has already left the table must never be attributed to the other
+	// socket's owner: the port fallback exists for the unbound row a kernel
+	// records at 0.0.0.0, not for a neighbour's concrete socket. The burst
+	// case on a Linux runner once resolved a flow to a neighbouring pid
+	// exactly this way.
+	source := &fakeSource{}
+	clock := newFakeClock()
+	resolver := resolverFor(t, source, clock)
+
+	source.set([]SocketRow{row(ipc.ProtoTCP, 9, 52_345, 4242)})
+	waitFor(t, func() bool {
+		info := resolver.Lookup(context.Background(), ipc.ProtoTCP, netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 7}), 52_345))
+		return info.Status == ipc.StatusUnresolved
+	}, "another address's socket to be left alone")
+}
+
 func TestLookupIsBoundedAndReportsUnresolved(t *testing.T) {
 	source := &fakeSource{}
 	clock := newFakeClock()

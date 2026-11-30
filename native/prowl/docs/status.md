@@ -2590,11 +2590,13 @@ regresses.
   the table complete; the tests record what the reading account sees rather
   than implying root coverage.
 - The port fallback — attributing by local port when the exact address is
-  not in the table — can misattribute when two sockets share a port across
-  addresses and the owner's own row is missing. It exists because an
-  application's unconnected UDP socket sits at `0.0.0.0` in the kernel's
-  table while the flow carries its concrete address; the exact match always
-  wins when it is present.
+  not in the table — admits only the row the kernel recorded at an
+  unspecified address, which is the case it exists for: an application's
+  unconnected UDP socket sits at `0.0.0.0` in the kernel's table while the
+  flow carries its concrete address. A row at another specific address is a
+  different socket, and a flow whose own row has left the table stays
+  unresolved rather than borrowing a neighbour's owner; the exact match
+  always wins when it is present.
 
 **Known limitations of `internal/tun`** (design decisions, not defects)
 
