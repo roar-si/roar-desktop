@@ -14,7 +14,18 @@
 # Roar, which widens the install rather than replacing it.
 set -eu
 
-APP="${2:-/Applications}/Roar.app"
+# The package's install location is the bundle itself, so the installer hands
+# $2 as /Applications/Roar.app; other installers hand the target volume or the
+# Applications directory. The bundle's home on this volume is the same either
+# way.
+APP="${2:-/Applications}"
+case "$APP" in
+  *.app) ;;
+  *) APP="$APP/Roar.app" ;;
+esac
+if [ ! -d "$APP" ]; then
+  APP="/Applications/Roar.app"
+fi
 RESOURCES="$APP/Contents/Resources/prowl"
 HELPER="$RESOURCES/roar-prowl"
 POLICY="$RESOURCES/install-policy.json"

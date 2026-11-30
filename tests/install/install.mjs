@@ -118,6 +118,17 @@ function client(command, extra = [], options = {}) {
   return { code: result.code, report: parsed, raw: result.stdout + result.stderr }
 }
 
+/** The client the helper admits. With a peer-signature policy (--thumbprint)
+ * the service admits only its signer, so the story's own calls run through the
+ * signed Roar.exe; without one the plain client reaches it. The refusal of the
+ * unsigned client is its own step, not an accident on the way through. */
+function admittedClient(command, extra = [], options = {}) {
+  if (WINDOWS && THUMBPRINT) {
+    return client(command, extra, { ...options, exe: join(facts.installDir, 'Roar.exe'), env: { ...(options.env ?? process.env), ELECTRON_RUN_AS_NODE: '1' } })
+  }
+  return client(command, extra, options)
+}
+
 /* ───────────── platform facts ───────────── */
 
 const facts = WINDOWS
@@ -356,7 +367,7 @@ async function main() {
   await step(`the ${FORMAT} package installs silently${FORMAT !== 'appimage' ? ' over it' : ''}`, () => ({ artifact: installPackage() }))
 
   await step('the service runs as the system account, at boot, from the protected location', () => {
-    waitFor(() => running(serviceState()) && client('hello').code === 0, 60_000, 'the installed helper to answer')
+    waitFor(() => running(serviceState()) && admittedClient('hello').code === 0, 60_000, 'the installed helper to answer')
     const state = serviceState()
     check(running(state), `the service is ${JSON.stringify(state)}`)
     if (WINDOWS) {
@@ -392,7 +403,7 @@ async function main() {
   })
 
   await step('idle until enabled: the helper reports idle with no tunnel and no route', () => {
-    const status = client('status')
+    const status = admittedClient('status')
     check(status.code === 0, `status failed: ${status.raw}`)
     check(status.report.hello.version === VERSION, `the helper reports ${status.report.hello.version}`)
     check(status.report.hello.elevated === true, 'the helper is not running privileged')
@@ -405,7 +416,9 @@ async function main() {
   if (WINDOWS && flag('--standard-user')) {
     await step('a standard (non-administrator) account reaches the helper', () => {
       const name = `roar-std-${randomBytes(3).toString('hex')}`
-      const password = `Rr!${randomBytes(12).toString('base64url')}9a`
+      // Fourteen characters at most: the runner's local-account policy still
+      // measures passwords the old LM way, and a longer one is refused.
+      const password = `Rr!${randomBytes(4).toString('base64url')}9a`
       const work = join(process.env.SystemRoot ?? 'C:\\Windows', 'Temp', name)
       mkdirSync(work, { recursive: true })
       writeFileSync(join(work, 'client.mjs'), readFileSync(CLIENT))
@@ -419,9 +432,13 @@ async function main() {
         ].join('; ')
         const result = powershell(script, { check: false })
         const text = existsSync(out) ? readFileSync(out, 'utf8') : ''
-        check(result.code === 0, `the standard account's client exited ${result.code}: ${text}${result.stderr}`)
-        const parsed = JSON.parse(text)
-        check(parsed.ok && parsed.hello.version === VERSION, text)
+        let parsed = null
+        try {
+          parsed = JSON.parse(text)
+        } catch {
+          parsed = null
+        }
+        check(result.code === 0 && parsed?.ok && parsed.hello.version === VERSION, `the standard account's client exited ${result.code}: ${text || '(no output)'}${result.stderr}`)
         return { account: name }
       } finally {
         run('net', ['user', name, '/delete'], { check: false })
@@ -439,7 +456,7 @@ async function main() {
       waitFor(() => existsSync('/tmp/roar-other.pid') && readFileSync('/tmp/roar-other.pid', 'utf8').trim() !== '', 10_000, 'the other account’s listener')
       extra.push('--expect-pid', readFileSync('/tmp/roar-other.pid', 'utf8').trim())
     }
-    const result = client('cycle', extra)
+    const result = admittedClient('cycle', extra)
     if (other) spawnSync('sudo', ['-n', 'pkill', '-u', 'nobody', '-f', 'socket.socket'])
     check(result.code === 0, `the capture cycle failed: ${result.raw}`)
     check(result.report.running.routes.length >= 2, `interception ran with routes ${JSON.stringify(result.report.running.routes)}`)
@@ -451,10 +468,10 @@ async function main() {
     const token = sha256Of(tokenPath)
     installPackage()
     waitFor(() => running(serviceState()), 60_000, 'the service after the reinstall')
-    waitFor(() => client('hello').code === 0, 30_000, 'the helper to answer after the reinstall')
+    waitFor(() => admittedClient('hello').code === 0, 30_000, 'the helper to answer after the reinstall')
     check(sha256Of(tokenPath) === token, 'the reinstall replaced the token')
     check(JSON.parse(readRoot(recordPath)).version === VERSION, 'the record changed version')
-    const hello = client('hello')
+    const hello = admittedClient('hello')
     check(hello.code === 0 && hello.report.hello.version === VERSION, `after the reinstall: ${hello.raw}`)
   })
 
