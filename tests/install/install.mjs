@@ -453,7 +453,19 @@ async function main() {
         return { account: name }
       } finally {
         run('net', ['user', name, '/delete'], { check: false })
-        rmSync(work, { recursive: true, force: true })
+        // The client's process can outlive the step by a moment and hold the
+        // working directory open; give the last handle time to close instead
+        // of failing the step's cleanup on the race.
+        const deadline = Date.now() + 15_000
+        for (;;) {
+          try {
+            rmSync(work, { recursive: true, force: true })
+            break
+          } catch (error) {
+            if ((error.code !== 'EBUSY' && error.code !== 'EPERM' && error.code !== 'ENOTEMPTY') || Date.now() > deadline) throw error
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250)
+          }
+        }
       }
     })
   }
