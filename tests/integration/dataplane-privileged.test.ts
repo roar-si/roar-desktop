@@ -437,7 +437,10 @@ describe.skipIf(!ALLOWED)('the data plane under real privilege', () => {
       })
       socket.once('data', () => process.exit(0))
       socket.once('error', () => process.exit(1))
-      setTimeout(() => process.exit(2), 15000)
+      // A shared runner's uplink can be slow to a public endpoint; the burst
+      // is about processes that exit at once, not about a fifteen-second
+      // connect budget.
+      setTimeout(() => process.exit(2), 30000)
     `
     const { spawn } = await import('node:child_process')
     const children = await Promise.all(
