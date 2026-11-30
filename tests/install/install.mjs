@@ -219,7 +219,14 @@ function installPackage() {
     const pkg = artifact(/^Roar-.*\.pkg$/)
     // -dumplog prints the package scripts' own output, so a postinstall that
     // fails says why instead of the installer's one-line refusal.
-    root('installer', ['-dumplog', '-pkg', pkg, '-target', '/'])
+    const result = root('installer', ['-dumplog', '-pkg', pkg, '-target', '/'], { check: false })
+    if (result.code !== 0) {
+      // The scripts' stderr lands in the system install log, not in the
+      // installer's own output; pull the package's lines so the failure says
+      // what the script printed rather than that it printed something.
+      const log = root('grep', ['-B2', '-A8', 'app.roar.desktop\\|roar-prowl install', '/var/log/install.log'], { check: false })
+      throw new Error(`the installer exited ${result.code}\n${log.stdout.slice(-6000)}`)
+    }
     return pkg
   }
   if (FORMAT === 'deb') {
