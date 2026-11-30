@@ -266,13 +266,14 @@ function installPackage() {
 }
 
 /**
- * Removes a directory the way Windows needs: the uninstaller stops the service,
- * but the service's process can hold its image file open a moment past the
- * service entry's deletion, so give that last handle time to close instead of
- * failing the whole step on the race.
+ * Removes a directory, waiting out the last handle: the uninstaller stops the
+ * service but its process can hold the image file open a moment past the
+ * service entry's deletion; a client's process can outlive its step; the
+ * real-time scanner reads what was just written. The removal is worth waiting
+ * for rather than failing the story on the race.
  */
 function removeDir(path) {
-  const deadline = Date.now() + 15_000
+  const deadline = Date.now() + 60_000
   for (;;) {
     try {
       rmSync(path, { recursive: true, force: true })
@@ -453,19 +454,7 @@ async function main() {
         return { account: name }
       } finally {
         run('net', ['user', name, '/delete'], { check: false })
-        // The client's process can outlive the step by a moment and hold the
-        // working directory open; give the last handle time to close instead
-        // of failing the step's cleanup on the race.
-        const deadline = Date.now() + 15_000
-        for (;;) {
-          try {
-            rmSync(work, { recursive: true, force: true })
-            break
-          } catch (error) {
-            if ((error.code !== 'EBUSY' && error.code !== 'EPERM' && error.code !== 'ENOTEMPTY') || Date.now() > deadline) throw error
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250)
-          }
-        }
+        removeDir(work)
       }
     })
   }

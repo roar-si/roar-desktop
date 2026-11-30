@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"roar.app/prowl/internal/httpstack"
 )
@@ -224,6 +225,15 @@ func installService(target *Install, start bool, stdout io.Writer) error {
 	// bootout first: loading a label that is already loaded fails, and install is
 	// allowed to be a repair of an existing install.
 	_, _ = runCommand("launchctl", "bootout", "system/"+serviceLabel)
+	// bootout returns before launchd has finished unloading the job, and a
+	// bootstrap that lands in that window fails with status 5, as a reinstall
+	// over a busy daemon once did. The label is gone when print cannot find it.
+	for i := 0; i < 20; i++ {
+		if _, err := runCommand("launchctl", "print", "system/"+serviceLabel); err != nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if _, err := runCommand("launchctl", "bootstrap", "system", plistPath); err != nil {
 		return fmt.Errorf("loading %s: %w", plistPath, err)
 	}
