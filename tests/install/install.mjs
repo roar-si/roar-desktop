@@ -285,6 +285,20 @@ function removeDir(path) {
   }
 }
 
+/** Sweeps a temporary directory for hygiene. The story's assertions never
+ * depend on the sweep, and the system can hold a just-used temp dir — a
+ * scanner reading what a standard account wrote, a handle that outlived its
+ * process — far past a minute, so a directory that will not let go is
+ * reported, not fatal. */
+function sweepDir(path) {
+  try {
+    removeDir(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function uninstallPackage() {
   if (FORMAT === 'helper') {
     root(facts.helperPath, WINDOWS ? ['uninstall'] : ['uninstall', '--remove-binary'])
@@ -398,7 +412,7 @@ async function main() {
       check((record.priorVersions ?? []).includes(PREVIOUS), `the record's history is ${JSON.stringify(record.priorVersions)}`)
       const token = createHash('sha256').update(readRoot(tokenPath).trim()).digest('hex')
       check(token === previousToken, 'the upgrade replaced the token')
-      if (WINDOWS && previousBinary) rmSync(dirname(previousBinary), { recursive: true, force: true })
+      if (WINDOWS && previousBinary) sweepDir(dirname(previousBinary))
     }
     return { record }
   })
@@ -451,10 +465,10 @@ async function main() {
           parsed = null
         }
         check(result.code === 0 && parsed?.ok && parsed.hello.version === VERSION, `the standard account's client exited ${result.code}: ${text || '(no output)'}${result.stderr}`)
-        return { account: name }
+        return { account: name, workDirRemoved: sweepDir(work) }
       } finally {
         run('net', ['user', name, '/delete'], { check: false })
-        removeDir(work)
+        sweepDir(work)
       }
     })
   }
@@ -532,7 +546,7 @@ async function main() {
   })
 
   // The previous release's directory goes whatever happened above.
-  if (WINDOWS && previousBinary) rmSync(dirname(previousBinary), { recursive: true, force: true })
+  if (WINDOWS && previousBinary) sweepDir(dirname(previousBinary))
 
   report.ok = !failed
   mkdirSync(SAVE, { recursive: true })
