@@ -264,6 +264,23 @@ async function main() {
     assert((await readFile(join(projectDir, 'config.txt'), 'utf8')).endsWith('appended in the editor and again'), 'an edit after the editor was shown again was saved')
     log('after leaving the editor and coming back, the kept file state still edits and saves')
 
+    // ── Regression: Ctrl+W immediately after typing must ask first ──
+    // The editor reports typing to the store 120 ms later; closing in the same
+    // tick must still see the live text and confirm before discarding it.
+    await secondGroup.getByTestId('file-editor').click()
+    await page.keyboard.press('Control+End')
+    await page.keyboard.type('closetest')
+    await page.keyboard.press('Control+W')
+    await page.getByRole('dialog').filter({ hasText: 'Close config.txt?' }).waitFor({ timeout: 2_000 })
+    assert((await secondGroup.getByTestId('editor-tab').count()) === 1, 'the tab stays open while the unsaved close is confirmed')
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await secondGroup.getByTestId('file-editor').click()
+    await page.keyboard.press('Control+S')
+    await page.getByText('Saved', { exact: false }).last().waitFor({ timeout: 10_000 })
+    for (let attempt = 0; attempt < 30 && !(await readFile(join(projectDir, 'config.txt'), 'utf8')).endsWith('closetest'); attempt++) await page.waitForTimeout(100)
+    assert((await readFile(join(projectDir, 'config.txt'), 'utf8')).endsWith('closetest'), 'Cancel kept the text typed just before Ctrl+W, and it could be saved')
+    log('Ctrl+W right after typing asked before discarding the pending text; Cancel kept it')
+
     // ── Theme and persistence ──
     const themeBefore = await page.evaluate(() => document.documentElement.dataset.theme)
     await page.keyboard.press('Control+K')

@@ -14,6 +14,7 @@ import type {
   WorkspaceSearchHit
 } from '@shared/schemas'
 import { sameContent } from '@/lib/diff'
+import { flushPendingEditors } from '@/lib/pendingEditors'
 import { api, errorMessage, logError } from '@/lib/utils'
 import { useApp } from './app'
 import { useChat } from './chat'
@@ -454,6 +455,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
 
     closeRoot(rootId) {
       // Tabs of the folder close too; one with unsaved work keeps the folder open.
+      flushPendingEditors()
       const { groups, docs } = get()
       const dirty = groups.some((group) => group.tabs.some((tab) => tab.kind === 'file' && docs[tab.key]?.rootId === rootId && isDirty(docs[tab.key])))
       if (dirty) {
@@ -541,6 +543,8 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
     },
 
     closeTab(group, index) {
+      // The editor reports typing after a debounce; read its live text before deciding.
+      flushPendingEditors()
       const tab = get().groups[group]?.tabs[index]
       if (!tab) return
       const doc = tab.kind === 'file' ? get().docs[tab.key] : undefined
