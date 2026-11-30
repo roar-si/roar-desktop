@@ -424,10 +424,21 @@ async function main() {
       writeFileSync(join(work, 'client.mjs'), readFileSync(CLIENT))
       const out = join(work, 'out.json')
       run('net', ['user', name, password, '/add'])
+      // The service admits the installer's account and administrators. Roar's
+      // own setup widens the install for another account by naming it to the
+      // endpoint and reinstalling the service in place; widen the same way.
+      const sid = powershell(`(Get-LocalUser -Name '${name}').Sid.Value`).stdout.trim()
+      check(/^(S-1-5-21-|S-1-12-1-)/.test(sid), `the account's sid: ${sid}`)
+      run(facts.helperPath, ['install', '--peer-account', 'S-1-5-4', '--peer-account', sid, '--policy-file', join(facts.installDir, 'resources', 'prowl', 'install-policy.json')])
       try {
+        // With a peer-signature policy the helper admits only its signer, so
+        // the account's client is the signed Roar.exe driven as node; without
+        // one the plain interpreter reaches it.
+        const exe = THUMBPRINT ? join(facts.installDir, 'Roar.exe') : process.execPath
         const script = [
+          ...(THUMBPRINT ? ["$env:ELECTRON_RUN_AS_NODE = '1'"] : []),
           `$c = New-Object System.Management.Automation.PSCredential('${name}', (ConvertTo-SecureString '${password}' -AsPlainText -Force))`,
-          `$p = Start-Process -FilePath '${process.execPath}' -ArgumentList '"${join(work, 'client.mjs')}" hello --protocol ${PROTOCOL}' -Credential $c -WorkingDirectory '${work}' -RedirectStandardOutput '${out}' -Wait -PassThru -WindowStyle Hidden`,
+          `$p = Start-Process -FilePath '${exe}' -ArgumentList '"${join(work, 'client.mjs')}" hello --protocol ${PROTOCOL}' -Credential $c -WorkingDirectory '${work}' -RedirectStandardOutput '${out}' -Wait -PassThru -WindowStyle Hidden`,
           'exit $p.ExitCode'
         ].join('; ')
         const result = powershell(script, { check: false })
