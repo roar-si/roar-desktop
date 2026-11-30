@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 )
@@ -124,57 +125,85 @@ func TestDatagramRelayEndsOnTheIdleTimeout(t *testing.T) {
 	}
 }
 
+// blockedConn is an upstream that never drains: every Write blocks until the
+// conn is closed, then fails. A real UDP socket absorbs datagrams in kernel
+// buffers whose size this suite cannot control, so backpressure from an unread
+// socket is a scheduling race — one CI runner lost it. A conn whose writer is
+// blocked fills the queue behind it deterministically, on every platform.
+type blockedConn struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newBlockedConn() *blockedConn {
+	return &blockedConn{closed: make(chan struct{})}
+}
+
+func (c *blockedConn) Read(p []byte) (int, error) {
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *blockedConn) Write(p []byte) (int, error) {
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *blockedConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *blockedConn) LocalAddr() net.Addr              { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (c *blockedConn) RemoteAddr() net.Addr             { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (c *blockedConn) SetDeadline(time.Time) error      { return nil }
+func (c *blockedConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *blockedConn) SetWriteDeadline(time.Time) error { return nil }
+
 func TestDatagramRelayDropsUnderLoadAndCountsTheDrops(t *testing.T) {
-	// The upstream never reads: its kernel buffer fills, the relay's writer
-	// blocks, the queue fills, and every datagram that arrives after that is
-	// a counted drop. The client's reader — this test — keeps sending, which
-	// is exactly the "load" shape: a producer faster than its consumer.
+	// The upstream never drains: every write into it blocks until the test
+	// ends the relay. The relay's queue (capacity 2 here) fills behind the
+	// blocked writer, and every datagram that arrives after that is a counted
+	// drop — deterministically, without betting on how much a kernel buffers
+	// for an unread socket. The client's reader — this test — keeps sending,
+	// which is exactly the "load" shape: a producer faster than its consumer.
 	m, _ := NewManager(Config{QueueCapacity: 2, UDPIdleTimeout: 5 * time.Second})
 	defer m.Close()
 
 	clientEnd, client := udpSocketPair(t)
-	upstreamEnd, upstream := udpSocketPair(t)
-	defer upstreamEnd.Close()
-	_ = upstreamEnd.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	upstream := newBlockedConn()
 
 	outcome := make(chan Outcome, 1)
 	go func() { outcome <- m.RelayDatagrams(context.Background(), client, upstream, 5*time.Second) }()
 
 	datagram := make([]byte, 8192)
 	sent := 0
-	for i := 0; i < 400; i++ {
-		if _, err := clientEnd.Write(datagram); err != nil {
-			t.Fatalf("writing datagram %d: %v", i, err)
-		}
-		sent += len(datagram)
-	}
-
-	// Wait for the relay to have had every opportunity to back up, then
-	// stop the load and let the idle timeout end it.
 	deadline := time.Now().Add(5 * time.Second)
 	for m.Dropped() == 0 && time.Now().Before(deadline) {
 		if _, err := clientEnd.Write(datagram); err != nil {
 			break
 		}
 		sent += len(datagram)
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(time.Millisecond)
 	}
 	if m.Dropped() == 0 {
-		t.Fatal("four hundred datagrams at an unread upstream produced no counted drop")
+		t.Fatal("an upstream that never drains produced no counted drop")
 	}
 
+	// Ending the relay unblocks the writer, drains what the queues accepted
+	// and reports the outcome.
 	_ = client.Close()
 	_ = upstream.Close()
 	select {
 	case out := <-outcome:
-		// Every byte the queues accepted was written; every byte the queues
-		// refused was counted. The kernel drops datagrams at a full receive
-		// buffer too — silently, with no counter, which is exactly why the
-		// relay's own queue drops and counts rather than pretending — so no
-		// exact accounting is possible past the queue. What is asserted is
-		// that the relay never overcounts and that the drops were counted.
+		// Every byte the queues accepted stays within what the test wrote,
+		// and every byte the queues refused was counted: the relay drops
+		// under load with a counter instead of blocking the packet path.
 		if out.Sent > int64(sent) {
 			t.Fatalf("the relay claims %d sent, more than the %d written", out.Sent, sent)
+		}
+		if out.DatagramsDropped == 0 {
+			t.Fatal("the outcome counted no drops after the queue refused datagrams")
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the loaded relay never ended")
