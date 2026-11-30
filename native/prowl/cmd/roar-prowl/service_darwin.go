@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"roar.app/prowl/internal/httpstack"
 )
 
 // plistPath is where launchd finds the daemon. Per-machine daemons live in
@@ -104,6 +106,9 @@ func launchdJob(install Install) string {
 		builder.WriteString("\t\t<string>" + xmlEscape(arg) + "</string>\n")
 	}
 	builder.WriteString("\t</array>\n")
+	// GODEBUG is read before main: it enables RFC 8441 WebSockets in the
+	// HTTP/2 server, which nothing later in the process can.
+	builder.WriteString("\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>GODEBUG</key>\n\t\t<string>" + xmlEscape(httpstack.ExtendedConnectGODEBUG) + "</string>\n\t</dict>\n")
 	builder.WriteString("\t<key>RunAtLoad</key>\n\t<true/>\n")
 	builder.WriteString("\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n")
 	// launchd's default throttle is ten seconds; two is enough to recover from a

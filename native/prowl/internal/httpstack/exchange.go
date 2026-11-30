@@ -116,14 +116,19 @@ func (s *session) plainTarget(r *http.Request) (*rules.URL, error) {
 // ServeHTTP turns one request into an exchange.
 func (s *session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	method := strings.ToUpper(r.Method)
-	if s.protocol == ipc.ProtoHTTP3 && method == http.MethodConnect && strings.EqualFold(r.Proto, "websocket") {
-		// RFC 9220: a WebSocket over an HTTP/3 extended CONNECT stream.
+	if extendedConnectWebSocket(s.protocol, r) {
+		// RFC 8441 (HTTP/2) or RFC 9220 (HTTP/3): a WebSocket over an
+		// extended CONNECT stream. :protocol is the stream's own framing, not
+		// a header the server is sent.
 		target := urlForTunnel(s.scheme, s.host, s.port, r.RequestURI)
-		s.webSocket(w, r, method, target, fromHTTPHeader(r.Header, r.Host))
+		headers, _ := rules.RemoveHeader(fromHTTPHeader(r.Header, r.Host), ":protocol")
+		s.webSocket(w, r, method, target, headers)
 		return
 	}
 	if (s.protocol == ipc.ProtoHTTP2 || s.protocol == ipc.ProtoHTTP3) && method == http.MethodConnect {
-		sendPlain(w, http.StatusNotImplemented, "Roar does not support a nested CONNECT or WebSocket over HTTP/2. Use HTTP/1.1 for that tunnel.", "")
+		// A CONNECT inside an HTTP/2 or HTTP/3 tunnel that is not a
+		// WebSocket would be a tunnel within the tunnel.
+		sendPlain(w, http.StatusNotImplemented, "Roar does not open a CONNECT tunnel inside an HTTP/2 or HTTP/3 connection. Use HTTP/1.1 for that tunnel.", "")
 		return
 	}
 	var target *rules.URL

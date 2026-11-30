@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { access, chmod, constants, mkdir, rm, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import type { Logger } from '../../logger'
 
 /**
@@ -59,6 +59,20 @@ export class LocalEngineError extends Error {
   }
 }
 
+/**
+ * The GODEBUG setting the engine must start with: Go's HTTP/2 server reads it
+ * once, before any code runs, and only with it advertises RFC 8441 WebSockets
+ * over HTTP/2. The installed helper's service definition sets the same.
+ */
+export const ENGINE_GODEBUG = 'http2xconnect=1'
+
+/** The environment for an engine process: this one, with GODEBUG carrying ENGINE_GODEBUG. */
+export function engineEnvironment(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const current = base['GODEBUG'] ?? ''
+  const godebug = current.split(',').includes(ENGINE_GODEBUG) ? current : current ? `${current},${ENGINE_GODEBUG}` : ENGINE_GODEBUG
+  return { ...base, GODEBUG: godebug }
+}
+
 /** A token of the shape `control.GenerateToken` produces: 32 random bytes, base64url. */
 export function localEngineToken(): string {
   return randomBytes(32).toString('base64url')
@@ -68,11 +82,12 @@ export function localEngineToken(): string {
 export function localEngineEndpoint(stateDir: string, platform: NodeJS.Platform, uid: number | null): string {
   const tag = randomBytes(6).toString('hex')
   if (platform === 'win32') return `\\\\.\\pipe\\roar-prowl-user-${tag}`
-  const inState = join(stateDir, 'engine.sock')
+  // A Unix socket path, joined the POSIX way whatever computes it.
+  const inState = posix.join(stateDir, 'engine.sock')
   if (Buffer.byteLength(inState, 'utf8') <= MAX_SOCKET_PATH) return inState
   // A deep home directory: the system temp directory, with a name that is
   // still the account's own and unguessable.
-  return join(tmpdir(), `roar-prowl-${uid ?? 'u'}-${tag}.sock`)
+  return posix.join(platform === process.platform ? tmpdir() : '/tmp', `roar-prowl-${uid ?? 'u'}-${tag}.sock`)
 }
 
 /** The `run` arguments for a per-account engine. */
@@ -215,7 +230,7 @@ export class LocalEngine {
     const args = localEngineArgs({ stateDir, tokenPath, endpoint, platform, sid, uid, gid })
 
     const spawnEngine: LocalEngineSpawn =
-      this.options.spawn ?? ((file, argv) => spawn(file, argv, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true }))
+      this.options.spawn ?? ((file, argv) => spawn(file, argv, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, env: engineEnvironment() }))
     let child: ChildProcess
     try {
       child = spawnEngine(binary, args)

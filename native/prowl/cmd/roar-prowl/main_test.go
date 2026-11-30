@@ -111,7 +111,9 @@ func TestCommandRejectsAnUnknownFlag(t *testing.T) {
 func TestInstallWithoutAPeerFailsBeforeTouchingTheMachine(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	stateDir := t.TempDir()
-	code := run([]string{cmdInstall, "--state-dir", stateDir}, &stdout, &stderr)
+	// On Unix the install group is admitted by default (--peer-install-group);
+	// turning it off is what leaves the endpoint admitting nobody.
+	code := run([]string{cmdInstall, "--state-dir", stateDir, "--peer-install-group=false"}, &stdout, &stderr)
 	if code != exitFailure {
 		t.Fatalf("exit = %d, want %d", code, exitFailure)
 	}

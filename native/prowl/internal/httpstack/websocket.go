@@ -162,10 +162,11 @@ func (s *session) webSocket(w http.ResponseWriter, r *http.Request, method strin
 	state.tls, state.server, state.localPort = mergeTLS(s.downTLS, tlsInfo), server, localPort
 
 	handshake, handshakeHeaders := request, forwarded
-	if s.h3 != nil {
-		// The client spoke RFC 9220 over HTTP/3; the server is asked with the
-		// classic HTTP/1.1 upgrade, which needs a key and a version the
-		// extended CONNECT does not carry. The frames are the same bytes.
+	if extendedConnectWebSocket(s.protocol, r) {
+		// The client spoke RFC 8441 over HTTP/2 or RFC 9220 over HTTP/3; the
+		// server is asked with the classic HTTP/1.1 upgrade, which needs a key
+		// and a version the extended CONNECT does not carry. The frames are
+		// the same bytes.
 		handshake = &rules.Request{Method: http.MethodGet, URL: request.URL, Headers: request.Headers}
 		if _, ok := rules.HeaderValue(handshakeHeaders, "sec-websocket-key"); !ok {
 			handshakeHeaders = rules.SetHeader(handshakeHeaders, "sec-websocket-key", newWebSocketKey())
@@ -265,6 +266,10 @@ func (s *session) webSocket(w http.ResponseWriter, r *http.Request, method strin
 
 	if s.h3 != nil {
 		s.upgradeH3(w, response, state, flowID, finish, upstreamConn, upstreamReader, &closeUpstream)
+		return
+	}
+	if extendedConnectWebSocket(s.protocol, r) {
+		s.upgradeH2(w, r, response, state, flowID, finish, upstreamConn, upstreamReader, &closeUpstream)
 		return
 	}
 
@@ -476,6 +481,34 @@ func (s *session) upgradeH3(w http.ResponseWriter, response *rules.Response, sta
 		return
 	}
 	client := &h3StreamConn{stream: stream}
+	defer client.Close()
+	state.messages.push(ipc.DirectionDown, ipc.MessageOpen, "WebSocket open", 0, false)
+	tap := s.liveFrameTap(state, flowID)
+	*closeUpstream = false
+	splice(s.stack.ctx, client, bufio.NewReader(client), upstreamConn, upstreamReader, tap, state)
+	finish("")
+}
+
+// upgradeH2 completes an RFC 8441 WebSocket: the client is answered 200 on
+// its extended CONNECT stream, whose request and response bodies then carry
+// the frames, spliced with the server's upgraded connection through the same
+// frame tap as every other WebSocket.
+func (s *session) upgradeH2(w http.ResponseWriter, r *http.Request, response *rules.Response, state *exchangeState, flowID string, finish func(string), upstreamConn net.Conn, upstreamReader *bufio.Reader, closeUpstream *bool) {
+	headers := stripHopByHop(response.Headers, true)
+	for _, name := range []string{"content-length", "transfer-encoding", "sec-websocket-accept", "upgrade", "connection"} {
+		headers, _ = rules.RemoveHeader(headers, name)
+	}
+	headers = rules.SetHeader(headers, FlowHeader, flowID)
+	writeHeaders(w.Header(), headers)
+	status := http.StatusOK
+	statusText := "OK"
+	state.status, state.statusText = &status, &statusText
+	w.WriteHeader(http.StatusOK)
+	client := newH2StreamConn(w, r)
+	if err := client.controller.Flush(); err != nil {
+		finish(err.Error())
+		return
+	}
 	defer client.Close()
 	state.messages.push(ipc.DirectionDown, ipc.MessageOpen, "WebSocket open", 0, false)
 	tap := s.liveFrameTap(state, flowID)

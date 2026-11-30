@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -153,6 +154,9 @@ func installService(target *Install, start bool, stdout io.Writer) error {
 		return err
 	}
 	defer service.Close()
+	if err := setServiceEnvironment(); err != nil {
+		return err
+	}
 	if existing {
 		// An upgrade points the existing service at the new binary and the new
 		// argument list rather than deleting and recreating it, so the service's
@@ -368,4 +372,22 @@ func installBinaryCopy(string, string) (string, error) {
 // install directory, including the helper.
 func removeInstalledBinary(string, io.Writer) error {
 	return errors.New("--remove-binary is for macOS and Linux; on Windows the uninstaller removes the files")
+}
+
+// setServiceEnvironment gives the service the environment it must start
+// with. The service control manager reads a service's Environment value
+// (REG_MULTI_SZ) when it starts the process; GODEBUG is read before main and
+// enables RFC 8441 WebSockets in the HTTP/2 server, which nothing later in the
+// process can. Any other entry an administrator added is kept.
+func setServiceEnvironment() error {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\`+serviceName, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("opening the %s service key: %w", serviceName, err)
+	}
+	defer key.Close()
+	existing, _, err := key.GetStringsValue("Environment")
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return fmt.Errorf("reading the %s service environment: %w", serviceName, err)
+	}
+	return key.SetStringsValue("Environment", serviceEnvironment(existing))
 }

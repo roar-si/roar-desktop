@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"roar.app/prowl/internal/httpstack"
 )
 
 // unitName is systemd's name for the helper. It is lower-case and hyphenated
@@ -65,6 +67,9 @@ func systemdUnit(install Install) string {
 	builder.WriteString("\n[Service]\n")
 	builder.WriteString("Type=simple\n")
 	builder.WriteString("ExecStart=" + quoteExec(append([]string{install.Binary}, install.runArgs()...)) + "\n")
+	// GODEBUG is read before main: it enables RFC 8441 WebSockets in the
+	// HTTP/2 server, which nothing later in the process can.
+	builder.WriteString("Environment=GODEBUG=" + httpstack.ExtendedConnectGODEBUG + "\n")
 	builder.WriteString("Restart=on-failure\n")
 	builder.WriteString("RestartSec=2\n")
 	builder.WriteString("NoNewPrivileges=true\n")

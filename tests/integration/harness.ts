@@ -5,6 +5,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { engineEnvironment } from '../../src/main/network/engine/local'
 
 /**
  * Builds and runs the *real* prowl daemon (`native/prowl/cmd/roar-prowl`) so the
@@ -178,7 +179,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     args.push('--require-peer-signature', '--peer-signer-thumbprint', '0000000000000000000000000000000000000000')
   }
 
-  const child: ChildProcess = spawn(executable, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+  // Started the way every launcher starts the engine: GODEBUG enables RFC 8441
+  // WebSockets in its HTTP/2 server, which nothing later in the process can.
+  const child: ChildProcess = spawn(executable, args, { stdio: ['ignore', 'pipe', 'pipe'], env: engineEnvironment() })
   let output = ''
   child.stdout?.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')))
   child.stderr?.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')))
