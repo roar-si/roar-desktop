@@ -166,6 +166,14 @@ type Resolver struct {
 	failures     int
 	detailsCache map[int]detailEntry
 	lookupCache  map[lookupKey]cacheEntry
+
+	// feed is the platform's socket event feed (eventFeed); tests replace it.
+	feed func(ctx context.Context, record func(SocketRow)) error
+	// feedSource names the feed's attributions on the wire.
+	feedSource string
+	// events holds the feed's recent reports by local endpoint.
+	events     map[socketKey]eventRow
+	eventsSeen int
 }
 
 // New builds a resolver over the platform's socket table. A platform whose
@@ -190,6 +198,8 @@ func New(config Config) *Resolver {
 		lookupCache:  map[lookupKey]cacheEntry{},
 		sourceName:   sourceName,
 		demand:       make(chan struct{}, 1),
+		feed:         eventFeed,
+		feedSource:   eventFeedSource,
 	}
 	if config.Signer != nil {
 		r.signers = NewSigners(config.Signer)
@@ -216,6 +226,7 @@ func New(config Config) *Resolver {
 // built immediately — that is the pre-warming the lookup contract promises —
 // and the rest follow the refresh interval.
 func (r *Resolver) Run(ctx context.Context) {
+	go r.runEventFeed(ctx)
 	if r.source == nil {
 		<-ctx.Done()
 		return
@@ -301,6 +312,11 @@ func (r *Resolver) Lookup(ctx context.Context, protocol string, client netip.Add
 		if row, ok := r.tableLookup(protocol, client); ok {
 			return r.resolve(key, row)
 		}
+		// The socket may already be gone from the table: the event feed
+		// saw it open, with its owner.
+		if row, ok := r.eventLookup(protocol, client); ok {
+			return r.resolveAs(key, row, r.feedSource)
+		}
 		// A miss asks for a fresh snapshot rather than waiting out the
 		// interval: a short connection can open and close between two
 		// periodic reads, and its socket is in the table right now.
@@ -338,6 +354,12 @@ func (r *Resolver) tableLookup(protocol string, client netip.AddrPort) (SocketRo
 // resolve turns a row into a ProcessInfo, resolving and caching the pid's
 // metadata, and caches the result per 5-tuple.
 func (r *Resolver) resolve(key lookupKey, row SocketRow) ipc.ProcessInfo {
+	return r.resolveAs(key, row, r.sourceName)
+}
+
+// resolveAs is resolve with the attribution labelled by the source that
+// found the row.
+func (r *Resolver) resolveAs(key lookupKey, row SocketRow, source string) ipc.ProcessInfo {
 	name, path, user := r.metadata(row.PID, row)
 	info := ipc.ProcessInfo{
 		PID:    row.PID,
@@ -345,7 +367,7 @@ func (r *Resolver) resolve(key lookupKey, row SocketRow) ipc.ProcessInfo {
 		Path:   path,
 		User:   user,
 		Signer: r.signers.Signer(path),
-		Source: r.sourceName,
+		Source: source,
 		Status: ipc.StatusResolved,
 	}
 	r.mu.Lock()

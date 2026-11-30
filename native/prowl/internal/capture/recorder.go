@@ -1124,12 +1124,16 @@ func (s *session) recordFlow(flow ipc.CaptureFlow) {
 // closed flag, and its own goroutines unblock and exit on their own.
 func (s *session) stop() {
 	s.stopOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
+		// The device closes first, delivering what it still held — a source
+		// drains its queue as it closes — and only then is the capture
+		// closed to new packets. Nothing arrives after that: the device is
+		// gone.
 		if s.device != nil {
 			_ = s.device.Close()
 		}
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
 		close(s.done)
 	})
 }

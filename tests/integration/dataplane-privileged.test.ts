@@ -261,6 +261,8 @@ async function waitFor<T>(what: string, probe: () => T | undefined | Promise<T |
 }
 
 const EXPECTED_ATTRIBUTION = WINDOWS ? 'ip-helper' : process.platform === 'linux' ? 'procfs' : 'lsof'
+/** A socket gone before any snapshot is attributed by the platform's event feed where it has one (ETW on Windows). */
+const SHORT_LIVED_ATTRIBUTION = WINDOWS ? ['ip-helper', 'etw'] : [EXPECTED_ATTRIBUTION]
 const START = { transparent: true, capture: false, captureLan: false, quic: false, dns: false, bodyLimit: 0 , decrypt: false}
 
 describe.skipIf(!ALLOWED)('the data plane under real privilege', () => {
@@ -409,15 +411,74 @@ describe.skipIf(!ALLOWED)('the data plane under real privilege', () => {
 
   it('reports a socket that is gone in milliseconds, never drops it', async () => {
     // A socket closed about 20 ms after it was opened can be gone before any
-    // snapshot sees it; the event feeds that close that window are Phase 4's.
-    // What Phase 1 promises is that the flow is still reported — resolved, or
-    // unresolved with the mechanism that was tried — never silently missing.
+    // snapshot sees it. The flow is still reported — resolved by a snapshot
+    // or the event feed, or unresolved with the mechanism that was tried —
+    // never silently missing.
     const answer = await dnsQuery('1.1.1.1', 0).catch(() => dnsQuery('8.8.8.8', 0))
     const flow = await waitFor('the short UDP flow', () => [...flowsTo('1.1.1.1', 53, 'udp'), ...flowsTo('8.8.8.8', 53, 'udp')].find((f) => f.client.port === answer.localPort), 10_000)
     const update = await waitFor('the short flow attribution', () => updateOf(flow.id), 10_000)
-    expect(update.process?.source).toBe(EXPECTED_ATTRIBUTION)
+    expect(SHORT_LIVED_ATTRIBUTION).toContain(update.process?.source)
     expect(['resolved', 'unresolved']).toContain(update.process?.status)
     if (update.process?.status === 'resolved') expect(update.process.pid).toBe(process.pid)
+  })
+
+  it('attributes a burst of processes that connect and exit at once to the process that opened each socket', async () => {
+    // The chaos case: thirty processes, started together, each opens one TCP
+    // connection through the tunnel, sends a request, and exits the moment
+    // it has an answer — gone before most snapshots could see it. Every flow
+    // must be reported with an attribution; a resolved one must name the
+    // process that opened it, never this test or a neighbour; and where the
+    // platform has an event feed (ETW on Windows), every one resolves.
+    const script = String.raw`
+      const net = require('node:net')
+      const socket = net.connect({ host: '1.1.1.1', port: 80 }, () => {
+        process.stdout.write(JSON.stringify({ pid: process.pid, port: socket.localPort }) + '\n')
+        socket.write('HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n')
+      })
+      socket.once('data', () => process.exit(0))
+      socket.once('error', () => process.exit(1))
+      setTimeout(() => process.exit(2), 15000)
+    `
+    const { spawn } = await import('node:child_process')
+    const children = await Promise.all(
+      Array.from({ length: 30 }, () =>
+        new Promise<{ pid: number; port: number } | null>((resolve) => {
+          const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'ignore'] })
+          let output = ''
+          child.stdout!.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')))
+          child.once('exit', () => {
+            try {
+              const [first] = output.trim().split(/\r?\n/)
+              resolve(JSON.parse(first ?? '') as { pid: number; port: number })
+            } catch {
+              resolve(null)
+            }
+          })
+        })
+      )
+    )
+    const opened = children.filter((child): child is { pid: number; port: number } => child !== null)
+    expect(opened.length).toBeGreaterThanOrEqual(25)
+    let resolved = 0
+    for (const child of opened) {
+      const flow = await waitFor(`the flow of pid ${child.pid}`, () => flowsTo('1.1.1.1', 80, 'tcp').find((f) => f.client.port === child.port), 15_000)
+      await waitFor(`the attribution of pid ${child.pid}`, () => updateOf(flow.id), 15_000)
+      // An unresolved first answer may be corrected by the event feed, whose
+      // delivery lags by about a second; the latest answer is the flow's.
+      const latest = () => events.flatMap((event) => (event.type === 'flow-updated' && event.id === flow.id ? [event] : [])).at(-1)
+      const resolvedUpdate = () => {
+        const last = latest()
+        return last?.process?.status === 'resolved' ? last : undefined
+      }
+      const update = (await waitFor(`a resolved attribution of pid ${child.pid}`, resolvedUpdate, 6_000).catch(() => latest()))!
+      expect(SHORT_LIVED_ATTRIBUTION).toContain(update.process?.source)
+      expect(['resolved', 'unresolved']).toContain(update.process?.status)
+      if (update.process?.status === 'resolved') {
+        expect(update.process.pid, `flow ${flow.id} from port ${child.port}`).toBe(child.pid)
+        resolved++
+      }
+    }
+    if (WINDOWS) expect(resolved).toBe(opened.length)
   })
 
   it('reports an unreachable destination as a connection failure, never as a connection', async () => {

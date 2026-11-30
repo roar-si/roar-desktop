@@ -1001,6 +1001,30 @@ func (b *Backend) emitFinish(handle *flow.Handle, record *flowRecord) {
 // by then or it is gone for good.
 const attributionRetryDelay = 600 * time.Millisecond
 
+// feedWait is how long a flow still unresolved after its retry waits for the
+// platform's event feed, whose real-time delivery lags by about a second.
+const feedWait = 3 * time.Second
+
+// feedAttributor is a ProcessAttributor with an event feed behind its
+// snapshots (procattr.Resolver on Windows, with ETW).
+type feedAttributor interface {
+	AwaitFeed(ctx context.Context, protocol string, client netip.AddrPort, wait time.Duration) (ipc.ProcessInfo, bool)
+}
+
+// lateAttribution names, from the event feed, a flow its lookups left
+// unresolved. The unresolved answer has already been reported, so a flow is
+// never without one; this is the correction, when the feed saw the socket.
+func (b *Backend) lateAttribution(ctx context.Context, protocol string, client netip.AddrPort, info ipc.ProcessInfo) (ipc.ProcessInfo, bool) {
+	if info.Status == ipc.StatusResolved {
+		return info, false
+	}
+	feed, ok := b.config.Processes.(feedAttributor)
+	if !ok {
+		return info, false
+	}
+	return feed.AwaitFeed(ctx, protocol, client, feedWait)
+}
+
 // attributeExchange names the process behind one of the protocol stack's
 // exchange flows. The exchange's context is not the connection's, so the
 // lookup is bounded on its own and outlives the exchange like any other.
@@ -1016,6 +1040,9 @@ func (b *Backend) attributeExchange(id string, client netip.AddrPort) {
 			info = b.config.Processes.Lookup(ctx, ipc.ProtoTCP, client)
 		}
 		b.emitUpdate(id, info)
+		if late, ok := b.lateAttribution(ctx, ipc.ProtoTCP, client, info); ok {
+			b.emitUpdate(id, late)
+		}
 	}()
 }
 
@@ -1126,6 +1153,10 @@ func (b *Backend) attribute(handle *flow.Handle, protocol string, client netip.A
 		}
 		handle.SetProcess(info)
 		b.emitUpdate(handle.ID, info)
+		if late, ok := b.lateAttribution(lookupCtx, protocol, client, info); ok {
+			handle.SetProcess(late)
+			b.emitUpdate(handle.ID, late)
+		}
 	}()
 }
 
@@ -1149,6 +1180,9 @@ func (b *Backend) attributeQuiet(handle *flow.Handle, protocol string, client ne
 			info = b.config.Processes.Lookup(lookupCtx, protocol, client)
 		}
 		handle.SetProcess(info)
+		if late, ok := b.lateAttribution(lookupCtx, protocol, client, info); ok {
+			handle.SetProcess(late)
+		}
 	}()
 }
 
@@ -1329,6 +1363,9 @@ func (b *Backend) attributeDatagram(id string, client netip.AddrPort) {
 			info = b.config.Processes.Lookup(ctx, ipc.ProtoUDP, client)
 		}
 		b.emitUpdate(id, info)
+		if late, ok := b.lateAttribution(ctx, ipc.ProtoUDP, client, info); ok {
+			b.emitUpdate(id, late)
+		}
 	}()
 }
 

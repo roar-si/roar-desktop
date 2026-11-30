@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -33,7 +34,21 @@ var (
 	procDivertNew = winDivertDLL.NewProc("WinDivertOpen")
 	procDivertGet = winDivertDLL.NewProc("WinDivertRecv")
 	procDivertEnd = winDivertDLL.NewProc("WinDivertClose")
+	// procDivertShutdown stops a handle queueing new packets while its reader
+	// drains the ones already queued (WinDivert 2.0 and later).
+	procDivertShutdown = winDivertDLL.NewProc("WinDivertShutdown")
 )
+
+// winDivertShutdownRecv is WINDIVERT_SHUTDOWN_RECV.
+const winDivertShutdownRecv = 0x1
+
+// errorNoData is ERROR_NO_DATA, what WinDivertRecv answers once a shut-down
+// handle's queue is empty.
+const errorNoData = windows.Errno(232)
+
+// drainTimeout bounds how long a closing capture waits for its reader to
+// empty the driver's queue.
+const drainTimeout = 2 * time.Second
 
 const (
 	// winDivertLayerNetwork is the network layer: whole IP packets, both
@@ -68,7 +83,7 @@ func openDevice(ctx context.Context, deliver func(Direction, []byte)) (io.Closer
 		}
 		return nil, fmt.Errorf("loading WinDivert.dll: %w", err)
 	}
-	for _, proc := range []*windows.LazyProc{procDivertNew, procDivertGet, procDivertEnd} {
+	for _, proc := range []*windows.LazyProc{procDivertNew, procDivertGet, procDivertEnd, procDivertShutdown} {
 		if err := proc.Find(); err != nil {
 			return nil, fmt.Errorf("the WinDivert.dll beside roar-prowl.exe is not the expected version: %w", err)
 		}
@@ -100,7 +115,7 @@ func openDevice(ctx context.Context, deliver func(Direction, []byte)) (io.Closer
 		}
 	}
 
-	source := &winDivertSource{handle: handle, done: make(chan struct{})}
+	source := &winDivertSource{handle: handle, done: make(chan struct{}), drained: make(chan struct{})}
 	go source.read(deliver)
 	go func() {
 		<-ctx.Done()
@@ -114,14 +129,24 @@ type winDivertSource struct {
 	closeOnce sync.Once
 	handle    uintptr
 	done      chan struct{}
+	// drained is closed when the reader has returned.
+	drained chan struct{}
 }
 
-// Close ends the capture. A read in flight unblocks with an error and the
-// reader goroutine exits on its own.
+// Close ends the capture without losing its tail: the handle stops queueing,
+// the reader delivers every packet the driver already holds and stops at the
+// empty queue, and only then is the handle closed. Closing first would
+// discard whatever the reader had not yet received — every packet of a short
+// capture.
 func (s *winDivertSource) Close() error {
 	s.closeOnce.Do(func() {
-		procDivertEnd.Call(s.handle)
+		procDivertShutdown.Call(s.handle, winDivertShutdownRecv)
+		select {
+		case <-s.drained:
+		case <-time.After(drainTimeout):
+		}
 		close(s.done)
+		procDivertEnd.Call(s.handle)
 	})
 	return nil
 }
@@ -130,6 +155,7 @@ func (s *winDivertSource) Close() error {
 // clean close is the close working; anything else ends the loop either way,
 // because a capture whose handle is gone has nothing more to deliver.
 func (s *winDivertSource) read(deliver func(Direction, []byte)) {
+	defer close(s.drained)
 	packet := make([]byte, divertPacketLen)
 	address := make([]byte, divertAddressSize)
 	for {
@@ -146,6 +172,11 @@ func (s *winDivertSource) read(deliver func(Direction, []byte)) {
 			case <-s.done:
 				return
 			default:
+			}
+			if callErr == errorNoData {
+				// A shut-down handle's queue is empty: the capture's tail is
+				// delivered.
+				return
 			}
 			if callErr == windows.ERROR_NO_MORE_ITEMS || callErr == windows.ERROR_INSUFFICIENT_BUFFER {
 				continue

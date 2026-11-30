@@ -323,3 +323,40 @@ func TestADeviceCaptureKeepsOnlyTheDevicesPackets(t *testing.T) {
 		t.Fatalf("the device capture holds %+v, want only the one device packet", read.Packets)
 	}
 }
+
+// TestADeviceCaptureKeepsWhatItsSourceDrainsOnClose pins the stop order: a
+// source empties its queue as it closes (WinDivert after its receive
+// shutdown), and the capture must still take those packets — a short capture
+// is otherwise all tail and records nothing.
+func TestADeviceCaptureKeepsWhatItsSourceDrainsOnClose(t *testing.T) {
+	dir := t.TempDir()
+	var deliver func(Direction, []byte)
+	datagram := []byte{0x45, 0, 0, 20}
+	source := &deviceCloser{onClose: func() {
+		deliverIP(deliver, Inbound, datagram)
+		deliverIP(deliver, Outbound, datagram)
+	}}
+	r := New(Config{
+		Tunnel:      liveTunnel,
+		Dir:         dir,
+		Application: "roar-prowl test",
+		Device: func(_ context.Context, sink func(Direction, []byte)) (io.Closer, error) {
+			deliver = sink
+			return source, nil
+		},
+	})
+	params := tunParams(dir)
+	params.Mode = ipc.CaptureModeDevice
+	if _, err := r.Start(context.Background(), params); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	result, err := r.Stop(context.Background())
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if packets := readPacketsOf(t, result.Captures[0].Path, "device:"+deviceDescription()); len(packets) != 2 {
+		t.Fatalf("the file holds %d of the 2 packets the source drained on close", len(packets))
+	}
+	// After the device is gone, nothing more is taken.
+	deliverIP(deliver, Inbound, datagram)
+}
