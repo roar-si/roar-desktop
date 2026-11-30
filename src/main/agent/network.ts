@@ -234,7 +234,7 @@ export function networkDefinitions(): ToolDefinition[] {
     {
       name: 'network_status',
       description:
-        "Roar's local network environment: whether capture is running, the loopback proxy address, the certificate authority and its trust, whether Roar's browser and the system proxy are routed through it, the current session, flow and byte counts, the history limits, how many rules are enabled, how many flows wait at breakpoints, and the most recent diagnostics (trust, pinning, upstream TLS, proxy). Start here before capturing, and when a request the user expected is missing.",
+        "Roar's network environment: whether capture is running and how — the network engine serving it (the machine's helper with transparent interception, or a proxy listener on loopback), the tunnel interface, the helper's install and version state, what is decrypted (including QUIC), the certificate authority and its trust, whether Roar's browser and the system proxy are routed, the current session, flow and byte counts, live packet capture, the history limits, rules, flows waiting at breakpoints, and the most recent diagnostics. Start here before capturing, and when a request the user expected is missing.",
       parameters: object({}, [])
     },
     {
@@ -603,6 +603,7 @@ function formatStatus(status: NetworkStatus): string {
           : 'Network capture: stopped'
   )
   if (status.error) lines.push(`Error: ${status.error}`)
+  lines.push(...formatEngine(status))
   if (status.proxy) lines.push(`Proxy: ${status.proxy.host}:${status.proxy.port} (loopback only)`)
   lines.push(`Roar's browser: ${status.browserProxied ? 'routed through the proxy' : 'not routed through the proxy'}`)
   lines.push(
@@ -625,6 +626,36 @@ function formatStatus(status: NetworkStatus): string {
   lines.push(`Agent access: ${status.agent ? 'on' : 'off (Settings → Network → Agent)'}`)
   lines.push(`Limits: ${status.limits.maxFlows} flows · ${formatBytes(status.limits.maxBodyBytes)} per body · ${formatBytes(status.limits.maxTotalBytes)} total`)
   return lines.join('\n')
+}
+
+/** The engine serving capture, what it can see, and the helper as an installed component. */
+function formatEngine(status: NetworkStatus): string[] {
+  const lines: string[] = []
+  const engine = status.engine
+  const transparent = Boolean(engine?.active && engine.interface)
+  if (engine?.active) {
+    const who = engine.kind === 'helper' ? 'the network helper' : 'the per-account engine'
+    lines.push(
+      `Engine: ${who}${engine.version ? ` ${engine.version}` : ''} · ${transparent ? `transparent interception through ${engine.interface}` : 'proxy mode'} · ${engine.connected ? 'connected' : 'reconnecting'} · ${engine.flows} flow${engine.flows === 1 ? '' : 's'} since it started`
+    )
+    lines.push(
+      transparent
+        ? "Sees: every application's TCP, UDP, DNS and QUIC, whatever its proxy settings; HTTPS and HTTP/3 decrypted where the client trusts Roar (Roar's browser and the Chrome Roar starts always do); other QUIC as metadata only."
+        : 'Sees: only applications that use the proxy (Roar\'s browser when routed, the system when the system proxy is on, anything pointed at it). DNS, QUIC and other TCP/UDP are not seen in proxy mode.'
+    )
+  } else if (status.state === 'running') {
+    lines.push('Engine: none is serving, so nothing is being captured.')
+  }
+  const helper = status.helper
+  if (helper.installed) {
+    lines.push(
+      `Network helper: installed · ${helper.connected ? 'connected' : 'not connected'}${helper.version ? ` · version ${helper.version}` : ''}${helper.compatibility && helper.compatibility !== 'compatible' ? ` (${helper.compatibility})` : ''}${helper.systemTrust === null ? '' : helper.systemTrust ? ' · Roar trusted machine-wide' : ' · Roar not trusted machine-wide'}`
+    )
+  } else {
+    lines.push(`Network helper: not installed${helper.bundled ? ' (the user can install it from the Network panel → Setup for transparent interception)' : ''}`)
+  }
+  if (helper.remedy) lines.push(`  ${helper.remedy}`)
+  return lines
 }
 
 function formatDiagnostics(diagnostics: NetworkDiagnostic[]): string {

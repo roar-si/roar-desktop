@@ -474,7 +474,7 @@ export function CapturePanel({ onOpenFlow }: { onOpenFlow: (flowId: string) => v
       </div>
       {!engineRunning ? (
         <p className="border-b border-line bg-warning-soft px-2.5 py-1.5 text-meta text-warning">
-          Live capture records the daemon&rsquo;s tunnel. Enable the network environment with the privileged service; the local proxy cannot be recorded here.
+          Live capture records the network helper&rsquo;s tunnel. Install the helper from Setup and capture in transparent mode, or choose the device source in Settings &rarr; Network.
         </p>
       ) : null}
       <div className="min-h-0 flex-1 overflow-y-auto">

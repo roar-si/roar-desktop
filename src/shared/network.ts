@@ -2,12 +2,13 @@ import { z } from 'zod'
 
 /**
  * Roar's network environment, as the main process, the agent and the UI share
- * it. Traffic reaches the local proxy from Roar's browser, the system proxy or
- * an application configured by hand; the proxy records every exchange as a
- * flow, applies the ordered rules, and can hold a flow at a breakpoint for the
- * agent or the person to inspect and change.
+ * it. Roar's network engine intercepts traffic — the whole machine through the
+ * network helper's tunnel, or what is routed to its loopback proxy listener —
+ * records every exchange and connection as a flow, applies the ordered rules,
+ * and can hold a flow at a breakpoint for the agent or the person to inspect
+ * and change.
  *
- * Everything here is local: the proxy listens on loopback only, bodies are
+ * Everything here is local: the proxy listener binds loopback only, bodies are
  * kept in Roar's private data folder, and values that look like credentials
  * are hidden before a flow is shown or returned to the agent.
  */

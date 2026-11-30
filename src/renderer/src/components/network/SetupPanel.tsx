@@ -200,6 +200,7 @@ export function SetupPanel() {
           </span>
           {status.error ? <span className="text-danger"> · {status.error}</span> : null}
         </Row>
+        <Row label="Engine">{engineLabel(status)}</Row>
         <Row label="Proxy">
           {address ? (
             <span className="flex items-center gap-1.5">
@@ -342,26 +343,119 @@ export function SetupPanel() {
         )}
       </Group>
 
-      <Group title="What Roar can and cannot see">
-        <ul className="flex list-disc flex-col gap-1 px-6 pt-0.5 pb-2 text-meta leading-relaxed text-subtle">
-          <li>
-            With the network service installed and transparent capture on, Roar intercepts every application&rsquo;s TCP, UDP, DNS, TLS, HTTP/1.1,
-            HTTP/2, WebSocket and Server-Sent Events, whether or not the application uses a proxy. In proxy mode, only applications that use the proxy are
-            captured, and QUIC is not.
-          </li>
-          <li>
-            HTTP/3 over QUIC is decrypted for Roar&rsquo;s own browser and the Chrome that Roar starts, which trust Roar&rsquo;s certificate. Every other
-            application&rsquo;s QUIC is recorded as metadata only &mdash; version, connection IDs, server name, bytes, timing and process &mdash; and is
-            never blocked or forced to fall back.
-          </li>
-          <li>A connection that uses Encrypted Client Hello hides its real server name, so it is relayed with its metadata only.</li>
-          <li>
-            An application that pins its certificate, or a server that requires a client certificate (mutual TLS), rejects decryption. Roar reports it
-            and never bypasses it; pass the host through to let the application connect directly.
-          </li>
-          <li>Live packet capture is not available yet; importing pcap and pcapng files is supported.</li>
-        </ul>
-      </Group>
+      <CoverageGroup status={status} />
     </div>
+  )
+}
+
+type CaptureMode = 'transparent' | 'proxy' | 'stopped'
+
+/** How traffic is being captured right now, from the serving engine. */
+function captureMode(status: NetworkStatus): CaptureMode {
+  if (status.state !== 'running' || !status.engine?.active) return 'stopped'
+  return status.engine.interface ? 'transparent' : 'proxy'
+}
+
+function engineLabel(status: NetworkStatus): string {
+  const mode = captureMode(status)
+  if (mode === 'stopped') return status.helper.installed ? 'Network helper, idle' : 'Per-account engine, started with capture'
+  const engine = status.engine?.kind === 'helper' ? 'Network helper' : 'Per-account engine'
+  return `${engine} · ${mode === 'transparent' ? 'transparent interception' : 'proxy mode'}`
+}
+
+/** One row of the coverage matrix: what a kind of traffic gets in each mode. */
+interface CoverageRow {
+  traffic: string
+  transparent: string
+  proxy: string
+}
+
+const COVERAGE: CoverageRow[] = [
+  {
+    traffic: 'HTTP/1.1 and HTTP/2',
+    transparent: 'Every application, decrypted',
+    proxy: 'Applications that use the proxy, decrypted'
+  },
+  {
+    traffic: 'HTTP/3 and QUIC',
+    transparent: 'Decrypted for Roar’s browser and the Chrome Roar starts; every other application’s QUIC recorded as metadata, never blocked',
+    proxy: 'Not carried by a proxy: an application using the proxy speaks HTTP/1.1 or HTTP/2 to it. Transparent mode sees QUIC'
+  },
+  {
+    traffic: 'WebSocket and SSE',
+    transparent: 'Every message, both directions',
+    proxy: 'Every message, for applications that use the proxy'
+  },
+  {
+    traffic: 'DNS',
+    transparent: 'Every query on port 53 with its answers; DNS rules apply',
+    proxy: 'Resolved by the applications themselves, not seen'
+  },
+  {
+    traffic: 'Other TCP and UDP',
+    transparent: 'Relayed and recorded with endpoints, bytes and process',
+    proxy: 'Not seen'
+  },
+  {
+    traffic: 'Processes',
+    transparent: 'Every flow attributed by the engine, with the publisher’s signature where the platform has one',
+    proxy: 'Every flow attributed by the engine, with the publisher’s signature where the platform has one'
+  },
+  {
+    traffic: 'Live packet capture',
+    transparent: 'pcapng of the tunnel or the devices, joined to flows (Capture tab)',
+    proxy: 'Needs the network helper; import pcap and pcapng in the Packets tab'
+  }
+]
+
+/**
+ * What each kind of traffic gets, in the mode capture is running in — or, while
+ * stopped, in each mode. ECH, pinning and client certificates are relayed with
+ * their metadata wherever they occur: decryption is never forced or faked.
+ */
+function CoverageGroup({ status }: { status: NetworkStatus }): ReactNode {
+  const mode = captureMode(status)
+  const columns: Array<Exclude<CaptureMode, 'stopped'>> = mode === 'stopped' ? ['transparent', 'proxy'] : [mode]
+  return (
+    <Group title="Coverage">
+      <div className="px-2.5 pb-1">
+        <table className="w-full table-fixed border-collapse text-meta">
+          <thead>
+            <tr className="text-left text-subtle">
+              <th scope="col" className="w-1/4 py-1 pr-2 font-medium">
+                Traffic
+              </th>
+              {columns.map((column) => (
+                <th key={column} scope="col" className="py-1 pr-2 font-medium">
+                  {column === 'transparent' ? 'Transparent' : 'Proxy mode'}
+                  {mode !== 'stopped' ? ' (now)' : ''}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {COVERAGE.map((row) => (
+              <tr key={row.traffic} className="border-t border-line align-top">
+                <th scope="row" className="py-1 pr-2 text-left font-normal">
+                  {row.traffic}
+                </th>
+                {columns.map((column) => (
+                  <td key={column} className="py-1 pr-2 text-subtle">
+                    {row[column]}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="px-2.5 pb-2 text-meta leading-relaxed text-subtle">
+        {mode === 'proxy' && !status.helper.installed
+          ? 'Install the network helper above for transparent interception of every application. '
+          : ''}
+        A connection with Encrypted Client Hello, a pinned certificate or a client certificate is relayed with its metadata and a diagnostic; pass the host
+        through to let the application connect directly.
+      </p>
+    </Group>
   )
 }

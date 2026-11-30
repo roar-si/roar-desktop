@@ -177,7 +177,7 @@ export function FlowsPanel({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
                   automatically while the browser proxy is on.
                 </>
               ) : (
-                'Start capture to record requests from Roar’s browser or from an application pointed at the local proxy.'
+                'Start capture to record this computer’s traffic: every application with the network helper, or what uses the proxy without it.'
               )}
             </p>
             {filtered ? (

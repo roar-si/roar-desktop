@@ -503,8 +503,8 @@ export interface RoarApi {
     onEvent(listener: (event: BrowserEvent) => void): () => void
   }
   /**
-   * Roar's own network environment: the loopback proxy, decrypted flows, the
-   * ordered rules, breakpoints and imported packet captures. Everything is
+   * Roar's own network environment: the network engine, decrypted flows, the
+   * ordered rules, breakpoints, live and imported packet captures. Everything is
    * local and masked before it reaches this side of the bridge.
    */
   network: {

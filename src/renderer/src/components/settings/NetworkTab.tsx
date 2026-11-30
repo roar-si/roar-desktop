@@ -144,7 +144,7 @@ export function NetworkTab() {
   return (
     <SettingsPage
       title="Network"
-      description="Roar's local proxy records, inspects and changes HTTP traffic for you and the agent. Everything stays on this computer, and captured values that look like credentials are hidden."
+      description="Roar's network engine records, inspects and changes this computer's traffic for you and the agent. Everything stays on this computer, and captured values that look like credentials are hidden."
       testId="settings-network"
     >
       {status?.state === 'failed' ? (
@@ -167,8 +167,24 @@ export function NetworkTab() {
       ) : null}
 
       <SettingsGroup label="Capture">
-        <SettingsRow title="Capture network traffic" description="Run the local proxy and record the requests that pass through it.">
+        <SettingsRow title="Capture network traffic" description="Run the network engine and record the traffic it intercepts.">
           <Toggle checked={net.enabled} onChange={(next) => void save({ enabled: next })} label="Capture network traffic" />
+        </SettingsRow>
+        <SettingsRow
+          title="Capture mode"
+          description="Auto intercepts every application through the network helper when it is installed, and otherwise captures through a proxy. Transparent requires the helper and never falls back. Proxy captures only applications that use the proxy. Changing it restarts capture."
+        >
+          <SelectMenu
+            label="Capture mode"
+            testId="network-engine-mode"
+            value={net.engineMode}
+            onChange={(value) => void save({ engineMode: value as NetworkSettings['engineMode'] })}
+            options={[
+              { value: 'auto', label: 'Auto' },
+              { value: 'transparent', label: status?.helper.installed ? 'Transparent' : 'Transparent (needs the helper)' },
+              { value: 'proxy', label: 'Proxy' }
+            ]}
+          />
         </SettingsRow>
         <SettingsRow title="Proxy port" description="The loopback port apps and the system proxy use. Changing it restarts the proxy.">
           <TextInput
@@ -240,13 +256,13 @@ export function NetworkTab() {
       <SettingsGroup label="Live packet capture">
         <SettingsRow
           title="Record every tunnel packet"
-          description="While interception runs through the privileged daemon, write every packet in both directions to pcapng, correlated with the flows it carried. The local proxy cannot be recorded here."
+          description="While the network helper intercepts transparently, write every packet in both directions to pcapng, correlated with the flows it carried. Proxy mode has no tunnel to record; use the device source, or import a capture."
         >
           <Toggle checked={net.liveCapture} onChange={(next) => void save({ liveCapture: next })} label="Record every tunnel packet" />
         </SettingsRow>
         <SettingsRow
           title="Packet source"
-          description="Tunnel reads the daemon's own interception. Device reads the physical interface, VPN adapters and loopback through WinDivert, BPF or AF_PACKET, and works while interception is off; where the platform's driver is missing the daemon refuses it by name rather than capturing nothing."
+          description="Tunnel reads the helper's own interception. Device reads the physical interface, VPN adapters and loopback through WinDivert, BPF or AF_PACKET, and works while interception is off; where the platform's driver is missing the helper refuses it by name rather than capturing nothing."
         >
           <SelectMenu
             label="Packet source"
@@ -255,7 +271,7 @@ export function NetworkTab() {
             onChange={(value) => void save({ captureMode: value as NetworkSettings['captureMode'] })}
             options={[
               { value: 'tun', label: 'Tunnel' },
-              { value: 'device', label: deviceCaptureAvailable ? 'Network device' : 'Network device (needs the daemon)' }
+              { value: 'device', label: deviceCaptureAvailable ? 'Network device' : 'Network device (needs the helper)' }
             ]}
           />
         </SettingsRow>

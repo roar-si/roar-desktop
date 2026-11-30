@@ -57,7 +57,7 @@ export interface FlowStart {
   scheme: 'http' | 'https' | ''
   /** Defaults to tcp, the proxy's only transport. */
   transport?: NetworkTransport
-  /** Defaults to proxy: the flows the legacy loopback proxy records. */
+  /** Defaults to proxy: a flow from a proxy listener, and every flow a pre-engine history recorded. */
   source?: NetworkFlowSource
   /** Defaults to decrypted. */
   inspection?: NetworkInspection
