@@ -475,11 +475,13 @@ func (s *session) upgradeH3(w http.ResponseWriter, response *rules.Response, sta
 	statusText := "OK"
 	state.status, state.statusText = &status, &statusText
 	w.WriteHeader(http.StatusOK)
-	stream, err := streamer.HTTPStream()
-	if err != nil {
+	// v0.66's HTTPStream no longer sends the response header: flush the 200
+	// the way the h2 upgrade does, so the client sees it before the frames.
+	if err := http.NewResponseController(w).Flush(); err != nil {
 		finish(err.Error())
 		return
 	}
+	stream := streamer.HTTPStream()
 	client := &h3StreamConn{stream: stream}
 	defer client.Close()
 	state.messages.push(ipc.DirectionDown, ipc.MessageOpen, "WebSocket open", 0, false)
