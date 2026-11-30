@@ -14,7 +14,7 @@ import {
 } from '@shared/network'
 import { privateDir } from '../agent/output'
 import type { Logger } from '../logger'
-import { readJson, writeJsonAtomic, newId } from '../store/atomic'
+import { CorruptFileError, readJson, writeJsonAtomic, newId } from '../store/atomic'
 
 /**
  * Rules are kept in one JSON file, versioned as a whole: every change stores a
@@ -173,7 +173,10 @@ export class RuleStore {
     try {
       raw = await readJson(path)
     } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error
+      // Malformed JSON and corrupted content (such as a zero-filled file left by
+      // an unclean shutdown) are both recoverable: quarantine the file and start
+      // empty. A genuine I/O failure still reaches the caller.
+      if (!(error instanceof SyntaxError) && !(error instanceof CorruptFileError)) throw error
       raw = null
     }
     if (raw === undefined) return new RuleStore(path, { version: 0, rules: [], history: [] })

@@ -89,6 +89,20 @@ export function writeJsonAtomic(path: string, value: unknown): Promise<void> {
   return writeFileAtomic(path, JSON.stringify(value, null, 2))
 }
 
+/**
+ * Thrown by {@link readJson} when a file exists but cannot hold the JSON that
+ * was written — for example a file left zero-filled by an unclean shutdown.
+ * It is distinct from I/O failures (permissions, a directory in place of the
+ * file) so a caller can quarantine corrupt content and carry on while still
+ * surfacing real read errors.
+ */
+export class CorruptFileError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'CorruptFileError'
+  }
+}
+
 /** Returns `undefined` when the file does not exist; throws on any other failure. */
 export async function readJson(path: string): Promise<unknown> {
   let text: string
@@ -100,7 +114,7 @@ export async function readJson(path: string): Promise<unknown> {
   }
   // An unclean shutdown can leave a file allocated at its full size with every
   // byte zero: the rename was committed, the data never reached the disk.
-  if (text.includes('\u0000')) throw new Error(`${path} contains zero bytes throughout (${text.length} bytes); the data was lost to an unclean shutdown`)
+  if (text.includes('\u0000')) throw new CorruptFileError(`${path} contains zero bytes throughout (${text.length} bytes); the data was lost to an unclean shutdown`)
   return JSON.parse(text) as unknown
 }
 

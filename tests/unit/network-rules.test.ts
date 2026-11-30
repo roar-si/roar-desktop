@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -227,6 +227,35 @@ describe('rule store', () => {
     const store = await open()
     expect(store.state()).toEqual({ version: 0, rules: [], history: [] })
     expect((await readdir(dir)).some((name) => name.startsWith('rules.json.corrupt-'))).toBe(true)
+  })
+
+  it('moves a zero-filled file aside and starts with no rules', async () => {
+    await writeFile(join(dir, 'rules.json'), new Uint8Array(4096))
+    const store = await open()
+    expect(store.state()).toEqual({ version: 0, rules: [], history: [] })
+    const files = await readdir(dir)
+    expect(files.some((name) => name.startsWith('rules.json.corrupt-'))).toBe(true)
+    expect(files).not.toContain('rules.json')
+  })
+
+  it('moves a file with valid JSON followed by zero bytes aside and starts with no rules', async () => {
+    const valid = JSON.stringify({ version: 0, rules: [], history: [] })
+    await writeFile(join(dir, 'rules.json'), Buffer.concat([Buffer.from(valid, 'utf8'), Buffer.alloc(64)]))
+    const store = await open()
+    expect(store.state()).toEqual({ version: 0, rules: [], history: [] })
+    const files = await readdir(dir)
+    expect(files.some((name) => name.startsWith('rules.json.corrupt-'))).toBe(true)
+    expect(files).not.toContain('rules.json')
+  })
+
+  it('propagates a genuine I/O error instead of treating it as corruption', async () => {
+    // A directory where the file belongs is a real read failure (EISDIR), not
+    // corrupt content, so it must reach the caller and must not be quarantined.
+    await mkdir(join(dir, 'rules.json'))
+    await expect(open()).rejects.toMatchObject({ code: 'EISDIR' })
+    const files = await readdir(dir)
+    expect(files).toContain('rules.json')
+    expect(files.some((name) => name.startsWith('rules.json.corrupt-'))).toBe(false)
   })
 
   it('moves aside a stored rule the proxy could not run', async () => {
