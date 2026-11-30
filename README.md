@@ -442,6 +442,7 @@ npm run test:dataplane   # the helper's tunnel, routes, relays, attribution and 
 npm run test:live-capture # live pcapng from the tunnel and the devices, joined to flows (ROAR_E2E_ALLOW_PRIVILEGED=1)
 npm run test:transparent # real Chromium through transparent mode (ROAR_E2E_ALLOW_PRIVILEGED=1)
 npm run test:netmon      # the network-change matrix: interface switch, VPN up and down, suspend and resume, default-route loss
+npm run test:network-ui  # builds, then drives the Network panel's Setup and Settings → Network in the real app with the per-account engine
 npm run test:browser     # builds, then drives the integrated browser end to end (also part of test:e2e)
 npm run test:onboarding  # builds, then drives first-launch onboarding end to end (also part of test:e2e)
 npm run test:splash      # builds, then checks the startup splash window and its hand-off to the app (also part of test:e2e)
