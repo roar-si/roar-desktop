@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"roar.app/prowl/internal/httpstack"
@@ -39,7 +40,54 @@ func ensureInstallGroup() error {
 	if _, err := runCommand("/usr/sbin/dseditgroup", "-o", "create", "-r", "Roar network helper", installGroup); err != nil {
 		return fmt.Errorf("creating the %s group: %w", installGroup, err)
 	}
+	// The pure-Go group reader still parses /etc/group only, which a DS group
+	// is not in: confirm the group through Directory Services itself, so a
+	// create that did not land is an error here rather than a mystery at the
+	// next lookup.
+	if _, err := dsclGroupGID(installGroup); err != nil {
+		return fmt.Errorf("confirming the %s group after creating it: %w", installGroup, err)
+	}
 	return nil
+}
+
+// installGroupGID resolves the install group's gid. The group dseditgroup
+// creates lives in Directory Services, which the pure-Go group reader cannot
+// see: it parses /etc/group only. Ask that file first, then dscl — the same
+// record the kernel's group checks consult — before giving up.
+func installGroupGID() (int, error) {
+	gid, err := lookupGroupID(installGroup)
+	if err == nil {
+		return gid, nil
+	}
+	return dsclGroupGID(installGroup)
+}
+
+// dsclGroupGID resolves a group's gid through Directory Services. The pure-Go
+// group reader parses /etc/group only, and a group dseditgroup creates lives
+// in the local DS node, not in that file — so the install's own resolver asks
+// dscl, the same record the kernel's group checks consult.
+func dsclGroupGID(name string) (int, error) {
+	output, err := runCommand("/usr/bin/dscl", ".", "-read", "/Groups/"+name, "PrimaryGroupID")
+	if err != nil {
+		return -1, err
+	}
+	return parsePrimaryGroupID(output)
+}
+
+// parsePrimaryGroupID reads the gid out of `dscl -read` output, whose record
+// line looks like "PrimaryGroupID: 501".
+func parsePrimaryGroupID(output string) (int, error) {
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "PrimaryGroupID:" {
+			gid, err := strconv.Atoi(fields[1])
+			if err != nil {
+				return -1, fmt.Errorf("the group record's PrimaryGroupID %q is not a number", fields[1])
+			}
+			return gid, nil
+		}
+	}
+	return -1, fmt.Errorf("the group record names no PrimaryGroupID")
 }
 
 // addAccountToInstallGroup puts each admitted account in the helper's group.

@@ -81,7 +81,7 @@ func accountForUID(uid uint32) (*user.User, error) {
 // installer created it, otherwise the first admitted account's primary group.
 // The daemon is root and reads the file regardless; the group is for the app.
 func tokenGroup(install Install) (int, error) {
-	if group, err := lookupGroupID(installGroup); err == nil {
+	if group, err := installGroupGID(); err == nil {
 		return group, nil
 	}
 	if len(install.PeerUIDs) > 0 {
@@ -158,7 +158,7 @@ func admitInstallGroup(install *Install) error {
 	if err := ensureInstallGroup(); err != nil {
 		return err
 	}
-	gid, err := lookupGroupID(installGroup)
+	gid, err := installGroupGID()
 	if err != nil {
 		return fmt.Errorf("resolving the %s group: %w", installGroup, err)
 	}

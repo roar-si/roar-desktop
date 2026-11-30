@@ -154,6 +154,13 @@ func ensureInstallGroup() error {
 	return nil
 }
 
+// installGroupGID resolves the install group's gid. groupadd writes
+// /etc/group, which the pure-Go group reader parses, so that lookup is
+// authoritative here.
+func installGroupGID() (int, error) {
+	return lookupGroupID(installGroup)
+}
+
 // reportImmediateAccess checks that each admitted uid holds its ACL grant on
 // the token, and says plainly when it does not, because that account then
 // reaches the helper only after signing in again.
