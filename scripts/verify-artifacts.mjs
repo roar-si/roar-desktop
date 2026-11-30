@@ -9,7 +9,10 @@
  *   Windows  the installer, Roar.exe and roar-prowl.exe carry a valid
  *            Authenticode signature (by --thumbprint, when given); wintun.dll
  *            and the WinDivert files keep their vendor's signature and were
- *            not re-signed with ours (docs/third-party.md §1–2).
+ *            not re-signed with ours (docs/third-party.md §1–2); and every
+ *            Wintun/WinDivert file the package requires for its target
+ *            architecture is present — a missing one fails the run whether or
+ *            not signatures are required.
  *   macOS    Roar.app passes `codesign --verify --deep --strict`, the helper
  *            inside it is signed by the same identity with the hardened
  *            runtime, and the .pkg carries an installer signature; with
@@ -40,16 +43,43 @@ const teamId = value('--team-id')
 const results = []
 let failures = 0
 
-function record(name, ok, detail, essential = true) {
+function record(name, ok, detail, essential = true, required = false) {
   results.push({ name, ok, detail })
-  const mark = ok ? 'ok  ' : essential && requireSigned ? 'FAIL' : 'warn'
-  if (!ok && essential && requireSigned) failures++
+  const mark = ok ? 'ok  ' : required || (essential && requireSigned) ? 'FAIL' : 'warn'
+  if (!ok && (required || (essential && requireSigned))) failures++
   console.log(`[verify] ${mark} ${name}: ${detail}`)
 }
 
 function run(file, args) {
   const result = spawnSync(file, args, { encoding: 'utf8' })
   return { code: result.status ?? -1, out: `${result.stdout ?? ''}${result.stderr ?? ''}`.trim() }
+}
+
+/**
+ * The architecture the packaged Roar.exe targets, from its PE machine type:
+ * ia32, arm64 or x64, or null when the executable is absent or unreadable.
+ * The WinDivert driver file is named for that target, so it decides which
+ * vendor files the package must carry.
+ */
+function targetArchitecture(exe) {
+  try {
+    const image = readFileSync(exe)
+    if (image.length < 0x40 || image.readUInt16LE(0) !== 0x5a4d) return null
+    const peOffset = image.readUInt32LE(0x3c)
+    if (peOffset + 6 > image.length || image.readUInt32LE(peOffset) !== 0x00004550) return null
+    const machine = image.readUInt16LE(peOffset + 4)
+    if (machine === 0x014c) return 'ia32'
+    if (machine === 0xaa64) return 'arm64'
+    if (machine === 0x8664) return 'x64'
+    return null
+  } catch {
+    return null
+  }
+}
+
+/** The vendor files the package must carry for its target architecture. */
+function requiredVendorFiles(arch) {
+  return ['wintun.dll', 'WinDivert.dll', arch === 'ia32' ? 'WinDivert32.sys' : 'WinDivert64.sys']
 }
 
 function windows() {
@@ -60,7 +90,10 @@ function windows() {
     join(unpacked, 'Roar.exe'),
     join(unpacked, 'resources', 'prowl', 'roar-prowl.exe')
   ].filter(Boolean)
-  const vendor = ['wintun.dll', 'WinDivert.dll', 'WinDivert64.sys'].map((name) => join(unpacked, 'resources', 'prowl', name)).filter((path) => existsSync(path))
+  const arch = targetArchitecture(join(unpacked, 'Roar.exe'))
+  const vendorNames = requiredVendorFiles(arch)
+  const vendor = vendorNames.map((name) => join(unpacked, 'resources', 'prowl', name))
+  console.log(`[verify] win-unpacked targets ${arch ?? 'x64 (the build target; Roar.exe unreadable)'}; requiring ${vendorNames.join(', ')}`)
   const inspect = (path) => {
     const script = `$s = Get-AuthenticodeSignature -LiteralPath '${path.replace(/'/g, "''")}'; [pscustomobject]@{ Status = [string]$s.Status; Thumbprint = $s.SignerCertificate.Thumbprint; Subject = $s.SignerCertificate.Subject } | ConvertTo-Json -Compress`
     const result = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])
@@ -82,6 +115,10 @@ function windows() {
     record(path, valid && bySigner, valid ? `signed by ${signature.Subject} (${signature.Thumbprint})${bySigner ? '' : `, expected ${thumbprint}`}` : `not validly signed (${signature.Status})`)
   }
   for (const path of vendor) {
+    if (!existsSync(path)) {
+      record(path, false, 'missing: the package requires it for this target architecture', true, true)
+      continue
+    }
     const signature = inspect(path)
     const notOurs = !thumbprint || signature.Thumbprint !== thumbprint
     record(path, signature.Thumbprint !== null && notOurs, signature.Thumbprint ? `vendor signature ${signature.Subject} (${signature.Status})${notOurs ? '' : ' — re-signed with Roar’s identity'}` : 'carries no vendor signature', true)

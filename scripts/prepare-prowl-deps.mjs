@@ -12,7 +12,10 @@
  * explains the licensing basis; this script is its enforcement. Every archive
  * is pinned to a version, a size and a SHA-256, every extracted file is pinned
  * again, and any mismatch exits non-zero. It never falls back to a newer
- * release: if the vendor's pinned artifact is unavailable, the build fails.
+ * release. An artifact that is simply unavailable is treated by the kind of
+ * build: development warns and carries on without it (the affected capability
+ * reports its absence at run time), while a release build — ROAR_RELEASE=1, as
+ * the packaging workflow sets — requires every pinned dependency and fails.
  *
  * Prerequisite for Wintun: the Go binding loads `wintun.dll` from the
  * directory of the executable that uses it, so the staged DLL is copied next to
@@ -105,6 +108,12 @@ for (const arg of args) {
     process.exit(1)
   }
 }
+
+// A release build must ship every dependency it documents: there, a missing
+// prerequisite fails the build. Development keeps the warning-and-continue
+// policy — the app still runs, and whatever needed the absent files reports
+// that at run time. Corruption and pin mismatches are fatal in both kinds.
+const RELEASE = (process.env.ROAR_RELEASE ?? '').trim() === '1'
 
 function log(message) {
   console.log(`[prowl-deps] ${message}`)
@@ -265,8 +274,10 @@ async function exists(path) {
  * Inspects the staged set and classifies what it finds. The distinction matters:
  *
  *   - `missing` is a prerequisite that is not present (no archive, no staged
- *     file, no manifest). Under this project's policy that is a warning and the
- *     build proceeds; the affected capability reports its absence at run time.
+ *     file, no manifest). In development that is a warning and the build
+ *     proceeds; the affected capability reports its absence at run time. A
+ *     release build (ROAR_RELEASE=1) requires every pinned dependency, so the
+ *     same missing set is fatal there.
  *   - `corrupt` is a file that is present but is not the pinned bytes. That is a
  *     defect, not a missing prerequisite, and stays fatal: shipping bytes that
  *     are not the audited artifact would defeat the pinning entirely.
@@ -322,12 +333,15 @@ async function main() {
   }
 
   if (CHECK_ONLY) {
-    // --check is the Windows packaging gate. A missing set here means the DLLs
-    // the installer expects are not staged, so it warns loudly and succeeds:
-    // the app still ships and runs, and the capability that needs them reports
-    // its absence rather than the build failing.
+    // --check is the Windows packaging gate. A missing set here warns loudly
+    // and succeeds in development: the app still ships and runs, and the
+    // capability that needs them reports its absence rather than the build
+    // failing. A release build requires every pinned dependency, so the same
+    // missing set is fatal there.
     if (status.missing.length) {
-      warn(`The Windows dependencies are not fully staged: ${status.missing.join(', ')}. The build continues; anything that needs them will report its absence at run time. Run npm run prowl:deps to stage them.`)
+      const detail = `The Windows dependencies are not fully staged: ${status.missing.join(', ')}.`
+      if (RELEASE) fail(`${detail} A release requires every pinned dependency; run npm run prowl:deps to stage them.`)
+      warn(`${detail} The build continues; anything that needs them will report its absence at run time. Run npm run prowl:deps to stage them.`)
       return
     }
     log(`The Windows dependencies are staged and verified in ${STAGE}.`)
@@ -345,9 +359,12 @@ async function main() {
       // The archive could not be fetched. The files this package would stage are
       // simply absent; the daemon falls back to the platform's own facilities for
       // whatever the package provides (on Windows, Wintun's DNS/tunnel helper is
-      // the one-loss case, and the app still runs). Warn once per package and go
-      // on rather than aborting the whole staging run.
-      warn(`Skipping ${pkg.name}@${pkg.version}: its archive is unavailable. The build continues; anything that depends on it will report its absence at run time rather than failing the build.`)
+      // the one-loss case, and the app still runs). Development warns once per
+      // package and goes on rather than aborting the whole staging run; a
+      // release build cannot ship with the gap, so it fails here.
+      const reason = `${pkg.name}@${pkg.version}: its archive is unavailable.`
+      if (RELEASE) fail(`${reason} A release requires every pinned dependency.`)
+      warn(`Skipping ${reason} The build continues; anything that depends on it will report its absence at run time rather than failing the build.`)
       continue
     }
     const archive = await readFile(archivePath)
@@ -408,7 +425,9 @@ async function main() {
   }
   const total = stagedFiles().reduce((sum, file) => sum + file.size, 0)
   if (verified.missing.length) {
-    warn(`Staged the files that were available, but these are still missing: ${verified.missing.join(', ')}. Their archives could not be fetched from the pinned sources. Everything else is in place and the build continues.`)
+    const detail = `after staging, these are still missing: ${verified.missing.join(', ')}.`
+    if (RELEASE) fail(`${detail} A release requires every pinned dependency.`)
+    warn(`Staged the files that were available, but ${detail} Their archives could not be fetched from the pinned sources. Everything else is in place and the build continues.`)
     return
   }
   log(`Staged ${formatBytes(total)} of third-party binaries in ${STAGE}`)
