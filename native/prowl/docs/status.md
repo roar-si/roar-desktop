@@ -17,7 +17,11 @@ daemon decides and executes every `network_send` itself (`internal/security`,
 execution-time re-resolution, per-hop redirect plans, rule-rewrite approval
 and the destination allowlist, proven by the security matrix against the real
 daemon, a privileged send through live transparent interception, and an
-exfiltration attempt run inside the packaged app. Phases 6 and 7 remain.
+exfiltration attempt run inside the packaged app. Phase 6 is implemented
+(§4O) and **Phase 7 — migration, cleanup and final verification — is
+complete** (§4P): every capture, rule and send runs in the network engine, the
+TypeScript proxy is gone from the app, and the plan's remaining exclusions are
+closed or recorded in §4P.5 with what verifies them.
 
 This document is the single place that records what is implemented, what was
 verified and how, what is not implemented, what is known to be broken, and what
@@ -84,7 +88,7 @@ person's approval turns into and spends it in `send.execute`, looks the host
 up again immediately before connecting, and refuses Roar's own ports. The
 security matrix — 65 shared cases — runs against both executors
 (`validation.md` §16).
-**Phase 6 is implemented** (§4O): proven locally on Linux packages and the Windows helper lifecycle; the full NSIS install and macOS await CI, which is blocked by the GitHub account's billing. Phase 7 remains.
+**Phase 6 is implemented** (§4O): proven locally on Linux packages and the Windows helper lifecycle; the full NSIS install and macOS await CI, which is blocked by the GitHub account's billing. **Phase 7 is complete** (§4P).
 
 | Phase | Scope | State |
 |---|---|---|
@@ -95,7 +99,7 @@ security matrix — 65 shared cases — runs against both executors
 | 4 | Live capture and visibility | **Complete** — `internal/capture` (pcapng writer, bounded tap, rotation, sidecars, crash recovery), the tunnel tee, the upstream socket tee, the device packet source (WinDivert/BPF/AF_PACKET), packet decoding, `capture.read/export/remove`, `packets.query` with raw bytes and flags, EPB flow/process comments and the `flows.jsonl` sidecar, `captureStore.ts`, settings and retention, live-capture start/stop from the service, packet-to-flow correlation, the windowed Capture tab with hex/ASCII detail, the agent capture/packet tools, UDP/DNS/QUIC import parsing, and the privileged live-capture end-to-end on Windows with the device path proven (§4K, §4L, §4M) |
 | 5 | Security enforcement in the engine | **Complete** — `internal/security` (classification, credential detection, allowlist, the policy decision, plan hashes, the token authority), `internal/send` (plans, uploads, `send.authorize`, `send.execute` with execution-time re-resolution, the exact-wire HTTP/1.1 executor, rule-rewrite detection), protocol 4 and the `send` capability, the service's daemon executor with per-hop redirect plans, the shared conformance corpus, the matrix against the daemon, the privileged transparent send, and the packaged-app exfiltration attempt (§4N, `validation.md` §16) |
 | 6 | Packaging, signing, CI, updater | **Implemented; proven on Linux and the Windows helper lifecycle** — per-machine NSIS, macOS pkg/LaunchDaemon, Linux deb/rpm/AppImage, machine-wide trust, version policy, Setup, electron-updater, required-signature CI (§4O). deb 10/10, rpm 10/10, AppImage 9/9 and Windows helper 10/10 on this machine (`validation.md` §17); the full NSIS install and macOS run only in `packaging.yml`, which GitHub has not started since 2026-11-29 (account billing) |
-| 7 | Migration, cleanup, final verification | Not started |
+| 7 | Migration, cleanup, final verification | **Complete** — `proxy.ts`, `upstream.ts`, `websocket.ts`, `messages.ts` and the TypeScript send executor removed; the per-account engine serves proxy mode and sends when no helper does; `ruleEngine.ts` kept only as the conformance reference (`tests/reference/`); FlowStore schema 5 (capture id, signer, backup before migration) and settings migration tested; README, Setup, settings and agent prompt rewritten; ETW attribution and RFC 8441 closed two exclusions; the full matrix run (§4P, `validation.md` §18) |
 
 ---
 
@@ -2015,7 +2019,11 @@ run found the source dying the moment `capture.start` returned.
   Device capture is startable while interception is off: the daemon needs no
   tunnel to read the machine's devices.
 
-### 4M.4 The recorded deviation
+### 4M.4 The recorded deviation — closed for Windows in Phase 7
+
+**Update (Phase 7, §4P.3):** the Windows ETW feed is implemented and proven
+against the kernel; the eBPF feed remains, as the plan's *optional* Linux
+enhancement. The text below is the Phase 4 record.
 
 The plan's ETW (Windows) and eBPF (Linux) event feeds — the answer to
 processes that die before their socket leaves the table — are not implemented.
@@ -2328,6 +2336,94 @@ inputs, including the macOS installer certificate the pkg needs.
 | Integration | `helper-version.test.ts`: the service against real helpers at the app's, an older and a newer version | Windows |
 | Packaged install | `tests/install/install.mjs` | see `validation.md` §17 |
 
+
+## 4P. Phase 7 — migration, cleanup and final verification
+
+### 4P.1 One data plane
+
+The TypeScript proxy (`proxy.ts`), its upstream client (`upstream.ts`), its
+WebSocket and message taps (`websocket.ts`, `messages.ts`), the TypeScript send
+executor (`evaluateSend`, local token minting and verification) and the
+proxy-only process resolver are removed from the app. Every capture, rule,
+breakpoint and `network_send` runs in `roar-prowl`:
+
+- **The per-account engine** (`src/main/network/engine/local.ts`) is the same
+  binary started by the app under the signed-in account whenever the helper is
+  not installed or cannot serve: a fresh token and endpoint per launch, a peer
+  policy admitting only this account, proxy mode only, stopped with capture,
+  and `--lifeline-stdin` (new in `cmd/roar-prowl`) so it stops when the app
+  exits, even by crashing.
+- `NetworkService` keeps one `EngineConnection` per engine (`helper`,
+  `account`) and sends every data-plane call to the one serving; events from an
+  engine that is not serving never touch the history. Auto mode runs the
+  helper's tunnel, then the helper's proxy, then the per-account engine; an
+  explicit transparent choice still fails rather than degrade; a lost engine
+  hands capture to the per-account engine once per run, never in a loop.
+- `ruleEngine.ts` moved to `tests/reference/ruleEngine.ts`: it is the
+  conformance reference that writes `internal/rules/testdata/conformance.json`,
+  and is no longer part of the app. `ruleOriginSecurity` moved to
+  `sendPolicy.ts`, which now holds only what the control plane needs around the
+  engine's decision.
+
+### 4P.2 Data model and migrations
+
+FlowStore schema 5 adds `capture_id` (with an index) and `process_signer`; an
+older history is copied whole (`VACUUM INTO flows.db.schema-<n>-backup-<time>`)
+before it is migrated, and a newer one is still kept aside untouched. The
+daemon stamps each `flow-started` with the capture file being written; process
+attribution records the publisher of the executable (Authenticode subject,
+including catalog-signed system binaries, on Windows; the codesign authority on
+macOS; Linux executables carry no signature). Settings written by the first
+network release and by builds before it load through the real config store with
+every later field defaulted (`network-settings-migration.test.ts`).
+
+### 4P.3 Exclusions closed
+
+- **ETW attribution (Windows).** A real-time session on
+  Microsoft-Windows-Kernel-Network, filtered in the kernel to TCP
+  connect/accept and UDP send/receive, keeps each report by local endpoint; a
+  lookup that misses the snapshot consults it, and a flow still unresolved after
+  its retry gets the corrected attribution (`etw`) once the feed's batch lands.
+  Pure Go over `x/sys/windows` — the available library is GPL-3.0 and was
+  rejected. Proven against the kernel and by the chaos case (§4P.4).
+- **WebSockets over HTTP/2 (RFC 8441).** Refused with 501 before; now carried
+  through the same path as HTTP/3's RFC 9220. Go's HTTP/2 server enables
+  extended CONNECT only when the process starts with `GODEBUG=http2xconnect=1`,
+  so every launcher sets it: the systemd unit, the launchd plist, the Windows
+  service's Environment value, the per-account engine and the harness.
+- **Coverage gaps the audit found:** the capture-mode setting had no control in
+  Settings; `network_status` did not report the engine or the helper; the IPC
+  flow query dropped protocol, transport, source and pid filters; a WinDivert
+  device capture discarded its unread tail on close.
+
+### 4P.4 Verification
+
+`validation.md` §18 records every command and result. In short, on this
+Windows machine as administrator: typecheck; unit 1163/1163; integration 102
+plus the privileged data-plane, live-capture, transparent-Chromium and
+send-under-interception suites; `test:network` 26/26, `test:exfiltration`
+15/15, `test:http3` 7/7; go vet on windows, linux and darwin and `go test
+./...`; the cmd, httpstack and procattr suites on Linux under WSL. The
+control-channel loss, network change (`npm run test:netmon`), sleep/wake and VPN
+decisions are the Go suites over recorded tables plus the privileged real
+route deletion; the short-lived attribution chaos case starts thirty processes
+that connect and exit at once, and all thirty are attributed to the process
+that opened each socket.
+
+### 4P.5 What remains, and why it is not done here
+
+- **macOS attribution through libproc, and macOS power notifications.** The
+  macOS sources use lsof and the routing socket with wall-clock sleep detection
+  (§4E, §4F), because cgo is outside the cross-build policy. Both work and are
+  tested on macOS runners; replacing them needs a macOS machine or CI to verify,
+  and CI has not run since 2026-11-29 (account billing). Code that cannot be run
+  is not added to a privileged daemon.
+- **eBPF attribution on Linux** — the plan's optional enhancement. The /proc
+  snapshot with its on-miss refresh attributes the privileged suite's
+  short-lived flows on Linux runners.
+- **CI evidence for macOS and the NSIS install** — `packaging.yml` and the
+  `dataplane` jobs await the account's billing (§4O).
+
 ---
 
 ## 6. Remaining work
@@ -2410,7 +2506,7 @@ regresses.
     destination allowlist, agent tool and prompt finalization, the security
     matrix against the daemon and the packaged-app exfiltration attempt.
 13. **Phase 6** — **implemented** (§4O). Outstanding: the `packaging.yml` runs on GitHub — the full NSIS install (standard account, signed `Roar.exe` admitted, unsigned client refused) and the macOS pkg — which need the account's Actions billing restored; then record them in `validation.md`.
-14. **Phase 7** — runtime cleanup, FlowStore v2 migration verification, settings
+14. ~~**Phase 7**~~ — **complete** (§4P). Originally: runtime cleanup, FlowStore v2 migration verification, settings
     migration, README/SetupPanel/agent-prompt rewrite, full matrix, and a final
     audit that no architectural exclusion remains.
 
@@ -2730,7 +2826,7 @@ than a failed Windows build.
   packet source, the file's own flow record, per-packet raw evidence, the
   flow-history filters, VPN capture behaviour, and the privileged
   live-capture end-to-end with the device path proven on Windows.
-- The next task, when work resumes, is Phase 5 (item 12 of §6) —
+- 2026-11-30 completed Phase 7 (§4P). Earlier note, kept for history: the next task was Phase 5 (item 12 of §6) —
   `internal/security`, approval-token verification in the engine, the
   destination allowlist and the packaged-app exfiltration test — unless
   instructed otherwise.

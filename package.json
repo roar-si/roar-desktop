@@ -31,6 +31,7 @@
     "test:dataplane": "vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts",
     "test:live-capture": "vitest run --config vitest.integration.config.mts tests/integration/live-capture.test.ts",
     "test:transparent": "vitest run --config vitest.integration.config.mts tests/integration/transparent-chromium.test.ts",
+    "test:netmon": "node scripts/test-netmon.mjs",
     "test:daemon-proxy": "vitest run --config vitest.integration.config.mts tests/integration/daemon-proxy.test.ts",
     "prowl:build": "node scripts/build-prowl.mjs",
     "search:prepare": "node scripts/prepare-search.mjs",

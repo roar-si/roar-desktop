@@ -1043,3 +1043,33 @@ Linux supplementary-group admission, macOS `groupadd`, macOS log-file `chmod`.
   *"recent account payments have failed or your spending limit needs to be
   increased"*. No job reached a runner. The CI evidence for macOS and the NSIS
   path is therefore outstanding until the account's billing is restored.
+
+## 18. Windows and WSL Ubuntu, this machine, 2026-11-30 — Phase 7: migration, cleanup, final verification
+
+All on Windows 11 as administrator unless noted. Go 1.27.4, Node 22.23.4.
+
+| Command | Result |
+|---|---|
+| `npm run typecheck` | clean |
+| `npx vitest run --maxWorkers=2` | 77 files, 1163 tests passed (two workers: other software held most of the machine's commit memory, and the default worker count ran out of it — spawn and mkdtemp failed with UNKNOWN, unrelated to the code) |
+| `npm run test:integration` | 102 passed, 24 skipped (the privileged files, run next) |
+| `ROAR_E2E_ALLOW_PRIVILEGED=1` data-plane + live-capture | 17/17, including the new chaos case (30 processes connect and exit; 30/30 attributed to their own pid; 18/30 with the ETW feed switched off) and `captureId` asserted on real tunnel flows |
+| `ROAR_E2E_ALLOW_PRIVILEGED=1` transparent-Chromium, send-under-interception | 7/7 |
+| `npm run test:network` | 26/26 (the proxy half through the per-account engine) |
+| `npm run test:exfiltration` | 15/15 |
+| `npm run test:http3` | 7/7 |
+| `npm run test:netmon` | netmon, routes and backend suites pass |
+| `go vet ./...` (GOOS windows, linux, darwin), `go test ./...` | clean, all packages pass |
+| `ROAR_E2E_ALLOW_PRIVILEGED=1 go test ./internal/procattr -run Kernel` | the ETW session reports this process's real connect with its pid and port |
+| WSL Ubuntu: cmd/roar-prowl, httpstack, procattr test binaries | PASS (RFC 8441 included) |
+
+One transient: for about an hour the WinDivert device capture delivered no
+packets at all — alone and after other suites, with a freshly reloaded driver —
+while the machine's free commit memory was near 1.4 GB; with the same code it
+passed repeatedly once memory recovered. A real defect found while chasing it
+is fixed: closing a device capture discarded the packets its reader had not yet
+received (`WinDivertShutdown` then drain, and the recorder now closes the device
+before it stops accepting packets).
+
+GitHub Actions remains blocked by the account's billing (§17).
+
