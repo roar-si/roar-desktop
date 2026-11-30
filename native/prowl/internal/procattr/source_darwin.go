@@ -50,15 +50,32 @@ func newSource() (Source, error) {
 // Sockets reports every TCP and UDP socket lsof can attribute, with the
 // owning pid, command name and login lsof's own output carries.
 func (s *lsofSource) Sockets(ctx context.Context) ([]SocketRow, error) {
-	tcp, err := s.read(ctx, "-iTCP", ipc.ProtoTCP)
-	if err != nil {
-		return nil, err
+	// The two selections run together: a busy machine can spend most of the
+	// snapshot's deadline on one selection, and sequentially the read would
+	// spend the whole budget and land killed — the way a burst of
+	// short-lived connections once starved attribution outright.
+	type selection struct {
+		rows []SocketRow
+		err  error
 	}
-	udp, err := s.read(ctx, "-iUDP", ipc.ProtoUDP)
-	if err != nil {
-		return nil, err
+	tcpDone := make(chan selection, 1)
+	udpDone := make(chan selection, 1)
+	go func() {
+		rows, err := s.read(ctx, "-iTCP", ipc.ProtoTCP)
+		tcpDone <- selection{rows, err}
+	}()
+	go func() {
+		rows, err := s.read(ctx, "-iUDP", ipc.ProtoUDP)
+		udpDone <- selection{rows, err}
+	}()
+	tcp, udp := <-tcpDone, <-udpDone
+	if tcp.err != nil {
+		return nil, tcp.err
 	}
-	return append(tcp, udp...), nil
+	if udp.err != nil {
+		return nil, udp.err
+	}
+	return append(tcp.rows, udp.rows...), nil
 }
 
 // read runs one lsof selection and parses its machine-readable output. The
