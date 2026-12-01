@@ -18,8 +18,13 @@ import { z } from 'zod'
 
 export const EXTENSION_PROTOCOL_VERSION = 1
 
-/** The extension's pinned identity (its manifest carries the matching key). */
-export const EXTENSION_ID = 'odaihimjaaaliaeabeceedipgkpabhog'
+/**
+ * The extension's pinned identity. The single source of truth is the `key` in
+ * `extension/manifest.json`: Chrome derives the ID as the SHA-256 of that
+ * public key, first 16 bytes, each hex digit mapped 0-f to a-p. Keep these in
+ * step; `tests/unit/extension-protocol.test.ts` derives it and fails otherwise.
+ */
+export const EXTENSION_ID = 'eoddaabikhiiemijnacaoacllioapeha'
 export const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}/`
 /** The native-messaging host name, shared by the manifest and the extension. */
 export const NATIVE_HOST_NAME = 'app.roar.bridge'

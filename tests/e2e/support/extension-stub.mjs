@@ -18,7 +18,7 @@ if (!userData) {
 }
 
 const PROTOCOL = 1
-const EXTENSION_ORIGIN = 'chrome-extension://odaihimjaaaliaeabeceedipgkpabhog/'
+const EXTENSION_ORIGIN = 'chrome-extension://eoddaabikhiiemijnacaoacllioapeha/'
 const PNG_4X4 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR4nGP8z8Dwn4GBgYmBAAAkvwD9ld1n0gAAAABJRU5ErkJggg=='
 
 const discovery = JSON.parse(await readFile(join(userData, 'bridge.json'), 'utf8'))

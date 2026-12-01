@@ -25,7 +25,7 @@ Chrome, Edge, Brave or Chromium (the user's browser, real profile, visible)
    `<userData>/bridge/`, and the extension sources to `<userData>/bridge/extension/`.
 2. The native-messaging manifest `app.roar.bridge.json` is written beside the
    host, naming the host's path and the one allowed origin — the extension's
-   pinned id (`chrome-extension://odaihimjaaaliaeabeceedipgkpabhog/`, derived
+   pinned id (`chrome-extension://eoddaabikhiiemijnacaoacllioapeha/`, derived
    from the `key` committed in the extension's manifest, so it is stable).
 3. Each installed browser is registered: on Windows a per-user registry value
    under `HKCU\Software\<browser>\NativeMessagingHosts\app.roar.bridge`; on

@@ -193,6 +193,21 @@ jobs:
           esac
           ls -la dist
 
+      # The extension and its native-messaging host are runtime resources, not
+      # optional extras: a package without them cannot set up Roar in Chrome.
+      - name: Verify the bridge host and extension are packaged
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.platform }}" in
+            win) resources="dist/win-unpacked/resources" ;;
+            mac) resources="$(ls -d dist/mac*/Roar.app | head -n 1)/Contents/Resources" ;;
+            linux) resources="dist/linux-unpacked/resources" ;;
+          esac
+          test -f "$resources/bridge/bin/roar-bridge.exe" -o -f "$resources/bridge/bin/roar-bridge"
+          test -f "$resources/extension/manifest.json"
+          echo "bridge host and extension packaged under $resources"
+
       - name: Verify the signatures (required)
         shell: bash
         run: |

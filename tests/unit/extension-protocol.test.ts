@@ -1,10 +1,34 @@
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  EXTENSION_ID,
   EXTENSION_ORIGIN,
   EXTENSION_PROTOCOL_VERSION,
   extensionToAppSchema,
   bridgeHostHelloSchema
 } from '../../src/shared/extension'
+
+/** Chrome's rule: SHA-256 of the DER public key, first 16 bytes, hex digits mapped 0-f to a-p. */
+function idFromManifestKey(): string {
+  const manifest = JSON.parse(readFileSync(join(__dirname, '..', '..', 'extension', 'manifest.json'), 'utf8')) as { key: string }
+  const digest = createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest()
+  let id = ''
+  for (let index = 0; index < 16; index++) {
+    id += String.fromCharCode(97 + (digest[index]! >> 4))
+    id += String.fromCharCode(97 + (digest[index]! & 0xf))
+  }
+  return id
+}
+
+describe('extension identity', () => {
+  it('is the 32-character ID Chrome derives from the committed manifest key', () => {
+    expect(EXTENSION_ID).toBe(idFromManifestKey())
+    expect(EXTENSION_ID).toMatch(/^[a-p]{32}$/)
+    expect(EXTENSION_ORIGIN).toBe(`chrome-extension://${EXTENSION_ID}/`)
+  })
+})
 
 describe('extension protocol schemas', () => {
   it('accepts the messages each side sends', () => {

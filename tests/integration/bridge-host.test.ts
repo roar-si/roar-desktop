@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { EXTENSION_ORIGIN, NATIVE_HOST_NAME } from '../../src/shared/extension'
+import { ExtensionBridge } from '../../src/main/browser/extension-bridge'
+import type { Logger } from '../../src/main/logger'
 import { haveGo } from './harness'
 
 /**
@@ -71,8 +73,11 @@ interface Host {
   out: ReturnType<typeof frames>
 }
 
-function startHost(exe: string, origin: string): Host {
-  const child = spawn(exe, [origin], { env: { ...process.env, ROAR_BRIDGE_ENDPOINT: endpoint, ROAR_BRIDGE_TOKEN: TOKEN }, stdio: ['pipe', 'pipe', 'pipe'] })
+function startHost(exe: string, origin: string, connection: { endpoint?: string; token?: string } = {}): Host {
+  const child = spawn(exe, [origin], {
+    env: { ...process.env, ROAR_BRIDGE_ENDPOINT: connection.endpoint ?? endpoint, ROAR_BRIDGE_TOKEN: connection.token ?? TOKEN },
+    stdio: ['pipe', 'pipe', 'pipe']
+  })
   let stderr = ''
   child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')))
   return {
@@ -213,5 +218,46 @@ describe.skipIf(!GO)('roar-bridge, the native-messaging host', () => {
     expect(String(reply['error'])).toMatch(/did not match/)
     expect(await host.exit).toBe(1)
     await host.stderr.then((text) => expect(text).toMatch(/roar-bridge:/))
+  })
+
+  it('completes a handshake and a CDP command through the real ExtensionBridge', async () => {
+    const exe = (globalThis as { __bridgeExe?: string }).__bridgeExe!
+    const dataDir = await mkdtemp(join(tmpdir(), 'roar-bridge-e2e-'))
+    const pipe = process.platform === 'win32' ? `\\\\.\\pipe\\roar-bridge-e2e-${process.pid}-${Date.now()}` : join(dataDir, 'bridge.sock')
+    const silent = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined } as Logger
+    const bridge = new ExtensionBridge({
+      dataDir,
+      log: silent,
+      appVersion: '1.0.0-test',
+      locate: () => ({ host: null, extension: null }),
+      endpoint: pipe
+    })
+    await bridge.start()
+    const discovery = JSON.parse(await readFile(join(dataDir, 'bridge.json'), 'utf8')) as { token: string }
+    const host = startHost(exe, EXTENSION_ORIGIN, { endpoint: pipe, token: discovery.token })
+    try {
+      // The extension introduces itself; Roar must accept the hello over the real framing.
+      host.stdin.write(frame({ type: 'hello', protocol: 1, extensionVersion: '1.0.0', userAgent: 'Chrome/140', grantedOrigins: [] }))
+      await bridge.waitForExtension(10_000)
+
+      // Roar attaches to a tab and the extension acknowledges.
+      const attaching = bridge.attach(4242)
+      const attach = await host.out.next()
+      expect(attach).toMatchObject({ type: 'cdp.attach', tabId: 4242 })
+      host.stdin.write(frame({ type: 'cdp.attached', id: attach['id'], tabId: 4242 }))
+      const handle = await attaching
+
+      // One DevTools command round trip: Roar -> host -> extension -> host -> Roar.
+      const commanding = handle.command('Runtime.evaluate', { expression: '1+1', returnByValue: true })
+      const command = await host.out.next()
+      expect(command).toMatchObject({ type: 'cdp.command', tabId: 4242, method: 'Runtime.evaluate' })
+      host.stdin.write(frame({ type: 'cdp.result', id: command['id'], result: { result: { type: 'number', value: 2 } } }))
+      await expect(commanding).resolves.toEqual({ result: { type: 'number', value: 2 } })
+    } finally {
+      await bridge.dispose()
+      host.stdin.end()
+      await host.exit
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined)
+    }
   })
 })
