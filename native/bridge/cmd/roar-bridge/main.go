@@ -2,10 +2,11 @@
 // the Roar extension opens its native messaging port; the host relays bytes,
 // unchanged, between that port and the bridge Roar listens on.
 //
-// Chrome passes the connecting extension's origin as the last argument. The
-// host accepts only origins its manifest allows, finds Roar through the
-// discovery file Roar publishes, handshakes with Roar, and then pumps
-// native-messaging frames both ways until either side ends.
+// Chrome passes the connecting extension's origin as the first argument; on
+// Windows it also appends `--parent-window=<handle>`. The host accepts only
+// origins its manifest allows, finds Roar through the discovery file Roar
+// publishes, handshakes with Roar, and then pumps native-messaging frames both
+// ways until either side ends.
 //
 // Everything the extension and Roar say is JSON; the host never parses it.
 package main
@@ -41,8 +42,13 @@ func main() {
 
 func run() int {
 	originArg := ""
-	if len(os.Args) > 1 {
-		originArg = os.Args[len(os.Args)-1]
+	for _, arg := range os.Args[1:] {
+		// The origin is not a flag; Chrome's trailing --parent-window= must not
+		// displace it, or every launch is refused as an unknown origin.
+		if !strings.HasPrefix(arg, "-") {
+			originArg = arg
+			break
+		}
 	}
 	executable, err := os.Executable()
 	if err != nil {

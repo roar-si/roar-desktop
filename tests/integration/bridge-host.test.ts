@@ -73,8 +73,8 @@ interface Host {
   out: ReturnType<typeof frames>
 }
 
-function startHost(exe: string, origin: string, connection: { endpoint?: string; token?: string } = {}): Host {
-  const child = spawn(exe, [origin], {
+function startHost(exe: string, origin: string, connection: { endpoint?: string; token?: string } = {}, extraArgs: string[] = []): Host {
+  const child = spawn(exe, [origin, ...extraArgs], {
     env: { ...process.env, ROAR_BRIDGE_ENDPOINT: connection.endpoint ?? endpoint, ROAR_BRIDGE_TOKEN: connection.token ?? TOKEN },
     stdio: ['pipe', 'pipe', 'pipe']
   })
@@ -166,7 +166,7 @@ function fakeRoar(): {
 describe.skipIf(!GO)('roar-bridge, the native-messaging host', () => {
   it('refuses an origin its manifest does not allow, and says so', async () => {
     const exe = (globalThis as { __bridgeExe?: string }).__bridgeExe!
-    const host = startHost(exe, 'chrome-extension://bcdefghijklmnopabcdefghijklmnopqrstuv/')
+    const host = startHost(exe, 'chrome-extension://bcdefghijklmnopabcdefghijklmnopqrstuv/', {}, ['--parent-window=0'])
     const error = await host.out.next()
     expect(error).toMatchObject({ type: 'bridge.error' })
     expect(String(error['error'])).toMatch(/not allowed to use this host/)
@@ -176,7 +176,8 @@ describe.skipIf(!GO)('roar-bridge, the native-messaging host', () => {
   it('handshakes with Roar and relays extension frames both ways', async () => {
     const exe = (globalThis as { __bridgeExe?: string }).__bridgeExe!
     const { connected, fromExtension } = fakeRoar()
-    const host = startHost(exe, EXTENSION_ORIGIN)
+    // Chrome appends --parent-window on Windows; the origin must still be found.
+    const host = startHost(exe, EXTENSION_ORIGIN, {}, ['--parent-window=0'])
     const bridge = await connected
 
     // The handshake names the host, the extension origin Chrome reported, and the token.
@@ -234,7 +235,7 @@ describe.skipIf(!GO)('roar-bridge, the native-messaging host', () => {
     })
     await bridge.start()
     const discovery = JSON.parse(await readFile(join(dataDir, 'bridge.json'), 'utf8')) as { token: string }
-    const host = startHost(exe, EXTENSION_ORIGIN, { endpoint: pipe, token: discovery.token })
+    const host = startHost(exe, EXTENSION_ORIGIN, { endpoint: pipe, token: discovery.token }, ['--parent-window=0'])
     try {
       // The extension introduces itself; Roar must accept the hello over the real framing.
       host.stdin.write(frame({ type: 'hello', protocol: 1, extensionVersion: '1.0.0', userAgent: 'Chrome/140', grantedOrigins: [] }))
