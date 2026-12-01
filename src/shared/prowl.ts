@@ -578,7 +578,21 @@ export const prowlStartParamsSchema = z.object({
   /** Whether a request may use HTTP/3 upstream: `auto` only for an HTTP/3 client, `always` also for one whose origin advertised h3. */
   upstreamHttp3: z.enum(['auto', 'always', 'never']).optional(),
   /** The client processes whose QUIC may be terminated; every other client's QUIC is relayed with its metadata. */
-  quicTrust: z.array(z.object({ pid: z.number().int().min(1), path: z.string().min(1).max(4_096) })).max(64).optional()
+  quicTrust: z.array(z.object({ pid: z.number().int().min(1), path: z.string().min(1).max(4_096) })).max(64).optional(),
+  /**
+   * The process trees whose TLS may be terminated when `decryptScope` is
+   * `trusted`: the app's own processes and the browsers it started with
+   * Roar's pin. Every other client is relayed with its metadata.
+   */
+  tlsTrust: z.array(z.object({ pid: z.number().int().min(1), path: z.string().min(1).max(4_096) })).max(64).optional(),
+  /**
+   * Hosts always relayed without decryption, whatever the rules say: Roar's
+   * own AI providers and service endpoints, so the app's connections never
+   * depend on its capture.
+   */
+  protectedHosts: z.array(z.string().min(1).max(253)).max(64).optional(),
+  /** Limits TLS termination: `trusted` only for the trees `tlsTrust` names; `all` (the default) for every client that accepts the leaf. */
+  decryptScope: z.enum(['all', 'trusted']).optional()
 })
 export type ProwlStartParams = z.infer<typeof prowlStartParamsSchema>
 
@@ -620,6 +634,17 @@ export type ProwlQuicTrustParams = z.infer<typeof prowlQuicTrustParamsSchema>
 
 export const prowlQuicTrustResultSchema = z.object({ processes: z.number().int().min(0) })
 export type ProwlQuicTrustResult = z.infer<typeof prowlQuicTrustResultSchema>
+
+/**
+ * Replaces the process trees whose TLS the daemon may terminate when the
+ * start's decrypt scope is `trusted`: the same shape and the same caution as
+ * the QUIC trust list.
+ */
+export const prowlTlsTrustParamsSchema = prowlQuicTrustParamsSchema
+export type ProwlTlsTrustParams = z.infer<typeof prowlTlsTrustParamsSchema>
+
+export const prowlTlsTrustResultSchema = prowlQuicTrustResultSchema
+export type ProwlTlsTrustResult = z.infer<typeof prowlTlsTrustResultSchema>
 
 export const prowlEventsSinceParamsSchema = z.object({
   /** The last sequence number the control plane saw; 0 means everything buffered. */

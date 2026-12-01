@@ -73,6 +73,10 @@ async function engineHarness(options: EngineHarnessOptions = {}): Promise<Engine
     settings: () => app,
     emit: (event) => events.push(event),
     platform: 'linux',
+    // The account's NSS store answers as already trusting Roar's authority,
+    // so the trust gate turns HTTPS decryption on, the way an installed
+    // authority does on a real machine.
+    runner: { run: async (_file, args) => (args.includes('-L') ? { code: 0, stdout: 'Roar Network CA', stderr: '' } : { code: 0, stdout: '', stderr: '' }) },
     engine,
     ...(options.accountEngine === false ? {} : { account: { engine: account, clientVersion: '1.0.0-test', dial: account.daemon.dial } })
   })

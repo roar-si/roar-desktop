@@ -148,6 +148,16 @@ export interface NetworkBrowserIntegration {
   setQuicTermination?(active: boolean): void
 }
 
+/**
+ * The app's main-process network session, which serves the provider requests,
+ * the web tools and the updater. Like the browser's profiles, it must accept
+ * exactly the leaves this authority issued — and nothing else — so Roar's own
+ * connections survive its own capture without touching the trust store.
+ */
+export interface MainSessionIntegration {
+  setCertificateTrust(accepts: ((host: string, pem: string) => boolean) | null): void
+}
+
 export interface NetworkEngineOptions {
   /** The daemon's endpoint; defaults to this platform's install path. */
   endpoint?: string
@@ -178,6 +188,14 @@ export interface NetworkServiceOptions {
   /** Sends a network event to the UI; called from the proxy, breakpoints and this service. */
   emit: (event: NetworkEvent) => void
   browser?: NetworkBrowserIntegration
+  /** The main process's network session, which trusts only Roar's own leaves while decryption runs. */
+  mainSession?: MainSessionIntegration
+  /**
+   * The hosts of Roar's own AI providers and service endpoints, which the
+   * engine always relays without decryption. Recomputed at every start, so a
+   * provider added after capture began is protected from the next one.
+   */
+  protectedHosts?: () => string[]
   /** Saves `network.enabled` when the environment starts or stops from the agent or the UI. */
   persistSettings?: (patch: Partial<AppSettings>) => Promise<void>
   now?: () => number
@@ -480,6 +498,7 @@ function networkEquals(left: NetworkSettings, right: NetworkSettings): boolean {
     left.enabled === right.enabled &&
     left.port === right.port &&
     left.captureHttps === right.captureHttps &&
+    left.decryptScope === right.decryptScope &&
     left.browserProxy === right.browserProxy &&
     left.systemProxy === right.systemProxy &&
     left.agent === right.agent &&
@@ -572,6 +591,14 @@ export class NetworkService {
   private engineLostGraceMs = ENGINE_LOST_GRACE_MS
   /** The serving engine is in proxy mode, through its explicit listener, not a tunnel. */
   private engineProxyMode = false
+  /**
+   * Whether the serving engine terminates TLS right now: the person asked for
+   * HTTPS decryption and the certificate authority is trusted enough to do it
+   * without breaking the applications being captured.
+   */
+  private engineDecryptActive = false
+  /** The decryption decision of the current start, so a mid-run engine takeover reuses it. */
+  private startDecrypt = false
   /** Where the serving engine's proxy listener accepts, in proxy mode. */
   private daemonProxyPort: number | null = null
   /** The daemon run the ingest's mappings belong to. */
@@ -705,13 +732,49 @@ export class NetworkService {
     if (!serving || this.engineProxyMode) return
     try {
       await serving.lifecycle.setQuicTrust({ processes: this.quicTrustEntries() })
+      // The TLS trusted scope follows the same trees: a browser that starts
+      // while capture runs may have its TLS terminated as soon as one that
+      // was running at the start could.
+      await serving.lifecycle.setTlsTrust({ processes: this.tlsTrustEntries() })
     } catch (error) {
-      this.options.log.warn('The network daemon did not accept the QUIC trust list', error)
+      this.options.log.warn('The network daemon did not accept the trust lists', error)
     }
   }
 
   private quicTrustEntries(): Array<{ pid: number; path: string }> {
     return [...this.quicTrust.values()]
+  }
+
+  /**
+   * The process trees whose TLS the daemon may terminate in the `trusted`
+   * decrypt scope: the same browsers the QUIC list names, plus this app's own
+   * process — the one the embedded browser's sessions, the web tools and the
+   * provider requests all run in, and the one that trusts Roar's leaves
+   * through its verify procedure.
+   */
+  private tlsTrustEntries(): Array<{ pid: number; path: string }> {
+    const entries = [...this.quicTrustEntries()]
+    const own = { pid: process.pid, path: process.execPath }
+    if (own.pid > 0 && own.path && !entries.some((entry) => entry.pid === own.pid && entry.path === own.path)) {
+      entries.push(own)
+    }
+    return entries
+  }
+
+  /**
+   * Roar's own AI providers and service endpoints, which the engine always
+   * relays without decryption: whatever the rules or settings say, the app's
+   * own conversations never depend on its capture. Hosts come from the app's
+   * configured providers, recomputed at every start.
+   */
+  private protectedHosts(): string[] {
+    const supplied = this.options.protectedHosts?.() ?? []
+    const hosts = new Set<string>()
+    for (const value of supplied) {
+      const host = value.trim().toLowerCase().replace(/\.$/, '')
+      if (host.length > 0 && hosts.size < 64) hosts.add(host)
+    }
+    return [...hosts]
   }
 
   /** Sends the rule snapshot to the serving engine; a refusal is reported, never silent. */
@@ -937,6 +1000,7 @@ export class NetworkService {
     this.serving = null
     this.engineProxyMode = false
     this.daemonProxyPort = null
+    this.engineDecryptActive = false
     this.acceptDaemonFlows = false
   }
 
@@ -983,12 +1047,72 @@ export class NetworkService {
   }
 
   /**
+   * Decides whether the serving engine may terminate TLS. The person's choice
+   * (`captureHttps`) is honoured only when the applications being captured can
+   * trust the certificates Roar issues: the authority must already be trusted
+   * in the account's or the machine's store, or be installable there without
+   * administrator rights — the Windows current-user store and the Linux user's
+   * NSS store are, and installing them is part of starting capture. A platform
+   * whose trust install needs a prompt (macOS) or whose install failed leaves
+   * decryption off, with a diagnostic that names the exact next step: capture
+   * continues, and nothing on the machine is shown a certificate it must
+   * reject.
+   */
+  private async resolveDecryption(): Promise<boolean> {
+    const settings = this.currentSettings()
+    if (!settings.captureHttps) return false
+    try {
+      const trusted = await this.certificates.trustStatus()
+      if (trusted.trusted) return true
+      if (this.platform === 'win32' || this.platform === 'linux') {
+        try {
+          await this.certificates.installTrust()
+          this.diagnose({
+            kind: 'trust',
+            severity: 'info',
+            message:
+              this.platform === 'win32'
+                ? 'Roar installed its certificate authority in your user account’s Root store, so applications can trust the certificates it issues. Remove it from Settings → Network → Setup.'
+                : 'Roar added its certificate authority to your account’s NSS trust store, so applications can trust the certificates it issues.'
+          })
+          const installed = await this.certificates.trustStatus(true)
+          if (installed.trusted) return true
+        } catch (error) {
+          this.diagnose({
+            kind: 'trust',
+            severity: 'warning',
+            message: 'Roar’s certificate authority could not be installed, so HTTPS is captured without decryption.',
+            detail: `${redactSecrets(errorMessage(error))} Install trust from Settings → Network to decrypt HTTPS.`
+          })
+          return false
+        }
+      }
+      this.diagnose({
+        kind: 'trust',
+        severity: 'warning',
+        message: 'Roar’s certificate authority is not trusted yet, so HTTPS is captured without decryption. Roar’s browser and its own connections are unaffected.',
+        detail: `Install trust from Settings → Network, or capture with HTTPS decryption off. ${(await this.certificates.info()).installHint} Until it is installed, other applications’ HTTPS is recorded with its metadata only.`
+      })
+      return false
+    } catch (error) {
+      this.options.log.warn('The certificate trust state could not be decided before start', error)
+      this.diagnose({
+        kind: 'trust',
+        severity: 'warning',
+        message: 'The certificate authority’s trust could not be checked, so HTTPS is captured without decryption.',
+        detail: 'Start capture again, or install trust from Settings → Network.'
+      })
+      return false
+    }
+  }
+
+  /**
    * Starts interception through one engine. Throws when it was reached and
    * refused. A daemon found already running — the restart race, where the app
    * returns before the daemon's watchdog has failed open — is adopted rather
    * than fought.
    */
-  private async startEngine(connection: EngineConnection, transparent: boolean): Promise<void> {
+  private async startEngine(connection: EngineConnection, transparent: boolean, decrypt: boolean): Promise<void> {
     const lifecycle = connection.lifecycle
     const hello = await lifecycle.negotiate()
     connection.hello = connection.client.handshake ?? hello
@@ -1019,13 +1143,16 @@ export class NetworkService {
         transparent,
         capture: false,
         captureLan: false,
-        quic: transparent && settings.quicIntercept,
+        quic: transparent && settings.quicIntercept && decrypt,
         dns: transparent && settings.dnsIntercept,
         bodyLimit: settings.bodyLimit,
-        decrypt: settings.captureHttps,
+        decrypt,
         proxy: transparent ? null : { host: NETWORK_PROXY_HOST as '127.0.0.1', port: settings.port },
         upstreamHttp3: settings.upstreamHttp3,
-        quicTrust: this.quicTrustEntries()
+        quicTrust: this.quicTrustEntries(),
+        tlsTrust: this.tlsTrustEntries(),
+        protectedHosts: this.protectedHosts(),
+        decryptScope: settings.decryptScope
       })
     } catch (error) {
       if (!(error instanceof ProwlError && error.prowlCode === 'E_ALREADY_RUNNING')) {
@@ -1051,6 +1178,7 @@ export class NetworkService {
     this.serving = connection
     this.engineProxyMode = !transparent
     this.daemonProxyPort = proxyPort
+    this.engineDecryptActive = decrypt
     await this.pushRules()
     // The tunnel's packets are captured as a separate decision from
     // interception, so a capture failure never takes interception down. The
@@ -1092,7 +1220,7 @@ export class NetworkService {
       this.account = connection
     }
     try {
-      await this.startEngine(connection, false)
+      await this.startEngine(connection, false, this.startDecrypt)
     } catch (error) {
       await this.stopAccountEngine()
       throw error
@@ -1271,8 +1399,8 @@ export class NetworkService {
     void this.enqueue(async () => {
       if (this.state !== 'running' || !this.engineActive) return
       // The engine applies the port, the decryption choice and the body limit
-      // at start: a change to any of them is a restart. The browser and
-      // system proxy settings only concern proxy mode.
+      // at start: a change to any of them is a restart. The decrypt scope and
+      // the browser and system proxy settings only concern how it serves.
       if (previous.port !== next.port || previous.captureHttps !== next.captureHttps || previous.bodyLimit !== next.bodyLimit) {
         await this.stopNow()
         await this.startNow()
@@ -1332,6 +1460,12 @@ export class NetworkService {
     try {
       await this.certificates.ensure()
       this.sessionId = this.store.startSession().id
+      // Decryption is a promise to every application being captured: they are
+      // shown certificates Roar issued. It may only be turned on when they can
+      // trust those certificates — otherwise the engine relays without
+      // decryption and says so, rather than breaking them.
+      const decrypt = await this.resolveDecryption()
+      this.startDecrypt = decrypt
       const helper = this.helper
       if (mode !== 'proxy') {
         if (!helper) {
@@ -1348,7 +1482,7 @@ export class NetworkService {
           })
         } else {
           try {
-            await this.startEngine(helper, true)
+            await this.startEngine(helper, true, decrypt)
             // Transparent interception is the helper's: the OS proxy is left
             // alone so QUIC is not disabled by an explicit proxy, and the
             // browser needs no proxy setting to be captured — only Roar's
@@ -1378,7 +1512,7 @@ export class NetworkService {
       // per-account engine's otherwise. Nothing captures outside an engine.
       if (helper) {
         try {
-          await this.startEngine(helper, false)
+          await this.startEngine(helper, false, decrypt)
           await this.proxyModeStarted('the network helper')
           return
         } catch (error) {
@@ -1507,7 +1641,7 @@ export class NetworkService {
   /** Whether the daemon terminates QUIC right now: transparent interception with QUIC and HTTPS decryption on. */
   private quicTerminating(): boolean {
     const settings = this.currentSettings()
-    return this.engineActive && !this.engineProxyMode && settings.quicIntercept && settings.captureHttps
+    return this.engineActive && this.engineDecryptActive && !this.engineProxyMode && settings.quicIntercept
   }
 
   private async applyBrowserProxy(): Promise<void> {
@@ -1523,8 +1657,9 @@ export class NetworkService {
       } catch (error) {
         this.options.log.warn('The browser proxy could not be cleared', error)
       }
-      if (this.currentSettings().captureHttps) browser.setCertificateTrust((host, pem) => this.certificates.acceptsCertificate(host, pem))
+      if (this.engineDecryptActive) browser.setCertificateTrust((host, pem) => this.certificates.acceptsCertificate(host, pem))
       else browser.setCertificateTrust(null)
+      this.applyMainSessionTrust()
       return
     }
     if (!this.currentSettings().browserProxy) {
@@ -1535,13 +1670,15 @@ export class NetworkService {
         this.diagnose({ kind: 'proxy', severity: 'warning', message: 'Roar could not clear its browser proxy setting.', detail: errorMessage(error) })
       }
       browser.setCertificateTrust(null)
+      this.applyMainSessionTrust()
       return
     }
     const port = this.activeProxyPort()
     if (port === null) return
     try {
       await browser.setNetworkProxy({ host: NETWORK_PROXY_HOST, port })
-      browser.setCertificateTrust((host, pem) => this.certificates.acceptsCertificate(host, pem))
+      if (this.engineDecryptActive) browser.setCertificateTrust((host, pem) => this.certificates.acceptsCertificate(host, pem))
+      else browser.setCertificateTrust(null)
       this.browserProxied = true
     } catch (error) {
       this.options.log.warn('The browser could not be routed through the network proxy', error)
@@ -1552,6 +1689,25 @@ export class NetworkService {
         this.options.log.debug('The browser proxy could not be cleared after a failure', resetError)
       }
       browser.setCertificateTrust(null)
+    }
+    this.applyMainSessionTrust()
+  }
+
+  /**
+   * The main process's own session trusts exactly the leaves this authority
+   * issued while the engine decrypts — the same boundary the browser's
+   * profiles have — and follows Chromium's ordinary verification for
+   * everything else. This is what keeps the provider requests, the web tools
+   * and the updater working through Roar's own capture without adding
+   * anything to the operating system's trust store.
+   */
+  private applyMainSessionTrust(): void {
+    const session = this.options.mainSession
+    if (!session) return
+    try {
+      session.setCertificateTrust(this.engineActive && this.engineDecryptActive ? (host, pem) => this.certificates.acceptsCertificate(host, pem) : null)
+    } catch (error) {
+      this.options.log.warn('The main session could not be set to trust Roar\'s own leaves', error)
     }
   }
 
@@ -1571,6 +1727,7 @@ export class NetworkService {
     } catch (error) {
       this.options.log.warn('The browser certificate trust could not be reset', error)
     }
+    this.applyMainSessionTrust()
   }
 
   private async applySystemProxy(): Promise<void> {
@@ -1600,7 +1757,7 @@ export class NetworkService {
       this.diagnose({
         kind: 'trust',
         severity: 'info',
-        message: 'The Roar certificate authority is not in the system trust store. Roar’s browser trusts it; other applications will reject its certificates until it is installed.',
+        message: 'The Roar certificate authority is not in this account’s trust store. Roar’s browser and its own connections trust it; HTTPS capture runs without decryption until it is installed.',
         detail: info.installHint
       })
     } catch (error) {

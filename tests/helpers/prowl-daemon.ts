@@ -74,6 +74,8 @@ export class FakeProwlDaemon {
   readonly requests: Array<{ method: string; params: any }> = []
   /** Every QUIC trust list the client sent, in order. */
   readonly quicTrust: Array<Array<{ pid: number; path: string }>> = []
+  /** Every TLS trusted-tree list the client sent, in order. */
+  readonly tlsTrust: Array<Array<{ pid: number; path: string }>> = []
 
   private readonly options: FakeDaemonOptions
   private readonly handlers = new Map<string, FakeHandler>()
@@ -122,6 +124,10 @@ export class FakeProwlDaemon {
     this.handlers.set('breakpoints.clear', () => ({ breakpoints: [] }))
     this.handlers.set('quic.trust', (params) => {
       this.quicTrust.push(params.processes)
+      return { processes: params.processes.length }
+    })
+    this.handlers.set('tls.trust', (params) => {
+      this.tlsTrust.push(params.processes)
       return { processes: params.processes.length }
     })
     this.handlers.set('flows.body', (params) => {

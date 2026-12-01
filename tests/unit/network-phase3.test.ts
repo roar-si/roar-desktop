@@ -44,6 +44,10 @@ async function harness(settings: Partial<NetworkSettings> = {}): Promise<{ servi
     settings: () => app,
     emit: (event) => events.push(event),
     platform: 'linux',
+    // The account's NSS store answers as already trusting Roar's authority,
+    // so the trust gate turns HTTPS decryption on, the way an installed
+    // authority does on a real machine.
+    runner: { run: async (_file, args) => (args.includes('-L') ? { code: 0, stdout: 'Roar Network CA', stderr: '' } : { code: 0, stdout: '', stderr: '' }) },
     engine: { endpoint: 'test://daemon', token: 'test-token', clientVersion: '1.0.0-test', dial: daemon.dial }
   })
   services.push(service)
@@ -188,6 +192,8 @@ describe('QUIC trust', () => {
       settings: () => app,
       emit: () => {},
       platform: 'linux',
+      // The account's store already trusts Roar's authority (see the harness).
+      runner: { run: async (_file, args) => (args.includes('-L') ? { code: 0, stdout: 'Roar Network CA', stderr: '' } : { code: 0, stdout: '', stderr: '' }) },
       browser: {
         async setNetworkProxy(proxy) {
           calls.push(`proxy ${proxy ? `${proxy.host}:${proxy.port}` : 'none'}`)

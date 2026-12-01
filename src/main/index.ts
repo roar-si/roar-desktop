@@ -427,6 +427,36 @@ async function bootstrap(): Promise<void> {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.networkEvent, event)
     },
     browser: browserManager,
+    // The main process's own session — provider requests, the web tools, the
+    // updater — accepts exactly the leaves Roar's authority issued while its
+    // engine decrypts, like the browser profiles do, so the app's connections
+    // survive its own capture without touching the system trust store.
+    mainSession: {
+      setCertificateTrust: (accepts) => {
+        if (!accepts) {
+          session.defaultSession.setCertificateVerifyProc(null)
+          return
+        }
+        session.defaultSession.setCertificateVerifyProc((request, callback) => {
+          // 0 accepts; -3 keeps Chromium's own result, so a certificate Roar
+          // did not issue is judged as it normally would be.
+          callback(request.certificate && accepts(request.hostname, request.certificate.data) ? 0 : -3)
+        })
+      }
+    },
+    // Roar's own AI providers and service endpoints, which the engine always
+    // relays without decryption.
+    protectedHosts: () =>
+      store
+        .getState()
+        .providers.map((provider) => {
+          try {
+            return new URL(provider.baseUrl).hostname.toLowerCase()
+          } catch {
+            return ''
+          }
+        })
+        .filter((host) => host.length > 0),
     persistSettings: async (patch) => {
       await store.updateSettings(patch)
     },

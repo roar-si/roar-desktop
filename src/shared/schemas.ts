@@ -679,6 +679,13 @@ export const networkSettingsSchema = z.object({
   /** Decrypt HTTPS. With this off, CONNECT tunnels are forwarded without inspection. */
   captureHttps: z.boolean().catch(true),
   /**
+   * Which clients' HTTPS decryption may touch: `all` decrypts every
+   * application that accepts Roar's certificate, `trusted` only the app's
+   * own processes and the browsers it started with Roar's pin, and relays
+   * everything else with its metadata.
+   */
+  decryptScope: z.enum(['all', 'trusted']).catch('all'),
+  /**
    * Terminate QUIC (HTTP/3) for the browsers that trust Roar's certificate —
    * Roar's managed Chrome and its own browser. Every other application's QUIC
    * is recorded as metadata only; it is never blocked or forced to fall back.

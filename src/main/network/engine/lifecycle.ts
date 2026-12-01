@@ -44,6 +44,10 @@ import {
   prowlQuicTrustResultSchema,
   type ProwlQuicTrustParams,
   type ProwlQuicTrustResult,
+  prowlTlsTrustParamsSchema,
+  prowlTlsTrustResultSchema,
+  type ProwlTlsTrustParams,
+  type ProwlTlsTrustResult,
   type ProwlBreakpointResumeParams,
   type ProwlBreakpointsResult,
   type ProwlCaptureStartParams,
@@ -158,6 +162,16 @@ export interface ProwlStartChoices {
   upstreamHttp3?: 'auto' | 'always' | 'never'
   /** The client processes whose QUIC may be terminated. */
   quicTrust?: Array<{ pid: number; path: string }>
+  /**
+   * The process trees whose TLS may be terminated when the scope is
+   * `trusted`: the app's own processes and the browsers it started with
+   * Roar's pin.
+   */
+  tlsTrust?: Array<{ pid: number; path: string }>
+  /** Hosts always relayed without decryption: Roar's own AI providers and service endpoints. */
+  protectedHosts?: string[]
+  /** Limits TLS termination: `trusted` only for the trees `tlsTrust` names. */
+  decryptScope?: 'all' | 'trusted'
 }
 
 /** The daemon's timeouts for the methods that do privileged work. */
@@ -201,7 +215,10 @@ export class ProwlLifecycle {
       ...(choices.proxy ? { proxy: choices.proxy } : {}),
       ...(choices.captureDir !== undefined ? { captureDir: choices.captureDir } : {}),
       ...(choices.upstreamHttp3 ? { upstreamHttp3: choices.upstreamHttp3 } : {}),
-      ...(choices.quicTrust && choices.quicTrust.length > 0 ? { quicTrust: choices.quicTrust } : {})
+      ...(choices.quicTrust && choices.quicTrust.length > 0 ? { quicTrust: choices.quicTrust } : {}),
+      ...(choices.tlsTrust && choices.tlsTrust.length > 0 ? { tlsTrust: choices.tlsTrust } : {}),
+      ...(choices.protectedHosts && choices.protectedHosts.length > 0 ? { protectedHosts: choices.protectedHosts } : {}),
+      ...(choices.decryptScope === 'trusted' ? { decryptScope: choices.decryptScope } : {})
     }
     return this.client.request('system.start', params, prowlStatusResultSchema, timeoutMs)
   }
@@ -214,6 +231,11 @@ export class ProwlLifecycle {
   /** Replaces the client processes whose QUIC the daemon may terminate. */
   async setQuicTrust(params: ProwlQuicTrustParams, timeoutMs?: number): Promise<ProwlQuicTrustResult> {
     return this.client.request('quic.trust', prowlQuicTrustParamsSchema.parse(params), prowlQuicTrustResultSchema, timeoutMs)
+  }
+
+  /** Replaces the process trees whose TLS the daemon may terminate in the `trusted` scope. */
+  async setTlsTrust(params: ProwlTlsTrustParams, timeoutMs?: number): Promise<ProwlTlsTrustResult> {
+    return this.client.request('tls.trust', prowlTlsTrustParamsSchema.parse(params), prowlTlsTrustResultSchema, timeoutMs)
   }
 
   /** Releases a held exchange with the control plane's decision. */
