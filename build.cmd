@@ -1,6 +1,9 @@
 @echo off
 rem Builds Roar for Windows from this folder: checks, then the installer and
 rem the unpacked app in dist\, so the application carries the current code.
+rem The Prowl network daemon and the browser bridge host build from source (Go)
+rem and are bundled in every mode: the installer ships them through packaging,
+rem the quick build stages them for "npm start".
 rem
 rem   build.cmd                 type-check, unit tests, then the installer
 rem   build.cmd --skip-tests    the installer without running the checks
@@ -35,6 +38,14 @@ if errorlevel 1 (
 node -e "const [a,b]=process.versions.node.split('.').map(Number);process.exit(a>22||(a===22&&b>=12)?0:1)"
 if errorlevel 1 (
   for /f %%v in ('node -v') do echo Node.js %%v is too old: Roar needs 22.12 or later.
+  exit /b 1
+)
+
+rem -- Go builds Prowl and the browser bridge host from source; every mode bundles them --
+where go >nul 2>nul
+if errorlevel 1 (
+  echo Go was not found on PATH. Prowl and the browser bridge host build from source:
+  echo install Go from https://go.dev/dl/ and try again.
   exit /b 1
 )
 
@@ -78,6 +89,16 @@ if defined SKIP_TESTS (
 
 if defined QUICK (
   echo.
+  echo --- Building the Prowl network daemon and staging it [npm run prowl:stage]
+  call npm run prowl:deps
+  if errorlevel 1 goto :fail
+  call npm run prowl:stage
+  if errorlevel 1 goto :fail
+  echo.
+  echo --- Building the browser bridge host [npm run bridge:build]
+  call npm run bridge:build
+  if errorlevel 1 goto :fail
+  echo.
   echo --- Compiling [electron-vite build]
   call npx electron-vite build
   if errorlevel 1 goto :fail
@@ -86,7 +107,9 @@ if defined QUICK (
   exit /b 0
 )
 
-rem -- Installer: prepares the search and embedding bundles, compiles, packages --
+rem -- Installer: prepares the search and embedding bundles, builds the Prowl
+rem -- daemon and its policy [prowl:stage inside dist] and the browser bridge
+rem -- host [bridge:build inside dist], compiles, packages --
 echo.
 echo --- Packaging [npm run dist]
 call npm run dist
@@ -94,7 +117,7 @@ if errorlevel 1 goto :fail
 
 echo.
 echo Done.
-for %%f in ("dist\Roar Setup *.exe") do echo   Installer:    %%~ff
+for %%f in ("dist\Roar-Setup-*.exe") do echo   Installer:    %%~ff
 if exist "dist\win-unpacked\Roar.exe" echo   Unpacked app: %~dp0dist\win-unpacked\Roar.exe
 exit /b 0
 
@@ -109,6 +132,9 @@ echo.
 echo   (no options)    type-check, unit tests, then build the Windows installer in dist\
 echo   --skip-tests    build the installer without the type-check and unit tests
 echo   --quick         compile only, into out\ (run with "npm start"); no installer
+echo.
+echo The Prowl network daemon and the browser bridge host build from source and
+echo are bundled in every mode.
 exit /b 0
 
 :usage_error
