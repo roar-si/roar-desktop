@@ -140,8 +140,12 @@ function onHostMessage(message) {
 /* ───────────── DevTools relay ───────────── */
 
 function deniedReason(url) {
-  if (!url) return 'the tab has no address yet'
+  // A tab Roar just created may not have an address for an instant; and
+  // about:blank is that new tab, which Roar immediately navigates away from.
+  // Every other about: page is browser-internal and still refused.
+  if (!url) return null
   const lower = url.toLowerCase()
+  if (lower === 'about:blank') return null
   if (DENIED.some((prefix) => lower.includes(prefix))) {
     return `Roar does not control browser pages such as ${url.split('/').slice(0, 3).join('/') || url}.`
   }

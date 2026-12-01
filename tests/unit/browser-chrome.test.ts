@@ -230,6 +230,7 @@ describe.skipIf(!chrome)('a real browser over the DevTools protocol', () => {
         return tab.id
       },
       state: () => ({ profile: 'roar' as const, tabs: [{ id: tab.id, title: tab.title, url: tab.url, agent: true }] }),
+      externalTabs: async () => [],
       reveal: () => undefined
     }
     let asks: Array<{ command: string; risks: string[] }> = []

@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import net from 'node:net'
 import { EXTENSION_ORIGIN, EXTENSION_PROTOCOL_VERSION, NATIVE_HOST_NAME, type ExtensionTabInfo } from '../../src/shared/extension'
@@ -248,6 +248,35 @@ describe('ExtensionBridge', () => {
       // No browser is on PATH in this test, so every install reports absent.
       expect(report.installs.every((install) => install.ok === false && install.detail === 'not installed')).toBe(true)
       expect(service.status().install?.staged).toBe(true)
+    } finally {
+      await rm(source, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  it('stages a new content-addressed host instead of overwriting one that may be running', async () => {
+    const source = await mkdtemp(join(tmpdir(), 'roar-bridge-src-'))
+    try {
+      await writeFile(join(source, 'roar-bridge'), 'host build one')
+      await mkdir(join(source, 'ext'), { recursive: true })
+      await writeFile(join(source, 'ext', 'manifest.json'), '{"manifest_version":3}')
+      const service = bridge({
+        platform: 'linux',
+        env: {},
+        locate: () => ({ host: join(source, 'roar-bridge'), extension: join(source, 'ext') })
+      })
+      await service.start()
+      const first = await service.setup()
+      expect(basename(first.hostPath)).toMatch(/^roar-bridge-[0-9a-f]{12}$/)
+
+      // A host Chrome is running cannot be replaced; the next setup must not try.
+      await chmod(first.hostPath, 0o444)
+      await writeFile(join(source, 'roar-bridge'), 'host build two')
+      const second = await service.setup()
+      expect(second.hostPath).not.toBe(first.hostPath)
+      expect(basename(second.hostPath)).toMatch(/^roar-bridge-[0-9a-f]{12}$/)
+      expect(existsSync(second.hostPath)).toBe(true)
+      const manifest = JSON.parse(await readFile(second.manifestPath, 'utf8')) as { path: string }
+      expect(manifest.path).toBe(second.hostPath)
     } finally {
       await rm(source, { recursive: true, force: true }).catch(() => undefined)
     }

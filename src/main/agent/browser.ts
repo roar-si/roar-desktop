@@ -29,6 +29,8 @@ export interface AgentBrowser {
   hasTabs(): boolean
   readonly activeTabId: string | null
   state(): { profile: BrowserProfile; tabs: Array<{ id: string; title: string; url: string; agent: boolean }> }
+  /** The user's own browser tabs, when the browser is the extension profile. */
+  externalTabs(): Promise<Array<{ targetId: string; title: string; url: string }>>
   /** Shows the browser pane, so the user sees what the agent does. */
   reveal(): void
 }
@@ -143,7 +145,7 @@ export function browserDefinitions(): ToolDefinition[] {
     {
       name: 'browser_navigate',
       description:
-        "Open and move between pages in Roar's browser, which the user sees in the browser pane. action goto (default when url is given) opens an address in the tab; back, forward and reload move in its history; new_tab opens a tab (at url if given); switch_tab and close_tab take a tab id; list_tabs lists the open tabs. Returns the page's title, address, HTTP status, load time, and the console errors and failed requests since it loaded. Addresses: http, https, file (except credential files) and about:blank. Bare hosts such as localhost:3000 work.",
+        "Open and move between pages in Roar's browser, which the user sees in the browser pane. action goto (default when url is given) opens an address in the tab; back, forward and reload move in its history; new_tab opens a tab (at url if given); switch_tab and close_tab take a tab id; list_tabs lists the tabs open in Roar and, with the extension profile, the browser's other tabs (not yet controlled; open one with new_tab). Returns the page's title, address, HTTP status, load time, and the console errors and failed requests since it loaded. Addresses: http, https, file (except credential files) and about:blank. Bare hosts such as localhost:3000 work.",
       parameters: object(
         {
           action: { type: 'string', enum: ['goto', 'back', 'forward', 'reload', 'new_tab', 'close_tab', 'switch_tab', 'list_tabs'], description: 'What to do. Default: goto when url is given, else list_tabs.' },
@@ -455,8 +457,17 @@ export class BrowserTools {
     await this.browser.ready()
     if (action === 'list_tabs') {
       const state = this.browser.state()
-      if (state.tabs.length === 0) return { output: 'No tabs are open. Open one with action new_tab or goto.', isError: false }
-      return { output: state.tabs.map((item) => `${item.id}${item.id === this.browser.activeTabId ? ' (active)' : ''}: ${JSON.stringify(item.title || '(no title)')} — ${maskUrl(item.url)}`).join('\n'), isError: false }
+      const lines = state.tabs.map((item) => `${item.id}${item.id === this.browser.activeTabId ? ' (active)' : ''}: ${JSON.stringify(item.title || '(no title)')} — ${maskUrl(item.url)}`)
+      // Roar only drives tabs it opened or the user brought in. Report the
+      // browser's other tabs too, so discovery does not claim there are none
+      // when the person's browser is full of them.
+      const external = await this.browser.externalTabs().catch(() => [])
+      if (external.length > 0) {
+        lines.push('', 'In your browser (not open in Roar; open one with action "new_tab" and its url):')
+        lines.push(...external.map((item) => `browser tab ${item.targetId}: ${JSON.stringify(item.title || '(no title)')} — ${maskUrl(item.url)}`))
+      }
+      if (lines.length === 0) return { output: 'No tabs are open. Open one with action new_tab or goto.', isError: false }
+      return { output: lines.join('\n'), isError: false }
     }
     if (action === 'close_tab' || action === 'switch_tab') {
       if (!args.tab) throw new TabError(`${action} needs the tab id.`)

@@ -534,10 +534,19 @@ export class ExtensionBridge {
     if (!sources.host || !existsSync(sources.host)) throw new Error('The Roar bridge host is not part of this build. Build it with `npm run bridge:build`.')
     if (!sources.extension || !existsSync(sources.extension)) throw new Error('The Roar extension is not part of this build.')
 
-    const hostName = platform === 'win32' ? 'roar-bridge.exe' : 'roar-bridge'
+    // Chrome may be running the host right now, and Windows locks a running
+    // executable: overwriting one fixed name fails with EBUSY. Stage each build
+    // under a content-addressed name and point the manifest at it, so a running
+    // host is never overwritten and Repair Setup always succeeds.
+    const hostBytes = await readFile(sources.host)
+    const stamp = createHash('sha256').update(hostBytes).digest('hex').slice(0, 12)
+    const hostName = platform === 'win32' ? `roar-bridge-${stamp}.exe` : `roar-bridge-${stamp}`
     const hostPath = join(dir, hostName)
-    await copyFile(sources.host, hostPath)
-    if (platform !== 'win32') await chmod(hostPath, 0o755).catch(() => undefined)
+    if (!existsSync(hostPath)) {
+      await copyFile(sources.host, hostPath)
+      if (platform !== 'win32') await chmod(hostPath, 0o755).catch(() => undefined)
+    }
+    await pruneStagedHosts(dir, hostName, platform)
 
     const extensionPath = join(dir, 'extension')
     await rm(extensionPath, { recursive: true, force: true })
@@ -785,6 +794,20 @@ export class ExtensionBridge {
     socket.on('close', () => {
       if (!connection) this.log.info('A bridge connection ended before its handshake')
     })
+  }
+}
+
+/**
+ * Removes host builds a previous setup left behind. A host Chrome is running is
+ * locked on Windows, so that removal fails harmlessly and is retried on a later
+ * repair; the manifest already points at the new copy.
+ */
+async function pruneStagedHosts(dir: string, keep: string, platform: NodeJS.Platform): Promise<void> {
+  const name = platform === 'win32' ? /^roar-bridge(?:-[0-9a-f]{12})?\.exe$/ : /^roar-bridge(?:-[0-9a-f]{12})?$/
+  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (entry.isFile() && entry.name !== keep && name.test(entry.name)) {
+      await rm(join(dir, entry.name), { force: true }).catch(() => undefined)
+    }
   }
 }
 

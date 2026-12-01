@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { DEFAULT_PARAMS, type ProviderProtocol } from '../../src/shared/schemas'
 import { AgentRuntime } from '../../src/main/agent'
-import type { AgentBrowser } from '../../src/main/agent/browser'
+import { BrowserTools, type AgentBrowser } from '../../src/main/agent/browser'
 import { IMAGE_TOKENS, clearOldToolResults, estimateRequestTokens } from '../../src/main/agent/clearing'
 import { searchTokens, resolveFrameworkFile } from '../../src/main/browser/source'
 import { adapterFor } from '../../src/main/providers'
@@ -163,6 +163,26 @@ describe('AgentRuntime and the browser', () => {
     )
     if (linked) await expect(runtime.readToolImage(link)).rejects.toThrow(/Not an image the agent saved/)
     runtime.dispose()
+  })
+
+  it('lists the browser\'s own tabs instead of claiming none are open', async () => {
+    const browser = {
+      ready: async () => undefined,
+      state: () => ({ profile: 'extension' as const, tabs: [] }),
+      externalTabs: async () => [{ targetId: '7', title: 'Example', url: 'https://example.com/page' }],
+      hasTabs: () => false,
+      activeTabId: null
+    } as unknown as AgentBrowser
+    const tools = new BrowserTools({ browser, settings: () => ({ enabled: true, approvals: 'sensitive' }) })
+    const outcome = await tools.run(
+      'browser_navigate',
+      { action: 'list_tabs' },
+      { cwd: root, signal: new AbortController().signal, resultLimit: 40_000, assertWritable: async () => undefined, resolvePath: (path) => path }
+    )
+    expect(outcome.isError).toBe(false)
+    expect(outcome.output).toContain('browser tab 7')
+    expect(outcome.output).toContain('https://example.com/page')
+    expect(outcome.output).not.toContain('No tabs are open')
   })
 })
 
