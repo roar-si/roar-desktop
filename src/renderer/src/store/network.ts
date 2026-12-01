@@ -6,12 +6,15 @@ import type {
   NetworkFlowDetail,
   NetworkFlowQuery,
   NetworkFlowSummary,
+  NetworkLiveCapture,
   NetworkPacketSummary,
   NetworkRuleState,
+  NetworkSendApprovalDecision,
+  NetworkSendApprovalRequest,
   NetworkSession,
   NetworkStatus
 } from '@shared/network'
-import { api, errorMessage, logError } from '@/lib/utils'
+import { api, errorMessage, formatBytes, logError } from '@/lib/utils'
 import { useApp } from './app'
 import { removalAdjustment } from './networkRemoval'
 
@@ -93,6 +96,10 @@ interface NetworkStore {
   rules: NetworkRuleState | null
   breakpoints: NetworkBreakpoint[]
   packets: NetworkPacketSummary[]
+  /** Live pcapng captures the daemon wrote, newest first. */
+  liveCaptures: NetworkLiveCapture[]
+  /** Sends waiting for the person's decision. The first one is shown. */
+  approvals: NetworkSendApprovalRequest[]
   filters: NetworkFilters
   selectedFlow: string | null
   detail: NetworkFlowDetail | null
@@ -106,14 +113,20 @@ interface NetworkStore {
   refreshFlows(): Promise<void>
   refreshRules(): Promise<void>
   refreshPackets(): Promise<void>
+  refreshLiveCaptures(): Promise<void>
   refreshSessions(): Promise<void>
   setFilters(patch: Partial<NetworkFilters>): void
   selectFlow(id: string | null): Promise<void>
   startCapture(): Promise<void>
   stopCapture(): Promise<void>
+  startLiveCapture(): Promise<void>
+  stopLiveCapture(): Promise<void>
+  removeLiveCapture(id: string): Promise<void>
+  exportLiveCapture(id: string): Promise<void>
   clearFlows(sessionId?: string): Promise<void>
   startSession(name?: string): Promise<void>
   deleteSession(id: string): Promise<void>
+  resolveSendApproval(id: string, decision: NetworkSendApprovalDecision): Promise<{ accepted: boolean; message?: string }>
 }
 
 /** Keeps the panel current from the main process's events, whether or not it is on screen. */
@@ -127,6 +140,8 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
   rules: null,
   breakpoints: [],
   packets: [],
+  liveCaptures: [],
+  approvals: [],
   filters: DEFAULT_FILTERS,
   selectedFlow: null,
   detail: null,
@@ -190,6 +205,14 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
         case 'breakpoint-gone':
           set((current) => ({ breakpoints: current.breakpoints.filter((held) => held.id !== event.id) }))
           return
+        case 'send-approval':
+          set((current) => ({
+            approvals: [...current.approvals.filter((entry) => entry.id !== event.approval.id), event.approval].sort((a, b) => a.createdAt - b.createdAt)
+          }))
+          return
+        case 'send-approval-gone':
+          set((current) => ({ approvals: current.approvals.filter((entry) => entry.id !== event.id) }))
+          return
         case 'diagnostic':
           set((current) => ({ diagnostics: [event.diagnostic, ...current.diagnostics.filter((entry) => entry.id !== event.diagnostic.id)].slice(0, MAX_DIAGNOSTICS) }))
           return
@@ -198,6 +221,9 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
           return
         case 'packets':
           void get().refreshPackets()
+          return
+        case 'captures':
+          void get().refreshLiveCaptures()
           return
         case 'cleared':
           set({ flows: [], total: 0, detail: null, selectedFlow: null })
@@ -208,6 +234,7 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
     void get().refreshFlows()
     void get().refreshRules()
     void get().refreshPackets()
+    void get().refreshLiveCaptures()
     void get().refreshSessions()
     void api.network
       .breakpoints()
@@ -217,6 +244,11 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
       .diagnostics()
       .then((diagnostics) => set({ diagnostics: diagnostics.slice(0, MAX_DIAGNOSTICS) }))
       .catch((error) => logError('network.diagnostics', error))
+    // A question asked before this window loaded is still waiting for an answer.
+    void api.network
+      .sendApprovals()
+      .then((approvals) => set({ approvals }))
+      .catch((error) => logError('network.sendApprovals', error))
   },
 
   async refreshStatus() {
@@ -252,6 +284,56 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
       set({ packets: await api.network.packets() })
     } catch (error) {
       logError('network.packets', error)
+    }
+  },
+
+  async refreshLiveCaptures() {
+    try {
+      set({ liveCaptures: await api.network.liveCaptures() })
+    } catch (error) {
+      logError('network.liveCaptures', error)
+    }
+  },
+
+  async startLiveCapture() {
+    try {
+      const liveCaptures = await api.network.startLiveCapture()
+      set({ liveCaptures, error: null })
+      useApp.getState().toast('success', 'Live packet capture started.')
+    } catch (error) {
+      set({ error: errorMessage(error) })
+      useApp.getState().toast('error', `Live capture could not start: ${errorMessage(error)}`)
+    }
+  },
+
+  async stopLiveCapture() {
+    try {
+      const liveCaptures = await api.network.stopLiveCapture()
+      set({ liveCaptures })
+      useApp.getState().toast('success', 'Live packet capture stopped.')
+    } catch (error) {
+      set({ error: errorMessage(error) })
+      useApp.getState().toast('error', `Live capture could not stop: ${errorMessage(error)}`)
+    }
+  },
+
+  async removeLiveCapture(id) {
+    try {
+      const removed = await api.network.removeLiveCapture(id)
+      if (removed) set({ liveCaptures: get().liveCaptures.filter((capture) => capture.id !== id) })
+    } catch (error) {
+      set({ error: errorMessage(error) })
+      useApp.getState().toast('error', errorMessage(error))
+    }
+  },
+
+  async exportLiveCapture(id) {
+    try {
+      const result = await api.network.exportLiveCapture(id)
+      if (result) useApp.getState().toast('success', `Wrote ${formatBytes(result.bytes)} of pcapng to ${result.path}.`)
+    } catch (error) {
+      set({ error: errorMessage(error) })
+      useApp.getState().toast('error', errorMessage(error))
     }
   },
 
@@ -337,6 +419,14 @@ export const useNetwork = create<NetworkStore>((set, get) => ({
     } catch (error) {
       useApp.getState().toast('error', errorMessage(error))
     }
+  },
+
+  async resolveSendApproval(id, decision) {
+    const result = await api.network.resolveSendApproval(id, decision)
+    // The service announces `send-approval-gone`; removing it here too makes
+    // the dialog close without waiting for the event to make the round trip.
+    if (result.accepted) set((current) => ({ approvals: current.approvals.filter((entry) => entry.id !== id) }))
+    return result
   }
 }))
 

@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildHunks, revertHunks } from '@/lib/hunks'
 import { closeTile, forgetSession, promoteDraft, restoreTiles, showSession, splitWith, swapTiles, tileAreas, type TileLayout } from '@/lib/tiles'
+import type { EditorDoc, EditorGroup, TabRef } from '@/store/workspace'
 import { isPending, pendingReviewCount, threadReviews, withDecision } from '@shared/review'
 import { DEFAULT_LAYOUT, DEFAULT_SETTINGS, layoutSchema, settingsSchema, type Conversation, type Message } from '@shared/schemas'
 
@@ -198,5 +199,93 @@ describe('session review', () => {
     expect(files.map((file) => file.decision)).toEqual(['restored', 'kept'])
     expect(files.filter(isPending)).toHaveLength(0)
     expect(withDecision(conversation.messages['a2']!, '/w/a.ts', 'kept')).toBe(conversation.messages['a2'])
+  })
+})
+
+describe('closing reads the editor text that has not reached the store yet', () => {
+  /** The editor reports typing after a debounce; the store test stands in for its flush. */
+  function stubWindow(): void {
+    vi.stubGlobal('window', {
+      roar: {},
+      setTimeout: (handler: () => void, delay?: number) => setTimeout(handler, delay),
+      clearTimeout: (handle: ReturnType<typeof setTimeout>) => clearTimeout(handle),
+      requestAnimationFrame: (handler: () => void) => {
+        handler()
+        return 1
+      },
+      cancelAnimationFrame: () => {}
+    })
+  }
+
+  async function freshStores(): Promise<{
+    workspace: typeof import('@/store/workspace')
+    app: typeof import('@/store/app')
+    pending: typeof import('@/lib/pendingEditors')
+  }> {
+    vi.resetModules()
+    const pending = await import('@/lib/pendingEditors')
+    const workspace = await import('@/store/workspace')
+    const app = await import('@/store/app')
+    return { workspace, app, pending }
+  }
+
+  /** A file already saved on disk, with nothing unsaved in the store yet. */
+  function openFile(key: string, tab: TabRef): { docs: Record<string, EditorDoc>; groups: EditorGroup[]; focusedGroup: number } {
+    const doc: EditorDoc = { key, rootId: 'root-1', path: 'a.txt', name: 'a.txt', size: 2, text: true, truncated: false, saved: 'a\n', hash: 'h', buffer: 'a\n' }
+    return { docs: { [key]: doc }, groups: [{ tabs: [tab], active: 0 }], focusedGroup: 0 }
+  }
+
+  it('asks before closing a tab whose live editor text is still debounced', async () => {
+    stubWindow()
+    try {
+      const { workspace, app, pending } = await freshStores()
+      const key = 'root-1:a.txt'
+      workspace.useWorkspace.setState(openFile(key, { kind: 'file', key }))
+      const asked: string[] = []
+      app.useApp.setState({ ask: (request) => asked.push(request.title) })
+      const unregister = pending.registerPendingEditor(() => workspace.useWorkspace.getState().setBuffer(key, 'a\nbc'))
+      workspace.useWorkspace.getState().closeTab(0, 0)
+      unregister()
+      expect(asked).toEqual(['Close a.txt?'])
+      expect(workspace.useWorkspace.getState().docs[key]?.buffer).toBe('a\nbc')
+      expect(workspace.useWorkspace.getState().groups[0]?.tabs).toHaveLength(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('closes a clean tab with nothing pending without asking', async () => {
+    stubWindow()
+    try {
+      const { workspace, app } = await freshStores()
+      const key = 'root-1:a.txt'
+      workspace.useWorkspace.setState(openFile(key, { kind: 'file', key }))
+      let asked = 0
+      app.useApp.setState({ ask: () => { asked++ }, updateLayout: () => {} })
+      workspace.useWorkspace.getState().closeTab(0, 0)
+      expect(asked).toBe(0)
+      expect(workspace.useWorkspace.getState().groups[0]?.tabs).toHaveLength(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('asks before closing a folder whose live editor text is still debounced', async () => {
+    stubWindow()
+    try {
+      const { workspace, app, pending } = await freshStores()
+      const key = 'root-1:a.txt'
+      workspace.useWorkspace.setState(openFile(key, { kind: 'file', key }))
+      let toasted = ''
+      app.useApp.setState({ toast: (_kind, message) => { toasted = message } })
+      const unregister = pending.registerPendingEditor(() => workspace.useWorkspace.getState().setBuffer(key, 'a\nbc'))
+      workspace.useWorkspace.getState().closeRoot('root-1')
+      unregister()
+      expect(toasted).toContain('Save or revert')
+      expect(workspace.useWorkspace.getState().docs[key]?.buffer).toBe('a\nbc')
+      expect(workspace.useWorkspace.getState().groups[0]?.tabs).toHaveLength(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

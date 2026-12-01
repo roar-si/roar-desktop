@@ -38,6 +38,14 @@ export interface BrowserManagerOptions {
   settings: () => AppSettings
   getWindow: () => BrowserWindow | null
   emit: (event: BrowserEvent) => void
+  /**
+   * The SPKI pin every Roar leaf shares, for the Chrome Roar starts: with it
+   * Chrome accepts Roar's leaves over TLS and QUIC (HTTP/3) and nothing else.
+   * Null when the network environment has no authority yet.
+   */
+  quicPin?: () => Promise<string | null>
+  /** Told when the Chrome Roar started is running (its process) or gone (null), so its QUIC can be terminated. */
+  onManagedChrome?: (process: { pid: number; path: string } | null) => void
 }
 
 interface TabEntry {
@@ -93,6 +101,11 @@ export function chromeCandidates(platform = process.platform, env: NodeJS.Proces
 }
 
 export class BrowserManager {
+  /** The daemon terminates QUIC for trusted browsers (see setQuicTermination). */
+  private quicTermination = false
+  /** The running Chrome was launched with QUIC forced. */
+  private chromeForcedQuic = false
+
   private readonly entries = new Map<string, TabEntry>()
   private order: string[] = []
   private active: string | null = null
@@ -272,11 +285,31 @@ export class BrowserManager {
     await rm(portFile, { force: true })
     // Test seam: the end-to-end tests run this Chrome headless. Never set in normal use.
     const extra = (process.env['ROAR_E2E_CHROME_ARGS'] ?? '').split(/\s+/).filter((arg) => arg.startsWith('--'))
-    const child = spawn(program, ['--remote-debugging-port=0', `--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', ...extra, 'about:blank'], { stdio: 'ignore', detached: false })
+    // Roar's leaf pin, so this Chrome — and only this one, in Roar's own
+    // profile — accepts Roar's certificates over TLS and QUIC; QUIC stays on.
+    let pin: string | null = null
+    try {
+      pin = (await this.options.quicPin?.()) ?? null
+    } catch (error) {
+      this.options.log.warn('The certificate pin for the managed Chrome is unavailable', error)
+    }
+    // Chromium accepts a certificate that is not from a public root over QUIC
+    // only for origins forced onto QUIC; the pin alone is honoured for TLS
+    // over TCP. While the daemon terminates QUIC, every QUIC connection this
+    // Chrome makes lands on Roar's HTTP/3 server — which reaches the origin
+    // over HTTP/3, HTTP/2 or HTTP/1.1 — so QUIC is forced for all origins
+    // then, and this Chrome is the client the daemon may terminate. Otherwise
+    // it runs QUIC like any browser and the daemon relays it untouched.
+    const forced = Boolean(pin) && this.quicTermination
+    const trust = [...(pin ? [`--ignore-certificate-errors-spki-list=${pin}`] : []), '--enable-quic', ...(forced ? ['--origin-to-force-quic-on=*'] : [])]
+    const child = spawn(program, ['--remote-debugging-port=0', `--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', ...trust, ...extra, 'about:blank'], { stdio: 'ignore', detached: false })
     this.chrome = child
     this.chromeGeneration = this.generation
+    this.chromeForcedQuic = forced
+    if (forced && child.pid) this.options.onManagedChrome?.({ pid: child.pid, path: program })
     child.once('exit', () => {
       if (this.chrome === child) this.chrome = null
+      if (forced) this.options.onManagedChrome?.(null)
     })
     const deadline = Date.now() + 20_000
     while (Date.now() < deadline) {
@@ -379,6 +412,20 @@ export class BrowserManager {
       // certificate Roar did not issue is judged as it normally would be.
       callback(request.certificate && accepts(request.hostname, request.certificate.data) ? 0 : -3)
     })
+  }
+
+  /**
+   * Follows the daemon's QUIC termination. A running Chrome launched for the
+   * other state is closed, so the next use relaunches it with the right
+   * flags: forced QUIC without termination would send QUIC to origins that do
+   * not speak it, and termination without forced QUIC would fail its handshakes.
+   */
+  setQuicTermination(active: boolean): void {
+    if (this.quicTermination === active) return
+    this.quicTermination = active
+    if (this.chrome && this.chromeForcedQuic !== active) {
+      void this.reset().catch((error) => this.options.log.warn('The managed Chrome could not be restarted for the QUIC change', error))
+    }
   }
 
   /** Disconnects, so the next use connects in the profile now configured. */

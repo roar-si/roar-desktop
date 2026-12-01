@@ -24,19 +24,21 @@ func unitInstall() Install {
 
 // TestSystemdUnitGrantsOnlyWhatTheDaemonUses is the privilege contract. Adding a
 // capability to this unit is adding it to the daemon's whole lifetime, so the
-// assertion is exact rather than a subset check: CAP_NET_ADMIN is needed to make
-// a TUN device and change routes, CAP_CHOWN to hand the socket to the install
-// group, and nothing else is granted before the code that would use it exists.
+// assertion is exact rather than a subset check: CAP_NET_ADMIN for the TUN
+// device and routes, CAP_NET_RAW for the AF_PACKET device capture, CAP_CHOWN to
+// hand the socket to the install group, and CAP_SYS_PTRACE with
+// CAP_DAC_READ_SEARCH for process attribution across accounts. Nothing is
+// granted before the code that would use it exists.
 func TestSystemdUnitGrantsOnlyWhatTheDaemonUses(t *testing.T) {
 	unit := systemdUnit(unitInstall())
-
-	if !strings.Contains(unit, "CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN\n") {
-		t.Fatalf("the unit's bounding set is not the two capabilities it uses:\n%s", unit)
+	const want = "CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"
+	if !strings.Contains(unit, "CapabilityBoundingSet="+want+"\n") {
+		t.Fatalf("the unit's bounding set is not exactly what the daemon uses:\n%s", unit)
 	}
-	if !strings.Contains(unit, "AmbientCapabilities=CAP_NET_ADMIN CAP_CHOWN\n") {
-		t.Fatalf("the unit's ambient set is not the two capabilities it uses:\n%s", unit)
+	if !strings.Contains(unit, "AmbientCapabilities="+want+"\n") {
+		t.Fatalf("the unit's ambient set is not exactly what the daemon uses:\n%s", unit)
 	}
-	for _, forbidden := range []string{"CAP_NET_RAW", "CAP_BPF", "CAP_PERFMON", "CAP_SYS_ADMIN"} {
+	for _, forbidden := range []string{"CAP_BPF", "CAP_PERFMON", "CAP_SYS_ADMIN", "CAP_DAC_OVERRIDE", "CAP_SETUID"} {
 		if strings.Contains(unit, forbidden) {
 			t.Fatalf("the unit grants %s, which this build does not use:\n%s", forbidden, unit)
 		}

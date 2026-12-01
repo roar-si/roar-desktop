@@ -107,6 +107,14 @@ const LAYOUT_SAVE_MS = 250
 let layoutTimer: number | null = null
 let layoutWrite: Promise<void> = Promise.resolve()
 
+/**
+ * Settings writes run one at a time, and each carries the sequence number it
+ * was issued with: a save that resolves after a newer patch was applied must
+ * not echo its older snapshot over that newer state.
+ */
+let settingsWrite: Promise<void> = Promise.resolve()
+let settingsWriteSeq = 0
+
 /** Writes an arrangement change still waiting for its debounce (the window is closing). */
 export function flushLayout(): void {
   if (layoutTimer === null) return
@@ -157,16 +165,29 @@ export const useApp = create<AppStore>((set, get) => ({
     // Apply optimistically so sliders and toggles feel instant.
     const previous = get().settings
     set({ settings: { ...previous, ...patch } })
-    try {
-      const saved = await api.settings.update(patch)
-      // The arrangement has its own writer; a save of other settings returns the
-      // last arrangement written, which may be older than the one on screen.
-      set((state) => ({ settings: patch.layout ? saved : { ...saved, layout: state.settings.layout } }))
-    } catch (error) {
-      set((state) => ({ settings: { ...previous, layout: state.settings.layout } }))
-      logError('settings.update', error)
-      get().toast('error', `Could not save settings: ${errorMessage(error)}`)
-    }
+    // Serialize the writes, and apply an echo only while it is still the
+    // newest write: a rapid slider sends several patches at once, and an
+    // older save resolving late would otherwise snap the control back to its
+    // own older value — the onboarding text-size step ended one press behind
+    // exactly this way. The latest patch's echo is the truth.
+    const seq = ++settingsWriteSeq
+    const write = settingsWrite.then(async () => {
+      if (seq !== settingsWriteSeq) return
+      try {
+        const saved = await api.settings.update(patch)
+        if (seq !== settingsWriteSeq) return
+        // The arrangement has its own writer; a save of other settings returns the
+        // last arrangement written, which may be older than the one on screen.
+        set((state) => ({ settings: patch.layout ? saved : { ...saved, layout: state.settings.layout } }))
+      } catch (error) {
+        if (seq !== settingsWriteSeq) return
+        set((state) => ({ settings: { ...previous, layout: state.settings.layout } }))
+        logError('settings.update', error)
+        get().toast('error', `Could not save settings: ${errorMessage(error)}`)
+      }
+    })
+    settingsWrite = write.catch(() => {})
+    await write
   },
 
   updateLayout(change) {

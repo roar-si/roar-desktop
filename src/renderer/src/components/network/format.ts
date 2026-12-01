@@ -80,7 +80,7 @@ export function actionSummary(action: NetworkRuleAction): string {
     case 'rewrite_url':
       return `rewrite to ${action.url}`
     case 'redirect':
-      return `redirect ${action.status} to ${action.to}`
+      return action.status === undefined ? `send the connection to ${action.to}` : `redirect ${action.status} to ${action.to}`
     case 'block':
       return action.reason ? `block (${action.reason})` : 'block'
     case 'abort':
@@ -93,6 +93,8 @@ export function actionSummary(action: NetworkRuleAction): string {
       return `replace the body${action.mimeType ? ` as ${action.mimeType}` : ''}`
     case 'breakpoint':
       return 'pause at a breakpoint'
+    case 'passthrough':
+      return 'pass through without decryption'
   }
 }
 

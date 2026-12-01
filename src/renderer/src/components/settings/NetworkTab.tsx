@@ -3,7 +3,7 @@ import type { NetworkSettings } from '@shared/schemas'
 import { api, errorMessage } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useNetwork } from '@/store/network'
-import { Button, TextInput, Toggle } from '../ui'
+import { Button, SelectMenu, TextInput, Toggle } from '../ui'
 import { SettingsBanner, SettingsField, SettingsGroup, SettingsNote, SettingsPage, SettingsRow } from './layout'
 
 const MIB = 1024 * 1024
@@ -21,7 +21,12 @@ export function NetworkTab() {
   const [historyFlows, setHistoryFlows] = useState(String(net.historyFlows))
   const [historyMb, setHistoryMb] = useState(String(net.historyMb))
   const [keepSessions, setKeepSessions] = useState(String(net.keepSessions))
+  const [captureRotateMb, setCaptureRotateMb] = useState(String(net.captureRotateMb))
+  const [captureRetentionMb, setCaptureRetentionMb] = useState(String(net.captureRetentionMb))
+  const [captureRetentionMinutes, setCaptureRetentionMinutes] = useState(String(net.captureRetentionMinutes))
   const [headers, setHeaders] = useState(net.redactHeaders)
+  const [allowlist, setAllowlist] = useState(net.sendPolicy.allowlist.join(', '))
+  const [approvalSeconds, setApprovalSeconds] = useState(String(net.sendPolicy.approvalTimeoutSeconds))
   const [certBusy, setCertBusy] = useState<'install' | 'uninstall' | 'reset' | null>(null)
 
   useEffect(() => {
@@ -34,8 +39,13 @@ export function NetworkTab() {
     setHistoryFlows(String(net.historyFlows))
     setHistoryMb(String(net.historyMb))
     setKeepSessions(String(net.keepSessions))
+    setCaptureRotateMb(String(net.captureRotateMb))
+    setCaptureRetentionMb(String(net.captureRetentionMb))
+    setCaptureRetentionMinutes(String(net.captureRetentionMinutes))
     setHeaders(net.redactHeaders)
-  }, [net.port, net.bodyLimit, net.historyFlows, net.historyMb, net.keepSessions, net.redactHeaders])
+    setAllowlist(net.sendPolicy.allowlist.join(', '))
+    setApprovalSeconds(String(net.sendPolicy.approvalTimeoutSeconds))
+  }, [net.port, net.bodyLimit, net.historyFlows, net.historyMb, net.keepSessions, net.captureRotateMb, net.captureRetentionMb, net.captureRetentionMinutes, net.redactHeaders, net.sendPolicy])
 
   const save = async (patch: Partial<NetworkSettings>): Promise<void> => {
     try {
@@ -129,11 +139,12 @@ export function NetworkTab() {
 
   const ca = status?.ca ?? null
   const unsupportedSystemProxy = status !== null && !status.systemProxy.supported
+  const deviceCaptureAvailable = status?.engine?.capabilities?.includes('device') ?? false
 
   return (
     <SettingsPage
       title="Network"
-      description="Roar's local proxy records, inspects and changes HTTP traffic for you and the agent. Everything stays on this computer, and captured values that look like credentials are hidden."
+      description="Roar's network engine records, inspects and changes this computer's traffic for you and the agent. Everything stays on this computer, and captured values that look like credentials are hidden."
       testId="settings-network"
     >
       {status?.state === 'failed' ? (
@@ -156,8 +167,24 @@ export function NetworkTab() {
       ) : null}
 
       <SettingsGroup label="Capture">
-        <SettingsRow title="Capture network traffic" description="Run the local proxy and record the requests that pass through it.">
+        <SettingsRow title="Capture network traffic" description="Run the network engine and record the traffic it intercepts.">
           <Toggle checked={net.enabled} onChange={(next) => void save({ enabled: next })} label="Capture network traffic" />
+        </SettingsRow>
+        <SettingsRow
+          title="Capture mode"
+          description="Auto intercepts every application through the network helper when it is installed, and otherwise captures through a proxy. Transparent requires the helper and never falls back. Proxy captures only applications that use the proxy. Changing it restarts capture."
+        >
+          <SelectMenu
+            label="Capture mode"
+            testId="network-engine-mode"
+            value={net.engineMode}
+            onChange={(value) => void save({ engineMode: value as NetworkSettings['engineMode'] })}
+            options={[
+              { value: 'auto', label: 'Auto' },
+              { value: 'transparent', label: status?.helper.installed ? 'Transparent' : 'Transparent (needs the helper)' },
+              { value: 'proxy', label: 'Proxy' }
+            ]}
+          />
         </SettingsRow>
         <SettingsRow title="Proxy port" description="The loopback port apps and the system proxy use. Changing it restarts the proxy.">
           <TextInput
@@ -177,6 +204,31 @@ export function NetworkTab() {
           description="Inspect TLS by issuing certificates from Roar's local authority. Without it, HTTPS connections are forwarded as opaque tunnels."
         >
           <Toggle checked={net.captureHttps} onChange={(next) => void save({ captureHttps: next })} label="Decrypt HTTPS" />
+        </SettingsRow>
+        <SettingsRow
+          title="Decrypt HTTP/3"
+          description="With transparent capture, decrypt QUIC for Roar's browser and the Chrome Roar starts, which trust Roar's certificate. Other applications' QUIC is recorded as metadata only and is never blocked."
+        >
+          <Toggle checked={net.quicIntercept} onChange={(next) => void save({ quicIntercept: next })} label="Decrypt HTTP/3" />
+        </SettingsRow>
+        <SettingsRow title="Capture DNS" description="With transparent capture, record every DNS query and its answer, and apply DNS rules (block, answer, redirect).">
+          <Toggle checked={net.dnsIntercept} onChange={(next) => void save({ dnsIntercept: next })} label="Capture DNS" />
+        </SettingsRow>
+        <SettingsRow
+          title="HTTP/3 to servers"
+          description="Automatic uses HTTP/3 upstream for requests that arrived over HTTP/3. Always also uses it for HTTP/1.1 and HTTP/2 requests to servers that advertise it. Never uses HTTP/2 or HTTP/1.1."
+        >
+          <SelectMenu
+            label="HTTP/3 to servers"
+            testId="network-upstream-http3"
+            value={net.upstreamHttp3}
+            onChange={(value) => void save({ upstreamHttp3: value as NetworkSettings['upstreamHttp3'] })}
+            options={[
+              { value: 'auto', label: 'Automatic' },
+              { value: 'always', label: 'Always when advertised' },
+              { value: 'never', label: 'Never' }
+            ]}
+          />
         </SettingsRow>
         <SettingsRow title="Proxy Roar's browser" description="Send the embedded browser's traffic through the proxy, so its requests are captured and can be replayed.">
           <Toggle checked={net.browserProxy} onChange={(next) => void save({ browserProxy: next })} label="Proxy Roar's browser" />
@@ -198,6 +250,87 @@ export function NetworkTab() {
         </SettingsRow>
         <SettingsRow title="Let the agent use network tools" description="Allow agent sessions to inspect flows, send requests, manage rules and read packet captures.">
           <Toggle checked={net.agent} onChange={(next) => void save({ agent: next })} label="Let the agent use network tools" />
+        </SettingsRow>
+      </SettingsGroup>
+
+      <SettingsGroup label="Live packet capture">
+        <SettingsRow
+          title="Record every tunnel packet"
+          description="While the network helper intercepts transparently, write every packet in both directions to pcapng, correlated with the flows it carried. Proxy mode has no tunnel to record; use the device source, or import a capture."
+        >
+          <Toggle checked={net.liveCapture} onChange={(next) => void save({ liveCapture: next })} label="Record every tunnel packet" />
+        </SettingsRow>
+        <SettingsRow
+          title="Packet source"
+          description="Tunnel reads the helper's own interception. Device reads the physical interface, VPN adapters and loopback through WinDivert, BPF or AF_PACKET, and works while interception is off; where the platform's driver is missing the helper refuses it by name rather than capturing nothing."
+        >
+          <SelectMenu
+            label="Packet source"
+            testId="network-capture-mode"
+            value={net.captureMode}
+            onChange={(value) => void save({ captureMode: value as NetworkSettings['captureMode'] })}
+            options={[
+              { value: 'tun', label: 'Tunnel' },
+              { value: 'device', label: deviceCaptureAvailable ? 'Network device' : 'Network device (needs the helper)' }
+            ]}
+          />
+        </SettingsRow>
+        <SettingsRow title="LAN traffic" description="Unicast records on-link LAN unicast and LAN DNS resolvers; internet-only leaves them direct.">
+          <SelectMenu
+            label="LAN traffic"
+            testId="network-capture-lan"
+            value={net.captureLan}
+            onChange={(value) => void save({ captureLan: value as NetworkSettings['captureLan'] })}
+            options={[
+              { value: 'unicast', label: 'LAN unicast and DNS' },
+              { value: 'internet-only', label: 'Internet only' }
+            ]}
+          />
+        </SettingsRow>
+        <SettingsRow title="Rotate at" description="Start a new capture file at this size in megabytes. 0 disables size rotation.">
+          <TextInput
+            value={captureRotateMb}
+            inputMode="numeric"
+            aria-label="Capture rotation size in megabytes"
+            className="h-7 w-24 text-right font-mono"
+            onChange={(event) => setCaptureRotateMb(event.target.value)}
+            onBlur={() =>
+              commitNumber(captureRotateMb, 0, 1_048_576, net.captureRotateMb, (value) => setCaptureRotateMb(String(value)), (value) => void save({ captureRotateMb: value }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow title="Keep at most" description="Delete the oldest finished capture files beyond this many megabytes. A capture being written is never deleted.">
+          <TextInput
+            value={captureRetentionMb}
+            inputMode="numeric"
+            aria-label="Capture retention size in megabytes"
+            className="h-7 w-24 text-right font-mono"
+            onChange={(event) => setCaptureRetentionMb(event.target.value)}
+            onBlur={() =>
+              commitNumber(captureRetentionMb, 16, 8192, net.captureRetentionMb, (value) => setCaptureRetentionMb(String(value)), (value) => void save({ captureRetentionMb: value }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow title="Keep for" description="Delete captures older than this many minutes. 0 keeps them until the size limit.">
+          <TextInput
+            value={captureRetentionMinutes}
+            inputMode="numeric"
+            aria-label="Capture retention in minutes"
+            className="h-7 w-24 text-right font-mono"
+            onChange={(event) => setCaptureRetentionMinutes(event.target.value)}
+            onBlur={() =>
+              commitNumber(captureRetentionMinutes, 0, 10_080, net.captureRetentionMinutes, (value) => setCaptureRetentionMinutes(String(value)), (value) => void save({ captureRetentionMinutes: value }))
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
         </SettingsRow>
       </SettingsGroup>
 
@@ -342,6 +475,91 @@ export function NetworkTab() {
           Masking happens in the main process, before anything reaches the window or the agent. Rule traces, breakpoints and HAR exports use the same
           masked values. The proxy itself still forwards the original request.
         </SettingsNote>
+      </SettingsGroup>
+
+      <SettingsGroup label="Sending requests">
+        <SettingsNote title="What the agent may send without asking">
+          A replayed request keeps its captured credentials only for the origin they came from. Anywhere else, and every address that is not on the public
+          internet, waits for your approval in a dialog. These settings decide which destinations need no approval and how long that dialog waits.
+        </SettingsNote>
+        <SettingsRow
+          title="Allow private addresses"
+          description="Let the agent reach 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.1 and similar local addresses without asking. A local server you run for testing needs this."
+        >
+          <Toggle
+            checked={net.sendPolicy.allowPrivate}
+            onChange={(next) => void save({ sendPolicy: { ...net.sendPolicy, allowPrivate: next } })}
+            label="Allow private addresses"
+          />
+        </SettingsRow>
+        <SettingsRow
+          title="Allow link-local addresses"
+          description="Let the agent reach 169.254.0.0/16 and fe80::/10, which devices on the same segment and some cloud metadata services use. This is high-risk."
+        >
+          <Toggle
+            checked={net.sendPolicy.allowLinkLocal}
+            onChange={(next) => void save({ sendPolicy: { ...net.sendPolicy, allowLinkLocal: next } })}
+            label="Allow link-local addresses"
+          />
+        </SettingsRow>
+        <SettingsRow
+          title="Allow cloud metadata endpoints"
+          description="Let the agent reach 169.254.169.254 and its peers, which expose instance identity and credentials on a cloud host. This is high-risk."
+        >
+          <Toggle
+            checked={net.sendPolicy.allowMetadata}
+            onChange={(next) => void save({ sendPolicy: { ...net.sendPolicy, allowMetadata: next } })}
+            label="Allow cloud metadata endpoints"
+          />
+        </SettingsRow>
+        <SettingsField
+          title="Always allowed hosts"
+          description="Host names or IP addresses, separated by commas or new lines, that the agent may reach without an approval. An exact name matches that host and its subdomains. A name that resolves to a link-local or cloud metadata address still asks, because those destinations need the acknowledgement."
+        >
+          <TextInput
+            value={allowlist}
+            aria-label="Always allowed hosts"
+            onChange={(event) => setAllowlist(event.target.value)}
+            onBlur={() => {
+              const next = [
+                ...new Set(
+                  allowlist
+                    .split(/[\n,]+/)
+                    .map((entry) => entry.trim().toLowerCase())
+                    .filter((entry) => entry.length > 0)
+                )
+              ].slice(0, 200)
+              setAllowlist(next.join(', '))
+              if (next.join(', ') !== net.sendPolicy.allowlist.join(', ')) void save({ sendPolicy: { ...net.sendPolicy, allowlist: next } })
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+            className="font-mono text-secondary"
+          />
+        </SettingsField>
+        <SettingsRow title="Approval wait" description="Seconds an unanswered send waits before it is refused. Thirty seconds to ten minutes.">
+          <TextInput
+            value={approvalSeconds}
+            inputMode="numeric"
+            aria-label="Approval wait in seconds"
+            className="h-7 w-20 text-right font-mono"
+            onChange={(event) => setApprovalSeconds(event.target.value)}
+            onBlur={() =>
+              commitNumber(
+                approvalSeconds,
+                10,
+                600,
+                net.sendPolicy.approvalTimeoutSeconds,
+                (value) => setApprovalSeconds(String(value)),
+                (value) => void save({ sendPolicy: { ...net.sendPolicy, approvalTimeoutSeconds: value } })
+              )
+            }
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </SettingsRow>
       </SettingsGroup>
     </SettingsPage>
   )

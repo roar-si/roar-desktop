@@ -304,7 +304,9 @@ async function main() {
   assert((await page.getByTestId('onboarding-position').textContent()) === 'Step 2 of 5', 'step 2 of 5')
   await expectChecked(page, 'Amber', 'amber is preselected')
   await page.getByRole('radio', { name: 'Violet' }).click()
-  await page.waitForFunction(() => document.documentElement.dataset.accent === 'violet')
+  // Poll the DOM on an interval rather than through animation frames, whose
+  // scheduling nothing in this step requires.
+  await page.waitForFunction(() => document.documentElement.dataset.accent === 'violet', null, { polling: 100 })
   await waitForConfig(first, (config) => config.settings.accent === 'violet', 'the accent is saved as soon as it is chosen')
   const swatch = await page.getByRole('radio', { name: 'Violet' }).locator('[data-accent]').evaluate((element) => getComputedStyle(element).backgroundColor)
   assert(swatch === 'rgb(115, 68, 222)', `in the light theme the swatch shows the light theme's violet (${swatch})`)
@@ -324,7 +326,9 @@ async function main() {
   assert((await slider.inputValue()) === '1', 'the text size starts at 100%')
   await slider.focus()
   for (let press = 0; press < 3; press++) await page.keyboard.press('ArrowRight')
-  await page.waitForFunction(() => document.documentElement.style.getPropertyValue('--font-scale') === '1.15')
+  // Poll the DOM on an interval rather than through animation frames, whose
+  // scheduling nothing in this step requires.
+  await page.waitForFunction(() => document.documentElement.style.getPropertyValue('--font-scale') === '1.15', null, { polling: 100 })
   assert((await page.getByTestId('onboarding-text-size').textContent()) === '115%', 'the readout says 115%')
   assert((await slider.getAttribute('aria-valuetext')) === '115%', 'assistive technology hears 115%, not 1.15')
   const previewSize = await page.locator('[data-testid="onboarding-step"] .md').evaluate((element) => getComputedStyle(element).fontSize)

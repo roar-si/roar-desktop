@@ -20,7 +20,12 @@ import (
 // ProtocolVersion is bumped whenever a message's meaning changes in a way an
 // older peer would misread. Peers negotiate it in system.hello and refuse to
 // run a capture they do not both understand.
-const ProtocolVersion = 1
+//
+// Version 4 moves network_send's execution into the daemon: send.plan,
+// send.authorize, send.upload and send.execute, with approval tokens the
+// daemon itself mints and verifies. An older peer would execute a send the
+// daemon never checked, so the versions must agree.
+const ProtocolVersion = 4
 
 // MaxFrame bounds one message. Bodies travel in chunks of at most
 // BodyChunkBytes, so this is far above any single legitimate message and low
@@ -56,6 +61,15 @@ const (
 	ErrStopped         = "E_STOPPED"
 	ErrAlreadyRunning  = "E_ALREADY_RUNNING"
 	ErrNotFound        = "E_NOT_FOUND"
+	// The send boundary's refusals. Each names what the control plane must do
+	// next: choose a credential policy, obtain a person's approval, or accept
+	// that the destination cannot be reached.
+	ErrSendPolicyRequired   = "E_SEND_POLICY_REQUIRED"
+	ErrSendApprovalRequired = "E_SEND_APPROVAL_REQUIRED"
+	ErrApprovalInvalid      = "E_APPROVAL_INVALID"
+	ErrSendBlocked          = "E_SEND_BLOCKED"
+	ErrSendDNS              = "E_SEND_DNS"
+	ErrSendUpstream         = "E_SEND_UPSTREAM"
 )
 
 // Request is one JSON-RPC call. ID is absent on a notification, which the
@@ -73,6 +87,27 @@ type Response struct {
 	ID      *json.RawMessage `json:"id"`
 	Result  any              `json:"result,omitempty"`
 	Error   *Error           `json:"error,omitempty"`
+}
+
+// MarshalJSON encodes exactly one of the two members, as JSON-RPC 2.0 requires:
+// a success always carries "result" — null when the method has no value, such
+// as the heartbeat — and a failure carries "error" and no "result". The struct
+// tags alone cannot say that: omitempty dropped a nil result entirely, and a
+// control plane that validates the contract then saw neither member, rejected
+// the heartbeat's answer and dropped the channel.
+func (r Response) MarshalJSON() ([]byte, error) {
+	if r.Error != nil {
+		return json.Marshal(struct {
+			JSONRPC string           `json:"jsonrpc"`
+			ID      *json.RawMessage `json:"id"`
+			Error   *Error           `json:"error"`
+		}{r.JSONRPC, r.ID, r.Error})
+	}
+	return json.Marshal(struct {
+		JSONRPC string           `json:"jsonrpc"`
+		ID      *json.RawMessage `json:"id"`
+		Result  any              `json:"result"`
+	}{r.JSONRPC, r.ID, r.Result})
 }
 
 // Notification is an event the daemon pushes to the control plane.

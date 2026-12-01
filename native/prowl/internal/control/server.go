@@ -60,7 +60,18 @@ type Server struct {
 
 	mu    sync.Mutex
 	conns map[*serverConn]struct{}
-	seq   atomic.Int64
+	// pending holds the connections whose peer is still being identified.
+	// They are not serving yet, but a shutdown must close them too, or a
+	// verification that finishes after it would start serving a connection
+	// nothing will ever close.
+	pending map[net.Conn]struct{}
+	// emitMu makes an event's number and its place in every queue one step:
+	// numbers taken out of order would reach peers out of order, and a peer
+	// drops a number below the last it saw as a duplicate.
+	emitMu sync.Mutex
+	seq    atomic.Int64
+	// authSeq numbers completed handshakes, so the newest one is known.
+	authSeq atomic.Int64
 
 	onAuthenticated    func(peer Peer)
 	onConnectionClosed func()
@@ -110,6 +121,7 @@ func NewServer(tokens *TokenSet, methods []Method, logger *slog.Logger) (*Server
 		events:  NewEventBuffer(),
 		logger:  logger,
 		conns:   make(map[*serverConn]struct{}),
+		pending: make(map[net.Conn]struct{}),
 	}
 	server.liveness.Store(NewLiveness(DefaultHeartbeatLost, DefaultDegradedGrace))
 	server.methods[MethodEventsSince] = Method{Name: MethodEventsSince, Handle: server.handleEventsSince}
@@ -200,19 +212,33 @@ func (s *Server) Serve(ctx context.Context, listener Listener) error {
 			conn.Close()
 			continue
 		}
-		peer, err := listener.Peer(conn)
-		if err != nil {
-			s.logger.Warn("control: refusing a peer", "error", err, "pid", peer.PID)
-			conn.Close()
-			<-slots
-			continue
-		}
-		sc := newServerConn(conn, peer, s)
-		s.track(sc, true)
+		// The peer is identified off the accept loop. On Windows that is an
+		// Authenticode verification of the peer's executable, which can take
+		// seconds when the chain is built cold, and the named-pipe listener
+		// only offers its next instance once Accept is called again: run
+		// inline, one slow or hostile peer would hold every other connection —
+		// the app's own included — at "pipe busy" for as long as it took.
+		s.mu.Lock()
+		s.pending[conn] = struct{}{}
+		s.mu.Unlock()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
+			peer, err := listener.Peer(conn)
+			if err != nil {
+				s.logger.Warn("control: refusing a peer", "error", err, "pid", peer.PID)
+				s.forgetPending(conn)
+				conn.Close()
+				return
+			}
+			sc := newServerConn(conn, peer, s)
+			if !s.promote(conn, sc) {
+				// The server shut down while the peer was being identified;
+				// the shutdown claimed the connection and leaves closing it here.
+				conn.Close()
+				return
+			}
 			sc.serve()
 			s.track(sc, false)
 			if s.onConnectionClosed != nil {
@@ -220,6 +246,27 @@ func (s *Server) Serve(ctx context.Context, listener Listener) error {
 			}
 		}()
 	}
+}
+
+// promote moves a connection from pending to serving, atomically with respect
+// to closeAll: it reports false when a shutdown has already claimed the
+// connection, so nothing starts serving after the server stopped.
+func (s *Server) promote(conn net.Conn, sc *serverConn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.pending[conn]; !ok {
+		return false
+	}
+	delete(s.pending, conn)
+	s.conns[sc] = struct{}{}
+	return true
+}
+
+// forgetPending drops a connection whose peer was refused.
+func (s *Server) forgetPending(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.pending, conn)
+	s.mu.Unlock()
 }
 
 // Close ends every connection.
@@ -245,6 +292,12 @@ func (s *Server) closeAll() {
 		conns = append(conns, conn)
 	}
 	s.conns = make(map[*serverConn]struct{})
+	// A pending connection is claimed, not closed: its identification is
+	// still reading the connection's handle on another goroutine, and closing
+	// it underneath would be a use after close. Claimed, it can no longer be
+	// promoted, and that goroutine closes it as soon as identification ends —
+	// which never waits on the peer, only on the operating system.
+	s.pending = make(map[net.Conn]struct{})
 	s.mu.Unlock()
 	for _, conn := range conns {
 		conn.close()
@@ -261,7 +314,15 @@ const EventMethod = "events.push"
 // Emit stamps an event with the next sequence number, records it for replay and
 // pushes it to every authenticated connection as a notification. Encoding
 // happens once so every peer and the replay buffer see identical bytes.
+//
+// Events come from many goroutines at once — a relay's finish beside its
+// process attribution — so numbering, buffering and queueing happen under one
+// lock: every peer and the buffer receive events in exactly the order of their
+// numbers. Nothing under the lock blocks; a peer's queue sheds rather than
+// waits.
 func (s *Server) Emit(event ipc.Event) {
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
 	event.Seq = s.nextSeq()
 	payload, err := json.Marshal(event)
 	if err != nil {
@@ -320,6 +381,12 @@ type serverConn struct {
 	rateMu    sync.Mutex
 	rateStart time.Time
 	rateCount int
+
+	// calls are the daemon's own requests waiting for this connection's answer.
+	calls pendingCalls
+	// authedOrder orders authenticated connections, newest highest, so the
+	// daemon's requests go to the running app rather than a stale instance.
+	authedOrder atomic.Int64
 }
 
 // maxPendingBytes is how much unsent output one connection may queue.
@@ -440,11 +507,15 @@ func (c *serverConn) close() {
 		c.closed.Store(true)
 		c.cancel()
 		c.raw.Close()
+		c.calls.abandon()
 	})
 }
 
 // dispatch answers one frame.
 func (c *serverConn) dispatch(frame []byte) {
+	if c.routeAnswer(frame) {
+		return
+	}
 	request, rpcErr := wire.DecodeRequest(frame)
 	if rpcErr != nil {
 		c.reply(wire.NewError(request.ID, rpcErr))

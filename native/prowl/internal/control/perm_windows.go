@@ -28,7 +28,7 @@ var broadPrincipals = []struct {
 // directory right that also carries the file's data (GENERIC_READ, GENERIC_ALL)
 // counts, because Windows maps them onto read on open.
 const (
-	aceMaskRead = 0x1     // FILE_READ_DATA
+	aceMaskRead        = 0x1 // FILE_READ_DATA
 	aceMaskGenericRead = 0x80000000
 	aceMaskGenericAll  = 0x10000000
 )

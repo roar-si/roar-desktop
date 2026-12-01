@@ -19,7 +19,7 @@ import {
   X
 } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import type { BackupStatus, SearchServiceStatus } from '@shared/ipc'
+import type { AppUpdateState, BackupStatus, SearchServiceStatus } from '@shared/ipc'
 import type { Accent, Persona } from '@shared/schemas'
 import { personaSchema } from '@shared/schemas'
 import { api, cn, errorMessage, formatBytes, logError, uid } from '@/lib/utils'
@@ -643,6 +643,84 @@ const SHORTCUTS: Array<[string, string]> = [
   ['Rename chat', 'F2 / double-click']
 ]
 
+function updateDescription(update: AppUpdateState | null): string {
+  if (!update) return 'Checking how updates are delivered…'
+  switch (update.state) {
+    case 'disabled':
+      return update.error ?? 'Updates are off.'
+    case 'checking':
+      return 'Looking for a newer version…'
+    case 'current':
+      return `Version ${update.currentVersion} is the latest.`
+    case 'downloading':
+      return `Downloading version ${update.version ?? ''}${update.progress !== null ? ` · ${update.progress}%` : ''}`
+    case 'ready':
+      return `Version ${update.version ?? ''} is ready. It installs when Roar quits, or now.`
+    case 'error':
+      return `The last check failed: ${update.error ?? 'unknown error'}`
+    default:
+      return 'Roar looks for updates automatically.'
+  }
+}
+
+/** Application updates: what is installed, what is coming, and installing it. */
+function UpdatesGroup() {
+  const [update, setUpdate] = useState<AppUpdateState | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let live = true
+    void api.updates
+      .status()
+      .then((state) => {
+        if (live) setUpdate(state)
+      })
+      .catch((error: unknown) => logError('updates.status', error))
+    const off = api.updates.onEvent((state) => setUpdate(state))
+    return () => {
+      live = false
+      off()
+    }
+  }, [])
+
+  const check = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      setUpdate(await api.updates.check())
+    } catch (error) {
+      logError('updates.check', error)
+      useApp.getState().toast('error', errorMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const install = async (): Promise<void> => {
+    try {
+      await api.updates.install()
+    } catch (error) {
+      logError('updates.install', error)
+      useApp.getState().toast('error', errorMessage(error))
+    }
+  }
+
+  return (
+    <SettingsGroup label="Updates">
+      <SettingsRow title="Roar updates" description={updateDescription(update)}>
+        {update?.state === 'ready' ? (
+          <Button size="sm" variant="primary" onClick={() => void install()}>
+            Restart and update
+          </Button>
+        ) : update && update.state !== 'disabled' ? (
+          <Button size="sm" loading={busy || update.state === 'checking'} disabled={update.state === 'downloading'} onClick={() => void check()}>
+            Check now
+          </Button>
+        ) : null}
+      </SettingsRow>
+    </SettingsGroup>
+  )
+}
+
 function AboutTab() {
   const info = useApp((state) => state.info)
   return (
@@ -672,6 +750,8 @@ function AboutTab() {
           </span>
         </SettingsRow>
       </SettingsGroup>
+
+      <UpdatesGroup />
 
       <SettingsGroup label="Keyboard shortcuts">
         {SHORTCUTS.map(([label, keys]) => (

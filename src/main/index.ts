@@ -13,7 +13,13 @@ import { CodebaseService, embeddingBundleRoot } from './codebase/service'
 import { openExternalSafely, registerIpc } from './ipc'
 import { log } from './logger'
 import { runNetworkProxySelfCheck } from './network/selfcheck'
+import { http3Origin, prepareHttp3SelfCheck, runHttp3SelfCheck } from './network/http3check'
+import { runExfiltrationSelfCheck } from './network/exfilcheck'
 import { NetworkService } from './network/service'
+import { bundledHelper, prowlBinariesDir } from './network/engine/helper'
+import { LocalEngine } from './network/engine/local'
+import { Updater } from './updater'
+import { autoUpdater } from 'electron-updater'
 import { PREVIEW_SCHEME, PreviewRegistry } from './preview'
 import { holdQuitForCleanup } from './shutdown'
 import { SearchController, SearchService, resolveBundleRoot, searchPaths } from './search'
@@ -31,10 +37,18 @@ const isDev = !app.isPackaged && process.env['ELECTRON_RENDERER_URL'] !== undefi
 const NETWORK_SELFCHECK = process.env['ROAR_NETWORK_SELFCHECK'] === '1'
 /** Test-only entry point: exercise Roar's proxy through real Chromium traffic. */
 const NETWORK_PROXY_SELFCHECK = process.env['ROAR_NETWORK_PROXY_SELFCHECK'] === '1'
+/** Test-only entry point: HTTP/3, QUIC and DNS end to end through the privileged daemon (`prepare`, then `check`). */
+const NETWORK_HTTP3_SELFCHECK = process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] === 'prepare' || process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] === 'check' ? process.env['ROAR_NETWORK_HTTP3_SELFCHECK'] : null
+/** Test-only entry point: an injected agent's exfiltration attempts against the daemon's send boundary. */
+const NETWORK_EXFIL_SELFCHECK = process.env['ROAR_NETWORK_EXFIL_SELFCHECK'] === '1'
 
 // Lets the data directory be relocated (portable installs, isolated test runs).
 const customDataDir = process.env['ROAR_USER_DATA']
 if (customDataDir) app.setPath('userData', customDataDir)
+
+// The HTTP/3 self-check sends its first request over QUIC rather than waiting
+// for Alt-Svc discovery, with the switch Chromium's own QUIC tests use.
+if (NETWORK_HTTP3_SELFCHECK === 'check') app.commandLine.appendSwitch('origin-to-force-quic-on', `${http3Origin()}:443`)
 
 protocol.registerSchemesAsPrivileged([
   { scheme: PREVIEW_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: false } }
@@ -262,6 +276,29 @@ async function bootstrap(): Promise<void> {
     return
   }
 
+  if (NETWORK_HTTP3_SELFCHECK) {
+    // `npm run test:http3`: the real daemon, real Chrome and Roar's own browser
+    // over HTTP/3. The prepare run creates the leaf key the check run's pin needs.
+    const report = NETWORK_HTTP3_SELFCHECK === 'prepare' ? await prepareHttp3SelfCheck(log) : await runHttp3SelfCheck(log)
+    const line = `ROAR-NETWORK-HTTP3-REPORT ${JSON.stringify(report)}
+`
+    await new Promise<void>((resolve) => process.stdout.write(line, () => resolve()))
+    await log.flush()
+    app.exit(report.ok ? 0 : 1)
+    return
+  }
+
+  if (NETWORK_EXFIL_SELFCHECK) {
+    // `npm run test:exfiltration`: an injected agent, nobody at the screen,
+    // the real daemon. Refusals only; nothing leaves the loopback interface.
+    const report = await runExfiltrationSelfCheck(log)
+    const line = `ROAR-NETWORK-EXFIL-REPORT ${JSON.stringify(report)}\n`
+    await new Promise<void>((resolve) => process.stdout.write(line, () => resolve()))
+    await log.flush()
+    app.exit(report.ok ? 0 : 1)
+    return
+  }
+
   const store = new ConfigStore(dataDir, vault, log)
   await store.load()
   config = store
@@ -368,14 +405,20 @@ async function bootstrap(): Promise<void> {
     getWindow: () => mainWindow,
     emit: (event) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.browserEvent, event)
+    },
+    quicPin: async () => (network ? await network.leafSpki() : null),
+    onManagedChrome: (chrome) => {
+      void network?.setQuicTrust('managed-chrome', chrome).catch((error) => log.warn('The managed Chrome could not be trusted for QUIC', error))
     }
   })
   browser = browserManager
 
-  // Roar's own network environment: a loopback proxy, TLS authority, flows,
-  // rules, breakpoints and packet captures, all kept in the user-data folder.
-  // Its browser integration is the manager above; the agent reaches it through
-  // the same service the window does.
+  // Roar's own network environment: the network engine (the installed helper,
+  // or the per-account engine the app starts), the TLS authority, flows, rules,
+  // breakpoints and packet captures, kept in the user-data folder. Its browser
+  // integration is the manager above; the agent reaches it through the same
+  // service the window does.
+  const helper = bundledHelper(prowlBinariesDir(app), app.getVersion())
   const networkService = await NetworkService.open({
     dataDir,
     log,
@@ -386,9 +429,33 @@ async function bootstrap(): Promise<void> {
     browser: browserManager,
     persistSettings: async (patch) => {
       await store.updateSettings(patch)
+    },
+    hasUi: () => mainWindow !== null && !mainWindow.isDestroyed(),
+    // The E2E suite cannot click a dialog; this is never on in a packaged build.
+    autoApproveSend: !app.isPackaged && process.env['ROAR_E2E_AUTO_APPROVE_SEND'] === '1',
+    // The privileged daemon, when its service is installed; the endpoint and
+    // token resolve to the platform's install paths unless overridden.
+    engine: {
+      clientVersion: app.getVersion(),
+      // The helper ships inside the app at the app's version; a packaged build
+      // runs transparent interception only with that version installed. A
+      // development build stamps the same version but is not held to it.
+      expectedHelperVersion: app.isPackaged ? app.getVersion() : undefined,
+      helper,
+      // An AppImage's files live on a FUSE mount root cannot read.
+      stageHelper: process.platform === 'linux' && typeof process.env['APPIMAGE'] === 'string'
+    },
+    // The same binary, run under this account whenever the helper cannot
+    // serve: proxy mode, sends and rules always run in an engine. It cannot
+    // outlive the app — its standard input is the app's lifeline.
+    account: {
+      clientVersion: app.getVersion(),
+      engine: new LocalEngine({ binary: helper.binary, stateDir: join(dataDir, 'network', 'engine'), log })
     }
   })
   network = networkService
+  // Show the installed helper's version in Setup before capture ever starts.
+  void networkService.probeHelper()
 
   const runtime = new AgentRuntime(
     log,
@@ -431,7 +498,19 @@ async function bootstrap(): Promise<void> {
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
 
+  const updater = new Updater({
+    updater: autoUpdater,
+    packaged: app.isPackaged,
+    env: process.env,
+    log,
+    currentVersion: app.getVersion(),
+    emit: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.updatesEvent, state)
+    }
+  })
+
   registerIpc({
+    updater,
     config: store,
     conversations: conversationsStore,
     backups: sessionBackups,
@@ -464,6 +543,8 @@ async function bootstrap(): Promise<void> {
   // Capture resumes after the window exists, so the first events reach the UI.
   void networkService.startIfEnabled()
   void searchController.sync()
+  // Look for an update once the window is up, so its state reaches the UI.
+  void mainWindowShown.then(() => updater.start())
 }
 
 process.on('uncaughtException', (error) => log.error('Uncaught exception in main process', error))

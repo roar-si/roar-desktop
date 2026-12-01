@@ -20,6 +20,13 @@ func readPeerCredentials(fd int) (Peer, error) {
 		return Peer{}, fmt.Errorf("control: LOCAL_PEERCRED: %w", err)
 	}
 	peer := Peer{UID: cred.Uid}
+	// LOCAL_PEERPID is the kernel's own answer for the peer's pid, which
+	// LOCAL_PEERCRED does not carry. It is what lets signature enforcement name
+	// the executable; a kernel that refuses the option leaves the pid zero and a
+	// required policy refuses rather than guesses.
+	if pid, err := unix.GetsockoptInt(fd, unix.SOL_LOCAL, unix.LOCAL_PEERPID); err == nil && pid > 0 {
+		peer.PID = uint32(pid)
+	}
 	if cred.Ngroups > 0 {
 		limit := int(cred.Ngroups)
 		if limit > len(cred.Groups) {

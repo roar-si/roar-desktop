@@ -6,12 +6,17 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"roar.app/prowl/internal/control"
 	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/wire"
 )
 
@@ -281,6 +286,40 @@ func TestStartAppliesTheBodyLimitWhenDNSIsOn(t *testing.T) {
 	}
 }
 
+func TestStartRefusesWhenTheNetworkWatcherVetoes(t *testing.T) {
+	backend := &fakeBackend{}
+	watcher := &fakeWatcher{refusal: wire.Errorf(wire.ErrVpnDetected,
+		"A full-tunnel VPN is active on utun5 and would claim the traffic interception relays.")}
+	engine, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: backend, Netmon: watcher})
+	_, rpcErr := engine.Start(context.Background(), ipc.StartParams{Transparent: true})
+	if rpcErr == nil || rpcErr.Data == nil || rpcErr.Data.Code != wire.ErrVpnDetected {
+		t.Fatalf("rpcErr = %v, want %s", rpcErr, wire.ErrVpnDetected)
+	}
+	// The engine never touched the backend, and a refused start is not a
+	// failed one: the machine is untouched, so the state is idle.
+	if starts, _ := backend.counts(); starts != 0 {
+		t.Fatalf("the backend was started %d times despite the veto", starts)
+	}
+	if engine.State() != ipc.StateIdle {
+		t.Fatalf("a vetoed start left the engine %q, want idle", engine.State())
+	}
+	// The diagnostic says why, so the UI can show the refusal's reason.
+	for _, diagnostic := range engine.Status().Diagnostics {
+		if strings.Contains(diagnostic, "full-tunnel VPN") {
+			return
+		}
+	}
+	t.Fatal("the veto left no diagnostic")
+}
+
+func TestStartAsksTheNetworkWatcherOnlyWhenItExists(t *testing.T) {
+	backend := &fakeBackend{}
+	engine, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: backend})
+	if _, rpcErr := engine.Start(context.Background(), ipc.StartParams{Transparent: true}); rpcErr != nil {
+		t.Fatalf("start without a watcher: %v", rpcErr)
+	}
+}
+
 func TestStopIsIdempotent(t *testing.T) {
 	backend := &fakeBackend{}
 	engine, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: backend})
@@ -522,6 +561,92 @@ func TestDoctorIsHealthyWhenEverythingIsPresent(t *testing.T) {
 	}
 }
 
+// TestDoctorReportsAStaleJournalAndRepairClearsIt is the crash-recovery path at
+// the engine: an idle daemon that finds a journal on disk reports it, and Repair
+// removes the routes the crashed run left and clears the record.
+func TestDoctorReportsAStaleJournalAndRepairClearsIt(t *testing.T) {
+	journalPath := filepath.Join(t.TempDir(), "routes.json")
+	// The journal names a route through a real interface, so the recovery's Delete
+	// reaches the platform. On an unprivileged machine the delete fails and the
+	// report says so; either way the engine reports the stale journal first.
+	added := routes.Entry{Destination: netip.MustParsePrefix("198.51.100.0/24"), Interface: firstInterface(t)}
+	if err := routes.WriteJournal(journalPath, routes.Journal{Added: []routes.Entry{added}}); err != nil {
+		t.Fatalf("writing the journal: %v", err)
+	}
+	config := testConfig(ipc.CapTun)
+	config.JournalPath = journalPath
+	engine := New(config, Components{Backend: &fakeBackend{}}, control.NewLiveness(time.Second, time.Second), &emitted{})
+
+	result, _ := engine.Doctor(context.Background())
+	if status := checkStatus(result.Checks, "routes"); status != ipc.CheckWarning {
+		t.Fatalf("doctor did not warn about a stale journal: %q (%+v)", status, result.Checks)
+	}
+
+	check := engine.Repair(context.Background())
+	if check.Status == ipc.CheckFailed && len(check.Fix) == 0 {
+		t.Fatalf("a failed repair carried no fix: %+v", check)
+	}
+	if check.Status == ipc.CheckOK {
+		if _, found, _ := routes.LoadJournal(journalPath); found {
+			t.Fatal("a successful repair left the journal behind")
+		}
+	}
+}
+
+// TestRepairSkipsWhileInterceptionRuns proves the guard at the engine: a running
+// daemon's journal is live, and a repair must not touch it.
+func TestRepairSkipsWhileInterceptionRuns(t *testing.T) {
+	journalPath := filepath.Join(t.TempDir(), "routes.json")
+	if err := routes.WriteJournal(journalPath, routes.Journal{Added: []routes.Entry{{Destination: netip.MustParsePrefix("198.51.100.0/24"), Interface: firstInterface(t)}}}); err != nil {
+		t.Fatal(err)
+	}
+	config := testConfig(ipc.CapTun)
+	config.JournalPath = journalPath
+	engine := New(config, Components{Backend: &fakeBackend{}}, control.NewLiveness(time.Second, time.Second), &emitted{})
+	if _, rpcErr := engine.Start(context.Background(), ipc.StartParams{Transparent: true}); rpcErr != nil {
+		t.Fatalf("starting: %v", rpcErr)
+	}
+	check := engine.Repair(context.Background())
+	if check.Status != ipc.CheckWarning || !strings.Contains(check.Message, "running") {
+		t.Fatalf("a repair of a running daemon did not skip: %+v", check)
+	}
+	if _, found, _ := routes.LoadJournal(journalPath); !found {
+		t.Fatal("a repair of a running daemon removed its live journal")
+	}
+}
+
+// TestRepairWithNoJournalIsClean is the ordinary case: nothing to recover.
+func TestRepairWithNoJournalIsClean(t *testing.T) {
+	config := testConfig(ipc.CapTun)
+	config.JournalPath = filepath.Join(t.TempDir(), "routes.json")
+	engine := New(config, Components{Backend: &fakeBackend{}}, control.NewLiveness(time.Second, time.Second), &emitted{})
+	check := engine.Repair(context.Background())
+	if check.Status != ipc.CheckOK {
+		t.Fatalf("a repair with nothing to do reported %q: %+v", check.Status, check)
+	}
+}
+
+// checkStatus finds one check's status, or "" when it is absent.
+func checkStatus(checks []ipc.DoctorCheck, id string) string {
+	for _, check := range checks {
+		if check.ID == id {
+			return check.Status
+		}
+	}
+	return ""
+}
+
+// firstInterface names an interface the machine has, so a recovery's Delete
+// reaches the platform's real code path.
+func firstInterface(t *testing.T) string {
+	t.Helper()
+	interfaces, err := net.Interfaces()
+	if err != nil || len(interfaces) == 0 {
+		t.Skip("this machine has no network interfaces")
+	}
+	return interfaces[0].Name
+}
+
 /* ───────────── Helpers ───────────── */
 
 type recordingBackend struct {
@@ -540,6 +665,13 @@ func (b *recordingBackend) Snapshot() BackendStatus    { return BackendStatus{} 
 func (b *recordingBackend) SetDegraded(bool)           {}
 
 type fakeTrust struct{}
+
+// fakeWatcher is a NetworkWatcher with a canned refusal.
+type fakeWatcher struct {
+	refusal *wire.Error
+}
+
+func (w *fakeWatcher) CheckStart(context.Context) *wire.Error { return w.refusal }
 
 func (fakeTrust) Install(context.Context, string) (ipc.TrustResult, error) {
 	return ipc.TrustResult{Installed: true, Store: "test", Fingerprint: "00"}, nil
@@ -578,4 +710,38 @@ func indexOf(haystack, needle string) int {
 		}
 	}
 	return -1
+}
+
+type fakeTruster struct{ got []ipc.TrustedProcess }
+
+func (f *fakeTruster) SetQUICTrust(entries []ipc.TrustedProcess) int {
+	f.got = entries
+	return len(entries)
+}
+
+func TestQUICTrustIsOfferedAndValidated(t *testing.T) {
+	truster := &fakeTruster{}
+	engine, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: &fakeBackend{}, QUICTrust: truster})
+	var handler control.Handler
+	for _, method := range engine.Methods(nil) {
+		if method.Name == "quic.trust" {
+			handler = method.Handle
+		}
+	}
+	if handler == nil {
+		t.Fatal("quic.trust is not offered")
+	}
+	result, werr := handler(context.Background(), json.RawMessage(`{"processes":[{"pid":4242,"path":"/opt/google/chrome/chrome"}]}`))
+	if werr != nil || result.(ipc.QUICTrustResult).Processes != 1 || truster.got[0].PID != 4242 {
+		t.Fatalf("result %+v err %v got %+v", result, werr, truster.got)
+	}
+	if _, werr := handler(context.Background(), json.RawMessage(`{"processes":[{"pid":0,"path":"x"}]}`)); werr == nil {
+		t.Fatal("a non-positive pid was accepted")
+	}
+	none, _ := newTestEngine(t, testConfig(ipc.CapTun), Components{Backend: &fakeBackend{}})
+	for _, method := range none.Methods(nil) {
+		if method.Name == "quic.trust" {
+			t.Fatal("quic.trust offered without a data plane that uses it")
+		}
+	}
 }

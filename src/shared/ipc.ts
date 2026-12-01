@@ -38,12 +38,18 @@ import type {
   NetworkFlowDetail,
   NetworkFlowPage,
   NetworkFlowQuery,
+  NetworkCapturePage,
+  NetworkCaptureQuery,
+  NetworkLiveCapture,
+  NetworkLiveCaptureStart,
   NetworkPacketCapture,
   NetworkPacketSummary,
   NetworkRule,
   NetworkRuleDraft,
   NetworkRuleState,
   NetworkRuleValidation,
+  NetworkSendApprovalDecision,
+  NetworkSendApprovalRequest,
   NetworkSendRequest,
   NetworkSendResult,
   NetworkSession,
@@ -160,6 +166,8 @@ export const IPC = {
   networkBody: 'network:body',
   networkCompare: 'network:compare',
   networkSend: 'network:send',
+  networkSendApprovals: 'network:send-approvals',
+  networkSendApproval: 'network:send-approval',
   networkClearFlows: 'network:clear-flows',
   networkExportHar: 'network:export-har',
   networkSessions: 'network:sessions',
@@ -179,6 +187,8 @@ export const IPC = {
   networkSaveCertificate: 'network:save-certificate',
   networkInstallCertificate: 'network:install-certificate',
   networkUninstallCertificate: 'network:uninstall-certificate',
+  networkSystemTrust: 'network:system-trust',
+  networkSetupHelper: 'network:setup-helper',
   networkResetCertificate: 'network:reset-certificate',
   networkPackets: 'network:packets',
   networkPacket: 'network:packet',
@@ -186,7 +196,17 @@ export const IPC = {
   networkRemovePackets: 'network:remove-packets',
   networkClearPackets: 'network:clear-packets',
   networkExportPackets: 'network:export-packets',
+  networkLiveCaptures: 'network:live-captures',
+  networkStartLiveCapture: 'network:start-live-capture',
+  networkStopLiveCapture: 'network:stop-live-capture',
+  networkCapturePackets: 'network:capture-packets',
+  networkRemoveLiveCapture: 'network:remove-live-capture',
+  networkExportLiveCapture: 'network:export-live-capture',
   networkEvent: 'network:event',
+  updatesStatus: 'updates:status',
+  updatesCheck: 'updates:check',
+  updatesInstall: 'updates:install',
+  updatesEvent: 'updates:event',
   menuCommand: 'menu:command'
 } as const
 
@@ -271,8 +291,30 @@ export interface BackupStatus {
   lastBackupAt: number | null
 }
 
+/**
+ * Where application updates stand. `current`: the latest release is
+ * installed. `ready`: an update is downloaded and installs on quit or at once.
+ * `disabled` carries the reason in `error`.
+ */
+export interface AppUpdateState {
+  state: 'idle' | 'disabled' | 'checking' | 'current' | 'downloading' | 'ready' | 'error'
+  currentVersion: string
+  /** The version being downloaded or ready to install. */
+  version: string | null
+  /** Download progress, 0–100. */
+  progress: number | null
+  error: string | null
+}
+
 /** The surface exposed to the renderer as `window.roar`. */
 export interface RoarApi {
+  updates: {
+    status(): Promise<AppUpdateState>
+    check(): Promise<AppUpdateState>
+    /** Quits and installs a downloaded update. */
+    install(): Promise<void>
+    onEvent(listener: (state: AppUpdateState) => void): () => void
+  }
   app: {
     info(): Promise<AppInfo>
     openExternal(url: string): Promise<void>
@@ -461,8 +503,8 @@ export interface RoarApi {
     onEvent(listener: (event: BrowserEvent) => void): () => void
   }
   /**
-   * Roar's own network environment: the loopback proxy, decrypted flows, the
-   * ordered rules, breakpoints and imported packet captures. Everything is
+   * Roar's own network environment: the network engine, decrypted flows, the
+   * ordered rules, breakpoints, live and imported packet captures. Everything is
    * local and masked before it reaches this side of the bridge.
    */
   network: {
@@ -477,6 +519,9 @@ export interface RoarApi {
     compare(a: string, b: string): Promise<NetworkCompareResult>
     /** Sends a request through the proxy's upstream machinery, applying the request rules. */
     send(request: NetworkSendRequest): Promise<NetworkSendResult>
+    /** The sends waiting for the person's decision, for a window that loaded after they were asked. */
+    sendApprovals(): Promise<NetworkSendApprovalRequest[]>
+    resolveSendApproval(id: string, decision: NetworkSendApprovalDecision): Promise<{ accepted: boolean; message?: string }>
     /** Deletes the session's flows, or every flow when no session is named. */
     clearFlows(sessionId?: string): Promise<{ removed: number }>
     /** Asks where to save, then writes a HAR of the session (or of every flow). Null when cancelled. */
@@ -499,6 +544,10 @@ export interface RoarApi {
     saveCertificate(): Promise<string | null>
     installCertificateTrust(): Promise<NetworkCertificateInfo>
     uninstallCertificateTrust(): Promise<NetworkCertificateInfo>
+    /** Makes every account on this machine trust the authority, or removes that, through the administrator prompt. */
+    setSystemTrust(trusted: boolean): Promise<NetworkCertificateInfo>
+    /** Installs or updates the network helper through the administrator prompt, then connects to it. */
+    setupHelper(): Promise<NetworkStatus>
     resetCertificateAuthority(): Promise<NetworkCertificateInfo>
     packets(): Promise<NetworkPacketSummary[]>
     packet(id: string): Promise<NetworkPacketCapture>
@@ -508,6 +557,16 @@ export interface RoarApi {
     clearPackets(): Promise<void>
     /** Asks where to save, then writes the capture as JSON. Null when cancelled. */
     exportPackets(id: string): Promise<{ path: string; packets: number } | null>
+    /** The daemon's live pcapng captures, newest first. */
+    liveCaptures(): Promise<NetworkLiveCapture[]>
+    /** Starts a live capture of the tunnel; needs the daemon intercepting. */
+    startLiveCapture(options?: NetworkLiveCaptureStart): Promise<NetworkLiveCapture[]>
+    stopLiveCapture(): Promise<NetworkLiveCapture[]>
+    /** One filtered window of a live capture's decoded packets. */
+    capturePackets(id: string, query: NetworkCaptureQuery): Promise<NetworkCapturePage>
+    removeLiveCapture(id: string): Promise<boolean>
+    /** Asks where to save, then writes the daemon's pcapng. Null when cancelled. */
+    exportLiveCapture(id: string): Promise<{ path: string; bytes: number } | null>
     onEvent(listener: (event: NetworkEvent) => void): () => void
   }
   /** Commands from the native application menu ("new-chat", "settings"). */

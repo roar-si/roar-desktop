@@ -44,6 +44,50 @@ type Client struct {
 	// readErr is set once the reader stops, so a later call reports why rather
 	// than blocking until its own deadline.
 	readErr error
+
+	// handler answers the requests the daemon sends this client, such as
+	// ca.leaf. Nil refuses every one with an unknown-method error.
+	handler RequestHandler
+}
+
+// RequestHandler answers one request the daemon sent. It runs on its own
+// goroutine, so a slow answer never stalls the read loop.
+type RequestHandler func(method string, params json.RawMessage) (any, *wire.Error)
+
+// HandleRequests installs the handler for the daemon's requests. Call it before
+// the handshake: the daemon may ask as soon as the connection is authenticated.
+func (c *Client) HandleRequests(handler RequestHandler) {
+	c.mu.Lock()
+	c.handler = handler
+	c.mu.Unlock()
+}
+
+// answer runs the handler for one daemon request and writes its reply.
+func (c *Client) answer(id *json.RawMessage, method string, params json.RawMessage) {
+	c.mu.Lock()
+	handler := c.handler
+	c.mu.Unlock()
+	var response wire.Response
+	if handler == nil {
+		response = wire.NewError(id, wire.UnknownMethod(method))
+	} else {
+		result, rpcErr := handler(method, params)
+		if rpcErr != nil {
+			response = wire.NewError(id, rpcErr)
+		} else {
+			response = wire.NewResult(id, result)
+		}
+	}
+	payload, err := wire.Encode(response)
+	if err != nil {
+		return
+	}
+	c.writeMu.Lock()
+	err = wire.WriteFrame(c.conn, payload)
+	c.writeMu.Unlock()
+	if err != nil {
+		c.fail(err)
+	}
 }
 
 type callResult struct {
@@ -66,13 +110,19 @@ func Dial(ctx context.Context, endpoint string) (*Client, error) {
 		}
 		return nil, fmt.Errorf("control: connecting to %s: %w", endpoint, err)
 	}
+	return NewClient(conn), nil
+}
+
+// NewClient speaks the protocol over an already open connection. Dial is the
+// production entry point; tests use this over an in-memory pipe.
+func NewClient(conn net.Conn) *Client {
 	client := &Client{
 		conn:    conn,
 		pending: make(map[int64]chan callResult),
 		done:    make(chan struct{}),
 	}
 	go client.readLoop()
-	return client, nil
+	return client
 }
 
 // Hello performs the handshake and returns what the daemon says it is.
@@ -203,6 +253,8 @@ func (c *Client) readLoop() {
 		}
 		var envelope struct {
 			ID     *json.RawMessage `json:"id"`
+			Method string           `json:"method"`
+			Params json.RawMessage  `json:"params"`
 			Result json.RawMessage  `json:"result"`
 			Error  *wire.Error      `json:"error"`
 		}
@@ -213,6 +265,11 @@ func (c *Client) readLoop() {
 			continue
 		}
 		if envelope.ID == nil {
+			continue
+		}
+		if envelope.Method != "" {
+			// A request from the daemon, such as ca.leaf.
+			go c.answer(envelope.ID, envelope.Method, envelope.Params)
 			continue
 		}
 		var id int64

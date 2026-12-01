@@ -120,9 +120,16 @@ type Options struct {
 	// CaptureLan keeps on-link LAN unicast inside the tunnel, so LAN traffic and
 	// LAN DNS resolvers are visible. When false, the LAN stays direct.
 	CaptureLan bool
+	// Resolvers are DNS servers to steer into the tunnel with host routes,
+	// for DNS interception (resolvers.go). Empty steers none.
+	Resolvers []netip.Addr
 	// Metric is the metric the tunnel routes are installed with. Zero means
 	// DefaultTunnelMetric.
 	Metric int
+	// JournalPath is where the installed route set is recorded so a crashed run
+	// can be cleaned up by `doctor --fix`. Empty means no journal is kept, which
+	// is what a test wants; the daemon always names one.
+	JournalPath string
 }
 
 // DefaultTunnelMetric is the metric the tunnel's own routes carry. It is low so
@@ -249,6 +256,29 @@ func Plan(table Table, options Options) (RouteSet, error) {
 		plan.Add = append(plan.Add, after)
 	}
 
+	// DNS resolvers get host routes through the tunnel, so DNS interception
+	// sees queries the splits cannot reach; an existing host route of the
+	// machine's is taken over and put back exactly afterwards.
+	for _, resolver := range usableResolvers(options.Resolvers) {
+		if !hasFamily[resolver.Is6()] {
+			continue
+		}
+		if isGateway(resolver, table) {
+			// The resolver is the machine's own router (a home router or a
+			// VM host often is): routing it into the tunnel would take the
+			// default route's next hop with it. It stays direct, and its
+			// queries are a reported boundary.
+			continue
+		}
+		host := netip.PrefixFrom(resolver, resolver.BitLen())
+		after := Entry{Destination: host, Interface: options.Tunnel, Metric: metric}
+		if existing, ok := existingRoute(host, table); ok {
+			plan.Takeovers = append(plan.Takeovers, Change{Before: existing, After: after})
+			continue
+		}
+		plan.Add = append(plan.Add, after)
+	}
+
 	plan.Add = dedupe(plan.Add)
 	plan.Exceptions = dedupe(plan.Exceptions)
 	sortEntries(plan.Add)
@@ -257,11 +287,12 @@ func Plan(table Table, options Options) (RouteSet, error) {
 	return plan, nil
 }
 
-// machineRoute reports whether a route is the machine's own, rather than one the
-// daemon installed earlier. A route through the tunnel interface is the daemon's
-// own on every platform; on a platform that keeps its routes in a separate table
-// the same is true of anything that table holds, whatever interface it names.
-func (t Table) machineRoute(entry Entry) bool {
+// MachineRoute reports whether a route is the machine's own, rather than one
+// the daemon installed earlier. The planner uses it to pick the machine's
+// defaults and exceptions; internal/netmon uses it for the same reason when
+// it classifies the machine after a network change, which is why it is
+// exported: one rule, two consumers.
+func (t Table) MachineRoute(entry Entry) bool {
 	if t.Tunnel != "" && entry.Interface == t.Tunnel {
 		return false
 	}
@@ -283,7 +314,7 @@ func existingRoute(prefix netip.Prefix, table Table) (Entry, bool) {
 		if !existing.Destination.IsValid() || existing.Destination.Masked() != prefix.Masked() {
 			continue
 		}
-		if !table.machineRoute(existing) {
+		if !table.MachineRoute(existing) {
 			continue
 		}
 		if !found || existing.Metric < best.Metric {
@@ -315,7 +346,7 @@ func primaryDefaults(table Table) []Entry {
 		if !entry.Destination.IsValid() || entry.Destination.Bits() != 0 {
 			continue
 		}
-		if !table.machineRoute(entry) {
+		if !table.MachineRoute(entry) {
 			continue
 		}
 		ipv6 := entry.Destination.Addr().Is6()
@@ -342,7 +373,7 @@ func coveredDirectly(prefix netip.Prefix, table Table) bool {
 		if !existing.Destination.IsValid() || existing.Destination.Bits() < 1 {
 			continue
 		}
-		if !table.machineRoute(existing) {
+		if !table.MachineRoute(existing) {
 			continue
 		}
 		if existing.Destination.Bits() <= prefix.Bits() && existing.Destination.Contains(prefix.Addr()) {
@@ -461,10 +492,11 @@ func sortEntries(entries []Entry) {
 type Manager struct {
 	system System
 
-	mu    sync.Mutex
-	added []Entry
-	held  []Change
-	plan  RouteSet
+	mu          sync.Mutex
+	added       []Entry
+	held        []Change
+	plan        RouteSet
+	journalPath string
 }
 
 // NewManager builds a manager over a platform routing table.
@@ -522,6 +554,21 @@ func (m *Manager) Apply(ctx context.Context, options Options) (RouteSet, error) 
 		}
 		installed = append(installed, entry)
 	}
+	// Record what was installed before reporting success. A start that cannot
+	// leave a recoverable record is rolled back like any other failed start: the
+	// alternative is routes that outlive a crash with nothing on disk naming
+	// them, which is the state `doctor --fix` exists to avoid.
+	if options.JournalPath != "" {
+		journal := Journal{Version: journalVersion, Tunnel: options.Tunnel, Added: installed, Held: held}
+		if err := WriteJournal(options.JournalPath, journal); err != nil {
+			failures := m.rollback(ctx, installed, held)
+			if len(failures) > 0 {
+				return RouteSet{}, fmt.Errorf("routes: recording the route set: %w (and the rollback also failed: %w)", err, errors.Join(failures...))
+			}
+			return RouteSet{}, fmt.Errorf("routes: recording the route set: %w", err)
+		}
+		m.journalPath = options.JournalPath
+	}
 	m.added = installed
 	m.held = held
 	m.plan = plan
@@ -542,6 +589,15 @@ func (m *Manager) Restore(ctx context.Context) error {
 	m.plan = RouteSet{}
 	if len(failures) > 0 {
 		return fmt.Errorf("routes: restoring the routing table: %w", errors.Join(failures...))
+	}
+	// A clean restore means there is nothing left to recover, so the journal
+	// goes. Keeping it would make `doctor --fix` act on routes that are already
+	// gone; removing it after the routes are gone is the correct order, because a
+	// crash between the two is harmless (the recovery tolerates missing routes).
+	if m.journalPath != "" {
+		path := m.journalPath
+		m.journalPath = ""
+		return RemoveJournal(path)
 	}
 	return nil
 }
@@ -600,4 +656,17 @@ func (m *Manager) rollback(ctx context.Context, installed []Entry, held []Change
 		}
 	}
 	return failures
+}
+
+// isGateway reports an address that is the next hop of one of the machine's
+// own routes.
+func isGateway(address netip.Addr, table Table) bool {
+	for _, group := range [][]Entry{table.Defaults, table.Existing} {
+		for _, entry := range group {
+			if entry.Gateway.IsValid() && entry.Gateway.Unmap() == address && table.MachineRoute(entry) {
+				return true
+			}
+		}
+	}
+	return false
 }

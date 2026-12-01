@@ -1,4 +1,4 @@
-import { FilePlus, FileText, Globe, ShieldAlert, Terminal } from 'lucide-react'
+import { FilePlus, FileText, Globe, Network, ShieldAlert, Terminal } from 'lucide-react'
 import { useEffect, useId, useState } from 'react'
 import type { PendingApproval } from '@/store/chat'
 import { useChat } from '@/store/chat'
@@ -10,6 +10,28 @@ import { DiffView } from './workspace/DiffView'
 function secondsLeft(expiresAt: number): number {
   return Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))
 }
+
+/** The words and icon of each kind of held request. */
+const COPY = {
+  run_command: {
+    title: 'Run this command?',
+    announce: 'The agent is waiting for approval to run a command.',
+    allow: 'Run command',
+    Icon: Terminal
+  },
+  browser: {
+    title: 'Let the agent do this in the browser?',
+    announce: 'The agent is waiting for approval of a browser action.',
+    allow: 'Allow',
+    Icon: Globe
+  },
+  network: {
+    title: 'Let the agent save this network rule?',
+    announce: 'The agent is waiting for approval to save a network rule that can send requests, or their credentials, somewhere they were not addressed.',
+    allow: 'Save rule',
+    Icon: Network
+  }
+} as const
 
 function useSecondsLeft(expiresAt: number): number {
   const [left, setLeft] = useState(() => secondsLeft(expiresAt))
@@ -23,16 +45,16 @@ function useSecondsLeft(expiresAt: number): number {
 }
 
 /**
- * One held destructive action, answered where the agent asked for it: in the
- * asking session's composer. The command does not run until it is approved;
- * Deny (or Escape, or the countdown running out) refuses it.
+ * One held command, browser action or network rule, answered where the agent
+ * asked for it: in the asking session's composer. Nothing happens until it is
+ * approved; Deny (or Escape, or the countdown running out) refuses it.
  */
 export function ApprovalPrompt({ pending, more = 0, onDecided }: { pending: PendingApproval; more?: number; onDecided?: () => void }) {
   const approve = useChat((state) => state.approve)
   const { request } = pending
   const titleId = useId()
   const left = useSecondsLeft(request.expiresAt)
-  const browser = request.tool === 'browser'
+  const copy = COPY[request.tool]
   const deny = (): void => {
     approve(request.id, false)
     onDecided?.()
@@ -51,12 +73,12 @@ export function ApprovalPrompt({ pending, more = 0, onDecided }: { pending: Pend
     >
       {/* Announced once, when the request arrives; the card itself stays quiet while the countdown ticks. */}
       <p role="alert" className="sr-only">
-        {browser ? 'The agent is waiting for approval of a browser action.' : 'The agent is waiting for approval to run a command.'}
+        {copy.announce}
       </p>
       <div className="flex items-center gap-2">
         <ShieldAlert className="size-3.5 shrink-0 text-danger" aria-hidden="true" />
         <h3 id={titleId} className="min-w-0 flex-1 truncate text-ui font-medium text-fg">
-          {browser ? 'Let the agent do this in the browser?' : 'Run this command?'}
+          {copy.title}
         </h3>
         <span className="shrink-0 text-meta text-subtle tabular-nums">{left > 0 ? `declines in ${left}s` : 'declining…'}</span>
       </div>
@@ -64,7 +86,7 @@ export function ApprovalPrompt({ pending, more = 0, onDecided }: { pending: Pend
         {request.command}
       </pre>
       <p className="mt-1.5 flex items-center gap-1.5 font-mono text-meta break-all text-subtle">
-        {browser ? <Globe className="size-3 shrink-0" aria-hidden="true" /> : <Terminal className="size-3 shrink-0" aria-hidden="true" />}
+        <copy.Icon className="size-3 shrink-0" aria-hidden="true" />
         <span className="truncate">
           {request.cwd}
           {request.shell ? `  ·  ${request.shell}` : ''}
@@ -81,7 +103,7 @@ export function ApprovalPrompt({ pending, more = 0, onDecided }: { pending: Pend
           Deny
         </Button>
         <Button variant="danger" size="sm" onClick={allow} data-testid="approval-allow">
-          {browser ? 'Allow' : 'Run command'}
+          {copy.allow}
         </Button>
       </div>
     </div>

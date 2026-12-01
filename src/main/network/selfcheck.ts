@@ -3,11 +3,13 @@ import { createServer as createHttpServer, type IncomingHttpHeaders, type Server
 import { connect as netConnect, createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { net, session as electronSession, type Session } from 'electron'
+import { app, net, session as electronSession, type Session } from 'electron'
 import { DEFAULT_NETWORK_SETTINGS, DEFAULT_SETTINGS, type AppSettings } from '../../shared/schemas'
 import type { NetworkFlowSummary } from '../../shared/network'
 import type { Logger } from '../logger'
 import { NetworkService, type NetworkBrowserIntegration } from './service'
+import { bundledHelper, prowlBinariesDir } from './engine/helper'
+import { LocalEngine } from './engine/local'
 
 /**
  * End-to-end check of Roar's own network environment, run inside the Electron
@@ -222,7 +224,18 @@ export async function runNetworkProxySelfCheck(log: Logger): Promise<NetworkProx
   const port = await freePort()
   const settings: AppSettings = {
     ...DEFAULT_SETTINGS,
-    network: { ...DEFAULT_NETWORK_SETTINGS, enabled: true, port, captureHttps: true, browserProxy: true, systemProxy: false }
+    network: {
+      ...DEFAULT_NETWORK_SETTINGS,
+      enabled: true,
+      port,
+      captureHttps: true,
+      browserProxy: true,
+      systemProxy: false,
+      // The origin is on loopback, standing in for the internet: the check is
+      // of sending and replaying, not of the destination boundary, which the
+      // security matrix and the exfiltration check prove.
+      sendPolicy: { ...DEFAULT_NETWORK_SETTINGS.sendPolicy, allowPrivate: true }
+    }
   }
   let service: NetworkService | null = null
   let running = false
@@ -233,7 +246,10 @@ export async function runNetworkProxySelfCheck(log: Logger): Promise<NetworkProx
       log,
       settings: () => settings,
       emit: () => {},
-      browser: browserIntegration(ses, counters)
+      browser: browserIntegration(ses, counters),
+      // The per-account engine serves proxy mode: the same binary and data
+      // plane the app runs when no helper is installed.
+      account: { engine: new LocalEngine({ binary: bundledHelper(prowlBinariesDir(app), app.getVersion()).binary, stateDir: join(dataDir, 'engine'), log }) }
     })
     const network = service
     const findFlow = (match: (flow: NetworkFlowSummary) => boolean, timeout = 10_000): Promise<NetworkFlowSummary> =>

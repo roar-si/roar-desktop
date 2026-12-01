@@ -1,7 +1,10 @@
 ﻿import { rename } from 'node:fs/promises'
+import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { z } from 'zod'
 import {
+  CONNECTION_RULE_PROTOCOLS,
+  isConnectionRule,
   networkRuleDraftSchema,
   networkRuleSchema,
   parseNetworkUrl,
@@ -105,6 +108,7 @@ function checkAction(action: NetworkRuleAction, stage: 'request' | 'response'): 
       break
     case 'redirect':
       if (!parseNetworkUrl(action.to)) throw new RuleError(`The redirect address "${action.to}" must be an absolute http or https address.`)
+      if (action.status === undefined) throw new RuleError('A redirect needs a status.')
       break
     case 'mock':
       for (const [name, value] of Object.entries(action.headers ?? {})) {
@@ -121,12 +125,77 @@ function checkAction(action: NetworkRuleAction, stage: 'request' | 'response'): 
     case 'abort':
     case 'breakpoint':
       break
+    case 'passthrough':
+      throw new RuleError('Passthrough applies to connections before any HTTP exists; set the rule\'s protocols to tcp or quic.')
   }
 }
 
 function checkRule(stage: 'request' | 'response', match: NetworkRuleMatch, actions: NetworkRuleAction[]): void {
+  const protocols = match.protocols ?? []
+  const connection = protocols.some((protocol) => CONNECTION_RULE_PROTOCOLS.includes(protocol))
+  const http = protocols.some((protocol) => !CONNECTION_RULE_PROTOCOLS.includes(protocol))
+  if (connection && http) {
+    throw new RuleError('A rule matches either HTTP exchanges (http/1.1, http/2, http/3) or connections (tcp, udp, quic, dns), not both. Split it into two rules.')
+  }
+  if (isConnectionRule(match)) {
+    checkConnectionRule(stage, match, actions)
+    return
+  }
   checkMatch(match, stage)
   for (const action of actions) checkAction(action, stage)
+}
+
+/** A connection rule's checks, word for word the daemon's (internal/rules/connection.go). */
+function checkConnectionRule(stage: 'request' | 'response', match: NetworkRuleMatch, actions: NetworkRuleAction[]): void {
+  if (stage !== 'request') {
+    throw new RuleError('A connection rule (tcp, udp, quic, dns) runs when the connection opens, so it belongs to the request stage.')
+  }
+  if (match.methods?.length || match.header || match.status?.length || match.bodyContains !== undefined) {
+    throw new RuleError('A connection rule can match only hosts and the address; methods, headers, statuses and bodies belong to HTTP rules.')
+  }
+  if (match.url) regexFrom(match.url)
+  for (const host of match.hosts ?? []) regexFrom(host)
+  const dns = (match.protocols ?? []).includes('dns')
+  for (const action of actions) {
+    switch (action.type) {
+      case 'passthrough':
+      case 'block':
+      case 'abort':
+        break
+      case 'redirect':
+        if (!connectionTarget(action.to)) {
+          throw new RuleError(`The connection redirect target "${action.to}" must be an IP address and port, such as 192.0.2.10:5353 or dns://9.9.9.9.`)
+        }
+        break
+      case 'mock':
+        if (!dns) throw new RuleError('A mock answer applies to DNS; add dns to the rule\'s protocols.')
+        for (const field of (action.body ?? '').split(/[\s,]+/).filter(Boolean)) {
+          if (!isIP(field)) throw new RuleError(`A DNS mock answer lists IP addresses; "${field}" is not one.`)
+        }
+        break
+      default:
+        throw new RuleError(`A connection rule can pass a connection through, block or abort it, redirect it, or (for DNS) answer it; ${action.type.replace('_', ' ')} belongs to HTTP rules.`)
+    }
+  }
+}
+
+/** Reads a connection redirect target the way the daemon does: `ip:port`, `[ip6]:port`, a bare IP (port 53), or with a `udp://`, `tcp://` or `dns://` prefix. */
+export function connectionTarget(to: string): { address: string; port: number } | null {
+  let text = to.trim()
+  const scheme = /^([a-z]+):\/\//i.exec(text)
+  if (scheme) text = text.slice(scheme[0].length).replace(/\/$/, '')
+  const bracketed = /^\[([^\]]+)\]:(\d+)$/.exec(text)
+  if (bracketed && isIP(bracketed[1]!)) return portOf(bracketed[1]!, bracketed[2]!)
+  const lastColon = text.lastIndexOf(':')
+  if (lastColon > 0 && isIP(text.slice(0, lastColon)) === 4) return portOf(text.slice(0, lastColon), text.slice(lastColon + 1))
+  const bare = text.replace(/^\[|\]$/g, '')
+  if (isIP(bare)) return { address: bare, port: 53 }
+  return null
+}
+
+function portOf(address: string, port: string): { address: string; port: number } | null {
+  const value = Number(port)
+  return Number.isInteger(value) && value > 0 && value < 65_536 ? { address, port: value } : null
 }
 
 /** Validates a draft and returns it with whitespace trimmed; throws an actionable RuleError. */

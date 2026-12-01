@@ -225,6 +225,13 @@ export function RulesPanel() {
               <span className="font-mono">match</span>, <span className="font-mono">actions</span> and <span className="font-mono">stop</span>. Lower{' '}
               <span className="font-mono">order</span> runs first.
             </p>
+            <p className="mt-1 text-meta leading-relaxed text-subtle">
+              Setting <span className="font-mono">match.protocols</span> to <span className="font-mono">tcp</span>, <span className="font-mono">udp</span>,{' '}
+              <span className="font-mono">quic</span> or <span className="font-mono">dns</span> makes a connection rule: it matches hosts and addresses
+              such as <span className="font-mono">udp://*:9999/</span> or <span className="font-mono">dns://*/TXT</span>, and can{' '}
+              <span className="font-mono">passthrough</span>, <span className="font-mono">block</span>, <span className="font-mono">redirect</span> to an
+              IP and port, or (for DNS) <span className="font-mono">mock</span> with the answer addresses in <span className="font-mono">body</span>.
+            </p>
             <TextArea
               rows={16}
               value={draft}

@@ -2,17 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import {
-  ProcessResolver,
-  addressOfEndpoint,
-  normalizeAddress,
-  parseCsvLine,
-  parseLsof,
-  parseSs,
-  parseWindowsNetstat,
-  parseWindowsTasklist,
-  portOfEndpoint
-} from '../../src/main/network/processes'
+import { normalizeAddress } from '../../src/main/network/processes'
 import {
   SystemProxyController,
   gvariantString,
@@ -58,152 +48,11 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-describe('process table parsing', () => {
-  it('normalises addresses and reads endpoints', () => {
-    expect(normalizeAddress('  ::FFFF:127.0.0.1 ')).toBe('127.0.0.1')
-    expect(normalizeAddress('LocalHost')).toBe('localhost')
-    expect(portOfEndpoint('127.0.0.1:52345')).toBe(52345)
-    expect(portOfEndpoint('[::1]:443')).toBe(443)
-    expect(portOfEndpoint('*:80')).toBe(80)
-    expect(portOfEndpoint('no-port')).toBeNull()
-    expect(portOfEndpoint('host:0')).toBeNull()
-    expect(portOfEndpoint('host:65536')).toBeNull()
-    expect(addressOfEndpoint('[::1]:443')).toBe('::1')
-    expect(addressOfEndpoint('0.0.0.0:80')).toBe('0.0.0.0')
-    // A wildcard listener has no single address; the port index still attributes it.
-    expect(addressOfEndpoint('*:80')).toBe('*')
-    expect(addressOfEndpoint(':80')).toBeNull()
-  })
-
-  it('reads CSV rows with quoted commas and doubled quotes', () => {
-    expect(parseCsvLine('"a,b","c""d",e')).toEqual(['a,b', 'c"d', 'e'])
-  })
-
-  it('keeps established Windows TCP rows that name a process', () => {
-    const text = [
-      '  Proto  Local Address          Foreign Address        State           PID',
-      '  TCP    127.0.0.1:52345        127.0.0.1:8899         ESTABLISHED     4321',
-      '  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       900',
-      '  TCPv6  [::1]:52346            [::1]:8899             ESTABLISHED     4321',
-      '  TCP    10.0.0.1:80            10.0.0.2:1234          ESTABLISHED     0'
-    ].join('\r\n')
-    expect(parseWindowsNetstat(text)).toEqual([
-      { address: '127.0.0.1', port: 52345, pid: 4321 },
-      { address: '::1', port: 52346, pid: 4321 }
-    ])
-  })
-
-  it('reads process names from tasklist CSV', () => {
-    const names = parseWindowsTasklist('"chrome.exe","4321","Console","1","100 K"\r\n"bad"\r\n"svchost.exe","900","Services","0","10 K"')
-    expect([...names.entries()]).toEqual([
-      [4321, 'chrome.exe'],
-      [900, 'svchost.exe']
-    ])
-  })
-
-  it('reads the local side of lsof socket rows', () => {
-    const text = [
-      'p123',
-      'cSafari',
-      'n127.0.0.1:52345->127.0.0.1:8899',
-      'n[::1]:52346->[::1]:8899',
-      'p456',
-      'cnode',
-      'n*:3000->*:5000'
-    ].join('\n')
-    expect(parseLsof(text)).toEqual([
-      { pid: 123, name: 'Safari', address: '127.0.0.1', port: 52345 },
-      { pid: 123, name: 'Safari', address: '::1', port: 52346 },
-      { pid: 456, name: 'node', address: '*', port: 3000 }
-    ])
-  })
-
-  it('reads ss rows with a process field containing spaces', () => {
-    const text = [
-      'State  Recv-Q  Send-Q  Local Address:Port  Peer Address:Port  Process',
-      'ESTAB  0       0      127.0.0.1:52345      127.0.0.1:8899      users:(("node server",pid=4321,fd=20))'
-    ].join('\n')
-    expect(parseSs(text)).toEqual([{ address: '127.0.0.1', port: 52345, pid: 4321, name: 'node server' }])
-  })
-})
-
-describe('process resolution', () => {
-  const netstat = [
-    '  Proto  Local Address          Foreign Address        State           PID',
-    '  TCP    127.0.0.1:52345        127.0.0.1:8899         ESTABLISHED     4321',
-    '  TCP    10.0.0.9:52347         10.0.0.2:443           ESTABLISHED     777'
-  ].join('\r\n')
-  const tasklist = '"chrome.exe","4321","Console","1","100 K"\r\n"agent.exe","777","Console","1","100 K"'
-
-  it('reads the Windows table once per TTL and caches process names', async () => {
-    let now = 1_000_000
-    let current = netstat
-    const runner = fakeRunner(({ file }) => ok(file === 'netstat.exe' ? current : tasklist))
-    const resolver = new ProcessResolver({ log: silent, runner, platform: 'win32', now: () => now, ttlMs: 1_000 })
-
-    await expect(resolver.lookup('127.0.0.1', 52345)).resolves.toEqual({ pid: 4321, name: 'chrome.exe' })
-    expect(runner.calls.map((call) => call.file)).toEqual(['netstat.exe', 'tasklist.exe'])
-
-    // A different spelling of the same port falls back to the port index.
-    await expect(resolver.lookup('192.168.0.5', 52347)).resolves.toEqual({ pid: 777, name: 'agent.exe' })
-
-    current = ''
-    now += 500
-    await expect(resolver.lookup('127.0.0.1', 52345)).resolves.toEqual({ pid: 4321, name: 'chrome.exe' })
-    expect(runner.calls).toHaveLength(2)
-
-    now += 600
-    await expect(resolver.lookup('127.0.0.1', 52345)).resolves.toBeNull()
-    expect(runner.calls.map((call) => call.file)).toEqual(['netstat.exe', 'tasklist.exe', 'netstat.exe'])
-  })
-
-  it('backs off after a failure instead of running a failing command per flow', async () => {
-    let now = 5_000
-    let attempts = 0
-    const runner = fakeRunner(({ file }) => {
-      if (file === 'netstat.exe') {
-        attempts += 1
-        if (attempts === 1) throw new Error('netstat is unavailable')
-        return ok(netstat)
-      }
-      return ok(tasklist)
-    })
-    const resolver = new ProcessResolver({ log: silent, runner, platform: 'win32', now: () => now, ttlMs: 1_000 })
-
-    await expect(resolver.lookup('127.0.0.1', 52345)).resolves.toBeNull()
-    now += 5_000
-    await expect(resolver.lookup('127.0.0.1', 52345)).resolves.toBeNull()
-    expect(attempts).toBe(1)
-
-    now += 30_000
-    await expect(resolver.lookup('127.0.0.1', 52345)).resolves.toEqual({ pid: 4321, name: 'chrome.exe' })
-    expect(attempts).toBe(2)
-  })
-
-  it('reads macOS sockets through lsof', async () => {
-    const runner = fakeRunner(({ file }) => {
-      expect(file).toBe('lsof')
-      return ok('p123\ncSafari\nn127.0.0.1:52345->127.0.0.1:8899')
-    })
-    const resolver = new ProcessResolver({ log: silent, runner, platform: 'darwin' })
-    await expect(resolver.lookup('127.0.0.1', 52345)).resolves.toEqual({ pid: 123, name: 'Safari' })
-  })
-
-  it('prefers ss on Linux and keeps its answer until the TTL passes', async () => {
-    const runner = fakeRunner(({ file, args }) => {
-      expect(file).toBe('ss')
-      expect(args).toEqual(['-tnp'])
-      return ok('ESTAB  0  0  127.0.0.1:52345  127.0.0.1:8899  users:(("node",pid=4321,fd=20))')
-    })
-    const resolver = new ProcessResolver({ log: silent, runner, platform: 'linux' })
-    await expect(resolver.lookup('127.0.0.1', 52345)).resolves.toEqual({ pid: 4321, name: 'node' })
-  })
-
-  it('returns nothing for an invalid port without running a command', async () => {
-    const runner = fakeRunner(() => ok())
-    const resolver = new ProcessResolver({ log: silent, runner, platform: 'win32' })
-    await expect(resolver.lookup('127.0.0.1', 0)).resolves.toBeNull()
-    expect(runner.calls).toHaveLength(0)
+describe('address spelling', () => {
+  it('reads an IPv4-mapped IPv6 address as its IPv4 spelling', () => {
+    expect(normalizeAddress('::FFFF:127.0.0.1')).toBe('127.0.0.1')
+    expect(normalizeAddress(' 10.0.0.1 ')).toBe('10.0.0.1')
+    expect(normalizeAddress('2001:DB8::1')).toBe('2001:db8::1')
   })
 })
 

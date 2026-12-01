@@ -28,6 +28,19 @@ const MAX_EXTENSION_HEADERS = 8
 
 export class PacketError extends Error {}
 
+export interface ParsedDns {
+  qname: string
+  qtype: string
+  rcode: string
+  answers: string[]
+}
+
+export interface ParsedQuic {
+  version: string
+  dcid: string
+  scid: string
+}
+
 export interface ParsedConnection {
   key: string
   clientAddress: string
@@ -42,6 +55,12 @@ export interface ParsedConnection {
   syn: number
   fin: number
   reset: number
+  /** tcp, udp, quic or icmp; older stored captures read as tcp. */
+  transport?: 'tcp' | 'udp' | 'quic' | 'icmp'
+  /** The packet-level classification, such as tcp, udp, dns, quic or icmp. */
+  protocol?: string
+  dns?: ParsedDns
+  quic?: ParsedQuic
 }
 
 export interface ParsedCapture {
@@ -76,6 +95,10 @@ interface MutableConnection {
   fin: number
   reset: number
   synAt: number | null
+  transport: 'tcp' | 'udp' | 'quic' | 'icmp'
+  protocol: string
+  dns?: ParsedDns
+  quic?: ParsedQuic
 }
 
 function packetError(message: string): PacketError {
@@ -265,6 +288,251 @@ function tcpAt(
   }
 }
 
+interface DatagramSegment {
+  transport: 'udp' | 'quic'
+  protocol: 'udp' | 'dns' | 'quic'
+  source: string
+  sourcePort: number
+  destination: string
+  destinationPort: number
+  bytes: number
+  timestamp: number
+  dns?: ParsedDns
+  quic?: ParsedQuic
+}
+
+/** The UDP datagram inside an IP packet, when there is one. */
+export function udpDatagram(view: NetworkView, data: Buffer, timestamp: number): DatagramSegment | null {
+  const offset = view.offset
+  if (view.version === 4) {
+    if (offset + 20 > data.length) return null
+    if (data[offset]! >> 4 !== 4) return null
+    const headerLength = (data[offset]! & 0x0f) * 4
+    if (headerLength < 20 || offset + headerLength > data.length) return null
+    const totalLength = data.readUInt16BE(offset + 2)
+    if (totalLength < headerLength) return null
+    const end = Math.min(offset + totalLength, data.length)
+    if (data[offset + 9] !== 17) return null
+    if ((data.readUInt16BE(offset + 6) & 0x1fff) !== 0) return null
+    return udpAt(data, offset + headerLength, end, ipv4(data, offset + 12), ipv4(data, offset + 16), end - offset, timestamp)
+  }
+  if (offset + 40 > data.length) return null
+  if (data[offset]! >> 4 !== 6) return null
+  const payloadLength = data.readUInt16BE(offset + 4)
+  const end = Math.min(offset + 40 + payloadLength, data.length)
+  let next = data[offset + 6]!
+  let position = offset + 40
+  for (let headers = 0; headers < MAX_EXTENSION_HEADERS; headers += 1) {
+    if (next === 17) break
+    if (next === 0 || next === 43 || next === 60 || next === 135) {
+      if (position + 2 > end) return null
+      const length = (data[position + 1]! + 1) * 8
+      next = data[position]!
+      position += length
+    } else if (next === 51) {
+      if (position + 2 > end) return null
+      const length = (data[position + 1]! + 2) * 4
+      next = data[position]!
+      position += length
+    } else if (next === 44) {
+      if (position + 8 > end) return null
+      if ((data.readUInt16BE(position + 2) >> 3) !== 0) return null
+      next = data[position]!
+      position += 8
+    } else {
+      return null
+    }
+    if (position > end) return null
+  }
+  if (next !== 17) return null
+  return udpAt(data, position, end, ipv6(data, offset + 8), ipv6(data, offset + 24), end - offset, timestamp)
+}
+
+function udpAt(
+  data: Buffer,
+  position: number,
+  end: number,
+  source: string,
+  destination: string,
+  bytes: number,
+  timestamp: number
+): DatagramSegment | null {
+  if (position + 8 > end) return null
+  const sourcePort = data.readUInt16BE(position)
+  const destinationPort = data.readUInt16BE(position + 2)
+  const length = data.readUInt16BE(position + 4)
+  const bodyEnd = length >= 8 ? Math.min(position + length, end) : end
+  const body = data.subarray(position + 8, bodyEnd)
+  const segment: DatagramSegment = {
+    transport: 'udp',
+    protocol: 'udp',
+    source,
+    sourcePort,
+    destination,
+    destinationPort,
+    bytes: Math.max(0, bytes),
+    timestamp
+  }
+  if (sourcePort === 53 || destinationPort === 53) {
+    const dns = parseDns(body, false)
+    if (dns) {
+      segment.protocol = 'dns'
+      segment.dns = dns
+    }
+    return segment
+  }
+  const quic = parseQuic(body)
+  if (quic) {
+    segment.transport = 'quic'
+    segment.protocol = 'quic'
+    segment.quic = quic
+  }
+  return segment
+}
+
+/** A QUIC long header's connection facts; a short header is left as UDP. */
+export function parseQuic(payload: Buffer): ParsedQuic | null {
+  if (payload.length < 7) return null
+  const first = payload[0]!
+  if ((first & 0x80) === 0) return null
+  const version = payload.readUInt32BE(1)
+  if ((first & 0x40) === 0 && version !== 0) return null
+  let position = 5
+  const dcidLength = payload[position]!
+  position += 1
+  if (dcidLength > 20 || position + dcidLength > payload.length) return null
+  const dcid = payload.subarray(position, position + dcidLength).toString('hex')
+  position += dcidLength
+  if (position >= payload.length) return null
+  const scidLength = payload[position]!
+  position += 1
+  if (scidLength > 20 || position + scidLength > payload.length) return null
+  const scid = payload.subarray(position, position + scidLength).toString('hex')
+  const label = version === 0 ? '0' : version === 1 ? '1' : version === 0x6b3343cf ? '2' : version.toString(16).padStart(8, '0')
+  return { version: label, dcid, scid }
+}
+
+const MAX_DNS_ANSWERS = 16
+
+/** Reads the first question and up to sixteen answers of a DNS message. */
+export function parseDns(payload: Buffer, tcp: boolean): ParsedDns | null {
+  if (tcp) {
+    if (payload.length < 2) return null
+    const length = payload.readUInt16BE(0)
+    payload = payload.subarray(2, Math.min(2 + length, payload.length))
+  }
+  if (payload.length < 12) return null
+  const flags = payload.readUInt16BE(2)
+  const questions = payload.readUInt16BE(4)
+  const answers = payload.readUInt16BE(6)
+  const out: ParsedDns = { qname: '', qtype: '', rcode: dnsRCode(flags & 0x000f), answers: [] }
+  if (questions < 1) return out
+  const question = readDnsName(payload, 12)
+  if (!question) return out
+  const [name, afterName] = question
+  if (afterName + 4 > payload.length) return out
+  out.qname = name
+  out.qtype = dnsTypeName(payload.readUInt16BE(afterName))
+  let position = afterName + 4
+  for (let index = 0; index < answers && out.answers.length < MAX_DNS_ANSWERS; index += 1) {
+    const record = readDnsName(payload, position)
+    if (!record) break
+    const after = record[1]
+    if (after + 10 > payload.length) break
+    const type = payload.readUInt16BE(after)
+    const dataLength = payload.readUInt16BE(after + 8)
+    const start = after + 10
+    if (start + dataLength > payload.length) break
+    const data = payload.subarray(start, start + dataLength)
+    position = start + dataLength
+    if (type === 1 && data.length === 4) out.answers.push(`A ${ipv4(data, 0)}`)
+    else if (type === 28 && data.length === 16) out.answers.push(`AAAA ${ipv6(data, 0)}`)
+    else if (type === 5) {
+      const target = readDnsName(payload, start)
+      if (target) out.answers.push(`CNAME ${target[0]}`)
+    } else if (type === 65) out.answers.push('HTTPS')
+    else out.answers.push(`TYPE${type}`)
+  }
+  return out
+}
+
+function readDnsName(message: Buffer, offset: number): [string, number] | null {
+  if (offset < 0 || offset >= message.length) return null
+  const labels: string[] = []
+  let walked = offset
+  let next = offset
+  let jumped = false
+  for (let visited = 0; visited < 128; visited += 1) {
+    if (walked >= message.length) return null
+    const length = message[walked]!
+    if (length === 0) {
+      if (!jumped) next = walked + 1
+      return [labels.length === 0 ? '.' : labels.join('.'), next]
+    }
+    if ((length & 0xc0) === 0xc0) {
+      if (walked + 2 > message.length) return null
+      const pointer = message.readUInt16BE(walked) & 0x3fff
+      if (pointer >= message.length || pointer >= walked) return null
+      if (!jumped) {
+        next = walked + 2
+        jumped = true
+      }
+      walked = pointer
+      continue
+    }
+    if ((length & 0xc0) !== 0 || walked + 1 + length > message.length) return null
+    labels.push(message.subarray(walked + 1, walked + 1 + length).toString('latin1'))
+    walked += 1 + length
+  }
+  return null
+}
+
+function dnsTypeName(type: number): string {
+  switch (type) {
+    case 1:
+      return 'A'
+    case 2:
+      return 'NS'
+    case 5:
+      return 'CNAME'
+    case 6:
+      return 'SOA'
+    case 12:
+      return 'PTR'
+    case 15:
+      return 'MX'
+    case 16:
+      return 'TXT'
+    case 28:
+      return 'AAAA'
+    case 33:
+      return 'SRV'
+    case 65:
+      return 'HTTPS'
+    default:
+      return `TYPE${type}`
+  }
+}
+
+function dnsRCode(code: number): string {
+  switch (code) {
+    case 0:
+      return 'NOERROR'
+    case 1:
+      return 'FORMERR'
+    case 2:
+      return 'SERVFAIL'
+    case 3:
+      return 'NXDOMAIN'
+    case 4:
+      return 'NOTIMP'
+    case 5:
+      return 'REFUSED'
+    default:
+      return `RCODE${code}`
+  }
+}
+
 class CaptureBuilder {
   readonly connections = new Map<string, MutableConnection>()
   packets = 0
@@ -307,7 +575,9 @@ class CaptureBuilder {
             syn: 0,
             fin: 0,
             reset: 0,
-            synAt: null
+            synAt: null,
+            transport: 'tcp',
+            protocol: 'tcp'
           }
         : {
             key: `${destination} -> ${source}`,
@@ -323,7 +593,9 @@ class CaptureBuilder {
             syn: 0,
             fin: 0,
             reset: 0,
-            synAt: null
+            synAt: null,
+            transport: 'tcp',
+            protocol: 'tcp'
           }
       this.connections.set(key, connection)
     }
@@ -340,6 +612,79 @@ class CaptureBuilder {
     }
     if (segment.fin) connection.fin += 1
     if (segment.reset) connection.reset += 1
+  }
+
+  /**
+   * A UDP datagram, grouped by its 5-tuple. A DNS query or a QUIC handshake
+   * carries the metadata a person wants to see; every other datagram is a UDP
+   * exchange with counts and times.
+   */
+  addDatagram(segment: DatagramSegment): void {
+    const source = endpointKey(segment.source, segment.sourcePort)
+    const destination = endpointKey(segment.destination, segment.destinationPort)
+    const key = source < destination ? `${source}|${destination}` : `${destination}|${source}`
+    let connection = this.connections.get(key)
+    if (!connection) {
+      if (this.connections.size >= MAX_CONNECTIONS) {
+        this.truncated = true
+        return
+      }
+      // A DNS query names port 53 and a client's ephemeral source; otherwise
+      // the higher port is the client, as for a capture without a handshake.
+      const clientIsSource = segment.destinationPort === 53 ? true : segment.sourcePort > segment.destinationPort
+      connection = clientIsSource
+        ? {
+            key: `${source} -> ${destination}`,
+            clientAddress: normalizeAddress(segment.source),
+            clientPort: segment.sourcePort,
+            serverAddress: normalizeAddress(segment.destination),
+            serverPort: segment.destinationPort,
+            packets: 0,
+            bytes: 0,
+            firstAt: segment.timestamp,
+            lastAt: segment.timestamp,
+            rttMs: null,
+            syn: 0,
+            fin: 0,
+            reset: 0,
+            synAt: null,
+            transport: segment.transport,
+            protocol: segment.protocol
+          }
+        : {
+            key: `${destination} -> ${source}`,
+            clientAddress: normalizeAddress(segment.destination),
+            clientPort: segment.destinationPort,
+            serverAddress: normalizeAddress(segment.source),
+            serverPort: segment.sourcePort,
+            packets: 0,
+            bytes: 0,
+            firstAt: segment.timestamp,
+            lastAt: segment.timestamp,
+            rttMs: null,
+            syn: 0,
+            fin: 0,
+            reset: 0,
+            synAt: null,
+            transport: segment.transport,
+            protocol: segment.protocol
+          }
+      this.connections.set(key, connection)
+    }
+    connection.packets += 1
+    connection.bytes += segment.bytes
+    if (segment.timestamp < connection.firstAt) connection.firstAt = segment.timestamp
+    if (segment.timestamp > connection.lastAt) connection.lastAt = segment.timestamp
+    if (segment.dns) {
+      connection.dns = segment.dns
+      connection.protocol = 'dns'
+      connection.transport = 'udp'
+    }
+    if (segment.quic) {
+      connection.quic = segment.quic
+      connection.protocol = 'quic'
+      connection.transport = 'quic'
+    }
   }
 
   finish(format: 'pcap' | 'pcapng'): ParsedCapture {
@@ -363,7 +708,11 @@ class CaptureBuilder {
         rttMs: connection.rttMs === null ? null : Math.round(connection.rttMs * 1000) / 1000,
         syn: connection.syn,
         fin: connection.fin,
-        reset: connection.reset
+        reset: connection.reset,
+        transport: connection.transport,
+        protocol: connection.protocol,
+        ...(connection.dns ? { dns: connection.dns } : {}),
+        ...(connection.quic ? { quic: connection.quic } : {})
       }))
     }
   }
@@ -374,7 +723,12 @@ function addFrame(builder: CaptureBuilder, linkType: number, data: Buffer, times
   const view = networkView(linkType, data)
   if (!view) return
   const segment = tcpSegment(view, data, timestamp)
-  if (segment) builder.addSegment(segment)
+  if (segment) {
+    builder.addSegment(segment)
+    return
+  }
+  const datagram = udpDatagram(view, data, timestamp)
+  if (datagram) builder.addDatagram(datagram)
 }
 
 /** Parses a classic pcap file. */

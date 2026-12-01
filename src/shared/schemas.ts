@@ -634,17 +634,64 @@ export type Layout = z.infer<typeof layoutSchema>
 export const DEFAULT_LAYOUT: Layout = layoutSchema.parse({ agents: {}, editor: {} })
 
 /**
- * Roar's network environment: the local proxy, what it captures, and what the
- * agent may do with it. Every field has a default so an older or hand-edited
+ * What `network_send` may reach without asking. Public destinations need no
+ * approval; every other class does unless the person opted in here or listed
+ * the host. Metadata and link-local destinations are high-risk: their approval
+ * needs an explicit acknowledgement unless they were opted in deliberately.
+ */
+export const networkSendPolicySchema = z.object({
+  /** Private ranges (10/8, 172.16/12, 192.168/16, CGNAT, unique-local IPv6). */
+  allowPrivate: z.boolean().catch(false),
+  /** Link-local ranges (169.254/16, fe80::/10), including LAN device addresses. */
+  allowLinkLocal: z.boolean().catch(false),
+  /** Cloud instance metadata endpoints (169.254.169.254, fd00:ec2::254 and peers). */
+  allowMetadata: z.boolean().catch(false),
+  /**
+   * Hosts or IP literals that need no destination approval, such as a local
+   * test server. An entry never covers a link-local or cloud metadata
+   * destination: those need their own switch or the high-risk acknowledgement.
+   */
+  allowlist: z.array(z.string().trim().min(1).max(300)).max(200).catch([]),
+  /** How long an unanswered send approval waits before it is denied. */
+  approvalTimeoutSeconds: z.number().int().min(10).max(600).catch(120)
+})
+export type NetworkSendPolicySettings = z.infer<typeof networkSendPolicySchema>
+export const DEFAULT_NETWORK_SEND_POLICY: NetworkSendPolicySettings = networkSendPolicySchema.parse({})
+
+/**
+ * Roar's network environment: how the network engine captures, what it keeps,
+ * and what the agent may do with it. Every field has a default so an older or hand-edited
  * config keeps working.
  */
 export const networkSettingsSchema = z.object({
-  /** The proxy runs and captures traffic. */
+  /** The network environment runs and captures traffic. */
   enabled: z.boolean().catch(false),
-  /** Loopback port the proxy listens on. */
+  /**
+   * How traffic is captured: `auto` prefers the helper's transparent
+   * interception and falls back to proxy mode when it cannot run,
+   * `transparent` requires the helper, and `proxy` serves only the proxy
+   * listener. Proxy mode is the helper's listener, or the per-account
+   * engine's when no helper serves; every path runs in the network engine.
+   */
+  engineMode: z.enum(['auto', 'transparent', 'proxy']).catch('auto'),
+  /** Loopback port the engine's proxy listener uses in proxy mode. */
   port: z.number().int().min(1024).max(65535).catch(8899),
   /** Decrypt HTTPS. With this off, CONNECT tunnels are forwarded without inspection. */
   captureHttps: z.boolean().catch(true),
+  /**
+   * Terminate QUIC (HTTP/3) for the browsers that trust Roar's certificate —
+   * Roar's managed Chrome and its own browser. Every other application's QUIC
+   * is recorded as metadata only; it is never blocked or forced to fall back.
+   */
+  quicIntercept: z.boolean().catch(true),
+  /** Intercept DNS on port 53: record every query and apply DNS rules. */
+  dnsIntercept: z.boolean().catch(true),
+  /**
+   * HTTP/3 to servers: `auto` uses it for requests that arrived over HTTP/3,
+   * `always` also for HTTP/1.1 and HTTP/2 requests to servers that advertise
+   * it, `never` uses HTTP/2 or HTTP/1.1 upstream.
+   */
+  upstreamHttp3: z.enum(['auto', 'always', 'never']).catch('auto'),
   /** Roar's own browser profile sends its traffic through the proxy. */
   browserProxy: z.boolean().catch(true),
   /** Set the operating system's proxy while the proxy runs, and restore it when it stops. */
@@ -659,13 +706,34 @@ export const networkSettingsSchema = z.object({
   historyMb: z.number().int().min(16).max(4096).catch(512),
   /** Capture sessions kept; older sessions and their flows are removed. */
   keepSessions: z.number().int().min(1).max(100).catch(20),
+  /** Write a pcapng of every tunnel packet while interception runs. */
+  liveCapture: z.boolean().catch(false),
+  /**
+   * Which packet source live capture uses: `tun` records the helper's tunnel,
+   * `device` reads the physical interfaces and loopback through WinDivert, BPF
+   * or AF_PACKET. A platform that cannot open the device source refuses it by
+   * name rather than silently capturing nothing.
+   */
+  captureMode: z.enum(['tun', 'device']).catch('tun'),
+  /** Capture on-link LAN unicast and DNS, not only internet destinations. */
+  captureLan: z.enum(['unicast', 'internet-only']).catch('unicast'),
+  /** Rotate a live capture file at this size; 0 disables size rotation. */
+  captureRotateMb: z.number().int().min(0).max(1_048_576).catch(256),
+  /** Rotate a live capture file after this long; 0 disables time rotation. */
+  captureRotateMinutes: z.number().int().min(0).max(10_080).catch(0),
+  /** Delete the oldest live capture files beyond this many megabytes. */
+  captureRetentionMb: z.number().int().min(16).max(8192).catch(1024),
+  /** Delete live captures older than this many minutes; 0 keeps them until the size limit. */
+  captureRetentionMinutes: z.number().int().min(0).max(10_080).catch(0),
   /** Header names whose values are hidden in the UI and from the agent, comma-separated. */
   redactHeaders: z
     .string()
     .max(4000)
     .catch('authorization,cookie,set-cookie,proxy-authorization,x-api-key,x-auth-token,x-csrf-token,x-xsrf-token'),
   /** Redact credential-shaped values in captured bodies before showing them. */
-  redactBodies: z.boolean().catch(true)
+  redactBodies: z.boolean().catch(true),
+  /** What a sent request may reach and do with credentials without asking. */
+  sendPolicy: networkSendPolicySchema.catch(() => structuredClone(DEFAULT_NETWORK_SEND_POLICY))
 })
 export type NetworkSettings = z.infer<typeof networkSettingsSchema>
 export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = networkSettingsSchema.parse({})
@@ -867,11 +935,11 @@ export type ChatRequest = z.infer<typeof chatRequestSchema>
 export const approvalRequestSchema = z.object({
   /** Identifies this question; the answer comes back through `chat:approve`. */
   id: z.string().min(1).max(128),
-  /** The tool that asked: a shell command, or an action in the browser. */
-  tool: z.enum(['run_command', 'browser']),
-  /** The command exactly as the model wrote it, or the browser action described in words. */
+  /** The tool that asked: a shell command, an action in the browser, or a network rule. */
+  tool: z.enum(['run_command', 'browser', 'network']),
+  /** The command exactly as the model wrote it, the browser action described in words, or the network rule. */
   command: z.string().max(20_000),
-  /** Where it would run: the command's folder, or the page's address. */
+  /** Where it would run: the command's folder, the page's address, or the rule set it changes. */
   cwd: z.string().max(4096),
   shell: z.string().max(64).optional(),
   /** Why it is held, one short phrase per matched risk. */

@@ -19,6 +19,7 @@ import {
 import { tags } from '@lezer/highlight'
 import { MessageSquarePlus } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { registerPendingEditor } from '@/lib/pendingEditors'
 import { logError } from '@/lib/utils'
 import { useWorkspace, type EditorDoc } from '@/store/workspace'
 import { Tooltip } from '../ui'
@@ -229,12 +230,14 @@ export function CodeEditor({ doc, autoFocus }: { doc: EditorDoc; autoFocus: bool
         window.setTimeout(() => !target.hasFocus && setSelection(null), 150)
       }
     })
+    const unregister = registerPendingEditor(flush)
     viewRef.current = view
     keyRef.current = doc.key
     syncedRef.current = doc.buffer
     loadLanguage(view, doc)
     if (autoFocus) view.focus()
     return () => {
+      unregister()
       flush()
       states.set(keyRef.current, view.state)
       handlers.delete(view)

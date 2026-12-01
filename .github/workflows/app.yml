@@ -1,0 +1,244 @@
+name: app
+
+# The TypeScript half of the product, including the levels §5 of
+# native/prowl/docs/status.md records: unit, typecheck, and the integration,
+# security and packaged-daemon suites that drive the real Go daemon over a real
+# control channel. The prowl.yml workflow covers the daemon alone; this one
+# covers the app and the two together.
+#
+# Release packaging — building, signing, verifying and installing the
+# installers on each platform — is packaging.yml.
+
+on:
+  push:
+    branches-ignore:
+      - main
+    paths:
+      - src/**
+      - tests/**
+      - scripts/**
+      - native/prowl/**
+      - package.json
+      - package-lock.json
+      - '*.json'
+      - '*.mts'
+      - .github/workflows/app.yml
+  pull_request:
+    paths:
+      - src/**
+      - tests/**
+      - scripts/**
+      - native/prowl/**
+      - package.json
+      - package-lock.json
+      - '*.json'
+      - '*.mts'
+      - .github/workflows/app.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  unit:
+    name: unit, typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # node:sqlite (src/main/codebase/store.ts, src/main/network/flowStore.ts)
+      # is unflagged from 22.13.0; 22.12 requires --experimental-sqlite and the
+      # suite fails to load with "No such built-in module: node:sqlite".
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck both projects
+        run: npm run typecheck
+
+      - name: Unit suite
+        run: npm test
+
+  integration:
+    name: integration, security, packaged daemon (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Install
+        run: npm ci
+
+      # The integration suite builds the daemon with `go build` and drives the
+      # real binary over a real named pipe or Unix socket. On Windows the control
+      # channel is exercised over a named pipe; on macOS and Linux over a socket.
+      - name: Integration, security and packaged daemon suites
+        run: npm run test:integration
+
+      - name: Report what each suite covered
+        if: always()
+        shell: bash
+        run: |
+          echo 'The suites above are:'
+          echo '  control-channel.test.ts — the engine client against the real daemon'
+          echo '  security.test.ts        — unauthenticated and unsigned peers refused by the real daemon'
+          echo '  network-send-security-daemon.test.ts — the network_send credential and SSRF boundary, enforced by the daemon'
+          echo '  account-engine.test.ts  — the per-account engine the app starts when no helper serves'
+          echo '  packaged.test.ts        — the daemon CLI contract (version, doctor --json, doctor --fix)'
+
+  # The Phase 1 data plane under real privilege: the production engine client
+  # drives the real daemon, which opens a real tunnel (Wintun, utun,
+  # /dev/net/tun), installs the real route set and relays real TCP and UDP to
+  # the internet, then fails open, restores the routing table, and recovers a
+  # crash with doctor --fix. GitHub's Windows runners run as administrator; the
+  # Linux and macOS runners need sudo, which does not pass the environment
+  # through, so PATH and the opt-in are handed over explicitly.
+  dataplane:
+    name: privileged data plane (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Install
+        run: npm ci
+
+      # The pinned, checksum-verified Wintun runtime the daemon loads from its
+      # own directory (native/prowl/docs/third-party.md §1).
+      - name: Stage the Wintun runtime
+        if: runner.os == 'Windows'
+        run: npm run prowl:deps
+
+      - name: Record the starting routing state
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) ip route show table main; ip -6 route show table main || true ;;
+            macOS) netstat -rn ;;
+            Windows) powershell -NoProfile -Command "Get-NetRoute -PolicyStore ActiveStore | Format-Table -AutoSize | Out-String -Width 200" ;;
+          esac
+
+      # Real Chrome through transparent mode needs a Chromium-based browser;
+      # the hosted images ship Google Chrome, and CHROME_PATH names it.
+      - name: Locate Chrome
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) echo "CHROME_PATH=$(command -v google-chrome || command -v google-chrome-stable)" >> "$GITHUB_ENV" ;;
+            macOS) echo "CHROME_PATH=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV" ;;
+            Windows) ;; # the test finds Chrome under Program Files itself
+          esac
+
+      - name: Run the privileged data-plane suite
+        shell: bash
+        # Bounded on its own so a hang still leaves time to upload the daemon
+        # log and the results, which a cancelled job never does.
+        timeout-minutes: 15
+        env:
+          ROAR_E2E_ALLOW_PRIVILEGED: '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/dataplane"
+          args=(npx vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts tests/integration/live-capture.test.ts tests/integration/transparent-chromium.test.ts tests/integration/send-transparent.test.ts
+                --reporter=verbose --reporter=json --outputFile.json="$RUNNER_TEMP/dataplane/results.json")
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ROAR_E2E_SAVE_DIR="$RUNNER_TEMP/dataplane" "${args[@]}"
+          else
+            sudo env "PATH=$PATH" "HOME=$HOME" "CHROME_PATH=$CHROME_PATH" "ROAR_E2E_ALLOW_PRIVILEGED=1" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" "${args[@]}"
+          fi
+
+      - name: Assert the suite ran, under privilege, with nothing skipped
+        if: always()
+        shell: bash
+        run: |
+          node -e '
+            const r = require(process.argv[1]);
+            console.log(`passed ${r.numPassedTests}, failed ${r.numFailedTests}, skipped ${r.numPendingTests + r.numTodoTests}`);
+            if (r.numPassedTests === 0 || r.numFailedTests !== 0 || r.numPendingTests !== 0) process.exit(1);
+          ' "$RUNNER_TEMP/dataplane/results.json"
+
+      # HTTP/3, QUIC and DNS end to end (tests/e2e/http3.mjs): the built app
+      # drives the real daemon, the Chrome its browser manager starts, its own
+      # browser and an unmanaged Chrome to a public HTTP/3 origin. Electron
+      # needs a display on Linux even with no window, so it runs under Xvfb.
+      - name: Build the app for the HTTP/3 check
+        run: npx electron-vite build
+
+      - name: Run the HTTP/3 end-to-end check
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          case "$RUNNER_OS" in
+            Windows) ROAR_E2E_SAVE_DIR="$RUNNER_TEMP/dataplane" node tests/e2e/http3.mjs ;;
+            Linux) sudo env "PATH=$PATH" "HOME=$HOME" "CHROME_PATH=$CHROME_PATH" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" xvfb-run -a node tests/e2e/http3.mjs ;;
+            macOS) sudo env "PATH=$PATH" "HOME=$HOME" "CHROME_PATH=$CHROME_PATH" "ROAR_E2E_SAVE_DIR=$RUNNER_TEMP/dataplane" node tests/e2e/http3.mjs ;;
+          esac
+
+      # The exfiltration attempt (tests/e2e/exfiltration.mjs): inside the built
+      # app, an injected agent with nobody at the screen tries every route the
+      # send boundary closes, against the real daemon, through its own tools.
+      # It needs no privilege; it runs here because the app is already built,
+      # and the same way as the HTTP/3 check so Electron's sandbox and display
+      # needs are met on every runner.
+      - name: Run the exfiltration attempt
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          case "$RUNNER_OS" in
+            Windows) node tests/e2e/exfiltration.mjs ;;
+            Linux) sudo env "PATH=$PATH" "HOME=$HOME" xvfb-run -a node tests/e2e/exfiltration.mjs ;;
+            macOS) sudo env "PATH=$PATH" "HOME=$HOME" node tests/e2e/exfiltration.mjs ;;
+          esac
+
+      - name: Assert the run left no tunnel route behind
+        if: always()
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) ! ip route show table main | grep -E '^(0\.0\.0\.0|128\.0\.0\.0)/1 ' ;;
+            macOS) ! netstat -rn -f inet | grep -E '^(0|128\.0)/1 ' ;;
+            Windows) powershell -NoProfile -Command "if (Get-NetRoute -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { \$_.DestinationPrefix -in '0.0.0.0/1','128.0.0.0/1' }) { exit 1 }" ;;
+          esac
+
+      - name: Upload the daemon log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dataplane-${{ matrix.os }}
+          path: ${{ runner.temp }}/dataplane
+          if-no-files-found: warn

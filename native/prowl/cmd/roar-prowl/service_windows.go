@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -131,8 +132,12 @@ func applyACL(path string, principals []string) error {
 	return nil
 }
 
+// runtimeHasInstallGroup is false: the pipe's ACL names accounts directly.
+const runtimeHasInstallGroup = false
+
 // installService creates or updates the service, then starts it.
-func installService(install Install, start bool, stdout io.Writer) error {
+func installService(target *Install, start bool, stdout io.Writer) error {
+	install := *target
 	if !isElevated() {
 		return errors.New("installing the service needs an elevated prompt: run this command as Administrator")
 	}
@@ -143,7 +148,40 @@ func installService(install Install, start bool, stdout io.Writer) error {
 	defer manager.Disconnect()
 
 	args := install.runArgs()
-	config := mgr.Config{
+	config := serviceConfig()
+	service, existing, err := openOrCreateService(manager, install.Binary, config, args)
+	if err != nil {
+		return err
+	}
+	defer service.Close()
+	if err := setServiceEnvironment(); err != nil {
+		return err
+	}
+	if existing {
+		// An upgrade points the existing service at the new binary and the new
+		// argument list rather than deleting and recreating it, so the service's
+		// recovery configuration and SID survive. The command line travels in the
+		// same ChangeServiceConfig call as the rest of the definition.
+		update := config
+		update.BinaryPathName = serviceCommandLine(install.Binary, args)
+		if err := service.UpdateConfig(update); err != nil {
+			return fmt.Errorf("updating %s: %w", serviceName, err)
+		}
+		fmt.Fprintf(stdout, "Updated the existing %s service.\n", serviceName)
+	} else {
+		fmt.Fprintf(stdout, "Created the %s service.\n", serviceName)
+	}
+	return finishInstall(service, start, stdout)
+}
+
+// serviceConfig is the service definition. ServiceType is stated rather than
+// left zero: CreateService defaults a zero type to an own-process service, but
+// UpdateConfig hands the zero to ChangeServiceConfig, which refuses it with
+// ERROR_INVALID_PARAMETER — so an install over an existing service, which is
+// every upgrade, failed while a first install worked.
+func serviceConfig() mgr.Config {
+	return mgr.Config{
+		ServiceType:      windows.SERVICE_WIN32_OWN_PROCESS,
 		DisplayName:      serviceDisplayName,
 		Description:      serviceDescription,
 		StartType:        mgr.StartAutomatic,
@@ -153,24 +191,22 @@ func installService(install Install, start bool, stdout io.Writer) error {
 		// it, and changing the SID type later requires a reinstall.
 		SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED,
 	}
-	service, existing, err := openOrCreateService(manager, install.Binary, config, args)
-	if err != nil {
-		return err
-	}
-	defer service.Close()
-	if existing {
-		// An upgrade points the existing service at the new binary and the new
-		// argument list rather than deleting and recreating it, so the service's
-		// recovery configuration and SID survive.
-		if err := service.UpdateConfig(config); err != nil {
-			return fmt.Errorf("updating %s: %w", serviceName, err)
+}
+
+// finishInstall sets the recovery actions and starts the service. A service
+// that is already running — an update made without stopping it first, as the
+// app's Setup does — is stopped and started again, because its process is the
+// previous binary and the definition just written applies only to the next
+// start. The stop waits for the daemon to restore the network.
+func finishInstall(service *mgr.Service, start bool, stdout io.Writer) error {
+	if status, err := service.Query(); err == nil && status.State != svc.Stopped {
+		if _, err := service.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+			return fmt.Errorf("stopping the running %s to replace it: %w", serviceName, err)
 		}
-		if err := reconfigureBinary(service, install.Binary, args); err != nil {
-			return err
+		if err := waitForStop(service); err != nil {
+			return fmt.Errorf("stopping the running %s to replace it: %w", serviceName, err)
 		}
-		fmt.Fprintf(stdout, "Updated the existing %s service.\n", serviceName)
-	} else {
-		fmt.Fprintf(stdout, "Created the %s service.\n", serviceName)
+		fmt.Fprintf(stdout, "Stopped the running %s so the new definition takes effect.\n", serviceName)
 	}
 	// Recovery: restart twice, then leave it alone until the day's failure count
 	// resets. A crashing daemon that restarts forever would hide the crash.
@@ -212,8 +248,8 @@ func openOrCreateService(manager *mgr.Mgr, binary string, config mgr.Config, arg
 }
 
 // serviceCommandLine is the command line the service control manager starts the
-// helper with. It is separate from reconfigureBinary so the definition can be
-// checked against the flags the daemon really accepts without touching a
+// helper with, on create and on every update. It is separate so the
+// definition can be checked against the flags the daemon really accepts without touching a
 // machine's service database.
 func serviceCommandLine(binary string, args []string) string {
 	commandLine := windows.EscapeArg(binary)
@@ -221,22 +257,6 @@ func serviceCommandLine(binary string, args []string) string {
 		commandLine += " " + windows.EscapeArg(arg)
 	}
 	return commandLine
-}
-
-// reconfigureBinary points an existing service at a new binary and argument
-// list. UpdateConfig rewrites the start type and description but not the command
-// line, which ChangeServiceConfig does.
-func reconfigureBinary(service *mgr.Service, binary string, args []string) error {
-	pointer, err := windows.UTF16PtrFromString(serviceCommandLine(binary, args))
-	if err != nil {
-		return fmt.Errorf("encoding the command line for %s: %w", serviceName, err)
-	}
-	if err := windows.ChangeServiceConfig(service.Handle,
-		windows.SERVICE_NO_CHANGE, windows.SERVICE_NO_CHANGE, windows.SERVICE_NO_CHANGE,
-		pointer, nil, nil, nil, nil, nil, nil); err != nil {
-		return fmt.Errorf("setting the command line on %s: %w", serviceName, err)
-	}
-	return nil
 }
 
 // uninstallService stops and removes the service, then its token.
@@ -311,3 +331,63 @@ func chownSocket(string, Install) error { return nil }
 // ensureInstallGroup is a no-op on Windows: the pipe's ACL names the accounts
 // directly, so there is no group to create.
 func ensureInstallGroup() error { return nil }
+
+// stopService stops the service and waits for it, leaving it installed. The
+// installer's update path calls it before replacing the files the running
+// service holds open; a service that does not exist is already stopped.
+func stopService(stdout io.Writer) error {
+	if !isElevated() {
+		return errors.New("stopping the service needs an elevated prompt: run this command as Administrator")
+	}
+	manager, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("connecting to the service control manager: %w", err)
+	}
+	defer manager.Disconnect()
+	service, err := manager.OpenService(serviceName)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		fmt.Fprintf(stdout, "The %s service is not installed.\n", serviceName)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", serviceName, err)
+	}
+	defer service.Close()
+	if _, err := service.Control(svc.Stop); err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+			return nil
+		}
+		return fmt.Errorf("stopping %s: %w", serviceName, err)
+	}
+	return waitForStop(service)
+}
+
+// installBinaryCopy is refused on Windows: the service runs from the
+// per-machine install directory, which only administrators can write.
+func installBinaryCopy(string, string) (string, error) {
+	return "", errors.New("--copy-to is for macOS and Linux; on Windows the service runs from the install directory")
+}
+
+// removeInstalledBinary is refused on Windows: the uninstaller removes the
+// install directory, including the helper.
+func removeInstalledBinary(string, io.Writer) error {
+	return errors.New("--remove-binary is for macOS and Linux; on Windows the uninstaller removes the files")
+}
+
+// setServiceEnvironment gives the service the environment it must start
+// with. The service control manager reads a service's Environment value
+// (REG_MULTI_SZ) when it starts the process; GODEBUG is read before main and
+// enables RFC 8441 WebSockets in the HTTP/2 server, which nothing later in the
+// process can. Any other entry an administrator added is kept.
+func setServiceEnvironment() error {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\`+serviceName, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("opening the %s service key: %w", serviceName, err)
+	}
+	defer key.Close()
+	existing, _, err := key.GetStringsValue("Environment")
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return fmt.Errorf("reading the %s service environment: %w", serviceName, err)
+	}
+	return key.SetStringsValue("Environment", serviceEnvironment(existing))
+}

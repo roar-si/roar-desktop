@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "A desktop AI workspace that connects to any model provider.",
   "author": "Roar",
+  "homepage": "https://github.com/roar-si/roar-desktop",
   "license": "UNLICENSED",
   "private": true,
   "main": "./out/main/index.js",
@@ -21,16 +22,33 @@
     "test:reasoning-apply": "electron-vite build && node tests/e2e/reasoning-apply.mjs",
     "test:browser": "electron-vite build && node tests/e2e/browser.mjs",
     "test:network": "electron-vite build && node tests/e2e/network.mjs",
+    "test:http3": "electron-vite build && node tests/e2e/http3.mjs",
+    "test:exfiltration": "electron-vite build && node tests/e2e/exfiltration.mjs",
+    "test:integration": "vitest run --config vitest.integration.config.mts",
+    "test:control-channel": "vitest run --config vitest.integration.config.mts tests/integration/control-channel.test.ts",
+    "test:security": "vitest run --config vitest.integration.config.mts tests/integration/security.test.ts tests/integration/network-send-security-daemon.test.ts",
+    "test:send-security": "vitest run --config vitest.integration.config.mts tests/integration/network-send-security-daemon.test.ts",
+    "test:packaged": "vitest run --config vitest.integration.config.mts tests/integration/packaged.test.ts",
+    "test:dataplane": "vitest run --config vitest.integration.config.mts tests/integration/dataplane-privileged.test.ts",
+    "test:live-capture": "vitest run --config vitest.integration.config.mts tests/integration/live-capture.test.ts",
+    "test:transparent": "vitest run --config vitest.integration.config.mts tests/integration/transparent-chromium.test.ts",
+    "test:network-ui": "electron-vite build && node tests/e2e/network-ui.mjs",
+    "test:netmon": "node scripts/test-netmon.mjs",
+    "test:daemon-proxy": "vitest run --config vitest.integration.config.mts tests/integration/daemon-proxy.test.ts",
+    "prowl:build": "node scripts/build-prowl.mjs",
     "search:prepare": "node scripts/prepare-search.mjs",
     "search:check": "node scripts/prepare-search.mjs --check",
     "embeddings:prepare": "node scripts/prepare-embeddings.mjs",
     "embeddings:check": "node scripts/prepare-embeddings.mjs --check",
     "prowl:deps": "node scripts/prepare-prowl-deps.mjs",
     "prowl:deps:check": "node scripts/prepare-prowl-deps.mjs --check",
-    "dist": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:deps && node scripts/require-signing.mjs win && electron-vite build && electron-builder --win",
-    "dist:mac": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs mac && electron-vite build && electron-builder --mac",
-    "dist:linux": "npm run search:prepare && npm run embeddings:prepare && node scripts/require-signing.mjs linux && electron-vite build && electron-builder --linux",
-    "icon": "electron build/make-icon.cjs"
+    "dist": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:deps && npm run prowl:stage && node scripts/require-signing.mjs win && electron-vite build && electron-builder --win --publish never",
+    "dist:mac": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:stage && node scripts/require-signing.mjs mac && electron-vite build && electron-builder --mac --publish never",
+    "dist:linux": "npm run search:prepare && npm run embeddings:prepare && npm run prowl:stage && node scripts/require-signing.mjs linux && electron-vite build && electron-builder --linux --publish never && node scripts/sign-linux.mjs",
+    "icon": "electron build/make-icon.cjs",
+    "prowl:stage": "node scripts/stage-prowl.mjs",
+    "verify:artifacts": "node scripts/verify-artifacts.mjs",
+    "test:install": "node tests/install/install.mjs"
   },
   "build": {
     "appId": "app.roar.desktop",
@@ -79,7 +97,18 @@
         }
       ],
       "icon": "build/icon.png",
+      "signtoolOptions": {
+        "publisherName": "Roar"
+      },
       "extraResources": [
+        {
+          "from": "resources/prowl/bin",
+          "to": "prowl",
+          "filter": [
+            "roar-prowl.exe",
+            "install-policy.json"
+          ]
+        },
         {
           "from": "resources/prowl/win",
           "to": "prowl",
@@ -98,35 +127,90 @@
     },
     "nsis": {
       "oneClick": false,
-      "perMachine": false,
+      "perMachine": true,
+      "allowElevation": true,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "include": "build/installer.nsh",
+      "artifactName": "${productName}-Setup-${version}.${ext}"
     },
     "mac": {
       "target": [
-        "dmg"
+        "dmg",
+        "zip",
+        "pkg"
       ],
       "category": "public.app-category.productivity",
       "icon": "build/icon.png",
       "files": [
         "!node_modules/onnxruntime-node/bin/napi-v*/{win32,linux}/**"
+      ],
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extraResources": [
+        {
+          "from": "resources/prowl/bin",
+          "to": "prowl",
+          "filter": [
+            "roar-prowl",
+            "install-policy.json"
+          ]
+        }
       ]
     },
     "linux": {
       "target": [
-        "AppImage"
+        "AppImage",
+        "deb",
+        "rpm"
       ],
       "category": "Utility",
       "icon": "build/icon.png",
       "files": [
         "!node_modules/onnxruntime-node/bin/napi-v*/{win32,darwin}/**"
-      ]
+      ],
+      "maintainer": "Roar <support@roar.app>",
+      "extraResources": [
+        {
+          "from": "resources/prowl/bin",
+          "to": "prowl",
+          "filter": [
+            "roar-prowl",
+            "install-policy.json"
+          ]
+        }
+      ],
+      "executableName": "roar"
     },
     "asarUnpack": [
       "node_modules/onnxruntime-node/**",
       "node_modules/@parcel/watcher*/**"
-    ]
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "roar-si",
+        "repo": "roar-desktop"
+      }
+    ],
+    "pkg": {
+      "scripts": "pkg-scripts",
+      "installLocation": "/Applications",
+      "isRelocatable": false,
+      "allowAnywhere": false,
+      "allowCurrentUserHome": false
+    },
+    "deb": {
+      "afterInstall": "build/linux/after-install.sh",
+      "afterRemove": "build/linux/after-remove.sh"
+    },
+    "rpm": {
+      "afterInstall": "build/linux/after-install.sh",
+      "afterRemove": "build/linux/after-remove.sh"
+    }
   },
   "devDependencies": {
     "@codemirror/autocomplete": "^6.20.4",
@@ -171,12 +255,13 @@
     "@joplin/turndown-plugin-gfm": "^1.0.71",
     "@mozilla/readability": "^0.6.0",
     "@parcel/watcher": "^2.6.0",
-    "asn1js": "^4.0.0",
     "@peculiar/asn1-schema": "^3.0.0",
     "@peculiar/x509": "^3.1.0",
     "@vscode/tree-sitter-wasm": "^0.3.1",
+    "asn1js": "^4.0.0",
     "cheerio": "^1.2.0",
     "domhandler": "^5.0.3",
+    "electron-updater": "^6.8.11",
     "ignore": "^7.0.16",
     "jsonc-parser": "^3.3.1",
     "linkedom": "^0.18.15",

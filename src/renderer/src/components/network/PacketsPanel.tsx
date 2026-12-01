@@ -224,8 +224,8 @@ export function PacketsPanel({ onOpenFlow }: { onOpenFlow: (flowId: string) => v
             <Network className="size-6 text-subtle" />
             <p className="text-ui text-fg">Import a packet capture</p>
             <p className="max-w-[290px] text-secondary leading-relaxed text-muted">
-              Roar reads pcap and pcapng files and correlates their TCP connections with captured flows by the proxy&rsquo;s upstream port and time.
-              Live capture needs a packet driver installed with administrator rights, so it is not part of Roar.
+              Roar reads pcap and pcapng files and correlates their TCP, UDP, DNS and QUIC exchanges with captured flows.
+              To record live traffic instead, use the Capture tab: the privileged daemon writes pcapng from its tunnel, or from the machine&rsquo;s devices.
             </p>
             <Button size="sm" loading={importing} onClick={() => void importCapture()}>
               Choose a file

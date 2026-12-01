@@ -1,6 +1,7 @@
 import { CirclePause, Columns2, Pencil, Play, Send, X } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import type {
+  NetworkFlowDetail,
   NetworkBodyInfo,
   NetworkBodyResult,
   NetworkCompareResult,
@@ -24,6 +25,12 @@ function Section({ title, action, children }: { title: string; action?: ReactNod
       <div className="pb-2">{children}</div>
     </section>
   )
+}
+
+const INSPECTION_LABEL: Record<NetworkFlowDetail['inspection'], string> = {
+  decrypted: 'decrypted',
+  'metadata-only': 'metadata only',
+  passthrough: 'passed through'
 }
 
 function Info({ label, children, mono }: { label: string; children: ReactNode; mono?: boolean }) {
@@ -432,7 +439,8 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
             {detail.error ? <span className="text-danger"> · {detail.error}</span> : null}
           </Info>
           <Info label="Protocol">
-            {detail.protocol} · {detail.scheme}
+            {detail.protocol}
+            {detail.scheme ? ` · ${detail.scheme}` : ''} · {detail.transport} · {INSPECTION_LABEL[detail.inspection]}
           </Info>
           <Info label="Started">
             {clockTime(detail.startedAt)} · {detail.durationMs === undefined ? 'running' : formatDuration(detail.durationMs)}
@@ -444,12 +452,18 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
             {detail.client.address}:{detail.client.port}
             {detail.client.process ? ` · ${detail.client.process.name} (${detail.client.process.pid})` : ''}
           </Info>
+          {detail.client.process?.signer ? <Info label="Signed by">{detail.client.process.signer}</Info> : null}
           <Info label="Server" mono>
             {detail.server.address}:{detail.server.port}
           </Info>
           {detail.upstreamLocalPort !== null ? (
             <Info label="Upstream port" mono>
               {detail.upstreamLocalPort}
+            </Info>
+          ) : null}
+          {detail.captureId ? (
+            <Info label="Live capture" mono>
+              {detail.captureId}
             </Info>
           ) : null}
           {detail.tabId ? (
@@ -491,6 +505,126 @@ export function FlowDetail({ onOpenBreakpoints }: { onOpenBreakpoints: () => voi
             {detail.tls.verificationError ? (
               <Info label="Verification">
                 <span className="text-danger">{detail.tls.verificationError}</span>
+              </Info>
+            ) : null}
+          </Section>
+        ) : null}
+
+        {detail.quic ? (
+          <Section title="QUIC">
+            <Info label="Version">{detail.quic.version}</Info>
+            <Info label="ALPN" mono>
+              {detail.quic.alpn || 'None offered'}
+            </Info>
+            <Info label="Connection" mono>
+              {detail.quic.connectionId}
+            </Info>
+            <Info label="IDs" mono>
+              dcid {detail.quic.dcid || '—'} · scid {detail.quic.scid || '—'}
+            </Info>
+            <Info label="0-RTT">{detail.quic.zeroRtt ? 'Used (early data)' : 'Not used'}</Info>
+            <Info label="Migration">
+              {detail.quic.migrated ? `The client moved ${detail.quic.migrationCount} time${detail.quic.migrationCount === 1 ? '' : 's'}` : 'None'}
+            </Info>
+            {detail.inspection === 'metadata-only' ? (
+              <Info label="Inspection">
+                Roar did not decrypt this connection; it shows what QUIC exposes without keys. The connection was relayed untouched.
+              </Info>
+            ) : null}
+          </Section>
+        ) : null}
+
+        {detail.dns ? (
+          <Section title="DNS">
+            <Info label="Question" mono>
+              {detail.dns.qname} {detail.dns.qtype}
+            </Info>
+            <Info label="Answer">{detail.dns.rcode || 'No answer'}</Info>
+            {detail.dns.answers.length > 0 ? (
+              <Info label="Records" mono>
+                {detail.dns.answers.map((answer, index) => (
+                  <span key={index} className="block">
+                    {answer}
+                  </span>
+                ))}
+              </Info>
+            ) : null}
+            {detail.dns.doh ? <Info label="Transport">DNS over HTTPS</Info> : null}
+            {detail.dns.echPresent ? <Info label="ECH">An HTTPS record carries an Encrypted Client Hello configuration (left untouched).</Info> : null}
+          </Section>
+        ) : null}
+
+        {detail.datagrams ? (
+          <Section title="Datagrams">
+            <Info label="Sent">{detail.datagrams.sent}</Info>
+            <Info label="Received">{detail.datagrams.received}</Info>
+            {detail.datagrams.dropped > 0 ? <Info label="Dropped">{detail.datagrams.dropped} under load</Info> : null}
+            {detail.datagrams.dtls ? <Info label="DTLS">The datagrams are DTLS, relayed without decryption.</Info> : null}
+          </Section>
+        ) : null}
+
+        {detail.inspection === 'passthrough' && !detail.datagrams && !detail.dns ? (
+          <Section title="Raw connection">
+            <Info label="Inspection">
+              Relayed without decryption: Roar counted its bytes and kept its timing, end and errors. Half-closes and resets passed through as they happened.
+            </Info>
+          </Section>
+        ) : null}
+
+        {detail.security ? (
+          <Section title="Security">
+            <Info label="Origin">
+              {detail.security.originChanged ? (
+                <span className="text-danger">
+                  {detail.security.baselineOrigin} → {detail.security.finalOrigin}
+                </span>
+              ) : (
+                detail.security.finalOrigin
+              )}
+            </Info>
+            {detail.security.originChanged && detail.security.approval === 'not-required' && detail.security.credentialHeaders.length > 0 ? (
+              <Info label="Warning">
+                <span className="text-danger">
+                  A rule sent this request to another origin carrying {detail.security.credentialHeaders.join(', ')}. Check the rule if that was not intended.
+                </span>
+              </Info>
+            ) : null}
+            <Info label="Destination">
+              <span className={detail.security.destinationClass === 'public' ? undefined : 'text-danger'}>{detail.security.destinationClass}</span>
+              {detail.security.pinnedAddress ? ` · ${detail.security.pinnedAddress}` : ''}
+            </Info>
+            <Info label="Credentials">
+              {detail.security.credentialHeaders.length === 0 ? 'none' : detail.security.credentialHeaders.join(', ')}
+              {detail.security.credentialPolicy ? ` · ${detail.security.credentialPolicy}` : ''}
+            </Info>
+            <Info label="Source">
+              {detail.security.credentialSource === 'none'
+                ? 'no credentials'
+                : detail.security.credentialSource === 'stored'
+                  ? 'the captured request'
+                  : detail.security.credentialSource === 'explicit'
+                    ? 'supplied with the send'
+                    : 'a network rule'}
+            </Info>
+            <Info label="Approval">
+              {detail.security.approval === 'approved'
+                ? 'approved by you'
+                : detail.security.approval === 'not-required'
+                  ? 'not required'
+                  : detail.security.approval === 'denied'
+                    ? 'denied'
+                    : 'expired'}
+            </Info>
+            {detail.security.redirectChain.length > 1 ? (
+              <Info label="Redirects" mono>
+                {detail.security.redirectChain.join(' → ')}
+              </Info>
+            ) : null}
+            {detail.security.executor ? (
+              <Info label="Enforced by">
+                {detail.security.executor === 'daemon'
+                  ? 'the network daemon, which checked the approval and the destination again just before connecting'
+                  : "Roar's own process (recorded before every send ran in the network engine)"}
               </Info>
             ) : null}
           </Section>

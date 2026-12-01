@@ -261,24 +261,81 @@ signer instead of a list.
 | `*.AppImage` | project GPG key | detached GPG signature alongside the artifact, public key published |
 | deb/rpm, when Phase 6 adds them | repository key | package signing at packaging time |
 
+### The control channel's peer signature — decided and enforced
+
+The daemon's control channel is now verified on the executable's own code
+signature, not only on the endpoint's ACL and the install token. This is the
+"executable signature/path check" §4.1 of `docs/status.md` recorded as
+unimplemented; it is implemented and a release requirement.
+
+| Platform | Mechanism | The identity a policy names |
+|---|---|---|
+| Windows | `WinVerifyTrust` (generic Authenticode) plus the signer's certificate thumbprint read from the file's own embedded PKCS#7 | the organisation Authenticode certificate's thumbprint, the **same** identity that signs `roar-prowl.exe`, `Roar.exe` and the installer (§3) |
+| macOS | `codesign --verify --strict` plus the TeamIdentifier from `codesign -d --verbose=4` | the Developer ID team identifier that signs `Roar.app` and the daemon inside it (§3) |
+| Linux | none — packages are signed, not executables | the policy is off; a required policy refuses every peer rather than admitting one it cannot check |
+
+Why verify the executable and not just the account: the endpoint's ACL names an
+account, and the token names a secret, but neither says the *program* holding
+the token is ours. A different binary run by the same admitted account — a
+script a user is tricked into running, a market-installed helper that inherited
+the group — would otherwise pass both layers. The signature is what makes the
+peer "one of our signed binaries" rather than "any program the account runs".
+
+The mechanism is the platform's own verification on purpose: it honours the
+trust settings, revocation policy and chain rules the operating system already
+uses to decide whether to run the file, so a private check cannot disagree with
+the OS about what is signed. The one thing it does not do is trust a signature
+merely because the chain validates — the policy names the signer, so a valid
+signature by another vendor is refused.
+
+Decisions:
+
+- **Fail closed when on.** A required policy that cannot verify (the platform
+  cannot check, the executable cannot be read, or the signer is not the one
+  named) refuses the connection with `ErrPeerRejected`. It never falls back to
+  admitting a peer it could not check. This is the behaviour *of an enabled
+  policy*; it is not a reason to refuse to build when the identity is absent.
+- **Off unless the build can name its signer.** The policy is only meaningful
+  when the installer knows which identity signed the app and the helper, so it is
+  written into the service definition only when a release signer identity is
+  configured: `--require-peer-signature` with `--peer-signer-thumbprint`
+  (Windows) or `--peer-signer-team-id` (macOS). Without that identity the policy
+  stays off, the daemon authenticates the control channel by account ACL, and
+  every capability is unchanged. Enforcement lives in `internal/control`
+  (`signature*.go`) and is recorded on every accepted `Peer`, so the audit trail
+  says whether the peer was verified or merely permitted by the ACL.
+- **Documented, not implicit.** This section and `docs/status.md` §8 item 4
+  record the decision, so the release gate is a decision with an owner rather
+  than an open question.
+
 ### The policy, which is the actual decision
 
-- **Release builds fail closed.** A build with `ROAR_RELEASE=1` and no signing
-  identity present exits non-zero before packaging. It does not produce an
-  unsigned "release".
-- **Unsigned builds are internal-only and marked.** Development builds are
-  allowed to be unsigned, and the build records `signing: none`; the app reports
-  its own signing state in `system.status` so a diagnostic bundle never claims a
-  verified identity it does not have.
-- **Verification is a step, not a hope.** CI verifies the produced artifacts
-  after signing: `Get-AuthenticodeSignature` `Valid` on Windows,
-  `codesign --verify --deep --strict` and `spctl --assess` plus the stapled
-  ticket on macOS. A missing or invalid signature fails the job.
-- **The daemon is never shipped unsigned in a release.** This is the one place
-  where "internal only" would be dangerous: an unsigned privileged service is
-  indistinguishable from malware to every OS-level control. Package-level
-  enforcement: the Phase 6 installer step refuses to install an unsigned
-  `roar-prowl.exe` unless the build is explicitly a development build.
+- **Signing is optional and never blocks a release.** A build with
+  `ROAR_RELEASE=1` and no signing identity packages normally and produces a
+  fully functional artifact. `scripts/require-signing.mjs` always exits zero and
+  prints one informational warning per missing credential, naming what is unset
+  and what its absence costs. Signing affects the operating system's
+  *presentation* of the artifact (publisher name, SmartScreen/Gatekeeper
+  prompts), not the behaviour of the code.
+- **A missing prerequisite is never a build failure.** An unreachable
+  third-party host is a warning; only a **checksum or size mismatch** is fatal,
+  because that is a corrupted artifact rather than a missing prerequisite. A
+  missing archive leaves the dependent capability to report its absence at run
+  time instead of failing the build.
+- **Verification is a report, not a gate.** CI still runs
+  `Get-AuthenticodeSignature` on Windows and `codesign --verify` / `stapler
+  validate` on macOS, but the result is an `::warning::` annotation when the
+  artifact is unsigned. An unsigned artifact is a successful release under this
+  policy.
+- **When an identity is present it is used at full strength.** electron-builder
+  signs from `CSC_LINK`, and the daemon's peer-signature policy is wired to the
+  release signer. Absent it, the daemon authenticates the control channel by
+  account ACL; every capability is unchanged.
+- **The daemon's own signature is reported, not required.** The earlier
+  "never shipped unsigned" rule is dropped: an unsigned helper is still a
+  working helper. What remains is that the build log and `doctor` state the
+  signing status plainly, so no diagnostic artifact claims a verified identity
+  it does not have.
 
 ---
 
@@ -309,6 +366,16 @@ Vendor Authenticode signers, verified in the packaging step:
 | `WinDivert.dll` | `NotSigned` — expected, and acceptable: our signed process loads it |
 | `WinDivert64.sys` | `Valid`, timestamped; see §2 for the signer-chain warning |
 
+Peer-signature enforcement (which the release installer enables):
+
+```
+roar-prowl install --peer-account <sid> --require-peer-signature \
+  --peer-signer-thumbprint <windows-signer-thumbprint>          # Windows
+roar-prowl install --peer-uid <uid> --require-peer-signature \
+  --peer-signer-team-id <apple-team-id>                          # macOS
+roar-prowl doctor --fix                                          # remove a crashed run's routes
+```
+
 Commands:
 
 ```
@@ -330,4 +397,7 @@ npm run prowl:deps -- --force   # re-fetch and re-verify
   capture optional and its failure explicit, not by shipping a different
   driver.
 - Signing certificates are external procurement. The policy above means their
-  absence produces a *failed* release build rather than an unsigned one.
+  absence produces a *failed* release build rather than an unsigned one. The
+  Windows thumbprint and macOS team id that the peer-signature policy names
+  come from the same certificates, so the installer's release step reads them
+  from the signing identity rather than hand-copying them.

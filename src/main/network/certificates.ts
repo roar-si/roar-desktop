@@ -1,6 +1,6 @@
 import 'reflect-metadata'
 import { execFile } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, X509Certificate, type webcrypto } from 'node:crypto'
 import { chmod, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -30,10 +30,20 @@ type SigningKey = KeyPair['privateKey']
 const CA_NAME = 'CN=Roar Network CA'
 const CA_FILE = 'ca.pem'
 const CA_KEY_FILE = 'ca-key.pem'
+/**
+ * The one key every leaf certifies. A stable leaf key means one SPKI pin covers
+ * every Roar leaf, which is what Chrome's `--ignore-certificate-errors-spki-list`
+ * takes; it is kept owner-only beside the authority and replaced with it.
+ */
+const LEAF_KEY_FILE = 'leaf-key.pem'
 const CA_DAYS = 3650
 const LEAF_DAYS = 365
 const MAX_LEAVES = 2000
 const TRUST_CACHE_MS = 5000
+/** Machine-wide trust changes only through Roar's own elevated command, which invalidates this; a minute bounds a change made by hand. */
+const SYSTEM_TRUST_CACHE_MS = 60_000
+/** The Linux system anchor directories the helper's trust command writes to (native/prowl/internal/trust). */
+const SYSTEM_ANCHOR_DIRS = ['/usr/local/share/ca-certificates', '/etc/pki/ca-trust/source/anchors', '/etc/pki/trust/anchors', '/etc/ca-certificates/trust-source/anchors']
 
 /** A certificate operation that could not be completed, with a message meant for the person. */
 export class CertificateError extends Error {}
@@ -84,6 +94,14 @@ export interface LeafCertificate {
   serial: string
   fingerprint: string
   notAfter: number
+  /** base64(SHA-256(SubjectPublicKeyInfo DER)): the same for every leaf, since they share one key. */
+  spki: string
+}
+
+interface LeafKey {
+  pair: KeyPair
+  pem: string
+  spki: string
 }
 
 function serialNumber(): string {
@@ -102,6 +120,11 @@ function pemToDer(pem: string): ArrayBuffer {
   const body = pem.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '')
   const bytes = Buffer.from(body, 'base64')
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+}
+
+async function spkiOf(publicKey: webcrypto.CryptoKey): Promise<string> {
+  const der = await crypto.subtle.exportKey('spki', publicKey)
+  return createHash('sha256').update(Buffer.from(der)).digest('base64')
 }
 
 function normalizeHost(host: string): string {
@@ -128,6 +151,8 @@ export class CertificateAuthority {
   /** SHA-256 of the leaf's DER -> host, for the browser's verify procedure. */
   private readonly issued = new Map<string, string>()
   private trustCache: { value: { trusted: boolean; store: NetworkCertificateInfo['trustStore'] }; at: number } | null = null
+  private systemTrustCache: { value: boolean | null; at: number } | null = null
+  private leafKey: LeafKey | null = null
 
   private readonly runner: CommandRunner
   private readonly platform: NodeJS.Platform
@@ -141,6 +166,45 @@ export class CertificateAuthority {
     this.home = options.home ?? homedir()
     this.certPath = join(options.dir, CA_FILE)
     this.keyPath = join(options.dir, CA_KEY_FILE)
+    this.leafKeyPath = join(options.dir, LEAF_KEY_FILE)
+  }
+
+  private readonly leafKeyPath: string
+
+  /**
+   * Loads the shared leaf key, generating it on first use. A key that cannot
+   * be read is replaced: leaves are reissued on demand, so nothing depends on
+   * the old one except a pin, which `leafSpki()` always reports afresh.
+   */
+  private async loadLeafKey(): Promise<LeafKey> {
+    if (this.leafKey) return this.leafKey
+    if (await exists(this.leafKeyPath)) {
+      try {
+        const pem = await readFile(this.leafKeyPath, 'utf8')
+        const privateKey = (await crypto.subtle.importKey('pkcs8', pemToDer(pem), KEY_ALGORITHM, true, ['sign'])) as unknown as webcrypto.CryptoKey
+        const jwk = await crypto.subtle.exportKey('jwk', privateKey)
+        const publicKey = await crypto.subtle.importKey('jwk', { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, ext: true }, KEY_ALGORITHM, true, ['verify'])
+        const pair = { privateKey, publicKey } as unknown as KeyPair
+        this.leafKey = { pair, pem, spki: await spkiOf(publicKey) }
+        return this.leafKey
+      } catch (error) {
+        this.options.log.warn('The shared leaf key could not be read and was replaced', error)
+      }
+    }
+    const pair = (await crypto.subtle.generateKey(KEY_ALGORITHM, true, ['sign', 'verify'])) as unknown as KeyPair
+    const pkcs8 = await crypto.subtle.exportKey('pkcs8', (pair as unknown as webcrypto.CryptoKeyPair).privateKey)
+    const pem = derToPem(pkcs8, 'PRIVATE KEY')
+    await writeOwnerOnly(this.leafKeyPath, pem)
+    this.leafKey = { pair, pem, spki: await spkiOf((pair as unknown as webcrypto.CryptoKeyPair).publicKey) }
+    this.leaves.clear()
+    this.issued.clear()
+    return this.leafKey
+  }
+
+  /** The pin every Roar leaf shares: base64(SHA-256(SubjectPublicKeyInfo DER)). */
+  async leafSpki(): Promise<string> {
+    await this.ensure()
+    return (await this.loadLeafKey()).spki
   }
 
   /** Loads the authority, generating it on first use. Throws when its files are unreadable. */
@@ -217,8 +281,9 @@ export class CertificateAuthority {
       this.options.log.warn('The network certificate authority could not be loaded before it was reset; removing trust by name', error)
     }
     await this.uninstallTrust()
-    await Promise.all([rm(this.certPath, { force: true }), rm(this.keyPath, { force: true })])
+    await Promise.all([rm(this.certPath, { force: true }), rm(this.keyPath, { force: true }), rm(this.leafKeyPath, { force: true })])
     this.authority = null
+    this.leafKey = null
     this.trustCache = null
     this.leaves.clear()
     this.pendingLeaves.clear()
@@ -256,7 +321,8 @@ export class CertificateAuthority {
   private async issueLeaf(host: string): Promise<LeafCertificate> {
     const authority = this.authority
     if (!authority) throw new CertificateError('The certificate authority is not ready.')
-    const keys = (await crypto.subtle.generateKey(KEY_ALGORITHM, true, ['sign', 'verify'])) as unknown as KeyPair
+    const leafKey = await this.loadLeafKey()
+    const keys = leafKey.pair
     const san = isIp(host) ? ({ type: 'ip', value: host } as const) : ({ type: 'dns', value: host } as const)
     const notAfter = new Date(Math.min(Date.now() + LEAF_DAYS * 86_400_000, authority.cert.notAfter.getTime() - 86_400_000))
     const cert = await x509.X509CertificateGenerator.create({
@@ -276,14 +342,14 @@ export class CertificateAuthority {
         await x509.AuthorityKeyIdentifierExtension.create(authority.cert.publicKey)
       ]
     })
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', keys.privateKey)
     const leaf: LeafCertificate = {
       host,
       certPem: cert.toString('pem'),
-      keyPem: derToPem(pkcs8, 'PRIVATE KEY'),
+      keyPem: leafKey.pem,
       serial: cert.serialNumber,
       fingerprint: fingerprintOf(cert),
-      notAfter: notAfter.getTime()
+      notAfter: notAfter.getTime(),
+      spki: leafKey.spki
     }
     this.leaves.set(host, leaf)
     this.issued.set(leaf.fingerprint, host)
@@ -335,6 +401,61 @@ export class CertificateAuthority {
   async certificatePem(): Promise<string> {
     await this.ensure()
     return readFile(this.certPath, 'utf8')
+  }
+
+  /**
+   * Whether Roar's authority is trusted machine-wide — LocalMachine Root, the
+   * System keychain, or the system CA bundle — which the elevated
+   * `roar-prowl trust` command places (native/prowl/internal/trust). Null when
+   * the platform cannot be asked. Matched by the certificate's own hash,
+   * never by name.
+   */
+  async systemTrustStatus(force = false): Promise<boolean | null> {
+    const now = Date.now()
+    if (!force && this.systemTrustCache && now - this.systemTrustCache.at < SYSTEM_TRUST_CACHE_MS) return this.systemTrustCache.value
+    let value: boolean | null
+    try {
+      value = await this.checkSystemTrust()
+    } catch (error) {
+      this.options.log.debug('Machine-wide certificate trust could not be read', error)
+      value = null
+    }
+    this.systemTrustCache = { value, at: now }
+    return value
+  }
+
+  /** Forgets the cached machine-wide trust, after an install or removal. */
+  invalidateSystemTrust(): void {
+    this.systemTrustCache = null
+  }
+
+  private async checkSystemTrust(): Promise<boolean | null> {
+    let pem: string
+    try {
+      pem = await readFile(this.certPath, 'utf8')
+    } catch {
+      return false
+    }
+    const certificate = new X509Certificate(pem)
+    const thumbprint = certificate.fingerprint.replace(/:/g, '').toLowerCase()
+    const fingerprint = certificate.fingerprint256.replace(/:/g, '').toLowerCase()
+    if (this.platform === 'win32') {
+      // No -user: the LocalMachine store, which certutil can read unelevated.
+      const result = await this.runner.run('certutil.exe', ['-store', 'Root', thumbprint])
+      return result.code === 0 && result.stdout.replace(/\s+/g, '').toLowerCase().includes(thumbprint)
+    }
+    if (this.platform === 'darwin') {
+      const result = await this.runner.run('security', ['find-certificate', '-a', '-Z', '-c', 'Roar Network CA', '/Library/Keychains/System.keychain'])
+      return result.code === 0 && result.stdout.toLowerCase().includes(`sha-1 hash: ${thumbprint}`)
+    }
+    if (this.platform === 'linux') {
+      const name = `roar-network-ca-${fingerprint.slice(0, 16)}.crt`
+      for (const dir of SYSTEM_ANCHOR_DIRS) {
+        if (await exists(join(dir, name))) return true
+      }
+      return false
+    }
+    return null
   }
 
   async trustStatus(force = false): Promise<{ trusted: boolean; store: NetworkCertificateInfo['trustStore'] }> {

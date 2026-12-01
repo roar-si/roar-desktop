@@ -12,7 +12,10 @@
  * explains the licensing basis; this script is its enforcement. Every archive
  * is pinned to a version, a size and a SHA-256, every extracted file is pinned
  * again, and any mismatch exits non-zero. It never falls back to a newer
- * release: if the vendor's pinned artifact is unavailable, the build fails.
+ * release. An artifact that is simply unavailable is treated by the kind of
+ * build: development warns and carries on without it (the affected capability
+ * reports its absence at run time), while a release build — ROAR_RELEASE=1, as
+ * the packaging workflow sets — requires every pinned dependency and fails.
  *
  * Prerequisite for Wintun: the Go binding loads `wintun.dll` from the
  * directory of the executable that uses it, so the staged DLL is copied next to
@@ -106,8 +109,18 @@ for (const arg of args) {
   }
 }
 
+// A release build must ship every dependency it documents: there, a missing
+// prerequisite fails the build. Development keeps the warning-and-continue
+// policy — the app still runs, and whatever needed the absent files reports
+// that at run time. Corruption and pin mismatches are fatal in both kinds.
+const RELEASE = (process.env.ROAR_RELEASE ?? '').trim() === '1'
+
 function log(message) {
   console.log(`[prowl-deps] ${message}`)
+}
+
+function warn(message) {
+  console.warn(`[prowl-deps] warning: ${message}`)
 }
 
 function fail(message) {
@@ -138,19 +151,35 @@ async function matches(path, expected) {
 async function download(url, destination, expected) {
   if (await matches(destination, expected)) {
     log(`Using cached ${destination.split(/[\\/]/).pop()} (${formatBytes(expected.size)})`)
-    return
+    return true
   }
   await mkdir(dirname(destination), { recursive: true })
   log(`Downloading ${url}`)
-  const response = await fetch(url, {
-    redirect: 'follow',
-    headers: { 'User-Agent': 'Roar-build/1.0' },
-    signal: AbortSignal.timeout(10 * 60_000)
-  })
-  if (!response.ok) {
-    fail(`Download failed: ${response.status} ${response.statusText} for ${url}. The pinned artifact must remain available; this build does not substitute a different release.`)
+  // An unreachable source is a missing prerequisite, not a broken build: warn,
+  // say exactly what is unavailable and what its absence costs, and let the
+  // caller carry on. This is deliberately different from a checksum or size
+  // mismatch below, which is a corrupted artifact and remains fatal — shipping
+  // bytes that are not the pinned ones is a defect, whereas shipping without an
+  // optional download is a stated limitation.
+  let response
+  try {
+    response = await fetch(url, {
+      redirect: 'follow',
+      headers: { 'User-Agent': 'Roar-build/1.0' },
+      signal: AbortSignal.timeout(10 * 60_000)
+    })
+  } catch (error) {
+    warn(`The pinned artifact could not be reached: ${url} (${error?.cause?.message ?? error?.message ?? error}). The build continues without it.`)
+    return false
   }
-  if (!response.body) fail(`Download returned no body for ${url}`)
+  if (!response.ok) {
+    warn(`Download failed: ${response.status} ${response.statusText} for ${url}. The build continues without it.`)
+    return false
+  }
+  if (!response.body) {
+    warn(`Download returned no body for ${url}. The build continues without it.`)
+    return false
+  }
   const partial = `${destination}.part`
   const hash = createHash('sha256')
   let size = 0
@@ -170,6 +199,7 @@ async function download(url, destination, expected) {
   if (digest !== expected.sha256) fail(`Checksum mismatch for ${url}: expected ${expected.sha256}, got ${digest}`)
   await rename(partial, destination)
   log(`Downloaded ${formatBytes(size)} (sha256 ${digest.slice(0, 16)}…)`)
+  return true
 }
 
 /**
@@ -230,35 +260,90 @@ function sourceFiles() {
   return PACKAGES.flatMap((pkg) => (pkg.sources ?? []).map((source) => ({ ...source, path: join(CACHE, source.cache) })))
 }
 
+/** Whether `path` exists at all, separately from whether its bytes are right. */
+async function exists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Inspects the staged set and classifies what it finds. The distinction matters:
+ *
+ *   - `missing` is a prerequisite that is not present (no archive, no staged
+ *     file, no manifest). In development that is a warning and the build
+ *     proceeds; the affected capability reports its absence at run time. A
+ *     release build (ROAR_RELEASE=1) requires every pinned dependency, so the
+ *     same missing set is fatal there.
+ *   - `corrupt` is a file that is present but is not the pinned bytes. That is a
+ *     defect, not a missing prerequisite, and stays fatal: shipping bytes that
+ *     are not the audited artifact would defeat the pinning entirely.
+ */
 async function check() {
-  let manifest
+  const missing = []
+  const corrupt = []
+
+  let manifest = null
   try {
     manifest = JSON.parse(await readFile(MANIFEST, 'utf8'))
   } catch {
-    return { ok: false, reason: 'manifest.json is missing or unreadable' }
+    missing.push('manifest.json')
   }
+
   for (const pkg of PACKAGES) {
+    if (!manifest) continue
     const recorded = manifest.packages?.[pkg.name]
-    if (recorded?.version !== pkg.version) {
-      return { ok: false, reason: `the manifest records ${pkg.name}@${recorded?.version ?? 'nothing'}, expected ${pkg.version}` }
-    }
-    if (recorded?.archiveSha256 !== pkg.archive.sha256) {
-      return { ok: false, reason: `the manifest's pinned archive for ${pkg.name}@${pkg.version} is not ${pkg.archive.sha256}` }
+    // A manifest that does not describe this pin is stale, not tampered with:
+    // it needs re-staging, which is a missing prerequisite in the same sense.
+    if (recorded?.version !== pkg.version || recorded?.archiveSha256 !== pkg.archive.sha256) {
+      missing.push(`${pkg.name}@${pkg.version} (the manifest records ${recorded?.version ?? 'nothing'})`)
     }
   }
+
   for (const file of stagedFiles()) {
-    if (!(await matches(file.target, file))) return { ok: false, reason: `${file.to} is missing or does not match its checksum` }
+    if (!(await exists(file.target))) missing.push(file.to)
+    else if (!(await matches(file.target, file))) corrupt.push(file.to)
   }
   for (const source of sourceFiles()) {
-    if (!(await matches(source.path, source))) return { ok: false, reason: `${source.cache} is missing or does not match its checksum` }
+    if (!(await exists(source.path))) missing.push(source.cache)
+    else if (!(await matches(source.path, source))) corrupt.push(source.cache)
   }
-  return { ok: true }
+
+  return { ok: missing.length === 0 && corrupt.length === 0, missing, corrupt }
+}
+
+/** Renders a check result as one line, for a log or a warning. */
+function describe(status) {
+  const parts = []
+  if (status.missing.length) parts.push(`missing: ${status.missing.join(', ')}`)
+  if (status.corrupt.length) parts.push(`corrupt: ${status.corrupt.join(', ')}`)
+  return parts.join('; ')
 }
 
 async function main() {
   const status = await check()
+
+  // Corruption is always fatal, in either mode: these bytes are not the audited
+  // ones, and no policy makes shipping them acceptable.
+  if (status.corrupt.length) {
+    fail(`The staged third-party files do not match their pinned checksums: ${status.corrupt.join(', ')}. Run npm run prowl:deps to re-fetch them.`)
+  }
+
   if (CHECK_ONLY) {
-    if (!status.ok) fail(`The Windows dependencies are not staged correctly: ${status.reason}. Run npm run prowl:deps.`)
+    // --check is the Windows packaging gate. A missing set here warns loudly
+    // and succeeds in development: the app still ships and runs, and the
+    // capability that needs them reports its absence rather than the build
+    // failing. A release build requires every pinned dependency, so the same
+    // missing set is fatal there.
+    if (status.missing.length) {
+      const detail = `The Windows dependencies are not fully staged: ${status.missing.join(', ')}.`
+      if (RELEASE) fail(`${detail} A release requires every pinned dependency; run npm run prowl:deps to stage them.`)
+      warn(`${detail} The build continues; anything that needs them will report its absence at run time. Run npm run prowl:deps to stage them.`)
+      return
+    }
     log(`The Windows dependencies are staged and verified in ${STAGE}.`)
     return
   }
@@ -266,11 +351,22 @@ async function main() {
     log(`The Windows dependencies are up to date (${PACKAGES.map((pkg) => `${pkg.name}@${pkg.version}`).join(', ')}).`)
     return
   }
-  if (!status.ok) log(`Staging the dependencies: ${status.reason}.`)
+  if (!status.ok) log(`Staging the dependencies: ${describe(status)}.`)
 
   for (const pkg of PACKAGES) {
     const archivePath = join(CACHE, `${pkg.name}-${pkg.version}.zip`)
-    await download(pkg.url, archivePath, pkg.archive)
+    if (!(await download(pkg.url, archivePath, pkg.archive))) {
+      // The archive could not be fetched. The files this package would stage are
+      // simply absent; the daemon falls back to the platform's own facilities for
+      // whatever the package provides (on Windows, Wintun's DNS/tunnel helper is
+      // the one-loss case, and the app still runs). Development warns once per
+      // package and goes on rather than aborting the whole staging run; a
+      // release build cannot ship with the gap, so it fails here.
+      const reason = `${pkg.name}@${pkg.version}: its archive is unavailable.`
+      if (RELEASE) fail(`${reason} A release requires every pinned dependency.`)
+      warn(`Skipping ${reason} The build continues; anything that depends on it will report its absence at run time rather than failing the build.`)
+      continue
+    }
     const archive = await readFile(archivePath)
     const digest = createHash('sha256').update(archive).digest('hex')
     if (digest !== pkg.archive.sha256) fail(`The cached archive for ${pkg.name} changed on disk`)
@@ -324,8 +420,16 @@ async function main() {
   )
 
   const verified = await check()
-  if (!verified.ok) fail(`The dependencies did not verify after staging: ${verified.reason}`)
+  if (verified.corrupt.length) {
+    fail(`The dependencies did not verify after staging: ${verified.corrupt.join(', ')} did not match their pins.`)
+  }
   const total = stagedFiles().reduce((sum, file) => sum + file.size, 0)
+  if (verified.missing.length) {
+    const detail = `after staging, these are still missing: ${verified.missing.join(', ')}.`
+    if (RELEASE) fail(`${detail} A release requires every pinned dependency.`)
+    warn(`Staged the files that were available, but ${detail} Their archives could not be fetched from the pinned sources. Everything else is in place and the build continues.`)
+    return
+  }
   log(`Staged ${formatBytes(total)} of third-party binaries in ${STAGE}`)
 }
 

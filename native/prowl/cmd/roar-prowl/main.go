@@ -12,6 +12,7 @@
 //	install    create the token, state directory and service definition
 //	uninstall  stop and remove the service, token and capture directory
 //	doctor     report what is wrong, from this machine and from the daemon
+//	trust      place or remove Roar's authority in the machine-wide store
 //	version    print the build
 package main
 
@@ -24,6 +25,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"roar.app/prowl/internal/wire"
@@ -56,6 +58,7 @@ const (
 	cmdInstall   = "install"
 	cmdUninstall = "uninstall"
 	cmdDoctor    = "doctor"
+	cmdTrust     = "trust"
 	cmdVersion   = "version"
 )
 
@@ -75,6 +78,22 @@ func main() {
 // run is main's body, separated so tests drive the real dispatch without
 // replacing the process.
 func run(args []string, stdout, stderr io.Writer) int {
+	// --result-file copies everything the command prints into a file. It is for
+	// an elevated run started by the app: the platform's elevation prompt (UAC's
+	// RunAs in particular) cannot hand the elevated process's output back, and a
+	// failure the person cannot read is a failure they cannot fix.
+	if len(args) >= 2 && args[0] == "--result-file" {
+		file, err := os.OpenFile(args[1], os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if err != nil {
+			fmt.Fprintf(stderr, "roar-prowl: opening the result file: %v\n", err)
+			return exitFailure
+		}
+		defer file.Close()
+		shared := &lockedWriter{w: file}
+		code := run(args[2:], io.MultiWriter(stdout, shared), io.MultiWriter(stderr, shared))
+		fmt.Fprintf(shared, "exit %d\n", code)
+		return code
+	}
 	if len(args) == 0 {
 		usage(stderr)
 		return exitUsage
@@ -105,6 +124,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return uninstallCommand(rest, stdout, stderr)
 	case cmdDoctor:
 		return doctorCommand(rest, stdout, stderr)
+	case cmdTrust:
+		return trustCommand(rest, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "roar-prowl: unknown command %q\n\n", command)
 		usage(stderr)
@@ -121,7 +142,10 @@ Usage:
   roar-prowl install    Create the token, state directory and service.
   roar-prowl uninstall  Stop and remove the service, then its state.
   roar-prowl doctor     Report what is wrong, locally and in the daemon.
+  roar-prowl trust      Place or remove Roar's authority machine-wide.
   roar-prowl version    Print this build's version.
+
+  --result-file <path> before the command also writes its output to <path>.
 
 Run "roar-prowl <command> --help" for that command's flags.
 
@@ -193,4 +217,16 @@ func parseFlags(set *flag.FlagSet, args []string, stderr io.Writer) error {
 		return fmt.Errorf("unexpected argument %q", set.Arg(0))
 	}
 	return nil
+}
+
+// lockedWriter serialises the two streams that share a result file.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

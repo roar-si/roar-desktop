@@ -369,6 +369,39 @@ func (s *linuxSystem) release(ipv6 bool) error {
 	return nil
 }
 
+// CleanRules withdraws the interception rule for both families. It is what a
+// recovery runs after removing the routes the rule selected: with an empty
+// private table the rule is inert, and a leftover rule is exactly the cosmetic
+// state `doctor --fix` exists to clear.
+//
+// It is safe to call unconditionally. The delete message carries the daemon's
+// own mark, mask, table and priority, so it can only ever remove the rule this
+// build installs; an absent rule is success.
+func (s *linuxSystem) CleanRules(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var failures []error
+	for _, ipv6 := range []bool{false, true} {
+		if err := exchange(ruleMessage(syscall.RTM_DELRULE, ipv6)); err != nil {
+			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+				continue
+			}
+			failures = append(failures, fmt.Errorf("linux: removing the interception rule for %s traffic: %w", familyName(ipv6), err))
+		}
+	}
+	// A recovery process never held the routes, so its counters were already
+	// zero; clearing them keeps the invariant true if this is called on a live
+	// instance.
+	s.installed = [2]int{}
+	if len(failures) > 0 {
+		return errors.Join(failures...)
+	}
+	return nil
+}
+
 /* ───────────── Installing and removing ───────────── */
 
 // install adds one route, treating an identical existing route as success and

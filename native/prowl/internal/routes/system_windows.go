@@ -21,6 +21,11 @@ var (
 	procCreateIpForwardEntry2 = iphlpapi.NewProc("CreateIpForwardEntry2")
 	procSetIpForwardEntry2    = iphlpapi.NewProc("SetIpForwardEntry2")
 	procDeleteIpForwardEntry2 = iphlpapi.NewProc("DeleteIpForwardEntry2")
+	// procInitializeIpForwardEntry fills a route row's defaults — above all
+	// infinite valid and preferred lifetimes. A row built from zero carries
+	// lifetimes of zero: CreateIpForwardEntry2 accepts it, the route appears
+	// in the table, and the stack never selects it.
+	procInitializeIpForwardEntry = iphlpapi.NewProc("InitializeIpForwardEntry")
 )
 
 // IF_TYPE_SOFTWARE_LOOPBACK is the adapter type of the loopback pseudo-
@@ -96,6 +101,11 @@ func (s *WinSystem) Delete(ctx context.Context, entry Entry) error {
 	}
 	row, err := s.row(entry)
 	if err != nil {
+		// Windows removes an adapter's routes with the adapter: a route whose
+		// adapter is gone is already deleted.
+		if errors.Is(err, ErrNoInterface) {
+			return nil
+		}
 		return err
 	}
 	if err := callRoute(procDeleteIpForwardEntry2, row); err != nil {
@@ -134,11 +144,13 @@ func (s *WinSystem) row(entry Entry) (*windows.MibIpForwardRow2, error) {
 	if err != nil {
 		return nil, err
 	}
-	row := &windows.MibIpForwardRow2{
-		InterfaceLuid:  adapter.Luid,
-		InterfaceIndex: adapter.IfIndex,
-		Metric:         uint32(entry.Metric),
-	}
+	row := &windows.MibIpForwardRow2{}
+	// InitializeIpForwardEntry returns nothing; it sets the defaults the
+	// fields below then narrow.
+	_, _, _ = procInitializeIpForwardEntry.Call(uintptr(unsafe.Pointer(row)))
+	row.InterfaceLuid = adapter.Luid
+	row.InterfaceIndex = adapter.IfIndex
+	row.Metric = uint32(entry.Metric)
 	if err := writePrefix(&row.DestinationPrefix, entry.Destination); err != nil {
 		return nil, err
 	}
@@ -176,6 +188,10 @@ type adapterInfo struct {
 	Loopback     bool
 	Addresses    []netip.Prefix
 	Prefixes     []netip.Prefix
+	// Operational is the adapter's operational status being up; Resolvers
+	// are its configured DNS servers.
+	Operational bool
+	Resolvers   []netip.Addr
 }
 
 func readAdapters() ([]adapterInfo, error) {
@@ -228,6 +244,12 @@ func adaptersFrom(first *windows.IpAdapterAddresses) []adapterInfo {
 				info.Prefixes = append(info.Prefixes, address)
 			}
 		}
+		info.Operational = adapter.OperStatus == windows.IfOperStatusUp
+		for server := adapter.FirstDnsServerAddress; server != nil; server = server.Next {
+			if address, ok := socketAddressToAddr(&server.Address); ok {
+				info.Resolvers = append(info.Resolvers, address)
+			}
+		}
 		out = append(out, info)
 	}
 	return out
@@ -268,7 +290,7 @@ func adapterByFriendlyName(name string) (adapterInfo, error) {
 			return adapter, nil
 		}
 	}
-	return adapterInfo{}, fmt.Errorf("windows: no network adapter is named %q", name)
+	return adapterInfo{}, fmt.Errorf("windows: no network adapter is named %q: %w", name, ErrNoInterface)
 }
 
 func readRouteTable(names map[uint32]string) (Table, error) {
@@ -421,4 +443,21 @@ func writeSockaddr(sockaddr *windows.RawSockaddrInet, address netip.Addr) error 
 		return fmt.Errorf("windows: %s is not an address", address)
 	}
 	return nil
+}
+
+// SystemResolvers lists the DNS servers configured on the machine's
+// operational adapters, other than the tunnel's own.
+func SystemResolvers(tunnel string) ([]netip.Addr, error) {
+	adapters, err := readAdapters()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, adapter := range adapters {
+		if !adapter.Operational || adapter.Loopback || adapter.FriendlyName == tunnel {
+			continue
+		}
+		out = append(out, adapter.Resolvers...)
+	}
+	return usableResolvers(out), nil
 }

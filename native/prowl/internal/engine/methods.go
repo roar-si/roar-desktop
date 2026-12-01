@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -33,6 +34,9 @@ func (e *Engine) Methods(tokens *control.TokenSet) []control.Method {
 	if e.components.Rules != nil {
 		methods = append(methods, control.Method{Name: "rules.update", Handle: e.handleRules})
 	}
+	if e.components.QUICTrust != nil {
+		methods = append(methods, control.Method{Name: "quic.trust", Handle: e.handleQUICTrust})
+	}
 	if e.components.Breakpoints != nil {
 		methods = append(methods,
 			control.Method{Name: "breakpoints.resume", Handle: e.handleResumeBreakpoint},
@@ -45,11 +49,107 @@ func (e *Engine) Methods(tokens *control.TokenSet) []control.Method {
 			control.Method{Name: "capture.stop", Handle: e.handleCaptureStop, Timeout: 60 * time.Second},
 			control.Method{Name: "capture.list", Handle: e.handleCaptureList},
 		)
+		// The read side depends on a capture directory the control plane cannot
+		// read itself. It is offered only when the sink can serve it, so a
+		// build without a reader reports the boundary instead of failing late.
+		if reader, ok := e.components.Captures.(CaptureReader); ok {
+			methods = append(methods,
+				control.Method{Name: "capture.read", Handle: captureReadHandler(reader)},
+				control.Method{Name: "capture.export", Handle: captureExportHandler(reader), Timeout: 60 * time.Second},
+				control.Method{Name: "capture.remove", Handle: captureRemoveHandler(reader)},
+				control.Method{Name: "packets.query", Handle: packetsQueryHandler(reader)},
+			)
+		}
 	}
 	if e.components.Processes != nil {
 		methods = append(methods, control.Method{Name: "processes.list", Handle: e.handleProcesses})
 	}
+	if e.components.Bodies != nil {
+		methods = append(methods, control.Method{Name: "flows.body", Handle: e.handleFlowBody})
+	}
+	if e.components.Sender != nil {
+		// send.execute waits for a server; its own timeout bounds it, and the
+		// method's deadline sits just above the longest one a send may ask for.
+		methods = append(methods,
+			control.Method{Name: "send.upload", Handle: e.handleSendUpload},
+			control.Method{Name: "send.plan", Handle: e.handleSendPlan, Timeout: 60 * time.Second},
+			control.Method{Name: "send.authorize", Handle: e.handleSendAuthorize},
+			control.Method{Name: "send.execute", Handle: e.handleSendExecute, Timeout: time.Duration(ipc.MaxSendTimeoutMs)*time.Millisecond*2 + 30*time.Second},
+		)
+	}
 	return methods
+}
+
+// handleFlowBody returns one chunk of a finished flow's body. Bodies never
+// travel inside an event; the control plane reads them here, at most 256 KiB
+// at a time, while it ingests the flow.
+func (e *Engine) handleFlowBody(_ context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.FlowBodyParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The body parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	data, total, err := e.components.Bodies.Read(request.ID, request.Part, request.Offset, request.Length)
+	if err != nil {
+		return nil, wire.Errorf(wire.ErrNotFound, "%s", err.Error())
+	}
+	return ipc.FlowBodyResult{
+		Data:   base64.StdEncoding.EncodeToString(data),
+		Offset: request.Offset,
+		Total:  total,
+		Done:   request.Offset+len(data) >= total,
+	}, nil
+}
+
+// handleSendUpload receives one chunk of a request body larger than send.plan
+// carries inline.
+func (e *Engine) handleSendUpload(_ context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.SendUploadParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The upload parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return e.components.Sender.Upload(request)
+}
+
+// handleSendPlan decides a send and holds the plan.
+func (e *Engine) handleSendPlan(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.SendPlanParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The send parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return e.components.Sender.Plan(ctx, request)
+}
+
+// handleSendAuthorize mints the one-time token for an approved plan.
+func (e *Engine) handleSendAuthorize(_ context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.SendAuthorizeParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The authorization parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return e.components.Sender.Authorize(request)
+}
+
+// handleSendExecute runs a plan the daemon holds.
+func (e *Engine) handleSendExecute(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.SendExecuteParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The execution parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return e.components.Sender.Execute(ctx, request)
 }
 
 // helloHandler answers the handshake. It is the only method a connection may
@@ -105,8 +205,25 @@ func (e *Engine) handleStop(ctx context.Context, _ json.RawMessage) (any, *wire.
 	return e.Stop(ctx)
 }
 
-func (e *Engine) handleDoctor(ctx context.Context, _ json.RawMessage) (any, *wire.Error) {
-	return e.Doctor(ctx)
+func (e *Engine) handleDoctor(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.DoctorParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The doctor parameters are not valid.")
+		}
+	}
+	result, refusal := e.Doctor(ctx)
+	if refusal != nil {
+		return nil, refusal
+	}
+	if request.Fix {
+		check := e.Repair(ctx)
+		result.Checks = append(result.Checks, check)
+		if check.Status == ipc.CheckFailed {
+			result.OK = false
+		}
+	}
+	return result, nil
 }
 
 func (e *Engine) handleTrust(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
@@ -133,6 +250,21 @@ func (e *Engine) handleTrust(ctx context.Context, params json.RawMessage) (any, 
 		return nil, wire.Errorf(wire.ErrUnavailable, "%s", err.Error())
 	}
 	return result, nil
+}
+
+// handleQUICTrust replaces the trusted QUIC clients. The entries name
+// processes the app itself started; the daemon only ever uses them to decide
+// whether terminating a client's QUIC would be accepted, never to grant
+// anything else.
+func (e *Engine) handleQUICTrust(_ context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.QUICTrustParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The QUIC trust parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return ipc.QUICTrustResult{Processes: e.components.QUICTrust.SetQUICTrust(request.Processes)}, nil
 }
 
 func (e *Engine) handleRules(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
@@ -193,18 +325,11 @@ func (e *Engine) handleCaptureStart(ctx context.Context, params json.RawMessage)
 	if err := request.Validate(); err != nil {
 		return nil, wire.InvalidParams(err.Error())
 	}
-	// A capture directory the control plane names must live inside the one the
-	// installer created, so a compromised control plane cannot write anywhere.
-	if request.Dir != nil && e.config.CaptureDir != "" && !withinDir(*request.Dir, e.config.CaptureDir) {
-		return nil, wire.InvalidParams("The capture directory must be inside the daemon's own directory.")
+	dir, refusal := e.captureDir(request.Dir)
+	if refusal != nil {
+		return nil, refusal
 	}
-	if request.Dir == nil && e.config.CaptureDir != "" {
-		dir := e.config.CaptureDir
-		request.Dir = &dir
-	}
-	if request.Dir == nil {
-		return nil, wire.InvalidParams("No capture directory is configured for the daemon.")
-	}
+	request.Dir = dir
 	result, err := e.components.Captures.Start(ctx, request)
 	if err != nil {
 		return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
@@ -237,6 +362,84 @@ func (e *Engine) handleCaptureList(ctx context.Context, _ json.RawMessage) (any,
 	return result, nil
 }
 
+// captureReadHandler serves one window of a capture's decoded packets.
+func captureReadHandler(reader CaptureReader) control.Handler {
+	return func(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+		var request ipc.CaptureReadParams
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The capture read parameters are not valid.")
+		}
+		if err := request.Validate(); err != nil {
+			return nil, wire.InvalidParams(err.Error())
+		}
+		result, err := reader.Read(ctx, request)
+		if err != nil {
+			return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
+		}
+		if result.Packets == nil {
+			result.Packets = []ipc.CapturePacket{}
+		}
+		return result, nil
+	}
+}
+
+// captureExportHandler serves a chunk of a capture's raw pcapng bytes.
+func captureExportHandler(reader CaptureReader) control.Handler {
+	return func(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+		var request ipc.CaptureExportParams
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The capture export parameters are not valid.")
+		}
+		if err := request.Validate(); err != nil {
+			return nil, wire.InvalidParams(err.Error())
+		}
+		result, err := reader.Export(ctx, request)
+		if err != nil {
+			return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
+		}
+		return result, nil
+	}
+}
+
+// captureRemoveHandler deletes one finished capture.
+func captureRemoveHandler(reader CaptureReader) control.Handler {
+	return func(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+		var request ipc.CaptureRemoveParams
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The capture remove parameters are not valid.")
+		}
+		if err := request.Validate(); err != nil {
+			return nil, wire.InvalidParams(err.Error())
+		}
+		result, err := reader.Remove(ctx, request)
+		if err != nil {
+			return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
+		}
+		return result, nil
+	}
+}
+
+// packetsQueryHandler serves a filtered window of a capture's packets.
+func packetsQueryHandler(reader CaptureReader) control.Handler {
+	return func(ctx context.Context, params json.RawMessage) (any, *wire.Error) {
+		var request ipc.PacketsQueryParams
+		if err := json.Unmarshal(params, &request); err != nil {
+			return nil, wire.InvalidParams("The packet query parameters are not valid.")
+		}
+		if err := request.Validate(); err != nil {
+			return nil, wire.InvalidParams(err.Error())
+		}
+		result, err := reader.Query(ctx, request)
+		if err != nil {
+			return nil, wire.Errorf(wire.ErrCapture, "%s", err.Error())
+		}
+		if result.Packets == nil {
+			result.Packets = []ipc.CapturePacket{}
+		}
+		return result, nil
+	}
+}
+
 func (e *Engine) handleProcesses(ctx context.Context, _ json.RawMessage) (any, *wire.Error) {
 	if e.components.Processes == nil {
 		return ipc.ProcessesResult{Processes: []ipc.ProcessEntry{}}, nil
@@ -249,6 +452,24 @@ func (e *Engine) handleProcesses(ctx context.Context, _ json.RawMessage) (any, *
 		result.Processes = []ipc.ProcessEntry{}
 	}
 	return result, nil
+}
+
+// captureDir resolves where a capture is written. A directory the control
+// plane names must live inside the one the installer created, so a
+// compromised control plane cannot make the daemon write anywhere; naming none
+// means the installer's own.
+func (e *Engine) captureDir(requested *string) (*string, *wire.Error) {
+	if requested != nil && e.config.CaptureDir != "" && !withinDir(*requested, e.config.CaptureDir) {
+		return nil, wire.InvalidParams("The capture directory must be inside the daemon's own directory.")
+	}
+	if requested == nil && e.config.CaptureDir != "" {
+		dir := e.config.CaptureDir
+		return &dir, nil
+	}
+	if requested == nil {
+		return nil, wire.InvalidParams("No capture directory is configured for the daemon.")
+	}
+	return requested, nil
 }
 
 // withinDir reports whether path is inside dir, resolving symlinks so a link

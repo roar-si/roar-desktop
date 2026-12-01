@@ -52,12 +52,12 @@ export interface ToolOutcome {
   images?: ToolImage[]
 }
 
-/** A command, or a browser action, held for the user's approval. */
+/** A command, a browser action, or a network rule, held for the user's approval. */
 export interface ApprovalAsk {
-  tool: 'run_command' | 'browser'
-  /** The command, or the browser action in words. */
+  tool: 'run_command' | 'browser' | 'network'
+  /** The command, the browser action in words, or the network rule as it would be saved. */
   command: string
-  /** The command's folder, or the page's address. */
+  /** The command's folder, the page's address, or the rule set it changes. */
   cwd: string
   shell?: string
   risks: string[]
@@ -678,10 +678,11 @@ export class AgentRuntime {
       lines.push(
         '',
         '# Network',
-        "- The network_* tools operate Roar's local capture environment: a proxy on loopback that records HTTP/1.1 and HTTP/2 flows (including WebSocket and Server-Sent Events), a certificate authority that decrypts HTTPS, ordered rules, breakpoints, and imported packet captures. Start with network_status, then network_capture action start.",
-        "- The proxy captures traffic that is routed to it: Roar's browser when it is proxied, applications configured to use it, and the whole system only when the user turns on the system proxy. Traffic that ignores the proxy (an application with its own proxy setting, QUIC/HTTP/3, or a pinned connection that refuses Roar's certificate) will not appear; report that plainly rather than claiming the request was never sent.",
-        "- HTTPS inspection works when the client trusts Roar's certificate authority (Settings → Network installs it in the system store; Roar's browser trusts only Roar-issued certificates). A client that pins its server's certificate or key will reject Roar's certificate even when the authority is trusted. That is a trust or pinning diagnostic, not a defect, and it is not a universal bypass. Say what the captured evidence shows.",
-        '- Credential-shaped values are hidden before you see them, and bodies and headers are bounded. Read a large body in ranges with network_body. Never ask the user to paste a secret into the chat; when a request needs one, use a rule or a breakpoint to supply it at the proxy instead.'
+        "- The network_* tools operate Roar's network environment: recorded flows (HTTP/1.1, HTTP/2, HTTP/3, WebSocket, Server-Sent Events, DNS, and raw TCP/UDP metadata), a certificate authority that decrypts TLS, ordered rules, breakpoints, and packet captures. Start with network_status, then network_capture action start.",
+        "- network_status says how traffic reaches Roar. Every capture runs in Roar's network engine. With the network helper installed and transparent interception on, it intercepts the whole device — applications that ignore proxy settings, direct TCP and UDP, DNS and QUIC included. Otherwise the engine serves proxy mode on loopback and captures only what is routed to it: Roar's browser when proxied, applications configured to use it, and the system only when the user turned on the system proxy. Either way each flow is attributed to its process. Report what the active mode can see; never claim a request was not sent because it is missing from a proxy-mode capture.",
+        "- Decryption needs the client to trust Roar's certificate authority. A client that pins its server's certificate or key, a server that requires a client certificate, encrypted ClientHello with no recoverable name, and QUIC from a browser Roar does not manage are recorded as metadata-only or passthrough flows with a diagnostic, never decrypted and never blocked. Say what the captured evidence shows.",
+        "- network_send is held to a security boundary, and the network engine is its only executor: it applies the rules, classifies every resolved address, holds the plan, accepts it only with the one-time approval it issued for that exact request, and looks the destination up again just before connecting. With capture stopped nothing is sent. A refusal (policy required, approval denied or expired, a destination that moved, Roar's own port) is final — do not route around it with another address, tool or rule.",
+        '- Credential-shaped values are hidden before you see them, and bodies and headers are bounded. Read a large body in ranges with network_body. Never ask the user to paste a secret into the chat; when a request needs one, use a rule or a breakpoint to supply it in the engine instead.'
       )
     }
 
@@ -939,7 +940,10 @@ export class AgentRuntime {
       case 'network_breakpoints':
       case 'network_packets': {
         if (!this.networkTools) throw new ToolError('The network environment is available in the Roar desktop app only.')
-        const outcome = await this.networkTools.run(name as NetworkToolName, input, { resultLimit: context.resultLimit ?? MAX_RESULT_CHARS })
+        const outcome = await this.networkTools.run(name as NetworkToolName, input, {
+          resultLimit: context.resultLimit ?? MAX_RESULT_CHARS,
+          ...(context.approve ? { approve: (ask) => context.approve!(ask) } : {})
+        })
         return { output: outcome.output, isError: outcome.isError }
       }
       case 'memory_status':

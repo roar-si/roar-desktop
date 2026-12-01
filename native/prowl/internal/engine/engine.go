@@ -19,6 +19,7 @@ import (
 
 	"roar.app/prowl/internal/control"
 	"roar.app/prowl/internal/ipc"
+	"roar.app/prowl/internal/routes"
 	"roar.app/prowl/internal/wire"
 )
 
@@ -59,6 +60,8 @@ type BackendStatus struct {
 	Bytes           ipc.ByteCounts
 	Drops           ipc.DropCounts
 	Flows           int64
+	// Proxy is where the explicit proxy listener accepts, when it runs.
+	Proxy *ipc.ProxyParams
 }
 
 // TrustManager installs the authority into the system store. Absent on a build
@@ -70,6 +73,12 @@ type TrustManager interface {
 }
 
 // RuleSink accepts a compiled rule snapshot.
+// QUICTruster replaces the set of clients whose QUIC the data plane may
+// terminate (managed Chrome, the app's own browser).
+type QUICTruster interface {
+	SetQUICTrust(entries []ipc.TrustedProcess) int
+}
+
 type RuleSink interface {
 	Update(ctx context.Context, params ipc.RulesUpdateParams) (ipc.RulesUpdateResult, error)
 }
@@ -87,9 +96,49 @@ type CaptureSink interface {
 	List(ctx context.Context) (ipc.CapturesResult, error)
 }
 
+// CaptureReader reads a capture's packets and raw bytes, and deletes a finished
+// file. It is separate from CaptureSink so a build or a test fake that only
+// starts and lists captures does not have to pretend to read them.
+type CaptureReader interface {
+	Read(ctx context.Context, params ipc.CaptureReadParams) (ipc.CaptureReadResult, error)
+	Query(ctx context.Context, params ipc.PacketsQueryParams) (ipc.PacketsQueryResult, error)
+	Export(ctx context.Context, params ipc.CaptureExportParams) (ipc.CaptureExportResult, error)
+	Remove(ctx context.Context, params ipc.CaptureRemoveParams) (ipc.CaptureRemoveResult, error)
+}
+
+// BodyReader serves the bodies of finished flows, which wait in the daemon
+// until the control plane reads them in chunks.
+type BodyReader interface {
+	Read(flowID, part string, offset, length int) ([]byte, int, error)
+}
+
+// Sender executes network_send inside the daemon: it plans a send under the
+// person's rules and send policy, mints the one-time token an approved plan
+// needs, and executes only plans it holds.
+type Sender interface {
+	Upload(params ipc.SendUploadParams) (ipc.SendUploadResult, *wire.Error)
+	Plan(ctx context.Context, params ipc.SendPlanParams) (ipc.SendPlanResult, *wire.Error)
+	Authorize(params ipc.SendAuthorizeParams) (ipc.SendAuthorizeResult, *wire.Error)
+	Execute(ctx context.Context, params ipc.SendExecuteParams) (ipc.SendExecuteResult, *wire.Error)
+}
+
+// RuleResetter forgets the installed rules between interception runs, so a
+// control plane whose rule history restarted is not refused as stale.
+type RuleResetter interface {
+	Reset()
+}
+
 // ProcessLister lists the processes the daemon can attribute traffic to.
 type ProcessLister interface {
 	List(ctx context.Context) (ipc.ProcessesResult, error)
+}
+
+// NetworkWatcher refuses a start the machine's current network state cannot
+// serve. The network monitor implements it: a full-tunnel VPN present at
+// start is a conflict the daemon reports as E_VPN_DETECTED rather than one it
+// silently overrides. Absent, starts are never refused for network reasons.
+type NetworkWatcher interface {
+	CheckStart(ctx context.Context) *wire.Error
 }
 
 // Components are the subsystems a given build actually has. A nil component is
@@ -97,12 +146,19 @@ type ProcessLister interface {
 // absent from the handshake, so the UI reports a boundary rather than a broken
 // feature.
 type Components struct {
-	Backend     Backend
+	Backend Backend
+	// QUICTrust receives the client processes whose QUIC may be terminated.
+	QUICTrust   QUICTruster
 	Trust       TrustManager
 	Rules       RuleSink
 	Breakpoints BreakpointSink
 	Captures    CaptureSink
 	Processes   ProcessLister
+	Netmon      NetworkWatcher
+	Bodies      BodyReader
+	// Sender executes sends; nil means this build leaves them to the control
+	// plane and does not offer the send methods.
+	Sender Sender
 }
 
 // Config is what the engine needs to describe itself.
@@ -119,6 +175,10 @@ type Config struct {
 	Logger       *slog.Logger
 	// CaptureDir is the directory the installer created for capture files.
 	CaptureDir string
+	// JournalPath is where the backend records the routes it installs, so
+	// `doctor --fix` can remove them after a crash. Empty disables the check,
+	// which is what a test that constructs an engine directly gets.
+	JournalPath string
 	// WatchdogInterval is how often the control channel is re-checked. Zero
 	// means 500 ms, which is fine-grained enough that a ten-second loss
 	// threshold is always observed as lost before it expires.
@@ -222,6 +282,7 @@ func (e *Engine) Status() ipc.StatusResult {
 		status.Bytes = backend.Bytes
 		status.Drops = backend.Drops
 		status.Flows = backend.Flows
+		status.Proxy = backend.Proxy
 	}
 	if e.liveness != nil {
 		if last, ok := e.liveness.Last(); ok {
@@ -260,6 +321,18 @@ func (e *Engine) Start(ctx context.Context, params ipc.StartParams) (ipc.StatusR
 		params.BodyLimit = 2 << 20
 	}
 
+	// The network watcher is the machine's own veto: a full-tunnel VPN the
+	// monitor has already seen is a conflict reported as E_VPN_DETECTED
+	// before any privileged step is taken. The engine stays idle — a refused
+	// start is not a failed one — and the diagnostic says why.
+	if e.components.Netmon != nil {
+		if refusal := e.components.Netmon.CheckStart(ctx); refusal != nil {
+			e.diag.set("start", refusal.Message)
+			e.logger.Warn("engine: refusing to start interception", "reason", refusal.Message)
+			return e.Status(), refusal
+		}
+	}
+
 	e.diag.clear()
 	e.setState(ipc.StateStarting)
 
@@ -276,9 +349,36 @@ func (e *Engine) Start(ctx context.Context, params ipc.StartParams) (ipc.StatusR
 	e.params = params
 	e.startedAt = time.Now()
 	e.mu.Unlock()
+	if params.Capture {
+		e.startCapture(ctx, params)
+	}
 	e.setState(ipc.StateRunning)
 	e.logger.Info("engine: interception started", "transparent", params.Transparent, "capture", params.Capture, "quic", params.QUIC, "dns", params.DNS)
 	return e.Status(), nil
+}
+
+// startCapture begins the live capture a start asked for. Interception is
+// already running and stays running whatever happens here: a capture that
+// cannot start is a diagnostic the person sees, never a reason to leave the
+// network uninspected or to undo a start that succeeded.
+func (e *Engine) startCapture(ctx context.Context, params ipc.StartParams) {
+	if !params.Transparent {
+		e.diag.set("capture", "Live capture records the tunnel's packets, and this start runs the proxy only, so nothing is being captured.")
+		return
+	}
+	if e.components.Captures == nil {
+		e.diag.set("capture", "This build cannot write packet captures, so nothing is being captured.")
+		return
+	}
+	dir, refusal := e.captureDir(params.CaptureDir)
+	if refusal != nil {
+		e.diag.set("capture", "Live capture did not start: "+refusal.Message)
+		return
+	}
+	if _, err := e.components.Captures.Start(ctx, ipc.CaptureStartParams{Dir: dir, Lan: params.CaptureLan, Mode: ipc.CaptureModeTun}); err != nil {
+		e.diag.set("capture", "Live capture did not start: "+err.Error())
+		e.logger.Warn("engine: starting the live capture", "error", err)
+	}
 }
 
 // Stop turns interception off and restores the machine. It is idempotent so a
@@ -301,6 +401,16 @@ func (e *Engine) stopLocked(ctx context.Context, reason string) (ipc.StatusResul
 		return e.Status(), nil
 	}
 	e.setState(ipc.StateStopping)
+	// A tunnel capture ends before the tunnel does, so its last file closes
+	// with everything the tunnel carried and claims no time after it. A
+	// capture that cannot finish cleanly never holds up restoring the
+	// network.
+	if e.components.Captures != nil {
+		if _, err := e.components.Captures.Stop(ctx); err != nil {
+			e.diag.set("capture", "The live capture did not close cleanly: "+err.Error())
+			e.logger.Warn("engine: ending the live capture", "error", err)
+		}
+	}
 	if e.components.Backend != nil {
 		if err := e.components.Backend.Stop(ctx); err != nil {
 			// A teardown failure is the one case worth surfacing loudly: the
@@ -315,6 +425,11 @@ func (e *Engine) stopLocked(ctx context.Context, reason string) (ipc.StatusResul
 	e.params = ipc.StartParams{}
 	e.startedAt = time.Time{}
 	e.mu.Unlock()
+	// The next run's control plane sends its rules again; the snapshot and
+	// its version belong to the run that installed them.
+	if resetter, ok := e.components.Rules.(RuleResetter); ok {
+		resetter.Reset()
+	}
 	if reason != "" {
 		e.diag.set("fail-open", reason)
 	}
@@ -412,7 +527,26 @@ func (e *Engine) Doctor(ctx context.Context) (ipc.DoctorResult, *wire.Error) {
 	} else {
 		add("processes", ipc.CheckOK, "Flows are attributed to processes.", "")
 	}
+	if e.components.Netmon == nil {
+		add("netmon", ipc.CheckWarning, "This build cannot watch for network changes.", "Update Roar.")
+	} else {
+		add("netmon", ipc.CheckOK, "The daemon watches for network changes and keeps interception aligned with them.", "")
+	}
 	add("state", ipc.CheckOK, fmt.Sprintf("The daemon is %s.", e.State()), "")
+	// A journal that outlived the run that wrote it is the one piece of state a
+	// crash leaves behind. Report it so the app's doctor view names the fix
+	// before anyone runs it.
+	if e.config.JournalPath != "" {
+		_, found, err := routes.LoadJournal(e.config.JournalPath)
+		switch {
+		case err != nil:
+			add("routes", ipc.CheckWarning, fmt.Sprintf("The route journal cannot be read: %v.", err), "Run `roar-prowl doctor --fix` to clear it.")
+		case found && e.State() == ipc.StateIdle:
+			add("routes", ipc.CheckWarning, "A previous run left its routes behind after a crash.", "Run `roar-prowl doctor --fix` (or doctor with fix from the app) to remove them.")
+		default:
+			add("routes", ipc.CheckOK, "The routing table holds no leftover state from a crashed run.", "")
+		}
+	}
 	ok := true
 	for _, check := range checks {
 		if check.Status == ipc.CheckFailed {
@@ -420,6 +554,45 @@ func (e *Engine) Doctor(ctx context.Context) (ipc.DoctorResult, *wire.Error) {
 		}
 	}
 	return ipc.DoctorResult{OK: ok, Checks: checks}, nil
+}
+
+// Repair removes the route state a crashed run left behind. It is the daemon's
+// half of `doctor --fix`: the app can ask for it over the control channel, and
+// the CLI can ask for the same repair in a process started for the purpose.
+//
+// It refuses while interception is running. The journal is live then, and the
+// routes it names are the ones the data plane depends on; removing them would be
+// a teardown behind the app's back, not a repair.
+func (e *Engine) Repair(ctx context.Context) ipc.DoctorCheck {
+	if e.config.JournalPath == "" {
+		return ipc.DoctorCheck{ID: "routes", Status: ipc.CheckOK, Message: "This build keeps no route journal."}
+	}
+	switch e.State() {
+	case ipc.StateRunning, ipc.StateDegraded, ipc.StateStarting:
+		return ipc.DoctorCheck{
+			ID:      "routes",
+			Status:  ipc.CheckWarning,
+			Message: "Interception is running, so its routes are live and were not touched.",
+			Fix:     "Stop interception, then run the repair again.",
+		}
+	}
+	report, err := routes.CleanJournal(ctx, routes.NewSystem(), e.config.JournalPath)
+	if err != nil {
+		return ipc.DoctorCheck{
+			ID:      "routes",
+			Status:  ipc.CheckFailed,
+			Message: fmt.Sprintf("The routes a crashed run left behind could not all be removed: %v.", err),
+			Fix:     "Run `roar-prowl doctor --fix` as an administrator; the journal is kept so a later run can finish.",
+		}
+	}
+	if !report.Found {
+		return ipc.DoctorCheck{ID: "routes", Status: ipc.CheckOK, Message: "The routing table holds no leftover state from a crashed run."}
+	}
+	return ipc.DoctorCheck{
+		ID:      "routes",
+		Status:  ipc.CheckOK,
+		Message: fmt.Sprintf("Removed %d route(s) and restored %d takeover(s) a crashed run left behind.", report.RemovedRoutes, report.RevertedTakeovers),
+	}
 }
 
 // hasProxy reports whether proxy mode is available in this build.

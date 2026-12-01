@@ -8,6 +8,32 @@ import (
 	"testing"
 )
 
+// TestParsePrimaryGroupIDReadsTheDsclRecord pins the parser the install's own
+// group resolution relies on: the group dseditgroup creates is visible to dscl
+// and to the kernel, but not to the pure-Go /etc/group reader, so a wrong
+// parse here would send a fresh install back to the failure it exists to fix.
+func TestParsePrimaryGroupIDReadsTheDsclRecord(t *testing.T) {
+	gid, err := parsePrimaryGroupID("PrimaryGroupID: 501\n")
+	if err != nil {
+		t.Fatalf("parsing a dscl record: %v", err)
+	}
+	if gid != 501 {
+		t.Fatalf("the record's gid = %d, want 501", gid)
+	}
+
+	gid, err = parsePrimaryGroupID("PrimaryGroupID: 20\nAppleMetaNodeLocation: /Local/Default\n")
+	if err != nil || gid != 20 {
+		t.Fatalf("parsing a multi-line record = (%d, %v), want (20, nil)", gid, err)
+	}
+
+	if _, err := parsePrimaryGroupID("No such key: \"PrimaryGroupID\" attribute.\n"); err == nil {
+		t.Fatal("a record without a PrimaryGroupID resolved")
+	}
+	if _, err := parsePrimaryGroupID("PrimaryGroupID: notanumber\n"); err == nil {
+		t.Fatal("a non-numeric PrimaryGroupID resolved")
+	}
+}
+
 func jobInstall() Install {
 	return Install{
 		Binary:     "/Library/PrivilegedHelperTools/app.roar.prowl",
@@ -26,8 +52,8 @@ func jobInstall() Install {
 type plistDocument struct {
 	XMLName xml.Name `xml:"plist"`
 	Dict    struct {
-		Keys    []string `xml:"key"`
-		Arrays  []struct {
+		Keys   []string `xml:"key"`
+		Arrays []struct {
 			Values []string `xml:"string"`
 		} `xml:"array"`
 		Scalars []string `xml:"string"`

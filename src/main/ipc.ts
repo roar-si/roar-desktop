@@ -31,6 +31,7 @@ import {
   toMarkdown
 } from './export'
 import { log } from './logger'
+import type { Updater } from './updater'
 import type { PreviewRegistry } from './preview'
 import { SearchServiceError } from './search/service'
 import { AttachmentError, type AttachmentStore } from './store/attachments'
@@ -43,7 +44,15 @@ import type { BrowserManager } from './browser/manager'
 import { maskBody, maskHeaders, maskUrl, userUrl } from './browser/policy'
 import { findSource } from './browser/source'
 import { TabError } from './browser/tab'
-import { breakpointResumeSchema, networkBodyRequestSchema, networkFlowQuerySchema, networkRuleDraftSchema, networkSendRequestSchema } from '@shared/network'
+import {
+  breakpointResumeSchema,
+  networkBodyRequestSchema,
+  networkCaptureQuerySchema,
+  networkFlowQuerySchema,
+  networkRuleDraftSchema,
+  networkSendApprovalDecisionSchema,
+  networkSendRequestSchema
+} from '@shared/network'
 import { NetworkServiceError, type NetworkService } from './network/service'
 
 /** A verification log or screenshot that cannot be opened (gone, or not one the agent saved). */
@@ -88,6 +97,8 @@ export interface IpcDependencies {
   browser?: BrowserManager
   /** Roar's local network environment: proxy, flows, rules, breakpoints and packet captures. */
   network?: NetworkService
+  /** Application updates; absent in tests that do not exercise them. */
+  updater?: Updater
   /** The agent's output folder: verification logs and screenshots can be opened from there. */
   agentOutputs?: string
   /** Called after settings are saved so dependent services can react. */
@@ -146,6 +157,13 @@ export function registerIpc(deps: IpcDependencies): void {
 
   const none = z.tuple([])
   const oneId = z.tuple([idSchema])
+
+  const updater = deps.updater
+  if (updater) {
+    handle(IPC.updatesStatus, none, () => updater.state())
+    handle(IPC.updatesCheck, none, () => updater.check())
+    handle(IPC.updatesInstall, none, () => updater.install())
+  }
 
   handle(IPC.appInfo, none, (): AppInfo => ({
     version: app.getVersion(),
@@ -557,6 +575,8 @@ function registerNetwork(on: Handle, deps: IpcDependencies): void {
   on(IPC.networkBody, z.tuple([networkBodyRequestSchema]), ([request]) => network.body(request))
   on(IPC.networkCompare, z.tuple([id, id]), ([a, b]) => network.compare(a, b))
   on(IPC.networkSend, z.tuple([networkSendRequestSchema]), ([request]) => network.send(request))
+  on(IPC.networkSendApprovals, none, () => network.pendingSendApprovals())
+  on(IPC.networkSendApproval, z.tuple([id, networkSendApprovalDecisionSchema]), ([approvalId, decision]) => network.resolveSendApproval(approvalId, decision))
   on(IPC.networkClearFlows, z.tuple([id.optional()]), ([sessionId]) => network.clearFlows(sessionId))
   on(IPC.networkExportHar, z.tuple([id.optional()]), async ([sessionId]) => {
     const path = await pickSavePath(`roar-${fileStamp()}`, 'har', 'HAR file')
@@ -589,6 +609,8 @@ function registerNetwork(on: Handle, deps: IpcDependencies): void {
   })
   on(IPC.networkInstallCertificate, none, () => network.installCertificateTrust())
   on(IPC.networkUninstallCertificate, none, () => network.uninstallCertificateTrust())
+  on(IPC.networkSystemTrust, z.tuple([z.boolean()]), ([trusted]) => network.setSystemTrust(trusted))
+  on(IPC.networkSetupHelper, none, () => network.setupHelper())
   on(IPC.networkResetCertificate, none, () => network.resetCertificateAuthority())
 
   on(IPC.networkPackets, none, () => network.packets())
@@ -614,5 +636,23 @@ function registerNetwork(on: Handle, deps: IpcDependencies): void {
     const path = await pickSavePath(`roar-packets-${fileStamp()}`, 'json', 'Packet capture data')
     if (!path) return null
     return network.exportPackets(packetId, path)
+  })
+
+  const liveCaptureStart = z
+    .object({
+      lan: z.boolean().optional(),
+      rotateMb: z.number().int().min(0).max(1_048_576).optional(),
+      rotateMinutes: z.number().int().min(0).max(10_080).optional()
+    })
+    .optional()
+  on(IPC.networkLiveCaptures, none, () => network.liveCaptures())
+  on(IPC.networkStartLiveCapture, z.tuple([liveCaptureStart]), ([options]) => network.startLiveCapture(options))
+  on(IPC.networkStopLiveCapture, none, () => network.stopLiveCapture())
+  on(IPC.networkCapturePackets, z.tuple([id, networkCaptureQuerySchema]), ([captureId, query]) => network.capturePackets(captureId, query))
+  on(IPC.networkRemoveLiveCapture, z.tuple([id]), ([captureId]) => network.removeLiveCapture(captureId))
+  on(IPC.networkExportLiveCapture, z.tuple([id]), async ([captureId]) => {
+    const path = await pickSavePath(`roar-live-${fileStamp()}`, 'pcapng', 'Packet capture')
+    if (!path) return null
+    return network.exportLiveCapture(captureId, path)
   })
 }

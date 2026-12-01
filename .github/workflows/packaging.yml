@@ -1,0 +1,290 @@
+name: packaging
+
+# Phase 6: the installers, built, signed, verified and installed for real on
+# each platform (native/prowl/docs/status.md §4O, validation.md §17).
+#
+# Every run is signed. With the release secrets configured
+# (docs/release-secrets.md) the real identities sign; without them a throwaway
+# identity is generated on the runner — a self-signed Authenticode certificate,
+# a self-signed macOS code-signing and installer pair, a GPG key — so the
+# signing path, the signature verification and the helper's peer-signature
+# enforcement are exercised on every run, not only on release day. A build
+# signed with a CI identity is internal: it is never published.
+#
+# Then tests/install/install.mjs installs the produced artifacts silently and
+# proves the helper's lifecycle: upgrade from a previous helper with its token
+# kept, idle until enabled, a real tunnel on enable and nothing left on stop,
+# the update path, machine-wide trust, and a clean silent uninstall.
+
+on:
+  push:
+    branches-ignore:
+      - main
+    paths:
+      - build/**
+      - scripts/**
+      - native/prowl/**
+      - src/**
+      - tests/install/**
+      - tests/e2e/exfiltration.mjs
+      - package.json
+      - package-lock.json
+      - .github/workflows/packaging.yml
+  workflow_dispatch:
+    inputs:
+      upload_installers:
+        description: Upload the installers as workflow artifacts
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  package:
+    name: package, sign, verify, install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+          - os: macos-latest
+            platform: mac
+          - os: ubuntu-latest
+            platform: linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/prowl/go.mod
+          cache-dependency-path: native/prowl/go.sum
+
+      - name: Install
+        run: npm ci
+
+      - name: Linux packaging tools
+        if: matrix.platform == 'linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm acl
+
+      # ── Signing identities: the release secrets when configured, otherwise a
+      #    throwaway CI identity so the signed path still runs. ──────────────
+
+      - name: Windows signing identity
+        if: matrix.platform == 'win'
+        shell: pwsh
+        env:
+          WINDOWS_CSC_LINK_B64: ${{ secrets.WINDOWS_CSC_LINK }}
+          WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+          WINDOWS_SIGNER_THUMBPRINT: ${{ secrets.WINDOWS_SIGNER_THUMBPRINT }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          if ($env:WINDOWS_CSC_LINK_B64) {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CSC_LINK_B64))
+            $password = $env:WINDOWS_CSC_KEY_PASSWORD
+            $thumbprint = $env:WINDOWS_SIGNER_THUMBPRINT
+            "ROAR_SIGNING_KIND=release" >> $env:GITHUB_ENV
+          } else {
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Roar CI Test Signing' -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(2)
+            $password = [Guid]::NewGuid().ToString('N')
+            Export-PfxCertificate -Cert $cert -FilePath $pfx -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+            # Trusted on this runner only, so Authenticode reports Valid and the
+            # helper's WinVerifyTrust accepts the signed Roar.exe.
+            $cer = Join-Path $env:RUNNER_TEMP 'signing.cer'
+            Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+            Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+            Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+            $thumbprint = $cert.Thumbprint
+            "ROAR_SIGNING_KIND=ci" >> $env:GITHUB_ENV
+          }
+          "CSC_LINK=$pfx" >> $env:GITHUB_ENV
+          "CSC_KEY_PASSWORD=$password" >> $env:GITHUB_ENV
+          "ROAR_PEER_SIGNER_THUMBPRINT=$thumbprint" >> $env:GITHUB_ENV
+          Write-Output "Signing with $thumbprint"
+
+      - name: macOS signing identities
+        if: matrix.platform == 'mac'
+        shell: bash
+        env:
+          MACOS_CSC_LINK_B64: ${{ secrets.MACOS_CSC_LINK }}
+          MACOS_CSC_KEY_PASSWORD: ${{ secrets.MACOS_CSC_KEY_PASSWORD }}
+          MACOS_INSTALLER_CSC_LINK_B64: ${{ secrets.MACOS_INSTALLER_CSC_LINK }}
+          MACOS_INSTALLER_CSC_KEY_PASSWORD: ${{ secrets.MACOS_INSTALLER_CSC_KEY_PASSWORD }}
+          MACOS_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
+          APPLE_API_KEY_B64: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MACOS_CSC_LINK_B64" ]; then
+            echo "$MACOS_CSC_LINK_B64" | base64 --decode > "$RUNNER_TEMP/app.p12"
+            echo "CSC_LINK=$RUNNER_TEMP/app.p12" >> "$GITHUB_ENV"
+            echo "CSC_KEY_PASSWORD=$MACOS_CSC_KEY_PASSWORD" >> "$GITHUB_ENV"
+            if [ -n "$MACOS_INSTALLER_CSC_LINK_B64" ]; then
+              echo "$MACOS_INSTALLER_CSC_LINK_B64" | base64 --decode > "$RUNNER_TEMP/installer.p12"
+              echo "CSC_INSTALLER_LINK=$RUNNER_TEMP/installer.p12" >> "$GITHUB_ENV"
+              echo "CSC_INSTALLER_KEY_PASSWORD=$MACOS_INSTALLER_CSC_KEY_PASSWORD" >> "$GITHUB_ENV"
+            fi
+            echo "ROAR_PEER_SIGNER_TEAM_ID=$MACOS_TEAM_ID" >> "$GITHUB_ENV"
+            echo "ROAR_SIGNING_KIND=release" >> "$GITHUB_ENV"
+            if [ -n "$APPLE_API_KEY_B64" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER" ]; then
+              printf '%s' "$APPLE_API_KEY_B64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+              { echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8"; echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID"; echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"; echo "ROAR_NOTARIZED=1"; } >> "$GITHUB_ENV"
+            fi
+            exit 0
+          fi
+          # A throwaway pair named the way electron-builder looks identities up.
+          # Self-signed identities carry no team identifier and cannot be
+          # notarized; codesign and pkgutil still verify them once trusted.
+          password=$(uuidgen)
+          for kind in "Application:codeSigning" "Installer:1.2.840.113635.100.4.13"; do
+            name="${kind%%:*}"; usage="${kind#*:}"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Developer ID ${name}: Roar CI Test (ROARCITEST)" \
+              -keyout "$RUNNER_TEMP/$name.key" -out "$RUNNER_TEMP/$name.pem" \
+              -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,${usage}" -addext "basicConstraints=critical,CA:false"
+            openssl pkcs12 -export -legacy -inkey "$RUNNER_TEMP/$name.key" -in "$RUNNER_TEMP/$name.pem" -out "$RUNNER_TEMP/$name.p12" -passout "pass:$password"
+            sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$RUNNER_TEMP/$name.pem"
+          done
+          { echo "CSC_LINK=$RUNNER_TEMP/Application.p12"; echo "CSC_KEY_PASSWORD=$password";
+            echo "CSC_INSTALLER_LINK=$RUNNER_TEMP/Installer.p12"; echo "CSC_INSTALLER_KEY_PASSWORD=$password";
+            echo "ROAR_SIGNING_KIND=ci"; } >> "$GITHUB_ENV"
+
+      - name: Linux signing key
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            echo "$GPG_PRIVATE_KEY" | base64 --decode | gpg --batch --import
+            echo "ROAR_GPG_KEY_ID=$GPG_KEY_ID" >> "$GITHUB_ENV"
+            echo "ROAR_SIGNING_KIND=release" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          gpg --batch --passphrase '' --quick-gen-key 'Roar CI Test Signing <ci@roar.invalid>' ed25519 sign 2d
+          key=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
+          echo "ROAR_GPG_KEY_ID=$key" >> "$GITHUB_ENV"
+          echo "ROAR_SIGNING_KIND=ci" >> "$GITHUB_ENV"
+
+      # ── Build ─────────────────────────────────────────────────────────────
+
+      - name: Package (signed)
+        shell: bash
+        env:
+          ROAR_RELEASE: '1'
+        run: |
+          case "${{ matrix.platform }}" in
+            win) npm run dist ;;
+            mac) npm run dist:mac ;;
+            linux) npm run dist:linux ;;
+          esac
+          ls -la dist
+
+      - name: Verify the signatures (required)
+        shell: bash
+        run: |
+          case "${{ matrix.platform }}" in
+            win) node scripts/verify-artifacts.mjs --require-signed --thumbprint "$ROAR_PEER_SIGNER_THUMBPRINT" ;;
+            mac)
+              args=(--require-signed)
+              [ -n "${ROAR_PEER_SIGNER_TEAM_ID:-}" ] && args+=(--team-id "$ROAR_PEER_SIGNER_TEAM_ID")
+              [ "${ROAR_NOTARIZED:-}" = 1 ] && args+=(--require-notarized)
+              node scripts/verify-artifacts.mjs "${args[@]}" ;;
+            linux) node scripts/verify-artifacts.mjs --require-signed --gpg-key "$ROAR_GPG_KEY_ID" ;;
+          esac
+
+      # ── Install for real ──────────────────────────────────────────────────
+
+      - name: Silent install, upgrade, idle, enable, update path, trust, uninstall
+        shell: bash
+        timeout-minutes: 25
+        env:
+          ROAR_E2E_SAVE_DIR: ${{ runner.temp }}/install
+        run: |
+          case "${{ matrix.platform }}" in
+            win) node tests/install/install.mjs --format nsis --thumbprint "$ROAR_PEER_SIGNER_THUMBPRINT" --standard-user ;;
+            mac) node tests/install/install.mjs --format pkg ;;
+            linux)
+              status=0
+              for format in deb rpm appimage; do
+                echo "::group::$format"
+                node tests/install/install.mjs --format "$format" || status=1
+                echo "::endgroup::"
+              done
+              exit $status ;;
+          esac
+
+      - name: Assert the run left no tunnel route behind
+        if: always()
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) ! ip route show table main | grep -E '^(0\.0\.0\.0|128\.0\.0\.0)/1 ' ;;
+            macOS) ! netstat -rn -f inet | grep -E '^(0|128\.0)/1 ' ;;
+            Windows) powershell -NoProfile -Command "if (Get-NetRoute -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { \$_.DestinationPrefix -in '0.0.0.0/1','128.0.0.0/1' }) { exit 1 }" ;;
+          esac
+
+      # The send boundary inside the app exactly as packaged and signed: an
+      # injected agent tries every exfiltration route against the real daemon.
+      # On macOS this launches the app, and the hardened runtime's library
+      # validation admits only code with the app's Team ID: a self-signed CI
+      # identity has none, so a CI-signed Roar.app cannot load its own
+      # framework. There it runs with release identities; app.yml's dataplane
+      # job runs the same check against the built app on macOS every push.
+      - name: Exfiltration attempt against the packaged app
+        if: matrix.platform != 'mac' || env.ROAR_SIGNING_KIND == 'release'
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          npm run prowl:build
+          case "${{ matrix.platform }}" in
+            win) ROAR_E2E_EXE="dist/win-unpacked/Roar.exe" node tests/e2e/exfiltration.mjs ;;
+            linux) sudo env "PATH=$PATH" "HOME=$HOME" "ROAR_E2E_EXE=$PWD/dist/linux-unpacked/roar" xvfb-run -a node tests/e2e/exfiltration.mjs ;;
+            mac)
+              app=$(ls -d dist/mac*/Roar.app | head -n 1)
+              ROAR_E2E_EXE="$PWD/$app/Contents/MacOS/Roar" node tests/e2e/exfiltration.mjs ;;
+          esac
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaging-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/install
+            dist/artifact-verification.json
+            dist/latest*.yml
+            dist/SHA256SUMS
+          if-no-files-found: warn
+
+      - name: Upload the installers
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_installers && env.ROAR_SIGNING_KIND == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.platform }}
+          path: |
+            dist/*.exe
+            dist/*.pkg
+            dist/*.dmg
+            dist/*.zip
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.rpm
+            dist/*.asc
+            dist/SHA256SUMS
+            dist/latest*.yml
+            dist/*.blockmap
+          if-no-files-found: warn

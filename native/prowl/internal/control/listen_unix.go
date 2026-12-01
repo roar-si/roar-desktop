@@ -172,13 +172,32 @@ func (l *unixListener) Peer(conn net.Conn) (Peer, error) {
 	if !l.policy.permits(peer) {
 		return peer, fmt.Errorf("%w: uid %d gid %d", ErrPeerRejected, peer.UID, peer.GID)
 	}
-	return peer, nil
+	// Resolving the executable is measurable work, so it happens only when a
+	// signature policy will use it. Linux and macOS name the peer's pid; a
+	// platform that does not leaves the path empty and a required policy refuses.
+	if peerSignatureCheckNeeded(l.policy.Signature) && peer.Executable == "" {
+		peer.Executable = executableForPID(peer.PID)
+	}
+	return enforceSignature(l.policy.Signature, peer)
 }
 
 // permits reports whether a peer is inside the endpoint's policy. Root is
 // always allowed so an administrator's `doctor` run works; otherwise either the
 // uid or one of the peer's groups must be listed.
+//
+// The groups are the union of what the kernel reported for the connection and
+// what the account database says now. Neither alone is complete: Linux's
+// SO_PEERCRED carries only the primary gid, so a supplementary group such as
+// the install group is invisible in it, and a process started before an
+// installer added its account to a group carries the old list until the next
+// sign-in. The database is the installer's own record of membership.
 func (p PeerPolicy) permits(peer Peer) bool {
+	return p.permitsWith(peer, peerGroups)
+}
+
+// permitsWith is permits with the account-database lookup supplied, so the
+// decision is testable without real accounts.
+func (p PeerPolicy) permitsWith(peer Peer, database func(uid uint32) []uint32) bool {
 	if peer.UID == 0 {
 		return true
 	}
@@ -187,18 +206,28 @@ func (p PeerPolicy) permits(peer Peer) bool {
 			return true
 		}
 	}
-	groups := peer.Groups
-	if len(groups) == 0 && peer.GID != 0 {
-		groups = []uint32{peer.GID}
+	if len(p.AllowedGIDs) == 0 {
+		return false
 	}
-	if len(groups) == 0 {
-		groups = peerGroups(peer.UID)
-	}
-	for _, gid := range groups {
+	member := func(gid uint32) bool {
 		for _, allowed := range p.AllowedGIDs {
 			if gid == allowed {
 				return true
 			}
+		}
+		return false
+	}
+	if member(peer.GID) {
+		return true
+	}
+	for _, gid := range peer.Groups {
+		if member(gid) {
+			return true
+		}
+	}
+	for _, gid := range database(peer.UID) {
+		if member(gid) {
+			return true
 		}
 	}
 	return false
