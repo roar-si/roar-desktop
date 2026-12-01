@@ -35,6 +35,9 @@
     "test:network-ui": "electron-vite build && node tests/e2e/network-ui.mjs",
     "test:netmon": "node scripts/test-netmon.mjs",
     "test:daemon-proxy": "vitest run --config vitest.integration.config.mts tests/integration/daemon-proxy.test.ts",
+    "test:bridge": "vitest run --config vitest.integration.config.mts tests/integration/bridge-host.test.ts",
+    "bridge:build": "node scripts/build-bridge.mjs",
+    "extension:icons": "electron scripts/build-extension-icons.cjs",
     "prowl:build": "node scripts/build-prowl.mjs",
     "search:prepare": "node scripts/prepare-search.mjs",
     "search:check": "node scripts/prepare-search.mjs --check",
@@ -83,6 +86,21 @@
           "!.cache/**",
           "!**/*.part",
           "!*.staging/**"
+        ]
+      },
+      {
+        "from": "resources/bridge/bin",
+        "to": "bridge/bin",
+        "filter": [
+          "roar-bridge.exe",
+          "roar-bridge"
+        ]
+      },
+      {
+        "from": "extension",
+        "to": "extension",
+        "filter": [
+          "**/*"
         ]
       }
     ],

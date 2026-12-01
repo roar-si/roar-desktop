@@ -348,21 +348,20 @@ async function main() {
   await privateOption.click()
   await waitForConfig(first, (config) => config.settings.browserProfile === 'private', 'the private profile is saved')
   await page.keyboard.press('ArrowDown')
-  await expectChecked(page, 'Your Chrome', 'ArrowDown selects the next profile')
-  await waitForConfig(first, (config) => config.settings.browserProfile === 'chrome', 'the profile follows the keys')
+  await expectChecked(page, 'Your Chrome, through the Roar extension', 'ArrowDown selects the next profile')
+  await waitForConfig(first, (config) => config.settings.browserProfile === 'extension', 'the profile follows the keys')
   await page.keyboard.press('ArrowUp')
   await expectChecked(page, 'Private profile', 'ArrowUp selects the previous profile')
   await waitForConfig(first, (config) => config.settings.browserProfile === 'private', 'and back')
   await shot(page, '06-browser-profile')
 
+  // At the smallest legal window the three profiles still fit, with no cut-off below.
   await setContentSize(app, 760, 520)
-  await page.waitForFunction(() => document.querySelector('.onboard-scroll')?.hasAttribute('data-more-below'), null, { timeout: 5000 })
-  await shot(page, '07-browser-profile-small')
-  await page.locator('.onboard-scroll').evaluate((element) => element.scrollTo({ top: element.scrollHeight }))
   await page.waitForFunction(() => !document.querySelector('.onboard-scroll')?.hasAttribute('data-more-below'), null, { timeout: 5000 })
+  await shot(page, '07-browser-profile-small')
   await setContentSize(app, 1280, 840)
   await page.waitForFunction(() => innerHeight === 840 && !document.querySelector('.onboard-scroll')?.hasAttribute('data-more-below'), null, { timeout: 5000 })
-  log('the browser profile step saves the profile by pointer or keys; in the smallest window its overflow fades until scrolled to the end')
+  log('the browser profile step saves the profile by pointer or keys; all three choices fit even in the smallest window')
 
   // Step 5: the agent in the browser.
   await page.getByTestId('onboarding-next').click()

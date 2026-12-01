@@ -8,6 +8,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"roar.app/bridge/internal/wire"
 )
 
 func TestHandshake(t *testing.T) {
@@ -16,15 +18,22 @@ func TestHandshake(t *testing.T) {
 	defer client.Close()
 
 	go func() {
+		raw, err := wire.ReadMessage(server)
+		if err != nil {
+			t.Error(err)
+			return
+		}
 		var hello Hello
-		if err := json.NewDecoder(server).Decode(&hello); err != nil {
+		if err := json.Unmarshal(raw, &hello); err != nil {
 			t.Error(err)
 			return
 		}
 		if hello.Type != "host-hello" || hello.Protocol != ProtocolVersion || hello.Origin == "" {
 			t.Errorf("unexpected hello: %+v", hello)
 		}
-		_, _ = server.Write([]byte(`{"type":"host-welcome","protocol":1,"appVersion":"1.0.0"}`))
+		if err := wire.WriteMessage(server, []byte(`{"type":"host-welcome","protocol":1,"appVersion":"1.0.0"}`)); err != nil {
+			t.Error(err)
+		}
 	}()
 
 	welcome, err := Handshake(client, Hello{Type: "host-hello", Protocol: ProtocolVersion, Origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"})
@@ -42,11 +51,12 @@ func TestHandshakeRefusal(t *testing.T) {
 	defer client.Close()
 
 	go func() {
-		_, _ = io.Copy(io.Discard, server)
-	}()
-	go func() {
-		_, _ = client.Write([]byte(`{"type":"host-hello","protocol":1,"origin":"x"}`))
-		_, _ = server.Write([]byte(`{"type":"host-bye","error":"unknown token"}`))
+		if _, err := wire.ReadMessage(server); err != nil {
+			return
+		}
+		if err := wire.WriteMessage(server, []byte(`{"type":"host-bye","error":"unknown token"}`)); err != nil {
+			return
+		}
 	}()
 
 	_, err := Handshake(client, Hello{Type: "host-hello", Protocol: ProtocolVersion, Origin: "x"})

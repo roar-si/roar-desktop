@@ -3,6 +3,7 @@
 // device emulation, docking, and tabs restored on the next launch. Drives the
 // built app against the local mock providers and a local fixture site. Run with
 // `npm run test:browser` (builds first).
+import { spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -325,50 +326,60 @@ async function main() {
     await shot(page, '06-restored')
     log('after a relaunch the browser is docked where it was and its tab is open again')
 
-    // ── Chrome over the DevTools protocol: the page mirrored into the pane ──
-    await page.keyboard.press('Control+,')
-    await page.getByTestId('settings-tab-browser').click()
-    await page.getByTestId('browser-profile-chrome-roar').click()
-    await page.keyboard.press('Escape')
-    await page.getByTestId('browser-start').click()
-    await page.getByTestId('browser-profile').filter({ hasText: 'Chrome (Roar profile)' }).waitFor({ timeout: 30_000 })
-    await page.getByTestId('browser-address').click()
-    await page.getByTestId('browser-address').fill(home)
-    await page.keyboard.press('Enter')
-    await page.getByTestId('browser-tab').filter({ hasText: 'Fixture shop' }).waitFor({ timeout: 30_000 })
-    const mirror = page.getByTestId('browser-mirror').locator('img')
-    await waitFor(async () => (await mirror.count()) > 0 && (await mirror.getAttribute('src'))?.startsWith('data:image/jpeg'), 'frames of the Chrome page arrive')
-    log('Chrome started with a profile of its own; its page is mirrored into the pane frame by frame')
+    // ── Your Chrome through the Roar extension ──
+    // The staged files "Set up Roar in Chrome" would write (the registration
+    // itself touches machine state, so the e2e stages the folder directly),
+    // and the extension stub standing in for the user's browser.
+    await mkdir(join(userData, 'bridge', 'extension'), { recursive: true })
+    await writeFile(join(userData, 'bridge', 'app.roar.bridge.json'), '{"name":"app.roar.bridge","path":"stub","type":"stdio","allowed_origins":[]}')
+    await writeFile(join(userData, 'bridge', 'extension', 'manifest.json'), '{"manifest_version":3,"name":"Roar"}')
+    const stub = spawn(process.execPath, [join(root, 'tests', 'e2e', 'support', 'extension-stub.mjs'), userData, home], { stdio: ['ignore', 'pipe', 'pipe'] })
+    stub.stdout.on('data', (chunk) => process.stdout.write(`  [stub] ${chunk}`))
+    stub.stderr.on('data', (chunk) => process.stdout.write(`  [stub!] ${chunk}`))
+    try {
+      await page.keyboard.press('Control+,')
+      await page.getByTestId('settings-tab-browser').click()
+      await page.getByTestId('browser-profile-extension').click()
+      await page.getByTestId('extension-status').filter({ hasText: 'Connected' }).waitFor({ timeout: 30_000 })
+      await page.keyboard.press('Escape')
+      log('with the extension profile chosen, the stub connected and Settings shows the browser it came from')
 
-    // The user's click on the mirror reaches the page in Chrome.
-    await page.getByTestId('workbench-agents').click()
-    await page.getByTestId('agents-workbench').waitFor()
-    await page.locator('[data-tile-focused="true"]').getByTestId('send-button').waitFor({ timeout: 60_000 })
-    const measure = { name: 'browser_eval', input: { expression: "JSON.stringify({ ...document.getElementById('count').getBoundingClientRect().toJSON(), iw: innerWidth, ih: innerHeight })" } }
-    await sendMessage(page, `agent: ${JSON.stringify([measure])}`)
-    const measured = page.locator('[data-tile-focused="true"] [data-tool="browser_eval"]').last()
-    await measured.waitFor({ timeout: 30_000 })
-    await measured.click()
-    const rectText = await waitFor(async () => /\{"x".*?\}/.exec((await measured.textContent()) ?? '')?.[0], 'the button position is measured')
-    const rect = JSON.parse(rectText)
-    const shown = await mirror.boundingBox()
-    await page.mouse.click(shown.x + ((rect.x + rect.width / 2) / rect.iw) * shown.width, shown.y + ((rect.y + rect.height / 2) / rect.ih) * shown.height)
-    const check = { name: 'browser_eval', input: { expression: "document.getElementById('count').textContent" } }
-    await waitFor(async () => {
-      await sendMessage(page, `agent: ${JSON.stringify([check])}`)
-      const result = page.locator('[data-tile-focused="true"] [data-tool="browser_eval"]').last()
-      await result.click()
-      return ((await result.textContent()) ?? '').includes('Clicked 1')
-    }, 'the click on the mirror reached the page', 60_000)
-    log('a click on the mirrored page reached Chrome: the button counted it')
+      await page.getByTestId('browser-start').click()
+      await page.getByTestId('browser-tab').first().waitFor({ timeout: 30_000 })
+      await page.getByTestId('browser-profile').filter({ hasText: 'Your Chrome (Roar extension)' }).waitFor()
+      await page.getByTestId('browser-address').click()
+      await page.getByTestId('browser-address').fill(home)
+      await page.keyboard.press('Enter')
+      await page.getByTestId('browser-tab').filter({ hasText: 'Fixture shop' }).waitFor({ timeout: 30_000 })
+      const mirror = page.getByTestId('browser-mirror').locator('img')
+      await waitFor(async () => (await mirror.count()) > 0 && (await mirror.getAttribute('src'))?.length > 0, 'frames of the page arrive through the bridge')
+      log("the stub's page opened through the bridge and is mirrored into the pane")
 
-    // The user's own tabs stay out of reach until one is brought in.
-    await page.getByLabel('Browser menu').click()
-    await page.getByRole('button', { name: /Bring in a tab from your browser/ }).click()
-    await page.getByText('Bring one of your browser').waitFor()
-    await page.keyboard.press('Escape')
-    await page.keyboard.press('Escape')
-    log('tabs Roar did not open are listed only for the user to bring in')
+      // The agent drives the same tab through the bridge: navigate and evaluate.
+      await page.getByTestId('workbench-agents').click()
+      await page.getByTestId('agents-workbench').waitFor()
+      await page.locator('[data-tile-focused="true"]').getByTestId('send-button').waitFor({ timeout: 60_000 })
+      const calls = [
+        { name: 'browser_navigate', input: { url: `${site.base}/next` } },
+        { name: 'browser_eval', input: { expression: "document.title" } }
+      ]
+      await sendMessage(page, `agent: ${JSON.stringify(calls)}`)
+      const agentTile = page.locator('[data-tile-focused="true"]')
+      await agentTile.locator('[data-tool="browser_navigate"]').first().waitFor({ timeout: 30_000 })
+      await page.getByTestId('browser-tab').filter({ hasText: 'Next' }).waitFor({ timeout: 30_000 })
+      await shot(page, '07-extension-agent')
+      log('the agent navigated the browser tab through the bridge and the pane followed it')
+
+      // Tabs Roar did not open stay out of reach until one is brought in.
+      await page.getByLabel('Browser menu').click()
+      await page.getByRole('button', { name: /Bring in a tab from your browser/ }).click()
+      await page.getByText('Bring one of your browser').waitFor()
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Escape')
+      log("tabs the person has open in their browser are listed only for them to bring in")
+    } finally {
+      stub.kill()
+    }
 
     assert(session.consoleErrors.length === 0, `no renderer errors: ${session.consoleErrors.join(' | ')}`)
     await session.app.close()

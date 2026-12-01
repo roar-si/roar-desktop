@@ -61,6 +61,8 @@ export interface ExtensionBridgeOptions {
   appVersion: string
   /** Where the packaged host binary and extension sources are, if built in. */
   locate: () => { host: string | null; extension: string | null }
+  /** Overrides the pipe or socket the bridge listens on (tests). */
+  endpoint?: string
   home?: string
   platform?: NodeJS.Platform
   env?: NodeJS.ProcessEnv
@@ -472,9 +474,10 @@ export class ExtensionBridge {
     const previous = (await readJson(join(this.options.dataDir, 'bridge.json')).catch(() => null)) as { token?: unknown } | null
     this.token = typeof previous?.['token'] === 'string' && previous['token'].length >= 32 ? previous['token'] : randomBytes(24).toString('hex')
     this.endpoint =
-      platform === 'win32'
+      this.options.endpoint ??
+      (platform === 'win32'
         ? `\\\\.\\pipe\\roar-bridge-${createHash('sha256').update(env['USERNAME'] ?? env['USER'] ?? 'user').digest('hex').slice(0, 12)}`
-        : join(dir, 'bridge.sock')
+        : join(dir, 'bridge.sock'))
     if (platform !== 'win32') await rm(this.endpoint, { force: true })
     await new Promise<void>((resolve, reject) => {
       const server = net.createServer((socket) => this.accept(socket))

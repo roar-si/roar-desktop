@@ -19,7 +19,7 @@ import { z } from 'zod'
 export const EXTENSION_PROTOCOL_VERSION = 1
 
 /** The extension's pinned identity (its manifest carries the matching key). */
-export const EXTENSION_ID = 'odaihimjaaaliaea'
+export const EXTENSION_ID = 'odaihimjaaaliaeabeceedipgkpabhog'
 export const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}/`
 /** The native-messaging host name, shared by the manifest and the extension. */
 export const NATIVE_HOST_NAME = 'app.roar.bridge'
@@ -61,18 +61,18 @@ export const extensionToAppSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('hello'),
     protocol: z.number().int(),
-    extensionVersion: z.string().max(64),
+    extensionVersion: z.string().min(1).max(64),
     userAgent: z.string().max(512),
     grantedOrigins: z.array(z.string().max(2048)).max(256)
   }),
   z.object({ type: z.literal('tabs'), tabs: z.array(extensionTabSchema).max(500) }),
   z.object({ type: z.literal('granted'), origins: z.array(z.string().max(2048)).max(256) }),
-  z.object({ type: z.literal('tabs.created'), id: z.string().max(64), tabId: z.number().int().min(0) }),
-  z.object({ type: z.literal('tabs.create.err'), id: z.string().max(64), error: z.string().max(2000) }),
-  z.object({ type: z.literal('cdp.attached'), id: z.string().max(64), tabId: z.number().int().min(0) }),
-  z.object({ type: z.literal('cdp.attach.err'), id: z.string().max(64), error: z.string().max(2000) }),
-  z.object({ type: z.literal('cdp.result'), id: z.string().max(64), result: z.record(z.string(), z.unknown()) }),
-  z.object({ type: z.literal('cdp.error'), id: z.string().max(64), error: z.string().max(2000) }),
+  z.object({ type: z.literal('tabs.created'), id: z.string().min(1).max(64), tabId: z.number().int().min(0) }),
+  z.object({ type: z.literal('tabs.create.err'), id: z.string().min(1).max(64), error: z.string().max(2000) }),
+  z.object({ type: z.literal('cdp.attached'), id: z.string().min(1).max(64), tabId: z.number().int().min(0) }),
+  z.object({ type: z.literal('cdp.attach.err'), id: z.string().min(1).max(64), error: z.string().max(2000) }),
+  z.object({ type: z.literal('cdp.result'), id: z.string().min(1).max(64), result: z.record(z.string(), z.unknown()) }),
+  z.object({ type: z.literal('cdp.error'), id: z.string().min(1).max(64), error: z.string().max(2000) }),
   z.object({
     type: z.literal('cdp.event'),
     tabId: z.number().int().min(0),
