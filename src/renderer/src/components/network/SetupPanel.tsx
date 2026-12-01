@@ -251,7 +251,19 @@ export function SetupPanel() {
             <Row label="Trusted">
               <span className="inline-flex items-center gap-1">
                 {status.ca.trusted ? <ShieldCheck className="size-3.5 text-ok" /> : <ShieldAlert className="size-3.5 text-warning" />}
-                {status.ca.trusted ? `Yes · ${status.ca.trustStore ?? 'system'} store` : 'No'}
+                {status.ca.trusted
+                  ? `Yes · ${
+                      status.ca.trustStore === 'user'
+                        ? 'current user store'
+                        : status.ca.trustStore === 'machine'
+                          ? 'local machine store'
+                          : status.ca.trustStore === 'login'
+                            ? 'login keychain'
+                            : status.ca.trustStore === 'nss'
+                              ? 'user NSS store'
+                              : 'system store'
+                    }`
+                  : 'No'}
               </span>
             </Row>
             <Row label="Valid">

@@ -32,10 +32,16 @@ export interface NetworkCertificateInfo {
   serial: string
   notBefore: number
   notAfter: number
-  /** The authority is in the operating system's trust store (or the user's NSS store on Linux). */
+  /**
+   * The authority is in an operating system trust store the account's
+   * applications consult: the Windows current-user (`user`) or Local Machine
+   * (`machine`) Root store, the macOS login keychain (`login`), or the Linux
+   * user's NSS store (`nss`). Null when none holds it — machine-wide trust is
+   * reported separately by the helper's `systemTrust`.
+   */
   trusted: boolean
   /** Where trust was found, when it was. */
-  trustStore: 'system' | 'login' | 'nss' | null
+  trustStore: 'user' | 'machine' | 'login' | 'nss' | null
   /** What installing trust would do on this platform, for the UI and the agent. */
   installHint: string
 }

@@ -314,15 +314,51 @@ describe('certificate authority', () => {
   })
 
   it('installs the authority in the Windows user root store and confirms it', async () => {
+    const ca = new CertificateAuthority({ dir, log: silent, platform: 'win32' })
+    await ca.ensure()
+    const serial = (await ca.info()).serial
+    const spaced = serial.replace(/[^0-9a-f]/gi, '').replace(/(..)/g, '$1 ').trim()
     const runner = fakeRunner(({ args }) => {
       if (args[0] === '-addstore') return ok()
-      if (args[0] === '-user') return ok('Subject: CN=Roar Network CA')
+      if (args[0] === '-user') return ok(`Serial Number: ${spaced}\r\nSubject: CN=Roar Network CA`)
+      return failed()
+    })
+    const installed = new CertificateAuthority({ dir, log: silent, runner, platform: 'win32' })
+    await installed.ensure()
+    await installed.installTrust()
+    expect(runner.calls[0]).toEqual({ file: 'certutil.exe', args: ['-addstore', '-f', '-user', 'Root', installed.certPath] })
+    await expect(installed.trustStatus()).resolves.toEqual({ trusted: true, store: 'user' })
+  })
+
+  it('distinguishes the account store from the machine store', async () => {
+    const machine = new CertificateAuthority({ dir, log: silent, runner: fakeRunner(() => failed()), platform: 'win32' })
+    await machine.ensure()
+    const serial = (await machine.info()).serial
+    const listing = `Serial Number: ${serial.replace(/[^0-9a-f]/gi, '').replace(/(..)/g, '$1 ').trim()}\r\nSubject: CN=Roar Network CA`
+    const runner = fakeRunner(({ args }) => {
+      if (args[0] === '-user') return failed('not in the user store')
+      if (args[0] === '-store' && args[1] === 'Root') return ok(listing)
+      return failed()
+    })
+    const fromMachine = new CertificateAuthority({ dir, log: silent, runner, platform: 'win32' })
+    await fromMachine.ensure()
+    await expect(fromMachine.trustStatus(true)).resolves.toEqual({ trusted: true, store: 'machine' })
+
+    const neither = new CertificateAuthority({ dir, log: silent, runner: fakeRunner(() => failed()), platform: 'win32' })
+    await neither.ensure()
+    await expect(neither.trustStatus(true)).resolves.toEqual({ trusted: false, store: null })
+  })
+
+  it('does not take a store listing that lacks the serial for trust', async () => {
+    const runner = fakeRunner(({ args }) => {
+      // The user store answers with a Roar-named root whose serial differs,
+      // and the machine store fails: trust must not be inferred from the name.
+      if (args[0] === '-user') return ok('Serial Number: aa bb cc\r\nSubject: CN=Roar Network CA')
       return failed()
     })
     const ca = new CertificateAuthority({ dir, log: silent, runner, platform: 'win32' })
-    await ca.installTrust()
-    expect(runner.calls[0]).toEqual({ file: 'certutil.exe', args: ['-addstore', '-f', '-user', 'Root', ca.certPath] })
-    await expect(ca.trustStatus()).resolves.toEqual({ trusted: true, store: 'system' })
+    await ca.ensure()
+    await expect(ca.trustStatus(true)).resolves.toEqual({ trusted: false, store: null })
   })
 
   it('surfaces a refused Windows install', async () => {
@@ -358,7 +394,7 @@ describe('certificate authority', () => {
   })
 
   it('explains where trust is installed on each platform', () => {
-    expect(new CertificateAuthority({ dir, log: silent, platform: 'win32' }).installHint()).toContain("user's Root store")
+    expect(new CertificateAuthority({ dir, log: silent, platform: 'win32' }).installHint()).toContain("account's Root store")
     expect(new CertificateAuthority({ dir, log: silent, platform: 'darwin' }).installHint()).toContain('login keychain')
     expect(new CertificateAuthority({ dir, log: silent, platform: 'linux' }).installHint()).toContain('~/.pki/nssdb')
   })

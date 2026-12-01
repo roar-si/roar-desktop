@@ -472,10 +472,21 @@ export class CertificateAuthority {
     if (!authority) return { trusted: false, store: null }
     try {
       if (this.platform === 'win32') {
-        const result = await this.runner.run('certutil.exe', ['-user', '-store', 'Root', authority.serial])
-        const text = `${result.stdout}\n${result.stderr}`
-        const found = result.code === 0 && (sameSerialInText(text, authority.serial) || text.includes('Roar Network CA'))
-        return { trusted: found, store: found ? 'system' : null }
+        // The two Windows stores are separate: the account's own Root store
+        // (which `installTrust` writes, unelevated) and the machine's
+        // LocalMachine Root store (which the elevated `roar-prowl trust`
+        // command writes). Applications trust a root from either, so the
+        // status says which one holds it — or that neither does.
+        const user = await this.runner.run('certutil.exe', ['-user', '-store', 'Root', authority.serial])
+        if (user.code === 0 && sameSerialInText(`${user.stdout}\n${user.stderr}`, authority.serial)) {
+          return { trusted: true, store: 'user' }
+        }
+        // No -user: the LocalMachine store, which certutil can read unelevated.
+        const machine = await this.runner.run('certutil.exe', ['-store', 'Root', authority.serial])
+        if (machine.code === 0 && sameSerialInText(`${machine.stdout}\n${machine.stderr}`, authority.serial)) {
+          return { trusted: true, store: 'machine' }
+        }
+        return { trusted: false, store: null }
       }
       if (this.platform === 'darwin') {
         const result = await this.runner.run('security', ['dump-trust-settings'])
@@ -561,13 +572,13 @@ export class CertificateAuthority {
 
   installHint(): string {
     if (this.platform === 'win32') {
-      return "Installs the authority in your user's Root store (no administrator needed). Chrome, Edge and applications that use the Windows store trust it; Firefox keeps its own store."
+      return "Installs the authority in your account's Root store (the Windows current-user store, no administrator needed). Chrome, Edge and applications that use the Windows store trust it; Firefox keeps its own store. Machine-wide trust for every account is installed from Setup."
     }
     if (this.platform === 'darwin') {
-      return 'Adds the authority to your login keychain as a trusted root. Applications that use the system trust settings trust it; Firefox keeps its own store.'
+      return 'Adds the authority to your login keychain as a trusted root. Applications that use the system trust settings trust it; Firefox keeps its own store. Machine-wide trust for every account is installed from Setup.'
     }
     if (this.platform === 'linux') {
-      return "Adds the authority to Chrome's user NSS store (~/.pki/nssdb). Trust for the whole system needs administrator rights and is left to the system's own tools."
+      return "Adds the authority to Chrome's user NSS store (~/.pki/nssdb). Trust for the whole system needs administrator rights and is left to the system's own tools, or the network helper's Setup."
     }
     return 'Installing a trusted certificate is not supported on this platform.'
   }

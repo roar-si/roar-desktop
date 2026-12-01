@@ -206,6 +206,21 @@ export function NetworkTab() {
           <Toggle checked={net.captureHttps} onChange={(next) => void save({ captureHttps: next })} label="Decrypt HTTPS" />
         </SettingsRow>
         <SettingsRow
+          title="HTTPS decryption scope"
+          description="Every application decrypts what accepts Roar's certificate. Trusted applications only decrypts the app's own processes and the browsers it starts with Roar's pin; every other application is recorded with its metadata."
+        >
+          <SelectMenu
+            label="HTTPS decryption scope"
+            testId="network-decrypt-scope"
+            value={net.decryptScope}
+            onChange={(value) => void save({ decryptScope: value as NetworkSettings['decryptScope'] })}
+            options={[
+              { value: 'all', label: 'Every application' },
+              { value: 'trusted', label: 'Trusted applications only' }
+            ]}
+          />
+        </SettingsRow>
+        <SettingsRow
           title="Decrypt HTTP/3"
           description="With transparent capture, decrypt QUIC for Roar's browser and the Chrome Roar starts, which trust Roar's certificate. Other applications' QUIC is recorded as metadata only and is never blocked."
         >
@@ -341,7 +356,15 @@ export function NetworkTab() {
               title="Trusted"
               description={
                 ca.trusted
-                  ? `Trusted in the ${ca.trustStore === 'nss' ? 'NSS' : ca.trustStore === 'login' ? 'login keychain' : 'system'} store. ${ca.installHint}`
+                  ? `Trusted in ${
+                      ca.trustStore === 'user'
+                        ? "this account's current-user store"
+                        : ca.trustStore === 'machine'
+                          ? "the machine's local store (every account)"
+                          : ca.trustStore === 'nss'
+                            ? 'the user NSS store'
+                            : 'the login keychain'
+                    }. ${ca.installHint}`
                   : ca.installHint
               }
             >

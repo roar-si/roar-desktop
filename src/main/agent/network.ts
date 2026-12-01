@@ -587,7 +587,18 @@ function formatDetail(flow: NetworkFlowDetail): string {
 
 function formatCertificate(ca: NetworkCertificateInfo | null): string {
   if (!ca) return 'Certificate: not created yet; it is created when capture starts.'
-  const trust = ca.trusted ? `trusted (${ca.trustStore ?? 'system'} store)` : 'not trusted'
+  const where = ca.trusted
+    ? ca.trustStore === 'user'
+      ? 'the current user store'
+      : ca.trustStore === 'machine'
+        ? 'the local machine store'
+        : ca.trustStore === 'login'
+          ? 'the login keychain'
+          : ca.trustStore === 'nss'
+            ? 'the user NSS store'
+            : 'the system store'
+    : null
+  const trust = where ? `trusted (${where})` : 'not trusted — it is in neither this account\'s nor the machine\'s trust store'
   return `Certificate: ${ca.subject} · SHA-256 ${ca.fingerprint} · ${trust} · valid until ${formatTime(ca.notAfter).slice(0, 10)}`
 }
 
@@ -640,7 +651,7 @@ function formatEngine(status: NetworkStatus): string[] {
     )
     lines.push(
       transparent
-        ? "Sees: every application's TCP, UDP, DNS and QUIC, whatever its proxy settings; HTTPS and HTTP/3 decrypted where the client trusts Roar (Roar's browser and the Chrome Roar starts always do); other QUIC as metadata only."
+        ? "Sees: every application's TCP, UDP, DNS and QUIC, whatever its proxy settings; HTTPS and HTTP/3 decrypted where the client trusts Roar (Roar's browser and the Chrome Roar starts always do; Roar's own AI providers are always relayed whole); other QUIC as metadata only."
         : 'Sees: only applications that use the proxy (Roar\'s browser when routed, the system when the system proxy is on, anything pointed at it). DNS, QUIC and other TCP/UDP are not seen in proxy mode.'
     )
   } else if (status.state === 'running') {
