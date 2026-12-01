@@ -163,7 +163,12 @@ async function handleOpenAi(request, response, url, log) {
     }
     const reply = replyFor(prompt, system.startsWith('You write titles'))
     if (body.model === 'mock-reasoner') {
-      for (const piece of chunk('Let me think about this carefully. ', 6)) {
+      // A prompt line `reason an edit` thinks in markdown: a fenced block annotated
+      // with a file path, so tests can click Apply inside the reasoning panel.
+      const reasoning = prompt.includes('reason an edit')
+        ? 'Reasoning through the change first.\n\n```txt path=notes.txt\nDrafted during thought.\nSecond line.\n```\n\nThen propose it.'
+        : 'Let me think about this carefully. '
+      for (const piece of chunk(reasoning, 6)) {
         events.push(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { reasoning_content: piece } }] })}\n\n`)
       }
     }

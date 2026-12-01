@@ -188,7 +188,7 @@ function UserMessage({ conversationId, message, siblings, busy }: MessageItemPro
 
 /* ───────────── Assistant message ───────────── */
 
-function Reasoning({ text, live }: { text: string; live: boolean }) {
+function Reasoning({ text, live, conversationId }: { text: string; live: boolean; conversationId: string }) {
   const [open, setOpen] = useState(live)
   const bodyRef = useRef<HTMLDivElement>(null)
 
@@ -215,7 +215,7 @@ function Reasoning({ text, live }: { text: string; live: boolean }) {
           ref={bodyRef}
           className="mt-1 max-h-72 animate-fade-in overflow-y-auto border-l-2 border-line pl-4 text-ui leading-relaxed text-muted"
         >
-          <Markdown content={text} className="text-ui! leading-relaxed!" />
+          <Markdown content={text} className="text-ui! leading-relaxed!" conversationId={conversationId} />
         </div>
       ) : null}
     </div>
@@ -278,14 +278,14 @@ function AssistantMessage({ conversationId, message, siblings, isLast, busy }: M
 
       {rounds.map((round, index) => (
         <div key={index}>
-          {round.reasoning ? <Reasoning text={round.reasoning} live={false} /> : null}
+          {round.reasoning ? <Reasoning text={round.reasoning} live={false} conversationId={conversationId} /> : null}
           {round.text.trim().length > 0 ? <Markdown content={round.text} conversationId={conversationId} /> : null}
           {round.gate ? <GateCard gate={round.gate} /> : null}
           {round.calls.length > 0 ? <ToolCallList calls={round.calls} /> : null}
         </div>
       ))}
 
-      {reasoning.length > 0 ? <Reasoning text={reasoning} live={streaming && !hasContent} /> : null}
+      {reasoning.length > 0 ? <Reasoning text={reasoning} live={streaming && !hasContent} conversationId={conversationId} /> : null}
 
       {hasContent ? (
         <Markdown content={message.content} streaming={streaming} conversationId={conversationId} />
