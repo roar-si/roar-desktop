@@ -29,3 +29,6 @@ resources/prowl/
 # The native-messaging host (built by `npm run bridge:build`), a Go binary
 # like the daemon. The extension sources are committed in extension/.
 resources/bridge/
+
+# Local Command Code agent state (session and learned preferences)
+.commandcode/
