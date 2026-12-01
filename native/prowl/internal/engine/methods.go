@@ -37,6 +37,9 @@ func (e *Engine) Methods(tokens *control.TokenSet) []control.Method {
 	if e.components.QUICTrust != nil {
 		methods = append(methods, control.Method{Name: "quic.trust", Handle: e.handleQUICTrust})
 	}
+	if e.components.TLSTrust != nil {
+		methods = append(methods, control.Method{Name: "tls.trust", Handle: e.handleTLSTrust})
+	}
 	if e.components.Breakpoints != nil {
 		methods = append(methods,
 			control.Method{Name: "breakpoints.resume", Handle: e.handleResumeBreakpoint},
@@ -265,6 +268,21 @@ func (e *Engine) handleQUICTrust(_ context.Context, params json.RawMessage) (any
 		return nil, wire.InvalidParams(err.Error())
 	}
 	return ipc.QUICTrustResult{Processes: e.components.QUICTrust.SetQUICTrust(request.Processes)}, nil
+}
+
+// handleTLSTrust replaces the trusted TLS process trees. The entries name
+// processes the app itself started; like quic.trust, they only ever decide
+// whether terminating a client's TLS would be accepted, never to grant
+// anything else.
+func (e *Engine) handleTLSTrust(_ context.Context, params json.RawMessage) (any, *wire.Error) {
+	var request ipc.TLSTrustParams
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, wire.InvalidParams("The TLS trust parameters are not valid.")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, wire.InvalidParams(err.Error())
+	}
+	return ipc.TLSTrustResult{Processes: e.components.TLSTrust.SetTLSTrust(request.Processes)}, nil
 }
 
 func (e *Engine) handleRules(ctx context.Context, params json.RawMessage) (any, *wire.Error) {

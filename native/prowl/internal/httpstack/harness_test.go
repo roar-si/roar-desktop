@@ -140,6 +140,12 @@ type harnessOptions struct {
 	decrypt   *bool
 	roots     *x509.CertPool
 	available func() bool
+	// TLS trust options (trust.go): the process attributor, the decrypt
+	// scope, the protected hosts and the trusted trees.
+	processes    ProcessLookup
+	decryptScope string
+	protected    []string
+	tlsTrust     []ipc.TrustedProcess
 }
 
 func newHarness(t *testing.T, options harnessOptions) *harness {
@@ -171,7 +177,10 @@ func newHarness(t *testing.T, options harnessOptions) *harness {
 		Certs:       cache,
 		Breakpoints: NewBreakpoints(recorder, options.available, 0),
 		RootCAs:     roots,
-	}, Settings{BodyLimit: limit, Decrypt: decrypt})
+		Processes:   options.processes,
+	}, Settings{BodyLimit: limit, Decrypt: decrypt, DecryptScope: options.decryptScope})
+	stack.SetProtectedHosts(options.protected)
+	stack.SetTLSTrust(options.tlsTrust)
 	proxy, err := stack.ListenProxy("127.0.0.1", 0)
 	if err != nil {
 		t.Fatalf("ListenProxy: %v", err)

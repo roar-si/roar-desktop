@@ -66,6 +66,11 @@ type Config struct {
 	AttributeDatagram func(flowID string, client netip.AddrPort)
 	// RootCAs verifies upstream servers. Nil is the system pool.
 	RootCAs *x509.CertPool
+	// Processes attributes a connection's client endpoint to its owning
+	// process, for the TLS trust decisions: the rejection memory and the
+	// "trusted" decrypt scope (see trust.go). Nil disables them — wherever a
+	// decision needs a process, the connection is relayed instead.
+	Processes ProcessLookup
 	// Now is the clock. Nil is time.Now.
 	Now func() time.Time
 }
@@ -78,6 +83,10 @@ type Settings struct {
 	Decrypt bool
 	// UpstreamHTTP3 is auto, always or never (UpstreamHTTP3*). Empty is auto.
 	UpstreamHTTP3 string
+	// DecryptScope limits TLS termination: empty or "all" terminates for
+	// every client that accepts the leaf, "trusted" only for the process
+	// trees SetTLSTrust named (trust.go).
+	DecryptScope string
 }
 
 // Stack is the protocol stack for one interception run.
@@ -100,6 +109,14 @@ type Stack struct {
 
 	clientCertMu    sync.Mutex
 	clientCertHosts map[string]time.Time
+
+	// trust is the process state of TLS termination: the trusted trees of
+	// the "trusted" scope and the clients' certificate refusals (trust.go).
+	trust tlsTrust
+	// protected are the hosts always relayed without decryption: Roar's own
+	// AI providers and service endpoints.
+	protectedMu sync.RWMutex
+	protected   map[string]struct{}
 }
 
 // New builds a stack.

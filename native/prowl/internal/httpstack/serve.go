@@ -68,6 +68,13 @@ func (s *Stack) serveTLS(ctx context.Context, conn net.Conn, peek []byte, connec
 		outcome.Rules, outcome.Trace = verdict.Matched, verdict.Trace
 		return outcome, ErrPassthrough
 	}
+	if s.protectedRelay(host) {
+		// Roar's own AI providers and service endpoints: the app's own
+		// connections never depend on its capture, so they are always
+		// relayed whole, recorded with their metadata.
+		outcome.Reason = "Roar relays its own AI providers and service hosts without decryption."
+		return outcome, ErrPassthrough
+	}
 	if hello.ECH && s.RealECH(serverName) {
 		// The real server name is encrypted to the server's ECH key; only the
 		// outer, public name is visible. Terminating would present a leaf for
@@ -88,6 +95,17 @@ func (s *Stack) serveTLS(ctx context.Context, conn net.Conn, peek []byte, connec
 	}
 	if s.config.Certs == nil {
 		outcome.Reason = "This daemon has no certificate source."
+		return outcome, ErrPassthrough
+	}
+	// The client's process decides the two trust questions that follow. An
+	// unattributable process is relayed wherever the answer needs one.
+	process, processKnown := s.clientProcess(ctx, connection)
+	if processKnown && s.trust.wasRejected(process.PID, host, s.now()) {
+		outcome.Reason = "The client refused Roar's certificate for this host earlier, so the connection is relayed without decryption and recorded with its metadata."
+		return outcome, ErrPassthrough
+	}
+	if s.Settings().DecryptScope == "trusted" && !s.inTrustedTree(ctx, connection) {
+		outcome.Reason = "HTTPS decryption is limited to the applications that trust Roar, so this connection is relayed without decryption and recorded with its metadata."
 		return outcome, ErrPassthrough
 	}
 	leaf, err := s.config.Certs.Get(ctx, leafName(serverName, connection), connection.Destination.Addr(), hello.ALPN)
@@ -142,6 +160,13 @@ func (s *Stack) serveTLS(ctx context.Context, conn net.Conn, peek []byte, connec
 	if err != nil {
 		if upstreamTLS != nil {
 			_ = upstreamTLS.Close()
+		}
+		// A certificate-class alert is the client saying it will not accept
+		// Roar's leaf: remember it, so the client's next connections to this
+		// host are relayed instead of failing again (trust.go). The QUIC
+		// path keeps the same memory.
+		if processKnown && certificateRefusal(err) {
+			s.trust.noteRejected(process.PID, host, s.now())
 		}
 		message := fmt.Sprintf("The client did not accept Roar's certificate for %s. The application may pin certificates; Roar diagnoses that and does not bypass the pin.", authorityHost)
 		if isECHRequired(err) {

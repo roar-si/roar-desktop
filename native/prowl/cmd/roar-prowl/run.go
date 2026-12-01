@@ -465,6 +465,7 @@ func thisBuild(sink *eventSink, journalPath, captureDir string) daemonBuild {
 		components: engine.Components{
 			Backend:     backendInstance,
 			QUICTrust:   backendInstance,
+			TLSTrust:    backendInstance,
 			Processes:   processes,
 			Rules:       ruleEngine,
 			Breakpoints: breakpoints,

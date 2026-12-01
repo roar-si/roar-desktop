@@ -79,6 +79,12 @@ type QUICTruster interface {
 	SetQUICTrust(entries []ipc.TrustedProcess) int
 }
 
+// TLSTruster replaces the process trees whose TLS the running stack may
+// terminate in the "trusted" decrypt scope.
+type TLSTruster interface {
+	SetTLSTrust(entries []ipc.TrustedProcess) int
+}
+
 type RuleSink interface {
 	Update(ctx context.Context, params ipc.RulesUpdateParams) (ipc.RulesUpdateResult, error)
 }
@@ -148,7 +154,10 @@ type NetworkWatcher interface {
 type Components struct {
 	Backend Backend
 	// QUICTrust receives the client processes whose QUIC may be terminated.
-	QUICTrust   QUICTruster
+	QUICTrust QUICTruster
+	// TLSTrust receives the process trees whose TLS may be terminated in the
+	// "trusted" decrypt scope.
+	TLSTrust    TLSTruster
 	Trust       TrustManager
 	Rules       RuleSink
 	Breakpoints BreakpointSink

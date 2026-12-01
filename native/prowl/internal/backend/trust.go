@@ -3,15 +3,12 @@ package backend
 import (
 	"context"
 	"net/netip"
-	"path/filepath"
-	"runtime"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"roar.app/prowl/internal/ipc"
 	"roar.app/prowl/internal/procattr"
+	"roar.app/prowl/internal/proctree"
 )
 
 // QUIC trust.
@@ -29,23 +26,18 @@ import (
 // executable or, on macOS, an executable inside the root's application
 // bundle (Chrome's network service runs in "Google Chrome Helper"). A
 // descendant running some other program — a tool the app started — never
-// received the pin and is not trusted.
+// received the pin and is not trusted. The matching itself is proctree's,
+// shared with the TLS path.
 
 // quicTrust is the set of trusted process trees.
 type quicTrust struct {
-	mu      sync.RWMutex
-	entries []ipc.TrustedProcess
+	mu sync.RWMutex
 	// rejected remembers trusted clients that refused Roar's leaf anyway,
 	// by process and host, so their next connections are relayed blind
 	// instead of failing again.
-	rejected map[string]time.Time
+	rejected proctree.Rejections
+	entries  []ipc.TrustedProcess
 }
-
-// rejectionMemory is how long a refused leaf keeps a host blind for a client.
-const rejectionMemory = 10 * time.Minute
-
-// maxAncestry bounds the walk from a client process to its trusted root.
-const maxAncestry = 24
 
 // SetQUICTrust replaces the trusted process trees.
 func (b *Backend) SetQUICTrust(entries []ipc.TrustedProcess) int {
@@ -78,77 +70,26 @@ func (b *Backend) trustedQUIC(ctx context.Context, client netip.AddrPort, host s
 	if path == "" {
 		path = procattr.PathOf(info.PID)
 	}
-	pid := info.PID
-	for depth := 0; depth < maxAncestry && pid > 0; depth++ {
-		for _, entry := range entries {
-			// The root's executable is read again: a launcher script (Linux's
-			// /usr/bin/google-chrome) execs the browser under the same pid, so
-			// the path the app started is not the one the process now runs.
-			if entry.PID == pid && (sameProgram(entry.Path, path) || sameProgram(procattr.PathOf(entry.PID), path)) {
-				if b.trust.wasRejected(info.PID, host) {
-					return false, info
-				}
-				return true, info
-			}
-		}
-		parent, err := procattr.ParentOf(pid)
-		if err != nil || parent == pid {
-			break
-		}
-		pid = parent
+	if !proctree.BelongsTo(entries, info.PID, path) {
+		return false, info
 	}
-	return false, info
+	if b.trust.wasRejected(info.PID, host) {
+		return false, info
+	}
+	return true, info
 }
 
 // noteRejected records that a trusted client refused Roar's leaf for a host.
 func (t *quicTrust) noteRejected(pid int, host string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.rejected == nil || len(t.rejected) > 4096 {
-		t.rejected = map[string]time.Time{}
-	}
-	t.rejected[rejectionKey(pid, host)] = time.Now()
+	t.rejected.Note(pid, host, time.Now())
 }
 
 func (t *quicTrust) wasRejected(pid int, host string) bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	at, ok := t.rejected[rejectionKey(pid, host)]
-	return ok && time.Since(at) < rejectionMemory
-}
-
-func rejectionKey(pid int, host string) string {
-	return strings.ToLower(host) + "\x00" + strconv.Itoa(pid)
+	return t.rejected.Was(pid, host, time.Now())
 }
 
 // sameProgram reports whether a client's executable belongs to a trusted
 // root: the same file, or a file inside the root's application bundle.
 func sameProgram(root, client string) bool {
-	if root == "" || client == "" {
-		return false
-	}
-	root, client = canonical(root), canonical(client)
-	equal := func(a, b string) bool {
-		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-			return strings.EqualFold(a, b)
-		}
-		return a == b
-	}
-	if equal(root, client) {
-		return true
-	}
-	if index := strings.Index(root, ".app"+string(filepath.Separator)); index >= 0 {
-		bundle := root[:index+len(".app")+1]
-		return len(client) > len(bundle) && equal(client[:len(bundle)], bundle)
-	}
-	return false
-}
-
-// canonical resolves symbolic links where it can, so a link to the browser
-// and the browser itself compare equal.
-func canonical(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return filepath.Clean(resolved)
-	}
-	return filepath.Clean(path)
+	return proctree.SameProgram(root, client)
 }

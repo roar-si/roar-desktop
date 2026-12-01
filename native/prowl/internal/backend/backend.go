@@ -1073,7 +1073,7 @@ func (b *Backend) newStack(params ipc.StartParams) *httpstack.Stack {
 		}
 		return dialer.DialDatagram(ctx, destination)
 	}
-	return httpstack.New(httpstack.Config{
+	stack := httpstack.New(httpstack.Config{
 		Logger:            b.logger,
 		Emitter:           b.emitter,
 		Rules:             config.Rules,
@@ -1085,7 +1085,28 @@ func (b *Backend) newStack(params ipc.StartParams) *httpstack.Stack {
 		Attribute:         b.attributeExchange,
 		AttributeDatagram: b.attributeDatagram,
 		RootCAs:           config.RootCAs,
-	}, httpstack.Settings{BodyLimit: params.BodyLimit, Decrypt: params.Decrypt && config.Certs != nil, UpstreamHTTP3: params.UpstreamHTTP3})
+		Processes:         b.config.Processes,
+	}, httpstack.Settings{BodyLimit: params.BodyLimit, Decrypt: params.Decrypt && config.Certs != nil, UpstreamHTTP3: params.UpstreamHTTP3, DecryptScope: params.DecryptScope})
+	// The start carries the trust state the stack's TLS decisions need: the
+	// trusted trees of the "trusted" scope and Roar's protected hosts. The
+	// control plane replaces the trees later with tls.trust.
+	stack.SetTLSTrust(params.TLSTrust)
+	stack.SetProtectedHosts(params.ProtectedHosts)
+	return stack
+}
+
+// SetTLSTrust replaces the process trees whose TLS the running stack may
+// terminate in the "trusted" decrypt scope, and returns how many entries it
+// holds. Zero means no run is active to hold them; the next start receives
+// them as params.
+func (b *Backend) SetTLSTrust(entries []ipc.TrustedProcess) int {
+	b.mu.RLock()
+	stack := b.live.http
+	b.mu.RUnlock()
+	if stack == nil {
+		return 0
+	}
+	return stack.SetTLSTrust(entries)
 }
 
 // startProxyOnly runs the explicit proxy listener without the tunnel: proxy

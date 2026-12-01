@@ -710,6 +710,17 @@ type StartParams struct {
 	// every other client's QUIC is relayed blind with its metadata, never
 	// blocked and never forced to fall back. quic.trust replaces it later.
 	QUICTrust []TrustedProcess `json:"quicTrust,omitempty"`
+	// TLSTrust names the process trees whose TLS may be terminated when
+	// DecryptScope is "trusted": the same shape as QUICTrust. tls.trust
+	// replaces it later.
+	TLSTrust []TrustedProcess `json:"tlsTrust,omitempty"`
+	// ProtectedHosts are always relayed without decryption, whatever the
+	// rules say: Roar's own AI providers and service endpoints.
+	ProtectedHosts []string `json:"protectedHosts,omitempty"`
+	// DecryptScope limits TLS termination: "trusted" terminates only for the
+	// trees TLSTrust names; empty or "all" terminates for every client that
+	// accepts the leaf.
+	DecryptScope string `json:"decryptScope,omitempty"`
 	// Decrypt terminates TLS with leaves from the control plane's authority.
 	// Off, every TLS connection is relayed blind and recorded as passthrough —
 	// the person chose not to decrypt HTTPS.
@@ -735,6 +746,17 @@ type QUICTrustParams struct {
 
 // QUICTrustResult reports how many trust entries the daemon holds.
 type QUICTrustResult struct {
+	Processes int `json:"processes"`
+}
+
+// TLSTrustParams replaces the process trees whose TLS may be terminated in
+// the "trusted" decrypt scope.
+type TLSTrustParams struct {
+	Processes []TrustedProcess `json:"processes"`
+}
+
+// TLSTrustResult reports how many trusted tree entries the stack holds.
+type TLSTrustResult struct {
 	Processes int `json:"processes"`
 }
 

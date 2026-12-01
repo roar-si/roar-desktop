@@ -60,6 +60,24 @@ func (p StartParams) Validate() error {
 			return err
 		}
 	}
+	if len(p.TLSTrust) > 0 {
+		if err := (TLSTrustParams{Processes: p.TLSTrust}).Validate(); err != nil {
+			return err
+		}
+	}
+	switch p.DecryptScope {
+	case "", "all", "trusted":
+	default:
+		return fmt.Errorf("decryptScope %q must be all or trusted", p.DecryptScope)
+	}
+	for _, host := range p.ProtectedHosts {
+		if err := validateProtectedHost(host); err != nil {
+			return err
+		}
+	}
+	if len(p.ProtectedHosts) > MaxProtectedHosts {
+		return fmt.Errorf("at most %d protected hosts are allowed", MaxProtectedHosts)
+	}
 	return nil
 }
 
@@ -578,6 +596,12 @@ func maxRunes(field, value string, max int) error {
 // MaxQUICTrust bounds the trusted QUIC client entries.
 const MaxQUICTrust = 64
 
+// MaxTLSTrust bounds the trusted TLS tree entries.
+const MaxTLSTrust = 64
+
+// MaxProtectedHosts bounds the protected host list.
+const MaxProtectedHosts = 64
+
 // Validate checks a QUIC trust replacement.
 func (p QUICTrustParams) Validate() error {
 	if len(p.Processes) > MaxQUICTrust {
@@ -590,6 +614,40 @@ func (p QUICTrustParams) Validate() error {
 		if err := requireRunes("path", process.Path, 1, 4096); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// Validate checks a TLS trusted-tree replacement.
+func (p TLSTrustParams) Validate() error {
+	if len(p.Processes) > MaxTLSTrust {
+		return fmt.Errorf("at most %d trusted process trees are allowed", MaxTLSTrust)
+	}
+	for _, process := range p.Processes {
+		if process.PID <= 0 {
+			return errors.New("a trusted process tree needs a positive pid")
+		}
+		if err := requireRunes("path", process.Path, 1, 4096); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateProtectedHost checks one protected host: a bare host name (or IP
+// literal), lowercased and bounded, never a URL, a wildcard or a path.
+func validateProtectedHost(host string) error {
+	if err := requireRunes("protected host", host, 1, 253); err != nil {
+		return err
+	}
+	name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if name == "" {
+		return errors.New("a protected host needs a name")
+	}
+	name = strings.TrimPrefix(name, "[")
+	name = strings.TrimSuffix(name, "]")
+	if strings.ContainsAny(name, "/\\ ?#%@:*") {
+		return fmt.Errorf("%q is not a host name", host)
 	}
 	return nil
 }
