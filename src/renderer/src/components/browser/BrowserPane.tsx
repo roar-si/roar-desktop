@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Bot, Camera, Code2, Crosshair, ExternalLink, Globe, LoaderCircle, Monitor, MoreHorizontal, PanelBottom, PanelRight, Plug, Plus, RotateCw, Smartphone, SquareDashedMousePointer, Tablet, TerminalSquare, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Bot, Camera, Code2, Crosshair, ExternalLink, Globe, Hand, LoaderCircle, Monitor, MoreHorizontal, PanelBottom, PanelRight, Plug, Plus, RotateCw, Smartphone, SquareDashedMousePointer, Tablet, TerminalSquare, X } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { VIEWPORT_PRESETS, type BrowserInput, type BrowserTabInfo, type Viewport } from '@shared/browser'
 import { api, cn, errorMessage, logError } from '@/lib/utils'
@@ -8,7 +8,7 @@ import { Button, IconButton, MenuItem, Popover, Resizer, Tooltip, useDragSize } 
 import { Annotator } from './Annotator'
 import { Inspector } from './Inspector'
 
-const PROFILE_LABEL = { roar: "Roar's profile", private: 'Private', chrome: 'Your Chrome', 'chrome-roar': 'Chrome (Roar profile)' } as const
+const PROFILE_LABEL = { roar: "Roar's profile", private: 'Private', extension: 'Your Chrome (Roar extension)' } as const
 
 /* ───────────── Tabs ───────────── */
 
@@ -662,6 +662,28 @@ function PageArea() {
 
 const clampInspector = (value: number): number => Math.min(Math.max(120, value), Math.max(160, window.innerHeight - 260))
 
+/** The page is waiting for the person: a sign-in or a bot check the agent must not do. */
+function PauseBanner() {
+  const state = useBrowser((store) => store.state)
+  const tab = activeTab(state)
+  const paused = tab?.paused
+  if (!paused) return null
+  return (
+    <div
+      className="flex shrink-0 items-center gap-2 border-b border-line bg-[--warning-soft] px-3 py-1.5 text-secondary"
+      data-testid="browser-paused"
+      role="status"
+    >
+      <Hand className="size-3.5 shrink-0 text-warning" aria-hidden />
+      <span className="text-subtle">
+        {paused === 'login'
+          ? 'Waiting for you: finish signing in to this site in your browser, then tell Roar to continue.'
+          : 'Waiting for you: complete the check in your browser, then tell Roar to continue.'}
+      </span>
+    </div>
+  )
+}
+
 export function BrowserPane() {
   const start = useBrowser((store) => store.start)
   const annotating = useBrowser((store) => store.annotating)
@@ -675,6 +697,7 @@ export function BrowserPane() {
     <section className="@container flex h-full min-h-0 min-w-0 flex-col bg-bg" aria-label="Browser" data-testid="browser-pane">
       <TabStrip />
       <Toolbar />
+      <PauseBanner />
       <PageArea />
       {inspectorOpen ? (
         <>

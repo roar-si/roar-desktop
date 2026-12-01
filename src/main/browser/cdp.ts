@@ -1,14 +1,13 @@
 import { readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { WebContents } from 'electron'
 
 /**
  * The Chrome DevTools Protocol, as Roar's browser speaks it. A page is driven
- * through one `CdpSession`, whether it is an embedded Electron view (through
- * `webContents.debugger`) or a tab of the user's own Chrome (through the
- * browser's DevTools WebSocket, one flattened session per tab). Everything the
- * browser does — inspection, input, screenshots — is written once against it.
+ * through one `CdpSession`: an embedded Electron view (through
+ * `webContents.debugger`), or a tab of the user's own Chrome relayed by the
+ * Roar extension (through `BridgeCdpSession`). Everything the browser does —
+ * inspection, input, screenshots — is written once against it.
  */
 
 export type CdpListener = (method: string, params: Record<string, unknown>) => void
@@ -301,14 +300,70 @@ export class CdpConnection {
   }
 }
 
-/* ───────────── Finding a browser to attach to ───────────── */
+/* ───────────── The Roar extension bridge ───────────── */
+
+/** What the extension bridge gives a session: one tab's DevTools relay. */
+export interface BridgeTransport {
+  command(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>
+  on(listener: CdpListener): () => void
+  onEnded(listener: (reason: string) => void): () => void
+  readonly ended: boolean
+  detach(): void
+}
+
+/**
+ * A session over the Roar extension's relay of the user's own browser. The
+ * extension attaches `chrome.debugger` to the tab and forwards commands and
+ * events; from here the tab looks exactly like any other `CdpSession`.
+ */
+export class BridgeCdpSession implements CdpSession {
+  private readonly listeners = new Listeners()
+  private unsubscribed: Array<() => void>
+
+  constructor(private readonly transport: BridgeTransport) {
+    this.unsubscribed = [
+      transport.on((method, params) => this.listeners.emit(method, params)),
+      transport.onEnded((reason) => this.listeners.close(reason))
+    ]
+  }
+
+  get closed(): boolean {
+    return this.listeners.closed
+  }
+
+  async send<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    if (this.listeners.closed) throw new CdpError(method, 'the tab is closed')
+    try {
+      return (await this.transport.command(method, params)) as T
+    } catch (error) {
+      throw new CdpError(method, error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  on(listener: CdpListener): () => void {
+    return this.listeners.on(listener)
+  }
+
+  onClose(listener: (reason: string) => void): () => void {
+    return this.listeners.onClose(listener)
+  }
+
+  close(): void {
+    for (const unsubscribe of this.unsubscribed) unsubscribe()
+    this.unsubscribed = []
+    this.transport.detach()
+    this.listeners.close('closed by Roar')
+  }
+}
+
+/* ───────────── Finding a browser's DevTools endpoint (tests) ───────────── */
 
 /**
  * The DevTools endpoint a browser publishes in its user data folder while
  * remote debugging is on: the port on the first line and the browser's
- * WebSocket path on the second (`/devtools/browser/<id>`). Chrome writes it
- * both for `--remote-debugging-port` and when remote debugging is allowed at
- * chrome://inspect/#remote-debugging (Chrome 144 and later).
+ * WebSocket path on the second (`/devtools/browser/<id>`). Roar's test
+ * helpers use it to drive a real Chrome; the app itself never attaches to a
+ * running browser any more.
  */
 export function parseActivePort(text: string, host = '127.0.0.1'): string | null {
   const [portLine, pathLine] = text.split(/\r?\n/).map((line) => line.trim())
@@ -318,47 +373,6 @@ export function parseActivePort(text: string, host = '127.0.0.1'): string | null
   return `ws://${host}:${port}${pathLine}`
 }
 
-export interface BrowserInstall {
-  name: string
-  /** The browser's user data folder (where DevToolsActivePort appears). */
-  userData: string
-}
-
-/** The user data folders of the Chromium browsers people commonly use, on this platform. */
-export function knownUserDataDirs(platform = process.platform, env: NodeJS.ProcessEnv = process.env, home = homedir()): BrowserInstall[] {
-  if (platform === 'win32') {
-    const local = env['LOCALAPPDATA'] ?? join(home, 'AppData', 'Local')
-    return [
-      { name: 'Google Chrome', userData: join(local, 'Google', 'Chrome', 'User Data') },
-      { name: 'Google Chrome Beta', userData: join(local, 'Google', 'Chrome Beta', 'User Data') },
-      { name: 'Google Chrome Canary', userData: join(local, 'Google', 'Chrome SxS', 'User Data') },
-      { name: 'Microsoft Edge', userData: join(local, 'Microsoft', 'Edge', 'User Data') },
-      { name: 'Brave', userData: join(local, 'BraveSoftware', 'Brave-Browser', 'User Data') },
-      { name: 'Chromium', userData: join(local, 'Chromium', 'User Data') }
-    ]
-  }
-  if (platform === 'darwin') {
-    const support = join(home, 'Library', 'Application Support')
-    return [
-      { name: 'Google Chrome', userData: join(support, 'Google', 'Chrome') },
-      { name: 'Google Chrome Beta', userData: join(support, 'Google', 'Chrome Beta') },
-      { name: 'Google Chrome Canary', userData: join(support, 'Google', 'Chrome Canary') },
-      { name: 'Microsoft Edge', userData: join(support, 'Microsoft Edge') },
-      { name: 'Brave', userData: join(support, 'BraveSoftware', 'Brave-Browser') },
-      { name: 'Chromium', userData: join(support, 'Chromium') }
-    ]
-  }
-  const config = env['XDG_CONFIG_HOME'] ?? join(home, '.config')
-  return [
-    { name: 'Google Chrome', userData: join(config, 'google-chrome') },
-    { name: 'Google Chrome Beta', userData: join(config, 'google-chrome-beta') },
-    { name: 'Google Chrome Canary', userData: join(config, 'google-chrome-unstable') },
-    { name: 'Microsoft Edge', userData: join(config, 'microsoft-edge') },
-    { name: 'Brave', userData: join(config, 'BraveSoftware', 'Brave-Browser') },
-    { name: 'Chromium', userData: join(config, 'chromium') }
-  ]
-}
-
 /** Reads a user data folder's DevToolsActivePort, or null when the browser is not listening. */
 export async function readActivePort(userData: string): Promise<string | null> {
   try {
@@ -366,39 +380,4 @@ export async function readActivePort(userData: string): Promise<string | null> {
   } catch {
     return null
   }
-}
-
-/**
- * Turns the endpoint a user typed into the browser's WebSocket URL. A `ws://`
- * URL is used as it is; an `http://host:port` address is asked for its
- * `/json/version`. Only loopback addresses are accepted: a DevTools endpoint
- * controls the whole browser, so Roar never connects to one on another machine.
- */
-export async function resolveEndpoint(input: string, fetchImpl: typeof fetch): Promise<string> {
-  let url: URL
-  try {
-    url = new URL(input.trim())
-  } catch {
-    throw new Error(`"${input}" is not an address. Use http://127.0.0.1:9222 or a ws:// DevTools URL.`)
-  }
-  if (!isLoopbackHost(url.hostname)) throw new Error(`Roar only attaches to a browser on this computer (localhost or 127.0.0.1), not ${url.hostname}.`)
-  if (url.protocol === 'ws:' || url.protocol === 'wss:') return url.toString()
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`Unsupported address ${url.protocol}; use http:// or ws://.`)
-  const version = new URL('/json/version', url)
-  let response: Response
-  try {
-    response = await fetchImpl(version, { signal: AbortSignal.timeout(5_000) })
-  } catch (error) {
-    throw new Error(`Nothing answered at ${url.origin}: ${error instanceof Error ? error.message : String(error)}. Start the browser with remote debugging on that port first.`)
-  }
-  if (!response.ok) throw new Error(`${version.toString()} answered HTTP ${response.status}; that is not a DevTools endpoint.`)
-  const body = (await response.json().catch(() => null)) as { webSocketDebuggerUrl?: unknown } | null
-  const ws = body?.webSocketDebuggerUrl
-  if (typeof ws !== 'string') throw new Error(`${version.toString()} did not name a webSocketDebuggerUrl.`)
-  return ws
-}
-
-export function isLoopbackHost(host: string): boolean {
-  const name = host.replace(/^\[|\]$/g, '').toLowerCase()
-  return name === 'localhost' || name === '::1' || /^127(\.\d{1,3}){3}$/.test(name) || name.endsWith('.localhost')
 }

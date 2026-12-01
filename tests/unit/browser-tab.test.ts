@@ -242,7 +242,7 @@ describe('BrowserTab', () => {
     await tab.init()
     await expect(tab.point(5)).rejects.toThrow(/not visible/)
     await expect(tab.resolve({ ref: 'e9' })).rejects.toThrow(/no element e9 in the latest snapshot/)
-    await expect(tab.resolve({})).rejects.toThrow(/ref from a snapshot or a CSS selector/)
+    await expect(tab.resolve({})).rejects.toThrow(/a ref from browser_snapshot or a selector/)
   })
 
   it('types by focusing, emptying the field and inserting the text', async () => {

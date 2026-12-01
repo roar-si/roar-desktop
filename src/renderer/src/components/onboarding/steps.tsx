@@ -1,4 +1,4 @@
-import { AppWindow, Check, FolderLock, Globe, HatGlasses, Link, ShieldCheck, type LucideIcon } from 'lucide-react'
+import { AppWindow, Check, Globe, HatGlasses, Puzzle, ShieldCheck, type LucideIcon } from 'lucide-react'
 import type { ComponentType, ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import type { BrowserProfile } from '@shared/browser'
@@ -315,16 +315,10 @@ const PROFILES: Array<{ id: BrowserProfile; title: string; body: string; icon: L
     icon: HatGlasses
   },
   {
-    id: 'chrome',
-    title: 'Your Chrome',
-    body: 'Attaches to your running Chrome with your sign-ins, once you allow it.',
-    icon: Link
-  },
-  {
-    id: 'chrome-roar',
-    title: 'Chrome with a Roar profile',
-    body: 'Starts your installed Chrome with a separate profile that Roar keeps.',
-    icon: FolderLock
+    id: 'extension',
+    title: 'Your Chrome, through the Roar extension',
+    body: 'Roar drives the browser you already use, with your real sign-ins. One setup step in Settings; Chrome shows when a tab is controlled.',
+    icon: Puzzle
   }
 ]
 

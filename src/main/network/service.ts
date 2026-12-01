@@ -138,14 +138,6 @@ export interface NetworkBrowserIntegration {
   setNetworkProxy(proxy: { host: string; port: number } | null): Promise<void>
   /** Trusts only the leaves this authority issued, or restores Chromium's own verification. */
   setCertificateTrust(accepts: ((host: string, pem: string) => boolean) | null): void
-  /**
-   * Whether the daemon is terminating QUIC for trusted browsers. Chromium
-   * accepts a certificate that is not from a public root over QUIC only for
-   * origins forced onto QUIC, so the Chrome Roar starts is launched with QUIC
-   * forced — and trusted — only while this is true, and relaunched when it
-   * changes.
-   */
-  setQuicTermination?(active: boolean): void
 }
 
 /**
@@ -1638,17 +1630,10 @@ export class NetworkService {
     return this.options.settings().network
   }
 
-  /** Whether the daemon terminates QUIC right now: transparent interception with QUIC and HTTPS decryption on. */
-  private quicTerminating(): boolean {
-    const settings = this.currentSettings()
-    return this.engineActive && this.engineDecryptActive && !this.engineProxyMode && settings.quicIntercept
-  }
-
   private async applyBrowserProxy(): Promise<void> {
     const browser = this.options.browser
     this.browserProxied = false
     if (!browser) return
-    browser.setQuicTermination?.(this.quicTerminating())
     if (this.engineActive && !this.engineProxyMode) {
       // Transparent interception needs no proxy: the tunnel carries the
       // browser's traffic, and Roar's leaves are trusted for it all the same.
@@ -1715,7 +1700,6 @@ export class NetworkService {
     this.browserProxied = false
     const browser = this.options.browser
     if (!browser) return
-    browser.setQuicTermination?.(false)
     try {
       await browser.setNetworkProxy(null)
     } catch (error) {

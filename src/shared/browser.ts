@@ -11,11 +11,12 @@ import { z } from 'zod'
  * - `roar`: an embedded browser with Roar's own persistent profile (cookies,
  *   storage and sign-ins persist; nothing is shared with any other browser).
  * - `private`: an embedded browser whose profile lives in memory and is gone when Roar quits.
- * - `chrome`: the user's own running Chrome (or Edge, Brave…), with their real profile,
- *   attached over the DevTools protocol after the user allows it in that browser.
- * - `chrome-roar`: the installed Chrome started by Roar with a separate profile kept by Roar.
+ * - `extension`: the user's own Chrome (or Edge, Brave…), with their real profile and
+ *   sign-ins, driven through the Roar extension and its native-messaging bridge. The
+ *   user installs the extension once from Roar's settings; every tab Roar touches is
+ *   mirrored into the pane and Chrome shows that it is being controlled.
  */
-export const browserProfileSchema = z.enum(['roar', 'private', 'chrome', 'chrome-roar'])
+export const browserProfileSchema = z.enum(['roar', 'private', 'extension'])
 export type BrowserProfile = z.infer<typeof browserProfileSchema>
 
 /** When the agent's browser actions wait for the user's approval. */
@@ -50,6 +51,11 @@ export interface BrowserTabInfo {
   failedRequests: number
   /** Opened by the agent (shown with a marker). */
   agent: boolean
+  /**
+   * The page is waiting for the user: a sign-in, or a bot check the agent must
+   * not fill in or solve. The user finishes it in the browser, then continues.
+   */
+  paused?: 'login' | 'captcha'
 }
 
 export type BrowserConnection =

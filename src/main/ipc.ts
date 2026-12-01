@@ -41,6 +41,7 @@ import type { ConversationStore } from './store/conversations'
 import { WorkspaceError, type WorkspaceManager } from './workspace'
 import { browserInputSchema } from '@shared/browser'
 import type { BrowserManager } from './browser/manager'
+import type { ExtensionBridge } from './browser/extension-bridge'
 import { maskBody, maskHeaders, maskUrl, userUrl } from './browser/policy'
 import { findSource } from './browser/source'
 import { TabError } from './browser/tab'
@@ -95,6 +96,8 @@ export interface IpcDependencies {
   codebase: CodebaseService
   /** The integrated browser. */
   browser?: BrowserManager
+  /** Roar in Chrome: the extension bridge (its state and one-time setup). */
+  extension?: ExtensionBridge
   /** Roar's local network environment: proxy, flows, rules, breakpoints and packet captures. */
   network?: NetworkService
   /** Application updates; absent in tests that do not exercise them. */
@@ -440,7 +443,17 @@ export function registerIpc(deps: IpcDependencies): void {
   handle(IPC.previewCreate, z.tuple([z.string().max(5_000_000)]), ([html]) => previews.create(html))
 
   registerBrowser(handle, deps)
+  registerExtension(handle, deps)
   registerNetwork(handle, deps)
+}
+
+/** Roar in Chrome: the extension bridge's status and one-time setup. */
+function registerExtension(on: Handle, deps: IpcDependencies): void {
+  const extension = deps.extension
+  if (!extension) return
+  const none = z.tuple([])
+  on(IPC.extensionStatus, none, () => extension.status())
+  on(IPC.extensionSetup, none, () => extension.setup())
 }
 
 /** The browser pane's calls. Every one names a tab Roar opened, or the active tab with null. */

@@ -796,19 +796,12 @@ export const settingsSchema = z.object({
     .string()
     .max(2048)
     .refine((value) => value === '' || /^https?:\/\/[^\s/]+/i.test(value), 'Enter an http:// or https:// address, or leave it empty.'),
-  /** Which browser and profile the browser pane and the agent use (see `browserProfileSchema`). */
-  browserProfile: browserProfileSchema.catch('roar'),
   /**
-   * For the `chrome` profile: where the running browser listens, as
-   * `http://127.0.0.1:9222` or a `ws://` DevTools URL. Empty finds a Chrome,
-   * Edge, Brave or Chromium that has remote debugging turned on by itself.
+   * Which browser and profile the browser pane and the agent use (see `browserProfileSchema`).
+   * Configs written when the removed `chrome`/`chrome-roar` profiles existed fail this enum
+   * and fall back to `roar`, which is the intended migration.
    */
-  browserEndpoint: z
-    .string()
-    .max(2048)
-    .refine((value) => value === '' || /^(https?|wss?):\/\/[^\s/]+/i.test(value), 'Enter an http:// or ws:// address, or leave it empty.'),
-  /** For the `chrome-roar` profile: the browser program to start. Empty finds an installed Chrome, Edge or Chromium. */
-  browserExecutable: z.string().max(4096).catch(''),
+  browserProfile: browserProfileSchema.catch('roar'),
   /** The agent may use the browser (its browser_* tools). */
   browserAgent: z.boolean().catch(true),
   /** When the agent's browser actions wait for approval: only sensitive ones, or every action that changes a page. */
@@ -847,8 +840,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   indexExclusions: '',
   searxngUrl: '',
   browserProfile: 'roar',
-  browserEndpoint: '',
-  browserExecutable: '',
   browserAgent: true,
   browserApprovals: 'sensitive',
   browserViewport: { preset: 'fill', width: 1280, height: 800 },

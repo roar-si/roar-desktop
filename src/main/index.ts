@@ -4,6 +4,7 @@ import type { MenuItemConstructorOptions } from 'electron'
 import { IPC } from '@shared/ipc'
 import { AgentRuntime, type AgentPaths } from './agent'
 import { BrowserManager } from './browser/manager'
+import { ExtensionBridge } from './browser/extension-bridge'
 import { removeConversationFiles } from './agent/output'
 import { ElectronHttpClient } from './agent/web/electron'
 import { ElectronPageInspector } from './agent/verify/page'
@@ -66,6 +67,7 @@ let agent: AgentRuntime | null = null
 let search: SearchController | null = null
 let codebase: CodebaseService | null = null
 let browser: BrowserManager | null = null
+let extensionBridge: ExtensionBridge | null = null
 let network: NetworkService | null = null
 /** A quit has begun (the person may close the splash while Roar is still starting). */
 let quitting = false
@@ -396,6 +398,25 @@ async function bootstrap(): Promise<void> {
   })
   codebase = codebaseService
 
+  // The Roar-in-Chrome bridge: listens for the native-messaging host Chrome
+  // starts for the Roar extension, so the browser pane and the agent can
+  // drive the user's own browser. Setup (staging + registration) happens on
+  // demand from Settings → Browser.
+  const bridge = new ExtensionBridge({
+    dataDir,
+    log,
+    appVersion: app.getVersion(),
+    locate: () => ({
+      host: join(app.isPackaged ? process.resourcesPath : app.getAppPath(), app.isPackaged ? join('bridge', 'bin', process.platform === 'win32' ? 'roar-bridge.exe' : 'roar-bridge') : join('resources', 'bridge', 'bin', process.platform === 'win32' ? 'roar-bridge.exe' : 'roar-bridge')),
+      extension: join(app.isPackaged ? process.resourcesPath : app.getAppPath(), app.isPackaged ? 'extension' : join('extension'))
+    })
+  })
+  await bridge.start().catch((error) => log.warn('The extension bridge could not listen; Roar in Chrome is unavailable until Roar restarts', error))
+  extensionBridge = bridge
+  bridge.onStatus((status) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.extensionEvent, status)
+  })
+
   // The integrated browser. It connects on first use, in the profile chosen in Settings → Browser.
   const browserManager = new BrowserManager({
     dataDir: join(dataDir, 'browser'),
@@ -406,10 +427,7 @@ async function bootstrap(): Promise<void> {
     emit: (event) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.browserEvent, event)
     },
-    quicPin: async () => (network ? await network.leafSpki() : null),
-    onManagedChrome: (chrome) => {
-      void network?.setQuicTrust('managed-chrome', chrome).catch((error) => log.warn('The managed Chrome could not be trusted for QUIC', error))
-    }
+    extension: bridge
   })
   browser = browserManager
 
@@ -550,6 +568,7 @@ async function bootstrap(): Promise<void> {
     previews,
     codebase: codebaseService,
     browser: browserManager,
+    extension: bridge,
     network: networkService,
     agentOutputs: agentPaths.outputs,
     search: {
@@ -611,6 +630,7 @@ if (!app.requestSingleInstanceLock()) {
       // Capture stops first: it puts the system proxy back and releases held flows.
       await network?.dispose()
       await browser?.dispose()
+      await extensionBridge?.dispose()
       await codebase?.dispose()
       // One last backup of everything changed this run; a failure only means an
       // older backup, never a broken quit.

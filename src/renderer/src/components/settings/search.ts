@@ -40,8 +40,7 @@ const customSearch = (state: SettingsSearchState): boolean => state.settings.sea
 const providerEmbeddings = (state: SettingsSearchState): boolean => state.settings.embeddingSource === 'provider'
 const embeddingProvider = (state: SettingsSearchState): boolean =>
   providerEmbeddings(state) && state.providers.some((provider) => provider.enabled && provider.protocol === 'openai')
-const chromeProfile = (state: SettingsSearchState): boolean => state.settings.browserProfile === 'chrome'
-const chromeRoarProfile = (state: SettingsSearchState): boolean => state.settings.browserProfile === 'chrome-roar'
+const extensionProfile = (state: SettingsSearchState): boolean => state.settings.browserProfile === 'extension'
 const semanticSearchEnabled = (state: SettingsSearchState): boolean => state.settings.embeddingSource !== 'off'
 
 /** Every visible setting, so the search field can find a row and open its section. */
@@ -84,10 +83,9 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { tab: 'codebase', title: 'Exclusions', description: 'Paths that are never indexed.' },
   { tab: 'codebase', title: 'Stored indexes', description: 'Indexes stored on this computer.' },
   { tab: 'codebase', title: 'Project instructions', description: 'Where Roar reads project guidance.' },
-  { tab: 'browser', title: 'Browser profile', description: 'Choose Chrome, a dedicated browser or a program.' },
-  { tab: 'browser', title: 'Browser address', description: 'The Chrome debugging address Roar connects to.', available: chromeProfile },
-  { tab: 'browser', title: 'Browser program', description: 'The browser executable Roar launches.', available: chromeRoarProfile },
-  { tab: 'browser', title: 'Connection', description: 'Connect the browser pane to Chrome.' },
+  { tab: 'browser', title: 'Browser profile', description: "Roar's browser, a private one, or your Chrome through the extension." },
+  { tab: 'browser', title: 'Set up Roar in Chrome', description: 'Stage the extension and register the bridge with your browsers.', available: extensionProfile },
+  { tab: 'browser', title: 'Connection', description: 'Connect the browser pane in the chosen profile.' },
   { tab: 'browser', title: 'The agent can use the browser', description: 'Allow browser tools in agent sessions.' },
   { tab: 'browser', title: 'Approve every browser action', description: 'Ask before the agent acts in the browser.' },
   { tab: 'browser', title: 'New tab page', description: 'The address opened in a new browser tab.' },

@@ -200,20 +200,17 @@ describe('QUIC trust', () => {
         },
         setCertificateTrust(accepts) {
           calls.push(`trust ${accepts ? 'roar' : 'none'}`)
-        },
-        setQuicTermination(active) {
-          calls.push(`quic ${active}`)
         }
       },
       engine: { endpoint: 'test://daemon', token: 'test-token', clientVersion: '1.0.0-test', dial: daemon.dial }
     })
     services.push(service)
     await service.start()
-    // Transparent: no proxy for the browser, Roar's leaves trusted, QUIC terminated.
-    expect(calls).toEqual(expect.arrayContaining(['quic true', 'proxy none', 'trust roar']))
+    // Transparent: no proxy for the browser, Roar's leaves trusted.
+    expect(calls).toEqual(expect.arrayContaining(['proxy none', 'trust roar']))
     calls.length = 0
     await service.stop()
-    expect(calls).toEqual(expect.arrayContaining(['quic false', 'trust none']))
+    expect(calls).toEqual(expect.arrayContaining(['trust none']))
   })
 })
 

@@ -25,3 +25,7 @@ resources/embeddings/*
 # Never committed: these are the vendors' signed builds, pinned by hash in
 # scripts/prepare-prowl-deps.mjs and described in native/prowl/docs/third-party.md.
 resources/prowl/
+
+# The native-messaging host (built by `npm run bridge:build`), a Go binary
+# like the daemon. The extension sources are committed in extension/.
+resources/bridge/

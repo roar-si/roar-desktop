@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Roar</title>
+    <style>
+      /* Roar's dark theme, exactly as the app renders it (src/renderer/src/styles.css). */
+      :root {
+        --bg: #141414;
+        --surface: #101010;
+        --control: #1d1d1d;
+        --line: #232323;
+        --line-strong: #343434;
+        --fg: #f2f2f2;
+        --muted: #8e8e8e;
+        --subtle: #a1a1a1;
+        --accent: #f2a33a;
+        --accent-fg: #17120a;
+        --accent-soft: rgb(242 163 58 / 0.15);
+        --ok: #4ade80;
+        --danger: #ff8c8c;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        width: 320px;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          13px/1.5 'Segoe UI',
+          -apple-system,
+          system-ui,
+          sans-serif;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--line);
+        background: var(--surface);
+      }
+      header img {
+        width: 16px;
+        height: 16px;
+      }
+      header span {
+        font-size: 13px;
+        font-weight: 600;
+      }
+      header .status {
+        margin-left: auto;
+        font-size: 11px;
+        color: var(--muted);
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+      header .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--muted);
+      }
+      header .dot.ok {
+        background: var(--ok);
+      }
+      header .dot.bad {
+        background: var(--danger);
+      }
+      main {
+        padding: 12px;
+        display: grid;
+        gap: 12px;
+      }
+      p {
+        margin: 0;
+        color: var(--subtle);
+        font-size: 12px;
+      }
+      .error {
+        color: var(--danger);
+        background: rgb(255 140 140 / 0.1);
+        border: 1px solid rgb(255 140 140 / 0.25);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+      }
+      h2 {
+        margin: 0;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--muted);
+        text-transform: none;
+        letter-spacing: 0.02em;
+      }
+      .site {
+        background: var(--control);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 8px 10px;
+        display: grid;
+        gap: 8px;
+      }
+      .site .origin {
+        font:
+          12px/1.4 'JetBrains Mono',
+          ui-monospace,
+          monospace;
+        word-break: break-all;
+      }
+      .row {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      button {
+        flex: 1 1 auto;
+        border: 1px solid var(--line-strong);
+        background: var(--control);
+        color: var(--fg);
+        font-size: 12px;
+        border-radius: 6px;
+        padding: 5px 10px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: var(--line);
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-fg);
+        font-weight: 600;
+      }
+      button.primary:hover {
+        filter: brightness(1.06);
+      }
+      ul {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        display: grid;
+        gap: 4px;
+        max-height: 132px;
+        overflow: auto;
+      }
+      li {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font:
+          11px/1.4 'JetBrains Mono',
+          ui-monospace,
+          monospace;
+        color: var(--subtle);
+      }
+      li span {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      li button {
+        flex: 0 0 auto;
+        padding: 2px 8px;
+        font-size: 11px;
+      }
+      .empty {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      footer {
+        padding: 10px 12px;
+        border-top: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 11px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <img src="icons/32.png" alt="" />
+      <span>Roar</span>
+      <span class="status"><span class="dot" id="dot"></span><span id="state">…</span></span>
+    </header>
+    <main>
+      <div id="error" class="error" hidden></div>
+      <section class="site" id="site" hidden>
+        <span class="origin" id="origin"></span>
+        <div class="row">
+          <button class="primary" id="allow-site">Allow on this site</button>
+          <button id="allow-all">Allow on every site</button>
+        </div>
+      </section>
+      <section>
+        <h2>Sites Roar may browse</h2>
+        <p style="margin: 4px 0 8px">
+          Roar's agent opens a site only after you allow it here, and sensitive actions wait for your approval in Roar as well.
+        </p>
+        <ul id="granted"></ul>
+        <div class="empty" id="granted-empty" hidden>Nothing yet.</div>
+      </section>
+    </main>
+    <footer>
+      Chrome shows its banner whenever Roar controls a tab, and you can end it there at any time. Roar sees only tabs you bring into Roar.
+    </footer>
+    <script src="popup.js"></script>
+  </body>
+</html>

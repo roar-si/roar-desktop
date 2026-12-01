@@ -1,6 +1,11 @@
 import { fileURLToPath } from 'node:url'
 import { redactCredentialValues, redactSecrets, secretFileReasonSync } from '../agent/policy'
-import { isLoopbackHost } from './cdp'
+
+/** A loopback host: localhost, a 127.x name, or a `.localhost` name. */
+export function isLoopbackHost(host: string): boolean {
+  const name = host.replace(/^\[|\]$/g, '').toLowerCase()
+  return name === 'localhost' || name === '::1' || /^127(\.\d{1,3}){3}$/.test(name) || name.endsWith('.localhost')
+}
 
 /**
  * What the agent may do in the browser. Pages are untrusted input: their text
@@ -121,6 +126,8 @@ export type BrowserAction =
   | { kind: 'press'; key: string; element?: ElementFacts }
   | { kind: 'select'; element?: ElementFacts }
   | { kind: 'eval' }
+  /** Giving real files to a file input, as the picker would. */
+  | { kind: 'upload'; files: string[] }
   /** Accepting a dialog the page opened (confirm, prompt, beforeunload, alert). */
   | { kind: 'dialog'; type: string; message: string }
   /** Hovering or scrolling: it changes nothing the page keeps. */
@@ -182,6 +189,12 @@ export function actionRisks(action: BrowserAction, context: ActionContext): stri
   }
   if (action.kind === 'eval') {
     if (!local || context.userProfile) risks.push(`runs JavaScript in ${origin}, with the page's access to its cookies and data`)
+    return dedupe(risks)
+  }
+  if (action.kind === 'upload') {
+    // Handing files to a site is consequential wherever it happens: the site receives them.
+    const names = action.files.map((file) => file.replace(/\\/g, '/').split('/').pop() ?? file)
+    risks.push(`uploads ${names.map((name) => quoted(name)).join(', ')} to ${origin}`)
     return dedupe(risks)
   }
   if (context.userProfile && !local) risks.push(`acts in your own browser profile on ${origin}, signed in as you`)

@@ -2,7 +2,7 @@ import type { BrowserInput, ConsoleEntry, ElementInfo, NetworkDetail, NetworkEnt
 import { VIEWPORT_PRESETS } from '@shared/browser'
 import { TAB_HEADER } from '@shared/network'
 import { CdpError, type CdpSession } from './cdp'
-import { DESCRIBE_NODE, ELEMENT_FACTS, SAME_TARGET, SELECT_CONTENT, SELECT_OPTIONS } from './page'
+import { DESCRIBE_NODE, ELEMENT_FACTS, PAUSE_FACTS, SAME_TARGET, SELECT_CONTENT, SELECT_OPTIONS } from './page'
 import type { ElementFacts } from './policy'
 
 /**
@@ -277,6 +277,8 @@ export interface ActTarget {
 export interface ResolvedTarget {
   backendNodeId: number
   describe: string
+  /** The DOM node id, when the element was found by selector. */
+  nodeId?: number
 }
 
 export class BrowserTab {
@@ -289,6 +291,8 @@ export class BrowserTab {
   failedRequests = 0
   /** Status of the latest main document. */
   documentStatus: number | undefined
+  /** The page is waiting for the person: a sign-in, or a bot check the agent must not do. */
+  paused: 'login' | 'captcha' | null = null
   private mainFrameId: string | null = null
   private consoleEntries: ConsoleEntry[] = []
   private consoleSeq = 0
@@ -675,8 +679,27 @@ export class BrowserTab {
     }
   }
 
+  /** Asks the page whether it is waiting for the person: a sign-in or a bot check. */
+  async detectPause(): Promise<'login' | 'captcha' | null> {
+    if (this.closed) return null
+    try {
+      const result = await this.session.send<{ result: { value?: { login?: boolean; captcha?: boolean } } }>('Runtime.evaluate', {
+        expression: `(${PAUSE_FACTS})()`,
+        returnByValue: true,
+        userGesture: true
+      })
+      const facts = result.result?.value
+      if (facts?.captcha) return 'captcha'
+      if (facts?.login) return 'login'
+      return null
+    } catch {
+      return null
+    }
+  }
+
   async navigate(url: string, timeoutMs = NAVIGATION_TIMEOUT_MS): Promise<{ loaded: boolean; error?: string }> {
     this.documentStatus = undefined
+    this.paused = null
     const loaded = this.waitForLoad(timeoutMs)
     const result = await this.session.send<{ errorText?: string; loaderId?: string }>('Page.navigate', { url })
     if (result.errorText) {
@@ -846,7 +869,17 @@ export class BrowserTab {
       const { node } = await this.session.send<{ node: { backendNodeId: number } }>('DOM.describeNode', { nodeId })
       return { backendNodeId: node.backendNodeId, describe: target.selector }
     }
-    throw new TabError('Name the element with a ref from a snapshot or a CSS selector.')
+    throw new TabError('Name an element: a ref from browser_snapshot or a selector.')
+  }
+
+  /** Gives real files to a file input, as the picker would; the site receives them when it reads the input. */
+  async upload(files: string[], target: ActTarget): Promise<void> {
+    const resolved = await this.resolve(target)
+    await this.session.send('DOM.setFileInputFiles', {
+      files,
+      ...(resolved.backendNodeId ? { backendNodeId: resolved.backendNodeId } : {}),
+      ...(resolved.nodeId ? { nodeId: resolved.nodeId } : {})
+    })
   }
 
   private async objectFor(backendNodeId: number): Promise<string> {

@@ -8,7 +8,6 @@ import { app, net, session as electronSession, type Session } from 'electron'
 import { DEFAULT_NETWORK_SETTINGS, DEFAULT_SETTINGS, type AppSettings } from '../../shared/schemas'
 import type { NetworkFlowSummary } from '../../shared/network'
 import type { Logger } from '../logger'
-import { BrowserManager } from '../browser/manager'
 import { NetworkService, type NetworkBrowserIntegration } from './service'
 
 /**
@@ -21,9 +20,9 @@ import { NetworkService, type NetworkBrowserIntegration } from './service'
  * command line — exactly as a normal launch after the first does — and runs:
  *
  *   - transparent interception through the daemon, with QUIC and DNS on;
- *   - the Chrome the browser manager starts (Roar's profile, Roar's pin) loads
- *     a public HTTP/3 origin, and the daemon terminates its QUIC: an http/3
- *     flow, decrypted, negotiated as h3 with the browser;
+ *   - a Chrome pinned to Roar's key (the flags Roar's managed Chrome used to
+ *     carry) loads a public HTTP/3 origin, and the daemon terminates its QUIC:
+ *     an http/3 flow, decrypted, negotiated as h3 with the browser;
  *   - Roar's own browser decrypts HTTPS through the tunnel, and its QUIC —
  *     which Chromium would refuse to accept Roar's leaf for — is relayed
  *     untouched with its metadata;
@@ -130,23 +129,14 @@ function sessionFetch(ses: Session, url: string): Promise<{ status: number; body
   })
 }
 
-/** Runs Chrome with its own profile and no pin, the way any other installed browser runs, and returns the page it loaded. */
-async function unmanagedChromeLoad(executable: string, url: string, origin: string): Promise<string> {
-  const profile = await mkdtemp(join(tmpdir(), 'roar-unmanaged-chrome-'))
+/** Runs headless Chrome with a throwaway profile and returns the page it loaded. */
+async function chromeDumpDom(label: string, executable: string, args: string[]): Promise<string> {
+  const profile = await mkdtemp(join(tmpdir(), `roar-${label}-chrome-`))
   try {
-    const args = [
-      '--headless=new',
-      `--user-data-dir=${profile}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--enable-quic',
-      `--origin-to-force-quic-on=${origin}:443`,
-      ...(typeof process.getuid === 'function' && process.getuid() === 0 ? ['--no-sandbox'] : []),
-      '--dump-dom',
-      url
-    ]
     return await new Promise<string>((resolve, reject) => {
-      const child = spawn(executable, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+      const child = spawn(executable, ['--headless=new', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', ...args], {
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
       let out = ''
       let err = ''
       child.stdout.on('data', (chunk: Buffer) => (out += chunk.toString('utf8')))
@@ -155,7 +145,7 @@ async function unmanagedChromeLoad(executable: string, url: string, origin: stri
       child.on('exit', (code) => {
         clearTimeout(timer)
         if (code === 0 && out.includes('<html')) resolve(out)
-        else reject(new Error(`The unmanaged Chrome exited ${code} without the page. ${err.slice(-500)}`))
+        else reject(new Error(`The ${label} Chrome exited ${code} without the page. ${err.slice(-500)}`))
       })
       child.on('error', (error) => {
         clearTimeout(timer)
@@ -167,12 +157,30 @@ async function unmanagedChromeLoad(executable: string, url: string, origin: stri
   }
 }
 
+const SANDBOX = typeof process.getuid === 'function' && process.getuid() === 0 ? ['--no-sandbox'] : []
+
+/**
+ * A Chrome that trusts exactly Roar's leaves (the SPKI pin) and forces QUIC —
+ * the flags Roar's managed Chrome carried when the browser manager started
+ * it. The check spawns its own so the daemon's QUIC termination can still be
+ * verified end to end without Roar ever launching the person's browser.
+ */
+async function managedChromeLoad(executable: string, url: string, pin: string): Promise<string> {
+  // Chromium accepts a certificate that is not from a public root over QUIC
+  // only for origins forced onto QUIC; the daemon terminates this Chrome's
+  // QUIC, so every origin is forced.
+  return chromeDumpDom('managed', executable, ['--enable-quic', `--ignore-certificate-errors-spki-list=${pin}`, '--origin-to-force-quic-on=*', ...SANDBOX, '--dump-dom', url])
+}
+
+/** A Chrome with no pin and its own profile, the way any other installed browser runs. */
+async function unmanagedChromeLoad(executable: string, url: string, origin: string): Promise<string> {
+  return chromeDumpDom('unmanaged', executable, ['--enable-quic', `--origin-to-force-quic-on=${origin}:443`, ...SANDBOX, '--dump-dom', url])
+}
+
 /** The network environment's settings for the check: transparent through the daemon, everything on. */
 function checkSettings(): AppSettings {
   return {
     ...DEFAULT_SETTINGS,
-    browserProfile: 'chrome-roar',
-    browserExecutable: process.env['CHROME_PATH'] ?? '',
     network: {
       ...DEFAULT_NETWORK_SETTINGS,
       enabled: true,
@@ -220,30 +228,14 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
   const settings = checkSettings()
   const embedded = electronSession.fromPartition(`roar-http3-selfcheck-${Date.now()}`)
   let network: NetworkService | null = null
-  let browser: BrowserManager | null = null
 
   try {
-    browser = new BrowserManager({
-      dataDir: join(dataDir, 'browser'),
-      log,
-      fetch: globalThis.fetch,
-      settings: () => settings,
-      getWindow: () => null,
-      emit: () => {},
-      quicPin: async () => (network ? await network.leafSpki() : null),
-      onManagedChrome: (chrome) => void network?.setQuicTrust('managed-chrome', chrome)
-    })
-    const manager = browser
-    // The browser integration the app uses, plus the embedded session under test.
+    // The embedded session under test, trusted the way Roar's own browser profiles are.
     const integration: NetworkBrowserIntegration = {
-      async setNetworkProxy(proxy) {
-        await manager.setNetworkProxy(proxy)
-      },
-      setQuicTermination(active) {
-        manager.setQuicTermination(active)
+      async setNetworkProxy() {
+        // The check's session runs transparent through the daemon; it needs no proxy settings.
       },
       setCertificateTrust(accepts) {
-        manager.setCertificateTrust(accepts)
         if (!accepts) {
           embedded.setCertificateVerifyProc(null)
           return
@@ -267,8 +259,6 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
         .map((diagnostic) => `${diagnostic.kind}${diagnostic.host ? `(${diagnostic.host})` : ''}: ${diagnostic.message}`)
       return ` || flows ${JSON.stringify(Object.fromEntries(counts))} || udp/quic hosts ${hosts.join(', ') || 'none'} || diagnostics ${diagnostics.join(' | ') || 'none'}`
     }
-    const hostFlows = (match: (flow: NetworkFlowSummary) => boolean): NetworkFlowSummary | undefined =>
-      flows().find((flow) => (flow.host === origin || flow.host.endsWith(`.${origin}`)) && match(flow))
 
     const started = await record('transparent interception runs through the daemon with QUIC and DNS', async () => {
       const status = await service.start()
@@ -281,20 +271,22 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
 
     if (started) {
       const managedOrigin = http3ManagedOrigin()
-      await record("Roar's managed Chrome loads an HTTP/3 origin, and its QUIC is decrypted", async () => {
+      await record("a Chrome pinned to Roar's key loads an HTTP/3 origin, and its QUIC is decrypted", async () => {
         // A first navigation can race Chrome's first QUIC connection against the
         // trust install, or be answered from cache, leaving its flow TCP or
         // metadata-only. The probe is cache-busted and retried once after the
         // first wait, so the assertion is about decryption, not cold-start order.
+        const executable = chromeExecutable()
+        const pin = await service.leafSpki()
         const probe = (attempt: number): string => `https://${managedOrigin}/robots.txt?roar-http3-e2e=${Date.now()}-${attempt}`
         const decrypted = (): NetworkFlowSummary | undefined =>
           flows().find((f) => (f.host === managedOrigin || f.host.endsWith(`.${managedOrigin}`)) && f.protocol === 'http/3' && f.inspection === 'decrypted' && f.status !== undefined)
         const load = async (): Promise<NetworkFlowSummary> => {
-          await manager.newTab(probe(0))
+          await managedChromeLoad(executable, probe(0), pin)
           try {
             return await eventually(decrypted, 20_000, `a decrypted http/3 flow for ${managedOrigin}`)
           } catch {
-            await manager.newTab(probe(1))
+            await managedChromeLoad(executable, probe(1), pin)
             return await eventually(decrypted, 45_000, `a decrypted http/3 flow for ${managedOrigin}`)
           }
         }
@@ -371,11 +363,6 @@ export async function runHttp3SelfCheck(log: Logger): Promise<Http3Report> {
   } catch (error) {
     checks.push({ name: 'the HTTP/3 check ran', ok: false, detail: errorMessage(error) })
   } finally {
-    try {
-      await browser?.dispose()
-    } catch (error) {
-      log.warn('The browser manager did not close cleanly', error)
-    }
     try {
       await network?.stop()
       await network?.dispose()

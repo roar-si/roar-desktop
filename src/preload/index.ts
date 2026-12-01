@@ -3,6 +3,7 @@ import type { IpcRendererEvent } from 'electron'
 import { IPC, type AppUpdateState, type RoarApi, type SearchServiceStatus } from '@shared/ipc'
 import type { ChatEvent, CodebaseStatus } from '@shared/schemas'
 import type { BrowserEvent } from '@shared/browser'
+import type { ExtensionBridgeStatus } from '@shared/extension'
 import type { NetworkEvent } from '@shared/network'
 
 /**
@@ -172,6 +173,15 @@ const api: RoarApi = {
       const handler = (_event: IpcRendererEvent, payload: BrowserEvent): void => listener(payload)
       ipcRenderer.on(IPC.browserEvent, handler)
       return () => ipcRenderer.removeListener(IPC.browserEvent, handler)
+    }
+  },
+  extension: {
+    status: () => ipcRenderer.invoke(IPC.extensionStatus),
+    setup: () => ipcRenderer.invoke(IPC.extensionSetup),
+    onEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, payload: ExtensionBridgeStatus): void => listener(payload)
+      ipcRenderer.on(IPC.extensionEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.extensionEvent, handler)
     }
   },
   network: {

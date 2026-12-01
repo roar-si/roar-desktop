@@ -1,4 +1,4 @@
-import { copyFile, writeFile } from 'node:fs/promises'
+import { copyFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { BrowserProfile, ConsoleEntry, NetworkEntry } from '@shared/browser'
@@ -108,6 +108,11 @@ export const browserInputs = {
     tab: tabField
   }),
   browser_eval: z.object({ expression: z.string().min(1).max(100_000), tab: tabField }),
+  browser_upload: z.object({
+    ...targetFields,
+    files: z.array(z.string().min(1).max(4096)).min(1).max(10),
+    tab: tabField
+  }),
   browser_inspect: z.object({
     ...targetFields,
     rules: z.boolean().optional(),
@@ -237,6 +242,12 @@ export function browserDefinitions(): ToolDefinition[] {
       parameters: object({ expression: str('A JavaScript expression, such as "document.querySelectorAll(\'li\').length" or an async IIFE.'), tab }, ['expression'])
     },
     {
+      name: 'browser_upload',
+      description:
+        "Give real files to a file input on the page (ref or selector), as if the user had chosen them in the picker. files names one or more paths on this computer (relative paths resolve in the workspace). The page receives the files as soon as it reads the input; a submit or upload button may still be needed afterwards, which browser_act can press. Uploading waits for the user's approval.",
+      parameters: object({ ref, selector, files: strings('Paths of the files to upload.'), tab }, ['files'])
+    },
+    {
       name: 'browser_inspect',
       description:
         'Inspect one element (ref or selector): its selector, tag, attributes, text, box and computed styles; the component names of React, Vue and Svelte development builds; where it is defined in the workspace\'s source (from framework metadata, or by matching its id, test id, label, classes and text); and the CSS rules that apply, with the stylesheet and line of each. css tries CSS on the live page without touching any file — it applies until reset_css or the next navigation — so a change can be checked in a screenshot before it is written to the source.',
@@ -355,11 +366,25 @@ export class BrowserTools {
   /** Holds a sensitive action until the user approves it; throws when it is not. */
   private async authorize(action: BrowserAction, description: string, pageUrl: string, context: BrowserToolContext): Promise<void> {
     const settings = this.access.settings()
-    const risks = actionRisks(action, { pageUrl, userProfile: this.browser.state().profile === 'chrome', visited: this.visitedFor(context.signal), approvals: settings.approvals })
+    const risks = actionRisks(action, { pageUrl, userProfile: this.browser.state().profile === 'extension', visited: this.visitedFor(context.signal), approvals: settings.approvals })
     if (risks.length === 0) return
     if (!context.approve) throw new TabError(`This browser action was not taken because it needs the user's approval (${risks.join('; ')}) and there is no one to approve it here.`)
     const answer = await context.approve({ tool: 'browser', command: description, cwd: maskUrl(pageUrl), risks })
     if (!answer.approved) throw new TabError(`This browser action was not taken: ${answer.reason ?? 'the user did not approve it'}. Do not try it again; ask the user what they want.`)
+  }
+
+  /** After a page settles: is it asking for the person (a sign-in or a bot check)? */
+  private async pauseNote(tab: BrowserTab): Promise<string | null> {
+    // Only the user's own browser holds real sign-ins and real challenges; in
+    // Roar's own profiles a sign-in page is usually the app under test, and
+    // typing credentials there is already approval-gated.
+    if (this.browser.state().profile !== 'extension') return null
+    const paused = await tab.detectPause()
+    tab.paused = paused
+    if (!paused) return null
+    return paused === 'login'
+      ? 'Paused: this page asks the user to sign in. Do not fill in credentials and do not try to sign in; tell the user to finish signing in, and continue when they say the browser is ready.'
+      : 'Paused: this page shows a bot check. Do not try to solve it; tell the user to complete the check, and continue when they say the browser is ready.'
   }
 
   async run(name: BrowserToolName, input: unknown, context: BrowserToolContext): Promise<BrowserOutcome> {
@@ -400,6 +425,8 @@ export class BrowserTools {
           return await this.network(input as z.infer<typeof browserInputs.browser_network>, context)
         case 'browser_eval':
           return await this.evaluate(input as z.infer<typeof browserInputs.browser_eval>, context)
+        case 'browser_upload':
+          return await this.upload(input as z.infer<typeof browserInputs.browser_upload>, context)
         case 'browser_inspect':
           return await this.inspect(input as z.infer<typeof browserInputs.browser_inspect>, context)
       }
@@ -465,6 +492,8 @@ export class BrowserTools {
       await tab.settle()
       const elapsed = Date.now() - started
       const extra = action === 'back' || action === 'forward' ? [loaded ? `went ${action}` : `there is no page to go ${action} to`] : [loaded ? `loaded in ${elapsed} ms` : `still loading after ${Math.round(elapsed / 1000)} s`]
+      const paused = await this.pauseNote(tab)
+      if (paused) extra.push('', paused)
       return { output: this.pageSummary(tab, since, extra), isError: false }
     })
   }
@@ -606,7 +635,31 @@ export class BrowserTools {
         }
       }
       await tab.settle()
-      return { output: this.pageSummary(tab, since, [`did: ${description}`]), isError: false }
+      const paused = await this.pauseNote(tab)
+      return { output: this.pageSummary(tab, since, [`did: ${description}`, ...(paused ? ['', paused] : [])]), isError: false }
+    })
+  }
+
+  /** Gives real files to a file input, after the user approves what is sent where. */
+  private async upload(args: z.infer<typeof browserInputs.browser_upload>, context: BrowserToolContext): Promise<BrowserOutcome> {
+    if (!args.ref && !args.selector) throw new TabError('browser_upload needs an element: a ref from browser_snapshot or a selector for the file input.')
+    const tab = await this.tabFor(args.tab, false)
+    const files = args.files.map((file) => context.resolvePath(file))
+    for (const file of files) {
+      const info = await stat(file).catch(() => null)
+      if (!info || !info.isFile()) throw new TabError(`There is no file at ${file}.`)
+      if (info.size > 512 * 1024 * 1024) throw new TabError(`${file} is larger than uploads allow (512 MB).`)
+    }
+    this.browser.reveal()
+    const names = files.map((file) => file.replace(/\\/g, '/').split('/').pop() ?? file)
+    await this.authorize({ kind: 'upload', files }, `upload ${names.map((name) => JSON.stringify(name)).join(', ')}`, tab.url, context)
+    const since = { console: tab.lastConsoleSeq, network: tab.lastNetworkSeq }
+    const target: ActTarget = { ...(args.ref ? { ref: args.ref } : {}), ...(args.selector ? { selector: args.selector } : {}) }
+    return this.browser.withTab(tab.id, async () => {
+      await tab.upload(files, target)
+      await tab.settle()
+      const paused = await this.pauseNote(tab)
+      return { output: this.pageSummary(tab, since, [`did: upload ${names.map((name) => JSON.stringify(name)).join(', ')} into the file input`, ...(paused ? ['', paused] : [])]), isError: false }
     })
   }
 

@@ -182,6 +182,26 @@ export const SAME_TARGET = `function (other) {
   return this === other || this.contains(other)
 }`
 
+/**
+ * Whether the page is waiting for the person rather than the agent: a sign-in
+ * form, or a bot check. Best effort: a small form with a password field is
+ * judged a sign-in (a settings page with a change-password field has many
+ * other controls), and known challenge widgets are judged a check. The agent
+ * is told to stop and let the user finish either.
+ */
+export const PAUSE_FACTS = `function () {
+  const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' }
+  const captcha = document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .g-recaptcha, .h-captcha, [class*="turnstile"], [id*="captcha" i], [class*="captcha" i], #challenge-form, iframe[src*="/challenge"]') !== null
+  let login = false
+  const passwords = Array.from(document.querySelectorAll('input[type=password]')).filter(visible)
+  if (passwords.length > 0) {
+    const form = passwords[0].closest('form')
+    const fields = form ? form.querySelectorAll('input, select, textarea').length : 0
+    login = !form || fields <= 4
+  }
+  return { login, captcha }
+}`
+
 export const DESCRIBE_NODE = `function () {
   const el = this.nodeType === 1 ? this : this.parentElement
   if (!el) return 'a text node'

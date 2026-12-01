@@ -26,6 +26,7 @@ import type {
   WorkspaceSearchHit
 } from './schemas'
 import type { BrowserCapture, BrowserEvent, BrowserInput, BrowserState, ConsoleEntry, ElementInfo, NetworkDetail, NetworkEntry, SourceLocation } from './browser'
+import type { ExtensionBridgeStatus, ExtensionSetupReport } from './extension'
 import type {
   BreakpointResume,
   NetworkBodyRequest,
@@ -203,6 +204,9 @@ export const IPC = {
   networkRemoveLiveCapture: 'network:remove-live-capture',
   networkExportLiveCapture: 'network:export-live-capture',
   networkEvent: 'network:event',
+  extensionStatus: 'extension:status',
+  extensionSetup: 'extension:setup',
+  extensionEvent: 'extension:event',
   updatesStatus: 'updates:status',
   updatesCheck: 'updates:check',
   updatesInstall: 'updates:install',
@@ -501,6 +505,14 @@ export interface RoarApi {
     clearData(): Promise<void>
     devTools(tabId: string | null): Promise<void>
     onEvent(listener: (event: BrowserEvent) => void): () => void
+  }
+  /** Roar in Chrome: the extension bridge's state and one-time setup. */
+  extension: {
+    /** The bridge's current state: listener, extension connection, staged install, granted sites, tabs. */
+    status(): Promise<ExtensionBridgeStatus>
+    /** Stages the host and extension, registers them with the installed browsers, and returns what was written. */
+    setup(): Promise<ExtensionSetupReport>
+    onEvent(listener: (status: ExtensionBridgeStatus) => void): () => void
   }
   /**
    * Roar's own network environment: the network engine, decrypted flows, the

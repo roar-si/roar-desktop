@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Roar",
+  "short_name": "Roar",
+  "description": "Roar's bridge into this browser. Tabs you bring to Roar are mirrored into its browser pane, and Chrome shows when a tab is being controlled.",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAue30ohn3m9xchEVHM75xo0J5/HTXP1R5YcjGnRwfRC6pu6UbwUxJ09WbB/LK8zMMovOehMUtwFOJVfTlJsUnFi8khmc5ZdP3RVUf+Lph6Dn/CBtejDzmYWWobHwG8odeZ8qcXb4L/IeHGbJzU0sHHI7DAtcZitT7nif+8tLetMLjf2snvEH31p4eMY+LpLz+EymG6FyokfPaYq6LOCq6lNJjnrUEUE/O4z69e1KmSnrneTfQEcLNk0G1lfWmGvhl920b+ME7+zzcCR/dDGBdngDaHfyx9Sh3Gwk2JHK/IT0xlcWlLND4E24HWsIsgYyw6w7EUJxYq9h+UxHxBMFOewIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["nativeMessaging", "debugger", "tabs", "storage"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Roar",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  }
+}

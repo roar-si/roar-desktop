@@ -1,6 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { WebContentsView, session as electronSession, type BrowserWindow, type Rectangle, type WebContents } from 'electron'
 import type { AppSettings } from '@shared/schemas'
@@ -8,52 +6,48 @@ import type { BrowserCapture, BrowserConnection, BrowserEvent, BrowserInput, Bro
 import { VIEWPORT_PRESETS } from '@shared/browser'
 import type { Logger } from '../logger'
 import { privateDir } from '../agent/output'
-import { findOnPath } from '../agent/shells'
 import { leavesBase } from '../agent/verify/paths'
 import { readJson, writeJsonAtomic } from '../store/atomic'
-import { CdpConnection, ElectronCdpSession, knownUserDataDirs, readActivePort, resolveEndpoint } from './cdp'
+import { BridgeCdpSession, ElectronCdpSession } from './cdp'
 import { BrowserTab, TabError, imageSize, type TabObserver } from './tab'
 import { secretPage, userUrl } from './policy'
+import type { ExtensionBridge } from './extension-bridge'
 
 /**
  * The integrated browser: its tabs, the profile they run in, and how they are
  * shown. Roar's own profiles run as embedded Chromium views placed over the
- * browser pane; the user's Chrome is attached over the DevTools protocol and
- * its tabs are mirrored into the pane as a stream of frames, with the user's
- * input sent back. Both are driven through the same `BrowserTab`.
+ * browser pane. The `extension` profile drives the user's own Chrome through
+ * the Roar extension, and its tabs are mirrored into the pane as a stream of
+ * frames, with the user's input sent back. All of it is driven through the
+ * same `BrowserTab`.
  */
 
 const PARTITIONS: Record<'roar' | 'private', string> = { roar: 'persist:roar-browser', private: 'roar-browser-private' }
 const MAX_TABS = 20
 const MAX_HISTORY = 1_000
+/** How long connecting waits for the Roar extension to appear. */
 const ATTACH_TIMEOUT_MS = 90_000
 /** Keys the app itself handles even while a page has the keyboard. */
 const APP_KEYS = new Set(['k', 'b', 'e', 'n', ',', '\\', '1', '2', '3', '4', 'j'])
 
 export interface BrowserManagerOptions {
-  /** Roar's browser folder in the app data folder: history, the open tabs, captures, the launched Chrome's profile. */
+  /** Roar's browser folder in the app data folder: history, the open tabs, captures. */
   dataDir: string
   log: Logger
   fetch: typeof fetch
   settings: () => AppSettings
   getWindow: () => BrowserWindow | null
   emit: (event: BrowserEvent) => void
-  /**
-   * The SPKI pin every Roar leaf shares, for the Chrome Roar starts: with it
-   * Chrome accepts Roar's leaves over TLS and QUIC (HTTP/3) and nothing else.
-   * Null when the network environment has no authority yet.
-   */
-  quicPin?: () => Promise<string | null>
-  /** Told when the Chrome Roar started is running (its process) or gone (null), so its QUIC can be terminated. */
-  onManagedChrome?: (process: { pid: number; path: string } | null) => void
+  /** The extension bridge, when this build carries the Roar-in-Chrome integration. */
+  extension?: ExtensionBridge
 }
 
 interface TabEntry {
   tab: BrowserTab
   /** The embedded view showing it (Roar's own profiles). */
   view?: WebContentsView
-  /** The attached browser's target (the user's Chrome). */
-  targetId?: string
+  /** The browser tab this entry drives: Chrome's tab id for extension tabs. */
+  targetId?: number | string
   /** Roar opened it, so closing it in Roar closes it in the browser too. */
   owned: boolean
   /** A queue that keeps actions on one tab from interleaving. */
@@ -82,40 +76,13 @@ function chromeUserAgent(agent: string): string {
   return agent.replace(/\s(Electron|roar|Roar)\/\S+/g, '')
 }
 
-/** Installed Chromium browsers Roar can start with a profile of its own. */
-export function chromeCandidates(platform = process.platform, env: NodeJS.ProcessEnv = process.env): string[] {
-  if (platform === 'win32') {
-    const roots = [env['PROGRAMFILES'] ?? 'C:\\Program Files', env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)', env['LOCALAPPDATA'] ?? '']
-    const relative = ['Google\\Chrome\\Application\\chrome.exe', 'Microsoft\\Edge\\Application\\msedge.exe', 'BraveSoftware\\Brave-Browser\\Application\\brave.exe', 'Chromium\\Application\\chrome.exe']
-    return relative.flatMap((path) => roots.filter(Boolean).map((root) => join(root, path)))
-  }
-  if (platform === 'darwin') {
-    return [
-      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-      '/Applications/Chromium.app/Contents/MacOS/Chromium'
-    ]
-  }
-  return ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge', 'brave-browser'].map((name) => findOnPath(name, env['PATH']) ?? '').filter(Boolean)
-}
-
 export class BrowserManager {
-  /** The daemon terminates QUIC for trusted browsers (see setQuicTermination). */
-  private quicTermination = false
-  /** The running Chrome was launched with QUIC forced. */
-  private chromeForcedQuic = false
-
   private readonly entries = new Map<string, TabEntry>()
   private order: string[] = []
   private active: string | null = null
   private profile: BrowserProfile
   private connection: BrowserConnection = { state: 'idle' }
   private connecting: Promise<void> | null = null
-  private cdp: CdpConnection | null = null
-  private chrome: ChildProcess | null = null
-  /** The reset generation the running Chrome was started in. */
-  private chromeGeneration = -1
   private bounds: Rectangle | null = null
   private visible = false
   private viewport: Viewport
@@ -133,6 +100,8 @@ export class BrowserManager {
   private generation = 0
   /** Closing tabs while disconnecting must not overwrite the saved tabs. */
   private holdSaves = false
+  /** The manager watches the bridge once, to fail the connection when the extension goes away. */
+  private watchingBridge = false
 
   constructor(private readonly options: BrowserManagerOptions) {
     const settings = options.settings()
@@ -143,7 +112,7 @@ export class BrowserManager {
   /* ───────────── State ───────────── */
 
   private get mirrored(): boolean {
-    return this.profile === 'chrome' || this.profile === 'chrome-roar'
+    return this.profile === 'extension'
   }
 
   state(): BrowserState {
@@ -162,7 +131,18 @@ export class BrowserManager {
 
   private info(entry: TabEntry): BrowserTabInfo {
     const tab = entry.tab
-    return { id: tab.id, url: tab.url, title: tab.title, loading: tab.loading, canGoBack: tab.canGoBack, canGoForward: tab.canGoForward, errors: tab.unreadErrors, failedRequests: tab.failedRequests, agent: tab.agent }
+    return {
+      id: tab.id,
+      url: tab.url,
+      title: tab.title,
+      loading: tab.loading,
+      canGoBack: tab.canGoBack,
+      canGoForward: tab.canGoForward,
+      errors: tab.unreadErrors,
+      failedRequests: tab.failedRequests,
+      agent: tab.agent,
+      ...(tab.paused ? { paused: tab.paused } : {})
+    }
   }
 
   /** State changes go out together, at most every 50 ms. */
@@ -207,119 +187,46 @@ export class BrowserManager {
         if (this.profile === 'roar') await this.restoreTabs()
         return
       }
-      let url: string
-      if (this.profile === 'chrome') {
-        this.setConnection({ state: 'connecting', detail: 'Looking for your browser…' })
-        url = await this.findRunningBrowser(settings.browserEndpoint)
-        if (stale()) throw new StaleConnection()
-        this.setConnection({ state: 'connecting', detail: 'Waiting for you to allow the connection in your browser…' })
-      } else {
-        this.setConnection({ state: 'connecting', detail: 'Starting the browser…' })
-        url = await this.launchChrome(settings.browserExecutable)
-        if (stale()) throw new StaleConnection()
-        this.setConnection({ state: 'connecting', detail: 'Connecting…' })
+      const bridge = this.options.extension
+      if (!bridge) throw new Error('The Roar extension bridge is not available in this build.')
+      if (!bridge.status().install?.staged) {
+        throw new TabError('Roar in Chrome is not set up yet. Choose "Set up Roar in Chrome" in Settings → Browser, then install the extension it stages.')
       }
-      if (stale()) throw new StaleConnection()
-      const connection = await CdpConnection.open(url, undefined, ATTACH_TIMEOUT_MS)
-      if (stale()) {
-        connection.close()
-        throw new StaleConnection()
-      }
-      this.cdp = connection
-      const version = await connection.send<{ product: string }>('Browser.getVersion')
-      if (stale()) {
-        if (this.cdp === connection) this.cdp = null
-        connection.close()
-        throw new StaleConnection()
-      }
-      connection.onClose((reason) => {
-        if (this.cdp !== connection) return
-        this.cdp = null
-        this.dropAllTabs()
-        this.setConnection({ state: 'failed', error: `The browser connection ended: ${reason}.`, hint: 'Retry to connect again.' })
+      this.watchBridge(bridge)
+      const { browser } = await bridge.waitForExtension(ATTACH_TIMEOUT_MS, (detail) => {
+        if (!stale()) this.setConnection({ state: 'connecting', detail })
       })
-      this.setConnection({ state: 'ready', browser: `${version.product}${this.profile === 'chrome' ? ' (your profile)' : " (Roar's Chrome profile)"}` })
-      this.options.log.info(`Browser attached: ${version.product} (${this.profile})`)
+      if (stale()) throw new StaleConnection()
+      this.setConnection({ state: 'ready', browser: `${browser} (your profile)` })
+      this.options.log.info(`Browser connected through the extension: ${browser}`)
+      bridge.refreshTabs()
     } catch (error) {
       // A reset abandoned this attempt: what it started is already closed, and the new profile owns the state.
-      if (error instanceof StaleConnection || stale()) {
-        if (this.chrome && generation !== this.generation && this.chromeGeneration === generation) {
-          this.chrome.kill()
-          this.chrome = null
-        }
-        throw new StaleConnection()
-      }
+      if (error instanceof StaleConnection || stale()) throw new StaleConnection()
       const message = error instanceof Error ? error.message : String(error)
-      this.setConnection({ state: 'failed', error: message, ...(this.profile === 'chrome' ? { hint: 'In Chrome (144 or later), open chrome://inspect/#remote-debugging and turn on remote debugging, then retry. Chrome asks you to allow each connection. Or set an address in Settings → Browser.' } : {}) })
+      this.setConnection({
+        state: 'failed',
+        error: message,
+        ...(this.profile === 'extension' && !message.includes('not set up yet')
+          ? { hint: 'Make sure your browser is running with the Roar extension enabled, then retry. "Set up Roar in Chrome" in Settings → Browser installs it.' }
+          : {})
+      })
       this.options.log.warn(`Browser could not connect (${this.profile})`, message)
       throw error
     }
   }
 
-  /**
-   * The user's running browser: an address from settings, or a Chrome, Edge,
-   * Brave or Chromium that publishes a DevTools endpoint in its user data
-   * folder. Chrome only does that once the user allows it (remote debugging at
-   * chrome://inspect, or a debugging port with a non-default profile folder),
-   * and it asks the user again for each connection.
-   */
-  private async findRunningBrowser(endpoint: string): Promise<string> {
-    if (endpoint.trim()) return resolveEndpoint(endpoint, this.options.fetch)
-    const found: string[] = []
-    for (const install of knownUserDataDirs()) {
-      const url = await readActivePort(install.userData)
-      if (url) found.push(url)
-    }
-    if (found.length === 0) {
-      throw new Error('No running browser has remote debugging turned on. Roar never turns it on itself and never reads your profile folder; your browser has to allow it.')
-    }
-    return found[0]!
-  }
-
-  /** Starts an installed Chrome with a profile folder that belongs to Roar, and returns its DevTools endpoint. */
-  private async launchChrome(executable: string): Promise<string> {
-    const program = executable.trim() || chromeCandidates().find((candidate) => existsSync(candidate))
-    if (!program || !existsSync(program)) throw new Error(executable ? `${executable} does not exist.` : 'No installed Chrome, Edge, Brave or Chromium was found. Choose the program in Settings → Browser.')
-    const profileDir = await privateDir(join(this.options.dataDir, 'chrome-profile'))
-    const portFile = join(profileDir, 'DevToolsActivePort')
-    await rm(portFile, { force: true })
-    // Test seam: the end-to-end tests run this Chrome headless. Never set in normal use.
-    const extra = (process.env['ROAR_E2E_CHROME_ARGS'] ?? '').split(/\s+/).filter((arg) => arg.startsWith('--'))
-    // Roar's leaf pin, so this Chrome — and only this one, in Roar's own
-    // profile — accepts Roar's certificates over TLS and QUIC; QUIC stays on.
-    let pin: string | null = null
-    try {
-      pin = (await this.options.quicPin?.()) ?? null
-    } catch (error) {
-      this.options.log.warn('The certificate pin for the managed Chrome is unavailable', error)
-    }
-    // Chromium accepts a certificate that is not from a public root over QUIC
-    // only for origins forced onto QUIC; the pin alone is honoured for TLS
-    // over TCP. While the daemon terminates QUIC, every QUIC connection this
-    // Chrome makes lands on Roar's HTTP/3 server — which reaches the origin
-    // over HTTP/3, HTTP/2 or HTTP/1.1 — so QUIC is forced for all origins
-    // then, and this Chrome is the client the daemon may terminate. Otherwise
-    // it runs QUIC like any browser and the daemon relays it untouched.
-    const forced = Boolean(pin) && this.quicTermination
-    const trust = [...(pin ? [`--ignore-certificate-errors-spki-list=${pin}`] : []), '--enable-quic', ...(forced ? ['--origin-to-force-quic-on=*'] : [])]
-    const child = spawn(program, ['--remote-debugging-port=0', `--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', ...trust, ...extra, 'about:blank'], { stdio: 'ignore', detached: false })
-    this.chrome = child
-    this.chromeGeneration = this.generation
-    this.chromeForcedQuic = forced
-    if (forced && child.pid) this.options.onManagedChrome?.({ pid: child.pid, path: program })
-    child.once('exit', () => {
-      if (this.chrome === child) this.chrome = null
-      if (forced) this.options.onManagedChrome?.(null)
+  /** Fails the connection when the extension goes away while Roar is using it. */
+  private watchBridge(bridge: ExtensionBridge): void {
+    if (this.watchingBridge) return
+    this.watchingBridge = true
+    bridge.onStatus((status) => {
+      if (this.disposed || this.profile !== 'extension' || this.connection.state !== 'ready') return
+      if (!status.extension) {
+        this.dropAllTabs()
+        this.setConnection({ state: 'failed', error: 'The browser connection ended: the Roar extension disconnected.', hint: 'Retry to connect again.' })
+      }
     })
-    const deadline = Date.now() + 20_000
-    while (Date.now() < deadline) {
-      if (child.exitCode !== null) throw new Error(`${program} exited (code ${child.exitCode}) before it was ready. If it is already running with this profile, close it and retry.`)
-      const url = await readActivePort(profileDir)
-      if (url) return url
-      await new Promise((resolve) => setTimeout(resolve, 200))
-    }
-    child.kill()
-    throw new Error(`${program} did not open its DevTools endpoint within 20 seconds.`)
   }
 
   private async configureSession(partition: string): Promise<void> {
@@ -414,20 +321,6 @@ export class BrowserManager {
     })
   }
 
-  /**
-   * Follows the daemon's QUIC termination. A running Chrome launched for the
-   * other state is closed, so the next use relaunches it with the right
-   * flags: forced QUIC without termination would send QUIC to origins that do
-   * not speak it, and termination without forced QUIC would fail its handshakes.
-   */
-  setQuicTermination(active: boolean): void {
-    if (this.quicTermination === active) return
-    this.quicTermination = active
-    if (this.chrome && this.chromeForcedQuic !== active) {
-      void this.reset().catch((error) => this.options.log.warn('The managed Chrome could not be restarted for the QUIC change', error))
-    }
-  }
-
   /** Disconnects, so the next use connects in the profile now configured. */
   async reset(): Promise<void> {
     this.generation++
@@ -445,13 +338,6 @@ export class BrowserManager {
     }
     // The next connection in Roar's profile reopens the tabs just saved.
     this.restored = false
-    const connection = this.cdp
-    this.cdp = null
-    connection?.close()
-    if (this.chrome) {
-      this.chrome.kill()
-      this.chrome = null
-    }
     const settings = this.options.settings()
     this.profile = settings.browserProfile
     this.viewport = settings.browserViewport
@@ -459,7 +345,7 @@ export class BrowserManager {
   }
 
   settingsChanged(patch: Partial<AppSettings>): void {
-    if ('browserProfile' in patch || 'browserEndpoint' in patch || 'browserExecutable' in patch) {
+    if ('browserProfile' in patch) {
       void this.reset().catch((error) => this.options.log.warn('Browser reset failed', error))
     } else if ('browserViewport' in patch && patch.browserViewport) {
       void this.setViewport(patch.browserViewport)
@@ -492,10 +378,10 @@ export class BrowserManager {
     const id = newTabId()
     let entry: TabEntry
     if (this.mirrored) {
-      const connection = this.cdp
-      if (!connection) throw new TabError('The browser is not connected.')
-      const { targetId } = await connection.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank', background: true })
-      const session = await connection.attach(targetId)
+      const bridge = this.options.extension
+      if (!bridge) throw new TabError('The browser is not connected.')
+      const targetId = await bridge.createTab('about:blank', true)
+      const session = new BridgeCdpSession(await bridge.attach(targetId))
       entry = { tab: new BrowserTab(id, session, this.observer(), options.agent === true), targetId, owned: true, queue: Promise.resolve() }
     } else {
       const window = this.options.getWindow()
@@ -566,22 +452,30 @@ export class BrowserManager {
     })
   }
 
-  /** Lists the user's own tabs in the attached browser, which Roar does not see until one is brought in. */
+  /** Lists the user's own tabs in their browser, which Roar does not see until one is brought in. */
   async externalTabs(): Promise<ExternalTab[]> {
     if (!this.mirrored) return []
     await this.ready()
-    const known = new Set([...this.entries.values()].map((entry) => entry.targetId))
-    const { targetInfos } = await this.cdp!.send<{ targetInfos: Array<{ targetId: string; type: string; title: string; url: string }> }>('Target.getTargets')
-    return targetInfos.filter((target) => target.type === 'page' && !known.has(target.targetId) && !target.url.startsWith('devtools://')).map((target) => ({ targetId: target.targetId, title: target.title, url: target.url }))
+    const bridge = this.options.extension
+    if (!bridge) return []
+    const known = new Set([...this.entries.values()].map((entry) => String(entry.targetId)))
+    bridge.refreshTabs()
+    return bridge
+      .listTabs()
+      .filter((tab) => tab.url && !known.has(String(tab.id)) && !/^(devtools|view-source|chrome|edge|brave|about|chrome-extension|moz-extension):/i.test(tab.url) && !/chromewebstore\.google\.com|chrome\.google\.com\/webstore/i.test(tab.url))
+      .map((tab) => ({ targetId: String(tab.id), title: tab.title, url: tab.url }))
   }
 
   /** Brings one of the user's own tabs into Roar (the user chose it); closing it in Roar only detaches. */
   async adopt(targetId: string): Promise<string> {
     await this.ready()
-    if (!this.cdp) throw new TabError('The browser is not connected.')
-    const session = await this.cdp.attach(targetId)
+    const bridge = this.options.extension
+    if (!bridge) throw new TabError('The browser is not connected.')
+    const tabId = Number(targetId)
+    if (!Number.isInteger(tabId) || tabId < 0) throw new TabError('That tab is not in your browser.')
+    const session = new BridgeCdpSession(await bridge.attach(tabId))
     const id = newTabId()
-    const entry: TabEntry = { tab: new BrowserTab(id, session, this.observer(), false), targetId, owned: false, queue: Promise.resolve() }
+    const entry: TabEntry = { tab: new BrowserTab(id, session, this.observer(), false), targetId: tabId, owned: false, queue: Promise.resolve() }
     this.entries.set(id, entry)
     this.order.push(id)
     await entry.tab.init()
@@ -617,10 +511,10 @@ export class BrowserManager {
       }
       entry.tab.session.close()
       if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close()
-    } else if (entry.targetId && this.cdp) {
-      const targetId = entry.targetId
+    } else {
+      // An extension tab: detach its DevTools session; a tab Roar opened is closed in the browser too.
       entry.tab.session.close()
-      if (entry.owned) void this.cdp.send('Target.closeTarget', { targetId }).catch(() => undefined)
+      if (entry.owned && typeof entry.targetId === 'number') this.options.extension?.closeTab(entry.targetId)
     }
     entry.tab.dispose('closed')
     if (this.active === id) {
@@ -906,15 +800,9 @@ export class BrowserManager {
     if (this.stateTimer) clearTimeout(this.stateTimer)
     for (const id of [...this.order]) {
       const entry = this.entries.get(id)
-      // Roar's tabs in an attached browser are left to the browser; only the connection ends.
+      // Roar's tabs in the user's browser are left to the browser; only the connection ends.
       if (entry?.targetId) entry.owned = false
       this.closeEntry(id)
-    }
-    this.cdp?.close()
-    this.cdp = null
-    if (this.chrome) {
-      this.chrome.kill()
-      this.chrome = null
     }
   }
 }

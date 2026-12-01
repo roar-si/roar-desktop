@@ -59,8 +59,9 @@ describe('settings search', () => {
     // the index uses the stable `setting` targets instead.
     expect(titles).toContain('API key')
     expect(titles).not.toContain('API key (optional)')
-    expect(titles).toContain('Browser address')
-    expect(titles).toContain('Browser program')
+    expect(titles).toContain('Set up Roar in Chrome')
+    expect(titles).not.toContain('Browser address')
+    expect(titles).not.toContain('Browser program')
     expect(titles).toContain('Advanced')
     expect(SETTINGS_SEARCH_INDEX.find((entry) => entry.title === 'Add a provider')?.target).toBe('Providers')
     for (const entry of SETTINGS_SEARCH_INDEX) expect(SETTINGS_SECTION_LABELS[entry.tab]).toBeTruthy()
@@ -86,12 +87,10 @@ describe('settings search', () => {
   })
 
   it('hides browser rows for profiles that do not render them', () => {
-    expect(titles(state(), 'browser address')).not.toContain('Browser address')
-    expect(titles(state(), 'browser program')).not.toContain('Browser program')
-    expect(titles(state({ browserProfile: 'chrome' }), 'browser address')).toContain('Browser address')
-    expect(titles(state({ browserProfile: 'chrome' }), 'browser program')).not.toContain('Browser program')
-    expect(titles(state({ browserProfile: 'chrome-roar' }), 'browser program')).toContain('Browser program')
-    expect(titles(state({ browserProfile: 'chrome-roar' }), 'browser address')).not.toContain('Browser address')
+    expect(titles(state(), 'roar in chrome')).not.toContain('Set up Roar in Chrome')
+    expect(titles(state({ browserProfile: 'extension' }), 'roar in chrome')).toContain('Set up Roar in Chrome')
+    expect(titles(state({ browserProfile: 'roar' }), 'roar in chrome')).not.toContain('Set up Roar in Chrome')
+    expect(titles(state({ browserProfile: 'private' }), 'roar in chrome')).not.toContain('Set up Roar in Chrome')
   })
 
   it('hides provider editor rows until a provider exists', () => {

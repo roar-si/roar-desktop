@@ -1,11 +1,12 @@
-import { Trash } from 'lucide-react'
+import { Puzzle, Trash } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { BrowserProfile } from '@shared/browser'
+import type { ExtensionBridgeStatus } from '@shared/extension'
 import { api, cn, errorMessage } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useBrowser } from '@/store/browser'
-import { Button, TextInput, Toggle } from '../ui'
-import { SettingsField, SettingsGroup, SettingsNote, SettingsPage, SettingsRow } from './layout'
+import { Button, Modal, TextInput, Toggle } from '../ui'
+import { SettingsBanner, SettingsField, SettingsGroup, SettingsNote, SettingsPage, SettingsRow } from './layout'
 
 const PROFILES: Array<{ id: BrowserProfile; title: string; body: string }> = [
   {
@@ -19,14 +20,9 @@ const PROFILES: Array<{ id: BrowserProfile; title: string; body: string }> = [
     body: 'The same embedded browser with a profile kept only in memory: no history, and every cookie and sign-in is gone when Roar quits. Suited to testing a site as a new visitor and to security research.'
   },
   {
-    id: 'chrome',
-    title: 'Your Chrome (your real profile)',
-    body: "Attaches to the Chrome (or Edge, Brave, Chromium) you already have open, with your sign-ins, cookies and history. Roar never reads or copies your profile: your browser has to allow the connection. In Chrome 144 or later, open chrome://inspect/#remote-debugging and turn remote debugging on; Chrome then asks you to allow each connection and shows that it is being controlled. Chrome refuses a debugging port on its default profile, so an address below only works for a browser started with its own --user-data-dir. Roar and the agent see only tabs you open in Roar or bring in, and every agent action on a site outside this computer waits for your approval."
-  },
-  {
-    id: 'chrome-roar',
-    title: 'Chrome with a Roar profile',
-    body: "Starts your installed Chrome with a separate profile folder that Roar keeps. You get Chrome itself — its extensions, codecs and Google sign-in, which embedded browsers are refused — without exposing your everyday profile."
+    id: 'extension',
+    title: 'Your Chrome, through the Roar extension',
+    body: 'Roar drives the browser you already use, with your real sign-ins, and mirrors the tabs you bring it into the browser pane. You install the Roar extension once below; Chrome shows its banner whenever Roar controls a tab, and you can end it there at any time. The agent acts only on sites you allow in the extension, and sensitive actions wait for your approval in Roar as well.'
   }
 ]
 
@@ -36,8 +32,6 @@ export function BrowserTab() {
   const toast = useApp((state) => state.toast)
   const ask = useApp((state) => state.ask)
   const connection = useBrowser((state) => state.state?.connection)
-  const [endpoint, setEndpoint] = useState(settings.browserEndpoint)
-  const [executable, setExecutable] = useState(settings.browserExecutable)
   const [home, setHome] = useState(settings.browserHome)
   const [busy, setBusy] = useState(false)
 
@@ -125,43 +119,9 @@ export function BrowserTab() {
         </div>
       </SettingsGroup>
 
+      {settings.browserProfile === 'extension' ? <ExtensionSetup /> : null}
+
       <SettingsGroup label="Connection">
-        {settings.browserProfile === 'chrome' ? (
-          <SettingsField
-            title="Browser address (optional)"
-            setting="Browser address"
-            description="Leave empty to find a running Chrome, Edge, Brave or Chromium that allows remote debugging. Or enter http://127.0.0.1:9222 (or a ws:// DevTools URL) for a browser you started with --remote-debugging-port and its own --user-data-dir. Only addresses on this computer are accepted. Saved when you leave the field."
-            htmlFor="browser-endpoint"
-          >
-            <TextInput
-              id="browser-endpoint"
-              value={endpoint}
-              onChange={(event) => setEndpoint(event.target.value)}
-              onBlur={() => endpoint.trim() !== settings.browserEndpoint && void save({ browserEndpoint: endpoint.trim() })}
-              placeholder="http://127.0.0.1:9222"
-              spellCheck={false}
-              className="h-8"
-            />
-          </SettingsField>
-        ) : null}
-        {settings.browserProfile === 'chrome-roar' ? (
-          <SettingsField
-            title="Browser program (optional)"
-            setting="Browser program"
-            description="Leave empty to use the installed Chrome, Edge, Brave or Chromium. Saved when you leave the field."
-            htmlFor="browser-executable"
-          >
-            <TextInput
-              id="browser-executable"
-              value={executable}
-              onChange={(event) => setExecutable(event.target.value)}
-              onBlur={() => executable.trim() !== settings.browserExecutable && void save({ browserExecutable: executable.trim() })}
-              placeholder="C:\Program Files\Google\Chrome\Application\chrome.exe"
-              spellCheck={false}
-              className="h-8"
-            />
-          </SettingsField>
-        ) : null}
         <SettingsRow
           title="Connection"
           description={
@@ -194,7 +154,7 @@ export function BrowserTab() {
         </SettingsRow>
         <SettingsRow
           title="Approve every browser action"
-          description="Off: only sensitive actions wait for you — submitting forms, typing into password or payment fields, pressing buttons that delete, pay or send, running JavaScript on sites outside this computer, and anything in your own Chrome profile. On: every action the agent takes on a page waits."
+          description="Off: only sensitive actions wait for you — submitting forms, typing into password or payment fields, pressing buttons that delete, pay or send, running JavaScript on sites outside this computer, and anything in your own browser profile. On: every action the agent takes on a page waits."
         >
           <Toggle
             checked={settings.browserApprovals === 'always'}
@@ -220,7 +180,7 @@ export function BrowserTab() {
             className="h-8"
           />
         </SettingsField>
-        <SettingsRow title="Clear browsing data" description="Deletes the cookies, sign-ins, storage, cache and history of Roar's browser profile. Your own Chrome is never touched.">
+        <SettingsRow title="Clear browsing data" description="Deletes the cookies, sign-ins, storage, cache and history of Roar's browser profile. Your own browser is never touched.">
           <Button
             size="sm"
             variant="danger"
@@ -251,4 +211,140 @@ export function BrowserTab() {
       </SettingsGroup>
     </SettingsPage>
   )
+}
+
+/** The extension profile's setup: stage the bridge, register it, and walk through the one-time install. */
+function ExtensionSetup() {
+  const toast = useApp((state) => state.toast)
+  const [status, setStatus] = useState<ExtensionBridgeStatus | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [guide, setGuide] = useState(false)
+
+  useEffect(() => {
+    let mounted = true
+    void api.extension
+      .status()
+      .then((next) => mounted && setStatus(next))
+      .catch(() => undefined)
+    return api.extension.onEvent((next) => {
+      if (mounted) setStatus(next)
+    })
+  }, [])
+
+  const setup = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      await api.extension.setup()
+      toast('success', 'Roar in Chrome is set up. Finish by installing the extension in your browser.')
+      setGuide(true)
+      const next = await api.extension.status()
+      setStatus(next)
+    } catch (error) {
+      toast('error', errorMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const staged = status?.install?.staged ?? false
+  const extension = status?.extension ?? null
+  const granted = status?.grantedOrigins ?? []
+
+  return (
+    <SettingsGroup label="Roar in Chrome">
+      <SettingsRow
+        title="Extension"
+        description={
+          <span data-testid="extension-status" className={cn(extension ? 'text-ok' : 'text-muted')}>
+            {extension
+              ? `Connected: ${extension.browser} (extension v${extension.version}). The tabs you bring into Roar are mirrored here.`
+              : staged
+                ? 'Roar is ready for the extension. Install it in your browser once, then connect.'
+                : 'Run the setup below to stage the extension and register it with your browsers.'}
+          </span>
+        }
+      >
+        <div className="flex gap-2">
+          {staged ? (
+            <Button size="sm" onClick={() => setGuide(true)} data-testid="extension-guide">
+              Install steps
+            </Button>
+          ) : null}
+          <Button size="sm" loading={busy} variant={staged ? 'secondary' : 'primary'} onClick={() => void setup()} data-testid="extension-setup">
+            {staged ? 'Repair setup' : 'Set up Roar in Chrome'}
+          </Button>
+        </div>
+      </SettingsRow>
+      {granted.length > 0 ? (
+        <SettingsRow
+          title="Sites the agent may browse"
+          description={
+            <span className="selectable">
+              Granted in the extension: {granted.map((origin) => (origin === 'http://*/*' || origin === 'https://*/*' ? 'every site' : origin)).join(', ')}. The extension's toolbar popup changes this.
+            </span>
+          }
+        >
+          <span />
+        </SettingsRow>
+      ) : null}
+      {status?.lastError ? (
+        <div data-testid="extension-error">
+          <SettingsBanner tone="warning">{status.lastError}</SettingsBanner>
+        </div>
+      ) : null}
+      {guide ? <InstallGuide onClose={() => setGuide(false)} /> : null}
+    </SettingsGroup>
+  )
+}
+
+/** The one-time steps Chrome requires: loading the unpacked extension Roar staged. */
+function InstallGuide({ onClose }: { onClose: () => void }) {
+  const path = useExtensionPath()
+  return (
+    <Modal onClose={onClose} labelledBy="extension-guide-title" className="max-w-lg">
+      <div className="flex items-start gap-3 p-5" data-testid="extension-guide-modal">
+        <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-control bg-accent-soft text-accent">
+          <Puzzle className="size-4" aria-hidden />
+        </span>
+        <div className="min-w-0">
+          <h2 id="extension-guide-title" className="text-heading text-fg">
+            Install the Roar extension
+          </h2>
+          <p className="mt-1 text-secondary text-muted">Roar has written the extension and its bridge to this computer. Three steps, once:</p>
+          <ol className="mt-3 list-decimal space-y-2 pl-5 text-ui text-fg">
+            <li>
+              Open <code className="rounded-control bg-code-surface px-1 py-px font-mono text-code">chrome://extensions</code> in your browser
+              (Chrome, Edge, Brave or Chromium).
+            </li>
+            <li>
+              Turn on <strong>Developer mode</strong> (top right), then choose <strong>Load unpacked</strong> and pick the folder below.
+            </li>
+            <li>Leave the extension enabled. Roar connects as soon as that browser is running.</li>
+          </ol>
+          <p className="mt-3 break-all rounded-control bg-code-surface px-2 py-1.5 font-mono text-code text-muted" data-testid="extension-path">
+            {path}
+          </p>
+          <p className="mt-3 text-secondary text-subtle">
+            In the extension's toolbar popup you choose which sites the agent may browse. Chrome shows its banner whenever Roar controls a tab.
+          </p>
+          <div className="mt-4 flex justify-end">
+            <Button size="sm" variant="primary" onClick={onClose}>
+              Done
+            </Button>
+          </div>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+function useExtensionPath(): string {
+  const [path, setPath] = useState('')
+  useEffect(() => {
+    void api.extension
+      .status()
+      .then((status) => setPath(status.install?.extension ?? ''))
+      .catch(() => undefined)
+  }, [])
+  return path
 }

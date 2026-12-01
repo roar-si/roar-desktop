@@ -1,9 +1,8 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { CdpConnection, isLoopbackHost, knownUserDataDirs, parseActivePort, readActivePort, resolveEndpoint, type SocketLike } from '../../src/main/browser/cdp'
+import { describe, expect, it } from 'vitest'
+import { CdpConnection, parseActivePort, readActivePort, type SocketLike } from '../../src/main/browser/cdp'
 
 describe('DevToolsActivePort', () => {
   it('builds the browser WebSocket URL from the port and path lines', () => {
@@ -28,47 +27,6 @@ describe('DevToolsActivePort', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
-  })
-
-  it('knows where Chromium browsers keep their user data on each platform', () => {
-    const windows = knownUserDataDirs('win32', { LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' }, 'C:\\Users\\me')
-    expect(windows[0]).toEqual({ name: 'Google Chrome', userData: join('C:\\Users\\me\\AppData\\Local', 'Google', 'Chrome', 'User Data') })
-    expect(windows.map((item) => item.name)).toContain('Microsoft Edge')
-    expect(knownUserDataDirs('darwin', {}, '/Users/me')[0]!.userData).toBe(join('/Users/me', 'Library', 'Application Support', 'Google', 'Chrome'))
-    expect(knownUserDataDirs('linux', { XDG_CONFIG_HOME: '/cfg' }, '/home/me')[0]!.userData).toBe(join('/cfg', 'google-chrome'))
-  })
-})
-
-describe('resolveEndpoint', () => {
-  let server: Server | null = null
-  afterEach(async () => {
-    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()))
-    server = null
-  })
-
-  it('only attaches to this computer', async () => {
-    await expect(resolveEndpoint('http://192.168.1.4:9222', fetch)).rejects.toThrow(/only attaches to a browser on this computer/)
-    await expect(resolveEndpoint('ws://example.com:9222/devtools/browser/x', fetch)).rejects.toThrow(/this computer/)
-    expect(isLoopbackHost('127.0.0.2')).toBe(true)
-    expect(isLoopbackHost('localhost')).toBe(true)
-    expect(isLoopbackHost('[::1]')).toBe(true)
-    expect(isLoopbackHost('127.0.0.1.nip.io')).toBe(false)
-  })
-
-  it('uses a ws:// URL as it is and asks an http address for its /json/version', async () => {
-    expect(await resolveEndpoint('ws://127.0.0.1:9222/devtools/browser/x', fetch)).toBe('ws://127.0.0.1:9222/devtools/browser/x')
-    server = createServer((request, response) => {
-      if (request.url === '/json/version') response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/abc' }))
-      else response.writeHead(404).end()
-    })
-    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
-    const port = (server.address() as { port: number }).port
-    expect(await resolveEndpoint(`http://127.0.0.1:${port}`, fetch)).toBe('ws://127.0.0.1:1/devtools/browser/abc')
-  })
-
-  it('explains an address where nothing answers', async () => {
-    await expect(resolveEndpoint('http://127.0.0.1:1', fetch)).rejects.toThrow(/Nothing answered at http:\/\/127\.0\.0\.1:1/)
-    await expect(resolveEndpoint('not a url', fetch)).rejects.toThrow(/is not an address/)
   })
 })
 

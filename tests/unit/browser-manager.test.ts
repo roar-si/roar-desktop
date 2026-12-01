@@ -1,5 +1,4 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -159,34 +158,71 @@ describe('BrowserManager', () => {
   })
 
   describe('a reset while connecting', () => {
-    let server: Server | null = null
-    afterEach(async () => {
-      await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()))
-      server = null
-    })
+    /** A bridge whose extension never answers until the test releases it. */
+    function fakeBridge() {
+      let release: ((value: { version: string; browser: string }) => void) | null = null
+      return {
+        status: () => ({ listening: true, extension: null, install: { staged: true, manifest: 'm', extension: 'e' }, lastError: null, grantedOrigins: [], tabs: [] }),
+        waitForExtension: (_timeout: number, onWait?: (detail: string) => void) => {
+          onWait?.('Waiting for the Roar extension in your browser…')
+          return new Promise<{ version: string; browser: string }>((resolve) => {
+            release = resolve
+          })
+        },
+        onStatus: (_listener: (status: unknown) => void) => () => undefined,
+        refreshTabs: () => undefined,
+        release: () => release?.({ version: '1.0.0', browser: 'Chrome 140' })
+      }
+    }
 
     it('abandons the old attempt: no stale connection, and the new profile owns the state', async () => {
-      let answer: (() => void) | null = null
-      server = createServer((_request, response) => {
-        // The browser answers only after the user has switched profiles.
-        answer = () => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/x' }))
+      const bridge = fakeBridge()
+      settings = { ...settings, browserProfile: 'extension' }
+      const browser = new BrowserManager({
+        dataDir: dir,
+        log: silent,
+        fetch: globalThis.fetch,
+        settings: () => settings,
+        getWindow: () => window as never,
+        emit: () => undefined,
+        extension: bridge as never
       })
-      await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
-      settings = { ...settings, browserProfile: 'chrome', browserEndpoint: `http://127.0.0.1:${(server.address() as { port: number }).port}` }
-      const browser = manager()
       const attempt = browser.ready()
       await new Promise((resolve) => setTimeout(resolve, 100))
       expect(browser.state().connection.state).toBe('connecting')
 
       settings = { ...settings, browserProfile: 'roar' }
       await browser.reset()
-      answer!()
+      bridge.release()
       await expect(attempt).rejects.toThrow(/settings changed while connecting/)
       expect(browser.state()).toMatchObject({ profile: 'roar', connection: { state: 'idle' }, mirrored: false })
 
       // The new profile connects normally.
       await browser.ready()
       expect(browser.state().connection.state).toBe('ready')
+      await browser.dispose()
+    })
+
+    it('reports a connection that fails because no extension appeared', async () => {
+      settings = { ...settings, browserProfile: 'extension' }
+      const bridge = fakeBridge()
+      // Nobody ever releases it: shrink the wait so the test stays quick.
+      bridge.waitForExtension = async () => {
+        throw new Error('No browser with the Roar extension connected.')
+      }
+      const browser = new BrowserManager({
+        dataDir: dir,
+        log: silent,
+        fetch: globalThis.fetch,
+        settings: () => settings,
+        getWindow: () => window as never,
+        emit: () => undefined,
+        extension: bridge as never
+      })
+      await expect(browser.ready()).rejects.toThrow(/No browser with the Roar extension connected/)
+      const connection = browser.state().connection
+      expect(connection.state).toBe('failed')
+      if (connection.state === 'failed') expect(connection.hint).toMatch(/extension/i)
       await browser.dispose()
     })
   })
